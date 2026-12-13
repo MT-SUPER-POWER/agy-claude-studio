@@ -738,7 +738,8 @@
       const parsed = Date.parse(s);
       return Number.isFinite(parsed) && parsed > 0 ? parsed / 1000 : 0;
     }
-    return Number(ts.seconds || 0) + Number(ts.nanos || 0) / 1e9;
+    const sec = Number(ts.seconds || 0) + Number(ts.nanos || 0) / 1e9;
+    return Number.isFinite(sec) && sec > 0 ? sec : 0;
   }
 
   function fmtK(n) {

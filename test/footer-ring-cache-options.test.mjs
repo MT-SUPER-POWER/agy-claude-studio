@@ -474,8 +474,8 @@ test('cacheTtlHint end-to-end uses real analyzeActiveConversation timestamps acr
   assert.equal(analyzedGm.lastCall.createdAtSec, baseSec - 100);
   assert.equal(analyzedGm.lastCall.finishedAtSec, baseSec - 90);
 
-  // 1b. Truthy placeholder finishedGeneratingAt ({ seconds: 0 } or 'invalid') must fall through to valid completedAt
-  for (const placeholder of [{ seconds: 0 }, 'invalid']) {
+  // 1b. Truthy placeholder finishedGeneratingAt ({ seconds: 0 }, { seconds: -1 }, { seconds: Infinity }, 'invalid') must fall through to valid completedAt
+  for (const placeholder of [{ seconds: 0 }, { seconds: -1 }, { seconds: Infinity }, 'invalid']) {
     const placeholderTraj = {
       trajectory: {
         steps: [
