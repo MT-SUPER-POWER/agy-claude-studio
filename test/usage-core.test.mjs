@@ -2050,8 +2050,25 @@ test('analyzeTrajectoryForUsage falls back to GM timestamps without stepIndices 
   assert.equal(noTsRec.calls, 1);
   assert.equal(noTsRec.ownDays, undefined);
 
-  // 5. Partial timestamps (1 timed inherited call + 1 untimed new call) stays unsplit (ownDays === undefined)
-  //    so the untimed new call is never silently dropped by emitting ownDays: {}.
+  // 5. Partial timestamps:
+  //    (a) 1 provably pre-fork timed call (100) + 1 untimed new call (40): excludes pre-fork call and keeps untimed call
+  //        in ownDays so parent(100) + fork produces exact 2 calls / 140 tokens without losing or double-counting.
+  const partialParentRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [{ metadata: { createdAt: { seconds: String(preSec), nanos: 0 } } }],
+        generatorMetadata: [
+          { stepIndices: [0], chatModel: { modelDisplayName: 'M', usage: { inputTokens: '100', outputTokens: '0' } } },
+        ],
+      },
+    },
+    {
+      stepCount: 1,
+      createdTime: { seconds: String(preSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(preSec), nanos: 0 },
+    },
+    'parent-partial'
+  );
   const partialTsRec = usageCore.analyzeTrajectoryForUsage(
     {
       trajectory: {
@@ -2072,10 +2089,40 @@ test('analyzeTrajectoryForUsage falls back to GM timestamps without stepIndices 
   );
   assert.equal(partialTsRec.forkParentId, 'parent-partial');
   assert.equal(partialTsRec.calls, 2);
-  assert.equal(partialTsRec.ownDays, undefined, 'partial timestamps must keep record unsplit rather than dropping untimed call');
-  const partialRollup = usageCore.aggregateUsageRollup([partialTsRec], 'all', 0.0, true, new Date(postSec * 1000));
-  assert.equal(partialRollup.calls, 2);
-  assert.equal(partialRollup.tokens, 140);
+  assert.equal(partialTsRec.ownCalls, 1, 'provably pre-fork call is excluded while untimed call stays in ownCalls');
+  assert.equal(partialTsRec.ownDays[postDayKey].total, 40);
+  const partialRollupWithParent = usageCore.aggregateUsageRollup(
+    [partialParentRec, partialTsRec],
+    'all',
+    0.0,
+    true,
+    new Date(postSec * 1000)
+  );
+  assert.equal(partialRollupWithParent.calls, 2);
+  assert.equal(partialRollupWithParent.tokens, 140);
+
+  //    (b) 1 untimed inherited call (100) + 1 timed post-fork call (40): cannot prove inherited exclusion,
+  //        so ownDays stays undefined (keeping bounded retry active without dropping usage).
+  const untimedInheritedRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [{ metadata: { createdAt: { seconds: String(postSec), nanos: 0 } } }],
+        generatorMetadata: [
+          { chatModel: { modelDisplayName: 'M', usage: { inputTokens: '100', outputTokens: '0' } } },
+          { stepIndices: [0], chatModel: { modelDisplayName: 'M', usage: { inputTokens: '40', outputTokens: '0' } } },
+        ],
+      },
+    },
+    {
+      stepCount: 2,
+      forkParentConversationId: 'parent-untimed-inherited',
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec), nanos: 0 },
+    },
+    'fork-untimed-inherited'
+  );
+  assert.equal(untimedInheritedRec.calls, 2);
+  assert.equal(untimedInheritedRec.ownDays, undefined);
 
   // 6. Invalid truthy createdAt ({ seconds: 0 }) falls back per-field to valid timestamp
   const fallbackFieldRec = usageCore.analyzeTrajectoryForUsage(
@@ -2159,51 +2206,73 @@ test('aggregateUsageRollup deterministically picks missing-parent sibling repres
   assert.equal(soloAgg.calls, 50);
   assert.equal(soloAgg.tokens, 5000);
 
-  // Mixed split + unsplit missing-parent siblings: unsplit sibling acts as representative (must contribute full days)
-  // so split sibling contributes only ownDays, avoiding double-counting in BOTH input orders (100 + 40 = 140).
+  // Mixed split + unsplit missing-parent siblings:
+  // (a) Exact inherited tie: unsplit(100) vs split(100+40, own=40) -> unsplit wins tie-break so total = 2 calls / 140 tokens in both orders.
   const unsplitBase = {
     cascadeId: 'fork-unsplit-base',
     forkParentId: 'missing-mixed-parent-140',
-    calls: 100,
-    days: mkDay(100, 100),
+    calls: 1,
+    days: mkDay(1, 100),
   };
   const splitExtra = {
     cascadeId: 'fork-split-extra',
     forkParentId: 'missing-mixed-parent-140',
-    calls: 140,
-    ownCalls: 40,
-    days: mkDay(140, 140),
-    ownDays: mkDay(40, 40),
+    calls: 2,
+    ownCalls: 1,
+    days: mkDay(2, 140),
+    ownDays: mkDay(1, 40),
   };
   const mixed140AB = usageCore.aggregateUsageRollup([unsplitBase, splitExtra], 'all', 0.0, true, now);
   const mixed140BA = usageCore.aggregateUsageRollup([splitExtra, unsplitBase], 'all', 0.0, true, now);
-  assert.equal(mixed140AB.calls, 140);
+  assert.equal(mixed140AB.calls, 2);
   assert.equal(mixed140AB.tokens, 140);
-  assert.equal(mixed140BA.calls, 140);
+  assert.equal(mixed140BA.calls, 2);
   assert.equal(mixed140BA.tokens, 140);
 
-  // Sibling with ownDays: {} paired with unsplit sibling (ownDays: undefined) never double-counts, crashes, or produces NaN.
-  const unsplitSibling = {
-    cascadeId: 'fork-unsplit',
-    forkParentId: 'missing-mixed-parent',
-    calls: 20,
-    days: mkDay(20, 2000),
-  };
-  const emptyOwnSibling = {
-    cascadeId: 'fork-empty-own',
-    forkParentId: 'missing-mixed-parent',
-    calls: 40,
+  // (b) Zero-call unsplit sibling NEVER beats a populated split sibling with ownDays: {}.
+  const splitPopulated = {
+    cascadeId: 'fork-split-107',
+    forkParentId: 'missing-zero-unsplit-parent',
+    calls: 2,
     ownCalls: 0,
-    days: mkDay(40, 4000),
+    days: mkDay(2, 107),
     ownDays: {},
   };
-  const mixedAB = usageCore.aggregateUsageRollup([unsplitSibling, emptyOwnSibling], 'all', 0.0, true, now);
-  const mixedBA = usageCore.aggregateUsageRollup([emptyOwnSibling, unsplitSibling], 'all', 0.0, true, now);
-  assert.equal(Number.isFinite(mixedAB.tokens), true);
-  assert.equal(mixedAB.calls, 20);
-  assert.equal(mixedAB.tokens, 2000);
-  assert.equal(mixedBA.calls, 20);
-  assert.equal(mixedBA.tokens, 2000);
+  const zeroUnsplit = {
+    cascadeId: 'fork-unsplit-zero',
+    forkParentId: 'missing-zero-unsplit-parent',
+    calls: 0,
+    days: {},
+  };
+  const zeroAB = usageCore.aggregateUsageRollup([splitPopulated, zeroUnsplit], 'all', 0.0, true, now);
+  const zeroBA = usageCore.aggregateUsageRollup([zeroUnsplit, splitPopulated], 'all', 0.0, true, now);
+  assert.equal(zeroAB.calls, 2);
+  assert.equal(zeroAB.tokens, 107);
+  assert.equal(zeroBA.calls, 2);
+  assert.equal(zeroBA.tokens, 107);
+
+  // (c) Longer split sibling (40 inherited, own=0) is NOT dropped by a shorter unsplit sibling (20);
+  //     and equal-inherited unsplit(40) vs split(40+10, own=10) yields exact 50 / 5000 in both orders.
+  const unsplit40 = {
+    cascadeId: 'fork-unsplit-40',
+    forkParentId: 'missing-tie-50-parent',
+    calls: 40,
+    days: mkDay(40, 4000),
+  };
+  const split40Plus10 = {
+    cascadeId: 'fork-split-50',
+    forkParentId: 'missing-tie-50-parent',
+    calls: 50,
+    ownCalls: 10,
+    days: mkDay(50, 5000),
+    ownDays: mkDay(10, 1000),
+  };
+  const tie50AB = usageCore.aggregateUsageRollup([unsplit40, split40Plus10], 'all', 0.0, true, now);
+  const tie50BA = usageCore.aggregateUsageRollup([split40Plus10, unsplit40], 'all', 0.0, true, now);
+  assert.equal(tie50AB.calls, 50);
+  assert.equal(tie50AB.tokens, 5000);
+  assert.equal(tie50BA.calls, 50);
+  assert.equal(tie50BA.tokens, 5000);
 });
 
 test('compareUsageRecordFreshness protects newer and higher-calls records from ownDays downgrade', () => {

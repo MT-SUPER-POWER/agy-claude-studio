@@ -1423,14 +1423,7 @@
         if (rec) {
           const lsExisting = Object.hasOwn(merged, id) ? merged[id] : null;
           if (lsExisting && compareUsageFreshness(rec, lsExisting) < 0) {
-            let lsUpdated = false;
-            if (isCloudUsage(id, rec) && enforceCloudRecordInvariant(id, lsExisting, true)) {
-              lsUpdated = true;
-            }
-            if (lsExisting.deleted && rec.deleted !== true) {
-              delete lsExisting.deleted;
-              lsUpdated = true;
-            }
+            const lsUpdated = Boolean(isCloudUsage(id, rec) && enforceCloudRecordInvariant(id, lsExisting, true));
             usageRecords.set(id, lsExisting);
             importedFromDisk = true;
             if (lsUpdated) persistUpsert.set(id, lsExisting);
@@ -1545,15 +1538,7 @@
     if (!rec || (!hasHistoricalUsage(rec) && hasHistoricalUsage(previous))) return false;
     const shouldBeCloud = isCloudUsage(id, previous) || isCloudUsage(id, sum) || isCloudUsage(id, rec);
     if (previous && compareUsageFreshness(rec, previous) < 0) {
-      let metadataUpgraded = false;
-      if (shouldBeCloud && enforceCloudRecordInvariant(id, previous, true)) {
-        metadataUpgraded = true;
-      }
-      if (previous.deleted && rec.deleted !== true) {
-        delete previous.deleted;
-        metadataUpgraded = true;
-      }
-      if (!metadataUpgraded) return false;
+      if (!shouldBeCloud || !enforceCloudRecordInvariant(id, previous, true)) return false;
       dirtyUsageIds.add(id);
       deletedFlagMutations.delete(id);
       removedUsageIds.delete(id);

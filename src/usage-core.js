@@ -463,6 +463,7 @@
     let calls = 0;
     let ownCalls = 0;
     let timedUsageCalls = 0;
+    let excludedInheritedCalls = 0;
     const coveredStepIndices = new Set();
 
     function addBucketSample(targetDays, input, output, cacheRead, cacheWrite, total, ts, modelId) {
@@ -518,11 +519,13 @@
 
       calls += 1;
       addBucketSample(days, input, output, cacheRead, cacheWrite, total, tsMs, modelId);
-      if (callTs) {
-        timedUsageCalls += 1;
-        if (forkParentId && createdTs && compareSecNanos(callTs, createdTs) >= 0) {
+      if (callTs) timedUsageCalls += 1;
+      if (forkParentId && createdTs) {
+        if (callTs && compareSecNanos(callTs, createdTs) < 0) {
+          excludedInheritedCalls += 1;
+        } else {
           ownCalls += 1;
-          addBucketSample(ownDays, input, output, cacheRead, cacheWrite, total, callTs.ms, modelId);
+          addBucketSample(ownDays, input, output, cacheRead, cacheWrite, total, callTs ? callTs.ms : tsMs, modelId);
         }
       }
     }
@@ -586,7 +589,11 @@
     }
 
     const summaryStepCount = summaryObj?.stepCount !== undefined ? Number(summaryObj.stepCount || 0) : totalStepsLength;
-    const hasForkOwnSplit = Boolean(forkParentId && createdTs && (calls > 0 ? timedUsageCalls === calls : stepTime.size > 0));
+    const hasForkOwnSplit = Boolean(
+      forkParentId &&
+      createdTs &&
+      (calls === 0 ? stepTime.size > 0 : (timedUsageCalls === calls || excludedInheritedCalls > 0))
+    );
     const record = {
       cascadeId: effectiveCascadeId,
       stepCount: summaryStepCount > 0 ? summaryStepCount : totalStepsLength,
@@ -683,9 +690,10 @@
 
     // For missing parents, deterministically pick ONE sibling representative per forkParentId
     // to contribute full `days` (independent of input array order).
-    // If any sibling in the group is unsplit (lacks `ownDays`), prefer unsplit siblings as the
-    // representative (since they must contribute full `days` anyway) so all split siblings only
-    // contribute `ownDays` without double-counting inherited parent usage.
+    // Rank primarily by covered inherited history (`inheritedCalls` desc -> `inheritedTokens` desc),
+    // skipping zero-usage records. Prefer an unsplit sibling only on an exact inherited tie so an
+    // unsplit sibling covering the same parent history prevents double-counting without ever
+    // letting a zero-call or shorter unsplit sibling drop a longer split sibling's history.
     const missingParentBest = new Map();
     for (let i = 0; i < list.length; i++) {
       const rec = list[i];
@@ -696,40 +704,31 @@
       const isUnsplit = !hasOwn;
       const rawCalls = Number(rec.calls);
       const totalCalls = Number.isFinite(rawCalls) && rawCalls > 0 ? rawCalls : usageDaysCalls(rec.days);
+      const totalTokensRec = usageDaysTokens(rec.days);
+      if (totalCalls <= 0 && totalTokensRec <= 0) continue;
       const rawOwnCalls = Number(rec.ownCalls);
       const ownCalls = hasOwn
         ? (rec.ownCalls !== undefined && Number.isFinite(rawOwnCalls) && rawOwnCalls >= 0 ? rawOwnCalls : usageDaysCalls(rec.ownDays))
         : 0;
       const inheritedCalls = hasOwn ? Math.max(0, totalCalls - ownCalls) : totalCalls;
-      const totalTokensRec = usageDaysTokens(rec.days);
       const ownTokensRec = hasOwn ? usageDaysTokens(rec.ownDays) : 0;
       const inheritedTokens = hasOwn ? Math.max(0, totalTokensRec - ownTokensRec) : totalTokensRec;
       const id = typeof rec.cascadeId === 'string' ? rec.cascadeId.trim() : '';
-      const cand = { idx: i, isUnsplit, inheritedCalls, inheritedTokens, totalCalls, totalTokensRec, id };
+      const cand = { idx: i, isUnsplit, inheritedCalls, inheritedTokens, totalCalls, id };
       const prev = missingParentBest.get(forkParentId);
-      let better = !prev;
-      if (prev) {
-        if (cand.isUnsplit !== prev.isUnsplit) {
-          better = cand.isUnsplit;
-        } else if (cand.isUnsplit) {
-          better =
-            cand.totalCalls > prev.totalCalls ||
-            (cand.totalCalls === prev.totalCalls && (
-              cand.totalTokensRec > prev.totalTokensRec ||
-              (cand.totalTokensRec === prev.totalTokensRec && cand.id < prev.id)
-            ));
-        } else {
-          better =
-            cand.inheritedCalls > prev.inheritedCalls ||
-            (cand.inheritedCalls === prev.inheritedCalls && (
-              cand.inheritedTokens > prev.inheritedTokens ||
-              (cand.inheritedTokens === prev.inheritedTokens && (
-                cand.totalCalls > prev.totalCalls ||
-                (cand.totalCalls === prev.totalCalls && cand.id < prev.id)
-              ))
-            ));
-        }
-      }
+      const better =
+        !prev ||
+        cand.inheritedCalls > prev.inheritedCalls ||
+        (cand.inheritedCalls === prev.inheritedCalls && (
+          cand.inheritedTokens > prev.inheritedTokens ||
+          (cand.inheritedTokens === prev.inheritedTokens && (
+            (cand.isUnsplit !== prev.isUnsplit && cand.isUnsplit) ||
+            (cand.isUnsplit === prev.isUnsplit && (
+              cand.totalCalls > prev.totalCalls ||
+              (cand.totalCalls === prev.totalCalls && cand.id < prev.id)
+            ))
+          ))
+        ));
       if (better) missingParentBest.set(forkParentId, cand);
     }
 

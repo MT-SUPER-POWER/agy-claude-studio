@@ -3415,6 +3415,42 @@ test('P1-03 & P2-03: recordActiveUsage/localStorage merge block freshness downgr
   assert.equal(lsAfterMerge[tabMergeId]?.ownCalls, 2);
   assert.equal(runtime.usageRecords.get(tabMergeId)?.ownCalls, 2, 'in-memory record adopts fresher split record from localStorage');
 
+  // Part B2: older non-cloud active writeback must NOT clear deleted: true on a newer locally deleted record
+  //          (both in-memory recordActiveUsage and cross-tab localStorage saveUsageCache merge).
+  const deletedInMemId = 'deleted-inmem-guard-44444444';
+  const deletedInLsId = 'deleted-inls-guard-55555555';
+  const newerDeletedRec = (id) => ({
+    cascadeId: id,
+    stepCount: 8,
+    summaryStepCount: 8,
+    lastModifiedSec: nowSec,
+    calls: 5,
+    deleted: true,
+    homeVersion: `8|${nowSec}:0|1|false`,
+    days: mkDay(5, 500),
+  });
+  runtime.usageRecords.set(deletedInMemId, newerDeletedRec(deletedInMemId));
+  runtime.recordActiveUsage(
+    deletedInMemId,
+    { cascadeId: deletedInMemId, stepCount: 2, summaryStepCount: 2, lastModifiedSec: nowSec - 100, calls: 1, days: mkDay(1, 100) },
+    { stepCount: 2, lastModifiedTime: { seconds: String(nowSec - 100), nanos: 0 }, status: 1 }
+  );
+  assert.equal(runtime.usageRecords.get(deletedInMemId)?.deleted, true, 'older non-cloud recordActiveUsage must not clear newer deleted: true');
+  assert.equal(runtime.usageRecords.get(deletedInMemId)?.calls, 5);
+
+  const lsWithDeleted = JSON.parse(storage.getItem(rollupKey));
+  lsWithDeleted[deletedInLsId] = newerDeletedRec(deletedInLsId);
+  storage.setItem(rollupKey, JSON.stringify(lsWithDeleted));
+  runtime.recordActiveUsage(
+    deletedInLsId,
+    { cascadeId: deletedInLsId, stepCount: 2, summaryStepCount: 2, lastModifiedSec: nowSec - 100, calls: 1, days: mkDay(1, 100) },
+    { stepCount: 2, lastModifiedTime: { seconds: String(nowSec - 100), nanos: 0 }, status: 1 }
+  );
+  const lsAfterDeletedMerge = JSON.parse(storage.getItem(rollupKey));
+  assert.equal(lsAfterDeletedMerge[deletedInLsId]?.deleted, true, 'older non-cloud saveUsageCache merge must not clear newer deleted: true in localStorage');
+  assert.equal(lsAfterDeletedMerge[deletedInLsId]?.calls, 5);
+  assert.equal(runtime.usageRecords.get(deletedInLsId)?.deleted, true);
+
   // Part C: 513 unsplit forks cap at 2 attempts each without LRU eviction thrashing
   const forkTotal = 513;
   const forkSummaries = {};
