@@ -1724,3 +1724,46 @@ test('checkpoint before the slice invalidates earlier GM totals and cloud groups
   assert.deepEqual([fresh.contextUsed, fresh.checkpointIdx, fresh.calls], [500, 20, 2]);
   assert.deepEqual(fresh.topSteps, []);
 });
+
+test('usage record freshness comparator strictly prefers historical data, then lastModifiedSec, then calls and tokens', () => {
+  const mk = (lastModifiedSec, calls, total = calls * 100, dayCount = 1) => {
+    const days = {};
+    for (let i = 0; i < dayCount; i += 1) {
+      const dd = String(i + 1).padStart(2, '0');
+      days[`2026-12-${dd}`] = { calls: i === 0 ? calls : 0, total: i === 0 ? total : 0 };
+    }
+    return { lastModifiedSec, calls, days };
+  };
+
+  // Empty-record protection works in both directions regardless of timestamp.
+  const emptyNewer = { lastModifiedSec: 200, calls: 0, days: {} };
+  const histOlder = mk(100, 2, 200);
+  assert.equal(usageCore.compareUsageRecordFreshness(histOlder, emptyNewer), 1);
+  assert.equal(usageCore.compareUsageRecordFreshness(emptyNewer, histOlder), -1);
+  assert.equal(usageCore.isUsageRecordFresher(histOlder, emptyNewer, { allowEqual: true }), false);
+  assert.equal(usageCore.isUsageRecordFresher(emptyNewer, histOlder, { allowEqual: false }), true);
+
+  // Higher lastModifiedSec strictly beats more calls on an older revision.
+  const newerFewerCalls = mk(100, 3, 300);
+  const olderMoreCalls = mk(90, 4, 900);
+  assert.equal(usageCore.compareUsageRecordFreshness(olderMoreCalls, newerFewerCalls), -1);
+  assert.equal(usageCore.isUsageRecordFresher(newerFewerCalls, olderMoreCalls, { allowEqual: false }), false);
+  assert.equal(usageCore.isUsageRecordFresher(newerFewerCalls, olderMoreCalls, { allowEqual: true }), false);
+  assert.equal(usageCore.isUsageRecordFresher(olderMoreCalls, newerFewerCalls, { allowEqual: false }), true);
+
+  // Equal lastModifiedSec breaks ties by calls, then total tokens, then day count.
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 3, 300), mk(100, 4, 200), { allowEqual: false }), true);
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 4, 300), mk(100, 3, 900), { allowEqual: true }), false);
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 3, 300), mk(100, 3, 500), { allowEqual: false }), true);
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 3, 300, 1), mk(100, 3, 300, 2), { allowEqual: false }), true);
+
+  // Exact ties respect allowEqual.
+  assert.equal(usageCore.compareUsageRecordFreshness(mk(100, 3, 300), mk(100, 3, 300)), 0);
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 3, 300), mk(100, 3, 300), { allowEqual: false }), false);
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 3, 300), mk(100, 3, 300), { allowEqual: true }), true);
+
+  // Cloud detection handles both explicit flag and homeVersion suffix.
+  assert.equal(usageCore.isCloudUsageRecord({ cloud: true }), true);
+  assert.equal(usageCore.isCloudUsageRecord({ homeVersion: '|100|1|true' }), true);
+  assert.equal(usageCore.isCloudUsageRecord({ homeVersion: '5|100|1|false' }), false);
+});

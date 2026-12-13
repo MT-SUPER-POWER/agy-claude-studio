@@ -13,7 +13,8 @@ function readUiFile(...segments) {
   return fs.readFileSync(path.join(ROOT_DIR, 'sidecars/studio/ui', ...segments), 'utf8');
 }
 
-function createStudioSettingsHarness(initialCfg = {}) {
+function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellModalTree = false } = {}) {
+  const missingIdSet = new Set(missingIds);
   const focusCalls = [];
   const apiCalls = [];
   let storedCfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', ...initialCfg };
@@ -107,12 +108,43 @@ function createStudioSettingsHarness(initialCfg = {}) {
 
   const sectionsEl = makeEl('div');
   const toastEl = makeEl('div');
+  toastEl.id = 'toast';
   const docEl = makeEl('html');
   docEl.toggleAttribute = (k, f) => {
     if (f) docEl.setAttribute(k, '');
     else docEl.attrs.delete(k);
   };
   const dummyIds = new Map();
+  const shellEl = makeEl('div');
+  shellEl.className = 'studio-shell';
+  const headerSiblingEl = makeEl('div');
+  headerSiblingEl.className = 'header-card';
+  const panelSettingsEl = makeEl('div');
+  panelSettingsEl.id = 'panel-settings';
+  panelSettingsEl.appendChild(sectionsEl);
+  if (shellModalTree) {
+    const modalEl = makeEl('div');
+    modalEl.id = 'sidebar-chat-risk-modal';
+    modalEl.hidden = true;
+    const cardEl = makeEl('div');
+    cardEl.className = 'risk-modal-card';
+    const listEl = makeEl('div');
+    listEl.id = 'chat-risk-list';
+    const actionsEl = makeEl('div');
+    const cancelEl = makeEl('button');
+    cancelEl.id = 'btn-chat-risk-cancel';
+    const confirmEl = makeEl('button');
+    confirmEl.id = 'btn-chat-risk-confirm';
+    confirmEl.disabled = true;
+    actionsEl.append(cancelEl, confirmEl);
+    cardEl.append(listEl, actionsEl);
+    modalEl.appendChild(cardEl);
+    shellEl.append(headerSiblingEl, panelSettingsEl, modalEl, toastEl);
+    dummyIds.set('sidebar-chat-risk-modal', modalEl);
+    dummyIds.set('chat-risk-list', listEl);
+    dummyIds.set('btn-chat-risk-cancel', cancelEl);
+    dummyIds.set('btn-chat-risk-confirm', confirmEl);
+  }
   const docListeners = new Map();
   const docRef = {
     documentElement: docEl,
@@ -134,6 +166,7 @@ function createStudioSettingsHarness(initialCfg = {}) {
       for (const fn of [...(docListeners.get(type) || [])]) fn(event);
     },
     getElementById: (id) => {
+      if (missingIdSet.has(id)) return null;
       if (id === 'sections') return sectionsEl;
       if (id === 'toast') return toastEl;
       if (!dummyIds.has(id)) {
@@ -209,6 +242,9 @@ function createStudioSettingsHarness(initialCfg = {}) {
   return {
     ctx,
     sectionsEl,
+    toastEl,
+    headerSiblingEl,
+    panelSettingsEl,
     docRef,
     focusCalls,
     apiCalls,
@@ -718,5 +754,127 @@ test('Precise subtitle deduplication hides redundant .row-desc (preserving hover
     assert.ok(riskCopy?.rowBadge && riskCopy?.modalBadge && riskCopy?.title && riskCopy?.subtitle, `${lang} defines risk modal header`);
     assert.equal(Array.isArray(riskCopy?.items) && riskCopy.items.length, 3, `${lang} defines 3 risk items`);
     assert.ok(riskCopy?.footnote && riskCopy?.cancel && riskCopy?.confirm, `${lang} defines risk footer/actions`);
+    assert.ok(riskCopy?.modalUnavailable && riskCopy?.restartRequired, `${lang} defines fail-closed and restart notices`);
   }
+});
+
+test('Risk confirmation modal fails closed when DOM is missing, traps Tab/Shift+Tab with inert siblings, and guides restart on old backend rejection', async () => {
+  // 1. Missing modal DOM fails closed: keeps checkbox off, does NOT call /api/config, shows reload toast
+  const missingHarness = createStudioSettingsHarness(
+    { receivePrerelease: true, sidebarExtensionsSection: false, language: 'zh-CN' },
+    { missingIds: ['sidebar-chat-risk-modal'] }
+  );
+  const missingCb = missingHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input');
+  assert.ok(missingCb);
+  missingCb.checked = true;
+  missingCb.fire('change');
+  await missingHarness.flush();
+  assert.equal(missingCb.checked, false, 'switch stays unchecked when risk modal DOM is missing');
+  assert.equal(missingHarness.apiCalls.length, 0, 'must fail closed and never save sidebarExtensionsSection=true without modal');
+  assert.match(missingHarness.toastEl.textContent, /重新加载|Studio/);
+  assert.equal(missingHarness.toastEl.classList.contains('is-err'), true);
+
+  // Missing inner controls (e.g. confirm button) also fails closed
+  const partialHarness = createStudioSettingsHarness(
+    { receivePrerelease: true, sidebarExtensionsSection: false, language: 'en' },
+    { missingIds: ['btn-chat-risk-confirm'] }
+  );
+  const partialCb = partialHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input');
+  partialCb.checked = true;
+  partialCb.fire('change');
+  await partialHarness.flush();
+  assert.equal(partialCb.checked, false);
+  assert.equal(partialHarness.apiCalls.length, 0);
+  assert.match(partialHarness.toastEl.textContent, /Reload/i);
+
+  // 2. Full shell DOM: inert applied on background siblings, Tab/Shift+Tab trapped inside modal, focus restored only if connected
+  const trapHarness = createStudioSettingsHarness(
+    { receivePrerelease: true, sidebarExtensionsSection: false, language: 'en' },
+    { shellModalTree: true }
+  );
+  const trapCb = trapHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input');
+  trapCb.isConnected = true;
+  trapCb.checked = true;
+  trapCb.fire('change');
+  await trapHarness.flush();
+
+  const modal = trapHarness.docRef.getElementById('sidebar-chat-risk-modal');
+  const list = trapHarness.docRef.getElementById('chat-risk-list');
+  const cancelBtn = trapHarness.docRef.getElementById('btn-chat-risk-cancel');
+  const confirmBtn = trapHarness.docRef.getElementById('btn-chat-risk-confirm');
+  const boxes = list.querySelectorAll('input');
+
+  assert.equal(modal.hidden, false);
+  assert.equal(trapHarness.headerSiblingEl.hasAttribute('inert'), true, 'marks background header inert');
+  assert.equal(trapHarness.panelSettingsEl.hasAttribute('inert'), true, 'marks background settings panel inert');
+  assert.equal(trapHarness.toastEl.hasAttribute('inert'), false, 'toast remains unaffected');
+  assert.equal(trapHarness.docRef.activeElement, boxes[0], 'initial focus lands on first checkbox');
+
+  // Shift+Tab on first checkbox wraps to cancelBtn (since confirmBtn is disabled)
+  let prevented = false;
+  trapHarness.docRef.fire('keydown', { key: 'Tab', shiftKey: true, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(trapHarness.docRef.activeElement, cancelBtn, 'Shift+Tab wraps to last enabled focusable (cancelBtn)');
+
+  // Tab on cancelBtn wraps back to first checkbox while confirmBtn is disabled
+  prevented = false;
+  trapHarness.docRef.fire('keydown', { key: 'Tab', shiftKey: false, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(trapHarness.docRef.activeElement, boxes[0], 'Tab wraps from cancelBtn back to first checkbox');
+
+  // Once all 3 boxes are checked, confirmBtn becomes enabled and joins the Tab wrap cycle
+  for (const box of boxes) {
+    box.checked = true;
+    box.fire('change');
+  }
+  assert.equal(confirmBtn.disabled, false);
+  boxes[0].focus();
+  trapHarness.docRef.fire('keydown', { key: 'Tab', shiftKey: true });
+  assert.equal(trapHarness.docRef.activeElement, confirmBtn, 'Shift+Tab wraps to enabled confirmBtn');
+  trapHarness.docRef.fire('keydown', { key: 'Tab', shiftKey: false });
+  assert.equal(trapHarness.docRef.activeElement, boxes[0], 'Tab wraps from confirmBtn back to first checkbox');
+
+  // Escape closes modal, clears inert, and restores focus to connected trigger
+  trapHarness.docRef.fire('keydown', { key: 'Escape' });
+  assert.equal(modal.hidden, true);
+  assert.equal(trapHarness.headerSiblingEl.hasAttribute('inert'), false, 'restores inert on close');
+  assert.equal(trapHarness.panelSettingsEl.hasAttribute('inert'), false, 'restores inert on close');
+  assert.equal(trapHarness.docRef.activeElement, trapCb, 'restores focus to connected trigger');
+
+  // Reopen and detach trigger -> closing must NOT focus a disconnected trigger
+  trapCb.checked = true;
+  trapCb.fire('change');
+  trapCb.isConnected = false;
+  const focusCountBeforeClose = trapHarness.focusCalls.length;
+  trapHarness.docRef.fire('keydown', { key: 'Escape' });
+  assert.equal(modal.hidden, true);
+  assert.equal(trapHarness.focusCalls.length, focusCountBeforeClose, 'does not focus detached activeRiskModalTrigger');
+
+  // 3. Mixed-version old Sidecar backend rejecting sidebarExtensionsSection=true shows restart guidance
+  trapHarness.setCustomFetchHandler(async (url, opts) => {
+    const payload = JSON.parse(opts.body);
+    trapHarness.apiCalls.push({ url, payload });
+    return {
+      ok: true,
+      json: async () => ({
+        ok: false,
+        applied: [],
+        rejected: ['sidebarExtensionsSection'],
+        config: { ...cdp.DEFAULT_CONFIG, language: 'en', receivePrerelease: true, sidebarExtensionsSection: false },
+      }),
+    };
+  });
+  const liveCb = trapHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input');
+  liveCb.checked = true;
+  liveCb.fire('change');
+  for (const box of list.querySelectorAll('input')) {
+    box.checked = true;
+    box.fire('change');
+  }
+  confirmBtn.fire('click');
+  await trapHarness.flush();
+  assert.equal(modal.hidden, true);
+  assert.match(trapHarness.toastEl.textContent, /Restart Antigravity/i, 'shows friendly restart guidance instead of generic invalid error');
+  assert.equal(trapHarness.toastEl.classList.contains('is-err'), true);
+  assert.equal(trapHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input').checked, false);
 });

@@ -264,29 +264,108 @@
     let activeRiskModalTrigger = null;
     let riskModalKeyHandler = null;
     let riskModalBound = false;
+    let riskModalInertNodes = [];
+
+    function isNodeConnected(node) {
+      if (!node) return false;
+      if (typeof node.isConnected === 'boolean') return node.isConnected;
+      if (typeof document.contains === 'function') return document.contains(node);
+      return Boolean(node.parentElement);
+    }
+
+    function restoreRiskModalBackgroundInert() {
+      for (const item of riskModalInertNodes) {
+        try {
+          if (item.hadAttr) {
+            item.node.setAttribute?.('inert', item.prevAttr ?? '');
+          } else {
+            item.node.removeAttribute?.('inert');
+          }
+          if ('inert' in item.node) item.node.inert = item.prevProp;
+        } catch {}
+      }
+      riskModalInertNodes = [];
+    }
+
+    function applyRiskModalBackgroundInert(modal) {
+      restoreRiskModalBackgroundInert();
+      const parent = modal?.parentElement;
+      const siblings = parent?.children ? Array.from(parent.children) : [];
+      for (const sib of siblings) {
+        if (!sib || sib === modal || sib.id === 'toast') continue;
+        const hadAttr = Boolean(sib.hasAttribute?.('inert'));
+        const prevAttr = hadAttr ? sib.getAttribute?.('inert') : null;
+        const prevProp = Boolean(sib.inert);
+        riskModalInertNodes.push({ node: sib, hadAttr, prevAttr, prevProp });
+        try {
+          sib.setAttribute?.('inert', '');
+          sib.inert = true;
+        } catch {}
+      }
+    }
+
+    function isRiskModalFocusable(el, modal) {
+      if (!el || el.disabled) return false;
+      if (el.getAttribute?.('tabindex') === '-1') return false;
+      if (el.getAttribute?.('aria-hidden') === 'true') return false;
+      let cur = el;
+      while (cur && cur !== modal) {
+        if (cur.hidden || cur.hasAttribute?.('hidden') || cur.hasAttribute?.('inert') || cur.inert) return false;
+        if (cur.style?.display === 'none' || cur.style?.visibility === 'hidden') return false;
+        cur = cur.parentElement;
+      }
+      if (typeof getComputedStyle === 'function' && typeof el.getBoundingClientRect === 'function') {
+        try {
+          const cs = getComputedStyle(el);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+        } catch {}
+      }
+      return typeof el.focus === 'function';
+    }
+
+    function getRiskModalFocusableElements(modal) {
+      if (!modal || typeof modal.querySelectorAll !== 'function') return [];
+      const candidates = Array.from(modal.querySelectorAll('input, button, select, textarea, a[href], [tabindex]'));
+      return candidates.filter((el) => isRiskModalFocusable(el, modal));
+    }
+
+    async function saveSidebarExtensionsSectionEnabled() {
+      await saveOne('sidebarExtensionsSection', true);
+      if (currentConfig?.sidebarExtensionsSection === true) return;
+      const t = getT();
+      const risk = t.sidebarChatRisk || TEXTS['zh-CN'].sidebarChatRisk;
+      const toastEl = document.getElementById('toast');
+      const label = getSettingDisplayName('sidebarExtensionsSection', t);
+      const invalidMsg = typeof t.invalidToast === 'function' ? t.invalidToast(label) : '';
+      const rejectedByBackend = Boolean(toastEl && invalidMsg && toastEl.textContent === invalidMsg);
+      const backendMissingKey = Boolean(
+        lastStatus?.defaults && !Object.prototype.hasOwnProperty.call(lastStatus.defaults, 'sidebarExtensionsSection')
+      );
+      if (rejectedByBackend || backendMissingKey) {
+        showToast(risk.restartRequired || t.upgradeNeedsRestart, 'err');
+      }
+    }
 
     function closeSidebarChatRiskModal({ restoreFocus = true } = {}) {
       const modal = document.getElementById('sidebar-chat-risk-modal');
       if (modal) modal.hidden = true;
+      restoreRiskModalBackgroundInert();
       if (riskModalKeyHandler) {
         document.removeEventListener?.('keydown', riskModalKeyHandler, true);
         riskModalKeyHandler = null;
       }
       const trigger = activeRiskModalTrigger;
       activeRiskModalTrigger = null;
-      if (restoreFocus && trigger && typeof trigger.focus === 'function') {
+      if (restoreFocus && isNodeConnected(trigger) && typeof trigger.focus === 'function') {
         try { trigger.focus(); } catch {}
       }
     }
 
     function openSidebarChatRiskModal(triggerCb) {
-      const modal = document.getElementById('sidebar-chat-risk-modal');
-      if (!modal) {
-        void saveOne('sidebarExtensionsSection', true);
-        return;
-      }
+      if (triggerCb) triggerCb.checked = false;
       const t = getT();
       const risk = t.sidebarChatRisk || TEXTS['zh-CN'].sidebarChatRisk;
+      const modal = document.getElementById('sidebar-chat-risk-modal');
       const badgeEl = document.getElementById('chat-risk-badge');
       const titleEl = document.getElementById('chat-risk-title');
       const subEl = document.getElementById('chat-risk-subtitle');
@@ -294,8 +373,9 @@
       const footEl = document.getElementById('chat-risk-footnote');
       const cancelBtn = document.getElementById('btn-chat-risk-cancel');
       const confirmBtn = document.getElementById('btn-chat-risk-confirm');
-      if (!listEl || !cancelBtn || !confirmBtn) {
-        void saveOne('sidebarExtensionsSection', true);
+      const riskItems = Array.isArray(risk?.items) ? risk.items : [];
+      if (!modal || !listEl || !cancelBtn || !confirmBtn || !riskItems.length) {
+        showToast(risk?.modalUnavailable || t.upgradeNeedsRestart, 'err');
         return;
       }
 
@@ -312,7 +392,7 @@
       const syncConfirmState = () => {
         confirmBtn.disabled = checkboxes.length === 0 || checkboxes.some((box) => !box.checked);
       };
-      for (let i = 0; i < (risk.items || []).length; i += 1) {
+      for (let i = 0; i < riskItems.length; i += 1) {
         const itemLabel = document.createElement('label');
         itemLabel.className = 'risk-check-item';
         const box = document.createElement('input');
@@ -321,7 +401,7 @@
         box.setAttribute('data-risk-idx', String(i));
         box.addEventListener('change', syncConfirmState);
         const textSpan = document.createElement('span');
-        textSpan.textContent = risk.items[i];
+        textSpan.textContent = riskItems[i];
         itemLabel.append(box, textSpan);
         listEl.appendChild(itemLabel);
         checkboxes.push(box);
@@ -338,20 +418,41 @@
           const allChecked = Array.from(listEl.querySelectorAll('input[type="checkbox"]'));
           if (!allChecked.length || allChecked.some((box) => !box.checked)) return;
           closeSidebarChatRiskModal({ restoreFocus: false });
-          void saveOne('sidebarExtensionsSection', true);
+          void saveSidebarExtensionsSectionEnabled();
         });
       }
 
       activeRiskModalTrigger = triggerCb || null;
       modal.hidden = false;
+      applyRiskModalBackgroundInert(modal);
       if (riskModalKeyHandler) {
         document.removeEventListener?.('keydown', riskModalKeyHandler, true);
       }
       riskModalKeyHandler = (ev) => {
-        if (ev.key === 'Escape' && !modal.hidden) {
+        if (modal.hidden) return;
+        if (ev.key === 'Escape') {
           ev.preventDefault?.();
           ev.stopPropagation?.();
           closeSidebarChatRiskModal({ restoreFocus: true });
+          return;
+        }
+        if (ev.key === 'Tab') {
+          const focusables = getRiskModalFocusableElements(modal);
+          if (!focusables.length) {
+            ev.preventDefault?.();
+            return;
+          }
+          const active = document.activeElement;
+          const idx = focusables.indexOf(active);
+          if (ev.shiftKey) {
+            if (idx <= 0) {
+              ev.preventDefault?.();
+              try { focusables[focusables.length - 1].focus(); } catch {}
+            }
+          } else if (idx < 0 || idx >= focusables.length - 1) {
+            ev.preventDefault?.();
+            try { focusables[0].focus(); } catch {}
+          }
         }
       };
       document.addEventListener?.('keydown', riskModalKeyHandler, true);

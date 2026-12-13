@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync, spawn } = require('child_process');
+const usageCore = require('./usage-core.js');
 
 const STYLE_ID = 'ag-claude-studio-css';
 const LEGACY_STYLE_ID = 'ag-claude-style-css';
@@ -1091,6 +1092,13 @@ function sanitizeUsageCacheRecord(raw, fallbackId = '') {
   if (raw.deleted === true) out.deleted = true;
   if (raw.orphanLocal === true) out.orphanLocal = true;
   if (raw.cloud === true) out.cloud = true;
+  if (isCloudUsageRecord(out)) {
+    out.cloud = true;
+    delete out.deleted;
+    if (typeof out.homeVersion === 'string' && out.homeVersion.endsWith('|false')) {
+      out.homeVersion = out.homeVersion.slice(0, -6) + '|true';
+    }
+  }
   return out;
 }
 
@@ -1158,18 +1166,11 @@ function writeFileStrictAtomicSync(filePath, content) {
 }
 
 function isIncomingUsageFresh(existing, incoming) {
-  if (!existing) return true;
-  const exMod = Number(existing.lastModifiedSec || 0);
-  const inMod = Number(incoming.lastModifiedSec || 0);
-  if (inMod > exMod) return true;
-  if (inMod < exMod) return false;
-  const exCalls = Number(existing.calls || 0);
-  const inCalls = Number(incoming.calls || 0);
-  return inCalls >= exCalls;
+  return usageCore.isUsageRecordFresher(existing, incoming, { allowEqual: true });
 }
 
 function isCloudUsageRecord(rec) {
-  return Boolean(rec && (rec.cloud === true || (typeof rec.homeVersion === 'string' && rec.homeVersion.endsWith('|true'))));
+  return usageCore.isCloudUsageRecord(rec);
 }
 
 function mergeAndSaveUsageCacheSync(patch, filePath = USAGE_CACHE_FILE) {
@@ -1210,9 +1211,23 @@ function mergeAndSaveUsageCacheSync(patch, filePath = USAGE_CACHE_FILE) {
         continue;
       }
       const existing = Object.hasOwn(merged, id) ? merged[id] : null;
-      if (existing && !isIncomingUsageFresh(existing, clean)) continue;
-      if (isCloudUsageRecord(existing)) {
+      if (existing && !isIncomingUsageFresh(existing, clean)) {
+        if (isCloudUsageRecord(clean) && (!existing.cloud || existing.deleted)) {
+          const promoted = { ...existing, cloud: true };
+          delete promoted.deleted;
+          if (typeof promoted.homeVersion === 'string' && promoted.homeVersion.endsWith('|false')) {
+            promoted.homeVersion = promoted.homeVersion.slice(0, -6) + '|true';
+          }
+          merged[id] = promoted;
+        }
+        continue;
+      }
+      if (isCloudUsageRecord(existing) || isCloudUsageRecord(clean)) {
         clean.cloud = true;
+        delete clean.deleted;
+        if (typeof clean.homeVersion === 'string' && clean.homeVersion.endsWith('|false')) {
+          clean.homeVersion = clean.homeVersion.slice(0, -6) + '|true';
+        }
       }
       delete tombstones[id];
       merged[id] = clean;
@@ -1237,14 +1252,20 @@ function mergeAndSaveUsageCacheSync(patch, filePath = USAGE_CACHE_FILE) {
         if (exMod > obsMod || (exMod === obsMod && Number.isFinite(obsCalls) && exCalls > obsCalls)) continue;
       }
       const next = { ...merged[id] };
-      if (flag === true) next.deleted = true;
-      else delete next.deleted;
+      if (isCloudUsageRecord(next)) {
+        next.cloud = true;
+        delete next.deleted;
+      } else if (flag === true) {
+        next.deleted = true;
+      } else {
+        delete next.deleted;
+      }
       merged[id] = next;
     }
   }
   const deleted = [];
   for (const [id, rec] of Object.entries(merged)) {
-    if (rec.deleted) deleted.push([id, Number(rec.lastModifiedSec || 0)]);
+    if (rec.deleted && !isCloudUsageRecord(rec)) deleted.push([id, Number(rec.lastModifiedSec || 0)]);
   }
   if (deleted.length > USAGE_CACHE_MAX_DELETED) {
     deleted.sort((a, b) => a[1] - b[1]);
@@ -1257,7 +1278,7 @@ function mergeAndSaveUsageCacheSync(patch, filePath = USAGE_CACHE_FILE) {
   const allEntries = Object.entries(merged);
   if (allEntries.length > USAGE_CACHE_MAX_TOTAL) {
     allEntries.sort((a, b) => {
-      const delDiff = (b[1].deleted ? 1 : 0) - (a[1].deleted ? 1 : 0);
+      const delDiff = (b[1].deleted && !isCloudUsageRecord(b[1]) ? 1 : 0) - (a[1].deleted && !isCloudUsageRecord(a[1]) ? 1 : 0);
       if (delDiff !== 0) return delDiff;
       return Number(a[1].lastModifiedSec || 0) - Number(b[1].lastModifiedSec || 0);
     });
@@ -1367,8 +1388,8 @@ async function handleUsageCacheBinding({
   let reply;
   try {
     if (action === 'usageCacheLoad') {
-      const { conversations: records } = readUsageCacheEnvelopeStrict(usageCacheFile);
-      reply = { requestId, action: 'load', ok: true, records };
+      const { conversations: records, tombstones } = readUsageCacheEnvelopeStrict(usageCacheFile);
+      reply = { requestId, action: 'load', ok: true, records, tombstones };
     } else if (action === 'usageCacheSave') {
       const res = await mergeAndSaveUsageCache({
         upsert: msg.upsert,
@@ -1816,6 +1837,7 @@ function buildConfigScriptExpression(customConfig, expectedCodeHash) {
   delete payload.configSchemaVersion;
   delete payload.autoRelaunchWithCdp;
   delete payload.exitOnHostClose;
+  if (payload.compactPreset !== 'custom') delete payload.compactCustomText;
   payload.i18nOptOutSelectors = Array.isArray(extraOptOut) ? extraOptOut : [];
   payload.periodicOverride = periodicOverride || null;
   payload.pinnedPluginIcons = pinnedPluginIcons && typeof pinnedPluginIcons === 'object' ? pinnedPluginIcons : {};
