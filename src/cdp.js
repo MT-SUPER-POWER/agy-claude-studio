@@ -1131,10 +1131,11 @@ function sanitizeUsageCacheRecord(raw, fallbackId = '') {
       out.homeVersion = out.homeVersion.slice(0, -6) + '|true';
     }
   }
-  if (typeof raw.forkParentId === 'string' && isSafeCacheKey(raw.forkParentId, 128) && raw.forkParentId !== cascadeId) {
-    out.forkParentId = raw.forkParentId;
+  const forkParentRaw = typeof raw.forkParentId === 'string' ? raw.forkParentId.trim() : '';
+  if (forkParentRaw && isSafeCacheKey(forkParentRaw, 128) && forkParentRaw !== cascadeId) {
+    out.forkParentId = forkParentRaw;
   }
-  if (raw.ownDays && typeof raw.ownDays === 'object' && !Array.isArray(raw.ownDays)) {
+  if (out.forkParentId && raw.ownDays && typeof raw.ownDays === 'object' && !Array.isArray(raw.ownDays)) {
     out.ownDays = sanitizeUsageDays(raw.ownDays);
     out.ownCalls = Math.floor(nonNegNum(raw.ownCalls));
   }

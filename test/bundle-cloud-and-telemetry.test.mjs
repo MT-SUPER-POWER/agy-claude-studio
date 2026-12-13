@@ -3094,3 +3094,238 @@ test('usage-cache persistence preserves forkParentId/ownDays and Home re-syncs s
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('P1-1: sanitizeUsageCacheRecord drops orphan ownDays without forkParentId and cache merges guard lastModifiedSec and calls', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cs-fork-guard-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cacheFile = path.join(tmpDir, 'usage-cache.json');
+  const mkDay = (calls, total) => ({
+    '2026-12-09': { calls, input: total, output: 0, cacheRead: 0, cacheWrite: 0, total, hours: Array(24).fill(0), models: {} },
+  });
+
+  // 1. Orphan ownDays/ownCalls without valid forkParentId are stripped by sanitizeUsageCacheRecord
+  const orphanId = 'orphan-own-days-11111111';
+  const selfRefId = 'self-ref-fork-22222222';
+  await cdp.mergeAndSaveUsageCache({
+    upsert: {
+      [orphanId]: { cascadeId: orphanId, lastModifiedSec: 100, calls: 2, days: mkDay(2, 200), ownCalls: 1, ownDays: mkDay(1, 100) },
+      [selfRefId]: { cascadeId: selfRefId, forkParentId: selfRefId, lastModifiedSec: 100, calls: 2, days: mkDay(2, 200), ownCalls: 1, ownDays: mkDay(1, 100) },
+    },
+  }, cacheFile);
+  const sanitized = cdp.readUsageCache(cacheFile);
+  assert.equal(sanitized[orphanId].forkParentId, undefined);
+  assert.equal(sanitized[orphanId].ownDays, undefined, 'orphan ownDays without forkParentId must be dropped');
+  assert.equal(sanitized[orphanId].ownCalls, undefined, 'orphan ownCalls without forkParentId must be dropped');
+  assert.equal(sanitized[selfRefId].forkParentId, undefined);
+  assert.equal(sanitized[selfRefId].ownDays, undefined, 'self-parent ownDays must be dropped');
+
+  // 2. Node mergeAndSaveUsageCache: older or same-second fewer-calls record with ownDays NEVER overwrites newer/higher-calls record
+  const guardOlderId = 'guard-older-33333333';
+  const guardCallsId = 'guard-calls-44444444';
+  const upgradeTieId = 'upgrade-tie-55555555';
+  await cdp.mergeAndSaveUsageCache({
+    upsert: {
+      [guardOlderId]: { cascadeId: guardOlderId, lastModifiedSec: 200, calls: 3, days: mkDay(3, 300) },
+      [guardCallsId]: { cascadeId: guardCallsId, lastModifiedSec: 200, calls: 5, days: mkDay(5, 500) },
+      [upgradeTieId]: { cascadeId: upgradeTieId, lastModifiedSec: 200, calls: 3, days: mkDay(3, 300) },
+    },
+  }, cacheFile);
+  await cdp.mergeAndSaveUsageCache({
+    upsert: {
+      [guardOlderId]: { cascadeId: guardOlderId, forkParentId: 'p1', lastModifiedSec: 190, calls: 3, days: mkDay(3, 300), ownCalls: 1, ownDays: mkDay(1, 100) },
+      [guardCallsId]: { cascadeId: guardCallsId, forkParentId: 'p1', lastModifiedSec: 200, calls: 4, days: mkDay(4, 400), ownCalls: 1, ownDays: mkDay(1, 100) },
+      [upgradeTieId]: { cascadeId: upgradeTieId, forkParentId: 'p1', lastModifiedSec: 200, calls: 3, days: mkDay(3, 300), ownCalls: 1, ownDays: mkDay(1, 100) },
+    },
+  }, cacheFile);
+  const afterNode = cdp.readUsageCache(cacheFile);
+  assert.equal(afterNode[guardOlderId].lastModifiedSec, 200, 'older ownDays payload must not overwrite newer record on disk');
+  assert.equal(afterNode[guardOlderId].ownDays, undefined);
+  assert.equal(afterNode[guardCallsId].calls, 5, 'same-second fewer-calls ownDays payload must not overwrite higher-calls record on disk');
+  assert.equal(afterNode[guardCallsId].ownDays, undefined);
+  assert.equal(afterNode[upgradeTieId].forkParentId, 'p1', 'exact tie with ownDays upgrades unsplit record on disk');
+  assert.equal(afterNode[upgradeTieId].ownCalls, 1);
+
+  // 3. Renderer hydration (ensurePersistentUsageCacheLoaded): older or fewer-calls disk ownDays never overwrites local record
+  const { sandbox: { localStorage: storage } } = createPassiveQuotaSandbox({});
+  storage.setItem(rollupKey, JSON.stringify({
+    [guardOlderId]: { cascadeId: guardOlderId, lastModifiedSec: 200, calls: 3, days: mkDay(3, 300) },
+    [guardCallsId]: { cascadeId: guardCallsId, lastModifiedSec: 200, calls: 5, days: mkDay(5, 500) },
+    [upgradeTieId]: { cascadeId: upgradeTieId, lastModifiedSec: 200, calls: 3, days: mkDay(3, 300) },
+  }));
+  let rt = null;
+  const h = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    storage,
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsForkHydrateGuard' },
+    win: {
+      __agCsForkHydrateGuard: (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.action === 'usageCacheLoad') {
+          queueMicrotask(() => rt?.onUsageCacheResult({
+            requestId: msg.requestId,
+            action: 'load',
+            ok: true,
+            records: {
+              [guardOlderId]: { cascadeId: guardOlderId, forkParentId: 'p1', lastModifiedSec: 190, calls: 3, days: mkDay(3, 300), ownCalls: 1, ownDays: mkDay(1, 100) },
+              [guardCallsId]: { cascadeId: guardCallsId, forkParentId: 'p1', lastModifiedSec: 200, calls: 4, days: mkDay(4, 400), ownCalls: 1, ownDays: mkDay(1, 100) },
+              [upgradeTieId]: { cascadeId: upgradeTieId, forkParentId: 'p1', lastModifiedSec: 200, calls: 3, days: mkDay(3, 300), ownCalls: 1, ownDays: mkDay(1, 100) },
+            },
+            tombstones: {},
+          }));
+        }
+      },
+    },
+  });
+  rt = h.runtime;
+  await h.runtime.ensurePersistentUsageCacheLoaded();
+  assert.equal(h.runtime.usageRecords.get(guardOlderId)?.lastModifiedSec, 200, 'older disk record with ownDays must not overwrite newer local record');
+  assert.equal(h.runtime.usageRecords.get(guardOlderId)?.ownDays, undefined);
+  assert.equal(h.runtime.usageRecords.get(guardCallsId)?.calls, 5, 'same-second fewer-calls disk record with ownDays must not overwrite higher-calls local record');
+  assert.equal(h.runtime.usageRecords.get(guardCallsId)?.ownDays, undefined);
+  assert.equal(h.runtime.usageRecords.get(upgradeTieId)?.forkParentId, 'p1', 'exact-tie disk record with ownDays upgrades local record');
+  assert.equal(h.runtime.usageRecords.get(upgradeTieId)?.ownCalls, 1);
+});
+
+test('P1-2: half-baked fork cache record triggers rescan when full trajectory arrives and stops retrying after bounded cap when timestamps stay missing', async () => {
+  const parentId = 'parent-halfbaked-11111111';
+  const recoverableForkId = 'fork-halfbaked-22222222';
+  const untouchedForkId = 'fork-untouched-33333333';
+  const timestamplessForkId = 'fork-nots-44444444';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const preSec = nowSec - 7200;
+  const forkSec = nowSec - 3600;
+  const postSec = nowSec - 600;
+  const dPost = usageCore.homeDayKey(new Date(postSec * 1000));
+  const mkDay = (calls, total) => ({
+    [dPost]: { calls, input: total, output: 0, cacheRead: 0, cacheWrite: 0, total, hours: Array(24).fill(0), models: {} },
+  });
+
+  const fullCalls = [];
+  const svc = {
+    async getCascadeTrajectory({ cascadeId }) {
+      fullCalls.push(cascadeId);
+      if (cascadeId === recoverableForkId) {
+        return {
+          trajectory: {
+            steps: [
+              { metadata: { createdAt: { seconds: String(preSec), nanos: 0 } } },
+              { metadata: { createdAt: { seconds: String(postSec), nanos: 0 } } },
+            ],
+            generatorMetadata: [
+              { stepIndices: [0], chatModel: { modelDisplayName: 'Neon', usage: { inputTokens: '1000', outputTokens: '0' } } },
+              { stepIndices: [1], chatModel: { modelDisplayName: 'Neon', usage: { inputTokens: '400', outputTokens: '0' } } },
+            ],
+          },
+        };
+      }
+      if (cascadeId === timestamplessForkId) {
+        return {
+          trajectory: {
+            steps: [],
+            generatorMetadata: [
+              { chatModel: { modelDisplayName: 'Neon', usage: { inputTokens: '600', outputTokens: '0' } } },
+            ],
+          },
+        };
+      }
+      return null;
+    },
+  };
+
+  const summaries = {
+    [recoverableForkId]: {
+      stepCount: 2,
+      forkParentConversationId: parentId,
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec), nanos: 0 },
+      status: 1,
+    },
+    [untouchedForkId]: {
+      stepCount: 1,
+      forkParentConversationId: parentId,
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(forkSec), nanos: 0 },
+      status: 1,
+    },
+    [timestamplessForkId]: {
+      stepCount: 1,
+      forkParentConversationId: parentId,
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec), nanos: 0 },
+      status: 1,
+    },
+  };
+
+  const { sandbox, body } = createPassiveQuotaSandbox({});
+  const { document, localStorage: storage } = sandbox;
+  const home = body.appendChild(document.createElement('div'));
+  home.className = 'agy-home';
+  home.appendChild(document.createElement('div')).setAttribute('data-testid', 'home-greeting');
+
+  // Seed localStorage with:
+  // - recoverableForkId: half-baked (forkParentId set, ownDays === undefined, matching homeVersion)
+  // - untouchedForkId: legitimately split with 0 post-fork calls (ownDays: {}, matching homeVersion)
+  // - timestamplessForkId: half-baked (forkParentId set, ownDays === undefined, matching homeVersion)
+  storage.setItem(rollupKey, JSON.stringify({
+    [recoverableForkId]: {
+      cascadeId: recoverableForkId,
+      forkParentId: parentId,
+      stepCount: 2,
+      summaryStepCount: 2,
+      lastModifiedSec: postSec,
+      calls: 2,
+      homeVersion: `2|${postSec}:0|1|false`,
+      days: mkDay(2, 1400),
+    },
+    [untouchedForkId]: {
+      cascadeId: untouchedForkId,
+      forkParentId: parentId,
+      stepCount: 1,
+      summaryStepCount: 1,
+      lastModifiedSec: forkSec,
+      calls: 1,
+      ownCalls: 0,
+      ownDays: {},
+      homeVersion: `1|${forkSec}:0|1|false`,
+      days: mkDay(1, 1000),
+    },
+    [timestamplessForkId]: {
+      cascadeId: timestamplessForkId,
+      forkParentId: parentId,
+      stepCount: 1,
+      summaryStepCount: 1,
+      lastModifiedSec: postSec,
+      calls: 1,
+      homeVersion: `1|${postSec}:0|1|false`,
+      days: mkDay(1, 600),
+    },
+  }));
+
+  const { runtime } = rendererHarness({ svc, summaries, storage, usage: usageCore, dom: document });
+  runtime.syncGreeting(true);
+
+  // First passive refresh triggered by syncGreeting(true) scans recoverableForkId (recovers ownDays)
+  // and timestamplessForkId (attempt 1), while untouchedForkId (ownDays: {}) is NEVER rescanned.
+  await waitForHistory(() => runtime.usageRecords.get(recoverableForkId)?.ownCalls === 1);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(fullCalls.filter((id) => id === untouchedForkId).length, 0, 'legitimately split fork with ownDays: {} must not rescan');
+  assert.equal(fullCalls.filter((id) => id === recoverableForkId).length, 1, 'half-baked fork rescans once and recovers ownDays');
+  assert.equal(runtime.usageRecords.get(recoverableForkId)?.ownCalls, 1);
+  assert.equal(runtime.usageRecords.get(recoverableForkId)?.ownDays?.[dPost]?.total, 400);
+  assert.equal(fullCalls.filter((id) => id === timestamplessForkId).length, 1);
+
+  // Second forced refresh: recoverableForkId is now current; timestamplessForkId takes attempt 2 (reaches cap).
+  await runtime.refreshUsageRollup(true);
+  assert.equal(fullCalls.filter((id) => id === recoverableForkId).length, 1);
+  assert.equal(fullCalls.filter((id) => id === timestamplessForkId).length, 2);
+
+  // Third & fourth forced refreshes: bounded cap stops further retries for timestamplessForkId,
+  // and Sync history badge clears (0 unsynced).
+  await runtime.refreshUsageRollup(true);
+  await runtime.refreshUsageRollup(true);
+  assert.equal(fullCalls.filter((id) => id === timestamplessForkId).length, 2, 'permanently timestamp-less fork must stop retrying after bounded cap');
+  assert.equal(runtime.usageRecords.get(timestamplessForkId)?.ownDays, undefined);
+  assert.equal(runtime.panelEl?.querySelector('.ag-cs-home-history-sync'), null, 'capped timestamp-less fork clears Sync history badge');
+});

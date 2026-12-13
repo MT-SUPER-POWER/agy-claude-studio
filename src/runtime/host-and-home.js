@@ -935,6 +935,9 @@
   const repairedCloudIds = new Set();
   const deferredUsage = new Map(); // id -> { version, retryAt }; never a synthetic zero record
   const manualFailedUsage = new Map(); // id -> { version, retryAt }; suppresses ghost/unreadable manual failures during cooldown
+  const UNSPLIT_FORK_MAX_RETRIES = 2;
+  const UNSPLIT_FORK_RETRY_CAP = 512;
+  const unsplitForkRetryCounts = new Map(); // `${cascadeId}:${lastModifiedSec}` -> bounded rescan attempts for unsplit fork records
   let homeVisitUsed = 0;
   let homeVisitScanned = 0;
   let homeVisitEpoch = 0;
@@ -1008,6 +1011,7 @@
       deletedFlagMutations.clear();
       removedUsageIds.clear();
       repairedCloudIds.clear();
+      unsplitForkRetryCounts.clear();
       usageCacheDirty = false;
     }
   }
@@ -1112,7 +1116,13 @@
     const inMod = Number(incoming.lastModifiedSec || 0);
     const exMod = Number(existing.lastModifiedSec || 0);
     if (inMod !== exMod) return inMod > exMod;
-    return Number(incoming.calls || 0) > Number(existing.calls || 0);
+    const inCalls = Number(incoming.calls || 0);
+    const exCalls = Number(existing.calls || 0);
+    if (inCalls !== exCalls) return inCalls > exCalls;
+    const inSplit = Boolean(incoming.forkParentId && hasForkOwnDays(incoming));
+    const exSplit = Boolean(existing.forkParentId && hasForkOwnDays(existing));
+    if (inSplit !== exSplit) return inSplit;
+    return false;
   }
 
   function ensurePersistentUsageCacheLoaded() {
@@ -1458,11 +1468,57 @@
     return raw && raw !== selfId ? raw : '';
   }
 
+  function hasForkOwnDays(rec) {
+    return Boolean(rec && rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays));
+  }
+
+  function unsplitForkRetryKey(id, sum, rec = null) {
+    const modSec = Math.floor(timeSec(sum?.lastModifiedTime) || Number(rec?.lastModifiedSec || 0));
+    return `${id}:${modSec}`;
+  }
+
+  function clearUnsplitForkRetriesForId(id) {
+    if (!id || unsplitForkRetryCounts.size === 0) return false;
+    const prefix = `${id}:`;
+    let removed = false;
+    for (const key of Array.from(unsplitForkRetryCounts.keys())) {
+      if (key.startsWith(prefix)) {
+        unsplitForkRetryCounts.delete(key);
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  function noteUnsplitForkAttempt(id, sum, rec) {
+    if (!rec || !summaryForkParentId(sum, id)) return;
+    if (hasForkOwnDays(rec)) {
+      if (clearUnsplitForkRetriesForId(id)) manualFailedRevision++;
+      return;
+    }
+    const key = unsplitForkRetryKey(id, sum, rec);
+    const next = (unsplitForkRetryCounts.get(key) || 0) + 1;
+    unsplitForkRetryCounts.delete(key);
+    unsplitForkRetryCounts.set(key, next);
+    while (unsplitForkRetryCounts.size > UNSPLIT_FORK_RETRY_CAP) {
+      const oldest = unsplitForkRetryCounts.keys().next().value;
+      if (oldest === undefined) break;
+      unsplitForkRetryCounts.delete(oldest);
+    }
+    if (next >= UNSPLIT_FORK_MAX_RETRIES) manualFailedRevision++;
+  }
+
   function isCurrentUsage(id, sum) {
     const rec = usageRecords.get(id);
     if (!rec) return false;
     const forkParentId = summaryForkParentId(sum, id);
-    if (forkParentId && rec.forkParentId !== forkParentId) return false;
+    if (forkParentId) {
+      if (rec.forkParentId !== forkParentId) return false;
+      if (!hasForkOwnDays(rec)) {
+        const attempts = unsplitForkRetryCounts.get(unsplitForkRetryKey(id, sum, rec)) || 0;
+        if (attempts < UNSPLIT_FORK_MAX_RETRIES) return false;
+      }
+    }
     if (rec.homeVersion != null) return rec.homeVersion === homeUsageVersion(id, sum);
     return rec.lastModifiedSec === Math.floor(timeSec(sum.lastModifiedTime)) &&
       (isCloudUsage(id, sum) || (rec.summaryStepCount ?? rec.stepCount) === Number(sum.stepCount || 0));
@@ -1478,6 +1534,7 @@
     if (sum?.orphanLocal) rec.orphanLocal = true;
     deferredUsage.delete(id);
     if (manualFailedUsage.delete(id)) manualFailedRevision++;
+    if (hasForkOwnDays(rec) && clearUnsplitForkRetriesForId(id)) manualFailedRevision++;
     if (rec.homeVersion !== previous?.homeVersion || rec.calls !== previous?.calls ||
         JSON.stringify(rec) !== JSON.stringify(previous)) {
       usageRecords.set(id, rec);
@@ -1808,6 +1865,11 @@
         manualFailedRevision++;
       }
     }
+    for (const key of Array.from(unsplitForkRetryCounts.keys())) {
+      const sep = key.lastIndexOf(':');
+      const keyId = sep > 0 ? key.slice(0, sep) : key;
+      if (!presentIds.has(keyId)) unsplitForkRetryCounts.delete(key);
+    }
     const hasCompleteLocalInventory = !hasUsageBridge() || Boolean(
       localFilesLoaded &&
       localFilesComplete &&
@@ -1965,7 +2027,11 @@
     };
     try {
       const rec = await readHomeUsage(id, sum, h, plan, isCurrent);
-      if (!isCurrent() || recordUsage(id, rec, sum)) return;
+      if (!isCurrent()) return;
+      if (recordUsage(id, rec, sum)) {
+        noteUnsplitForkAttempt(id, sum, rec);
+        return;
+      }
     } catch {
       if (!isCurrent()) return;
     }

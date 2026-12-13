@@ -1923,3 +1923,236 @@ test('analyzeTrajectoryForUsage splits own post-fork usage and aggregateUsageRol
   assert.equal(siblingsWithoutParent.tokens, 10200 + 20400 + 7300 + 4200);
   assert.equal(siblingsWithoutParent.calls, 4);
 });
+
+test('analyzeTrajectoryForUsage falls back to GM timestamps without stepIndices and compares fork boundary with (seconds, nanos) precision', () => {
+  const forkSec = Math.floor(Date.UTC(2026, 11, 9, 10, 0, 0) / 1000);
+  const preSec = forkSec - 3600;
+  const postSec = forkSec + 600;
+
+  // 1. Missing stepIndices (and empty steps) falls back to chatModel.createdAt / timestamp / startTime / gm.createdAt
+  const gmOnlyTraj = {
+    trajectory: {
+      steps: [],
+      generatorMetadata: [
+        {
+          chatModel: {
+            createdAt: { seconds: String(preSec), nanos: 0 },
+            modelDisplayName: 'Gemini 4 Neon',
+            usage: { inputTokens: '1000', outputTokens: '200', cacheReadTokens: '0', cacheWriteTokens: '0' },
+          },
+        },
+        {
+          chatModel: {
+            createdAt: { seconds: String(postSec), nanos: 0 },
+            modelDisplayName: 'Gemini 4 Neon',
+            usage: { inputTokens: '500', outputTokens: '100', cacheReadTokens: '0', cacheWriteTokens: '0' },
+          },
+        },
+        {
+          createdAt: { seconds: String(postSec + 60), nanos: 0 },
+          metadata: {
+            value: {
+              modelDisplayName: 'Gemini 4 Neon',
+              usage: { inputTokens: '300', outputTokens: '50', cacheReadTokens: '0', cacheWriteTokens: '0' },
+            },
+          },
+        },
+      ],
+    },
+  };
+  const gmOnlyRec = usageCore.analyzeTrajectoryForUsage(
+    gmOnlyTraj,
+    {
+      stepCount: 3,
+      forkParentConversationId: 'parent-gm',
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec + 60), nanos: 0 },
+    },
+    'fork-gm-only'
+  );
+  assert.equal(gmOnlyRec.forkParentId, 'parent-gm');
+  assert.equal(gmOnlyRec.calls, 3);
+  assert.equal(gmOnlyRec.ownCalls, 2);
+  const postDayKey = usageCore.homeDayKey(new Date(postSec * 1000));
+  assert.equal(gmOnlyRec.ownDays[postDayKey].calls, 2);
+  assert.equal(gmOnlyRec.ownDays[postDayKey].total, 600 + 350);
+
+  // 2. Same-millisecond (seconds, nanos) boundary: pre-fork nanos < fork nanos must stay excluded, >= included
+  const subMsTraj = {
+    trajectory: {
+      steps: [
+        { metadata: { createdAt: { seconds: String(forkSec), nanos: 123100000 } } }, // 123.1ms < 123.5ms (pre-fork)
+        { metadata: { createdAt: { seconds: String(forkSec), nanos: 123500000 } } }, // 123.5ms == 123.5ms (at fork)
+        { metadata: { createdAt: { seconds: String(forkSec), nanos: 123900000 } } }, // 123.9ms > 123.5ms (post-fork)
+      ],
+      generatorMetadata: [
+        { stepIndices: [0], chatModel: { modelDisplayName: 'Gemini 4 Neon', usage: { inputTokens: '100', outputTokens: '10' } } },
+        { stepIndices: [1], chatModel: { modelDisplayName: 'Gemini 4 Neon', usage: { inputTokens: '200', outputTokens: '20' } } },
+        { stepIndices: [2], chatModel: { modelDisplayName: 'Gemini 4 Neon', usage: { inputTokens: '300', outputTokens: '30' } } },
+      ],
+    },
+  };
+  const subMsRec = usageCore.analyzeTrajectoryForUsage(
+    subMsTraj,
+    {
+      stepCount: 3,
+      forkParentConversationId: 'parent-subms',
+      createdTime: { seconds: String(forkSec), nanos: 123500000 },
+      lastModifiedTime: { seconds: String(forkSec), nanos: 123900000 },
+    },
+    'fork-subms'
+  );
+  const forkDayKey = usageCore.homeDayKey(new Date(forkSec * 1000));
+  assert.equal(subMsRec.calls, 3);
+  assert.equal(subMsRec.ownCalls, 2, 'same-millisecond earlier nanos must not leak into ownCalls');
+  assert.equal(subMsRec.ownDays[forkDayKey].total, 220 + 330);
+
+  // 3. ISO strings with sub-millisecond fractional digits preserve nanosecond ordering
+  const isoTraj = {
+    trajectory: {
+      steps: [],
+      generatorMetadata: [
+        { chatModel: { createdAt: '2026-12-09T10:00:00.123100Z', modelDisplayName: 'M', usage: { inputTokens: '100' } } },
+        { chatModel: { createdAt: '2026-12-09T10:00:00.123900Z', modelDisplayName: 'M', usage: { inputTokens: '400' } } },
+      ],
+    },
+  };
+  const isoRec = usageCore.analyzeTrajectoryForUsage(
+    isoTraj,
+    {
+      stepCount: 2,
+      forkParentConversationId: 'parent-iso',
+      createdTime: '2026-12-09T10:00:00.123500Z',
+      lastModifiedTime: '2026-12-09T10:00:00.123900Z',
+    },
+    'fork-iso'
+  );
+  assert.equal(isoRec.ownCalls, 1);
+  assert.equal(isoRec.ownDays[forkDayKey].total, 400);
+
+  // 4. Permanently timestamp-less fork trajectory leaves ownDays undefined (unsplit) rather than claiming 0 ownCalls
+  const noTsRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [],
+        generatorMetadata: [{ chatModel: { modelDisplayName: 'M', usage: { inputTokens: '500', outputTokens: '50' } } }],
+      },
+    },
+    {
+      stepCount: 1,
+      forkParentConversationId: 'parent-nots',
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec), nanos: 0 },
+    },
+    'fork-nots'
+  );
+  assert.equal(noTsRec.forkParentId, 'parent-nots');
+  assert.equal(noTsRec.calls, 1);
+  assert.equal(noTsRec.ownDays, undefined);
+});
+
+test('aggregateUsageRollup deterministically picks missing-parent sibling representative regardless of array order', () => {
+  const mkDay = (calls, total) => ({
+    '2026-12-09': {
+      calls,
+      input: total,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total,
+      hours: Array(24).fill(0),
+      models: { Neon: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total, calls } },
+    },
+  });
+  const now = new Date(2026, 11, 9, 19, 0, 0);
+
+  // Parent missing: F1 forked at 100 + 1 own (calls=101, ownCalls=1), F2 forked at 300 + 2 own (calls=302, ownCalls=2).
+  // Expected total calls = 302 (F2 full) + 1 (F1 own) = 303 in BOTH input orders.
+  const f1 = {
+    cascadeId: 'fork-1',
+    forkParentId: 'missing-parent',
+    calls: 101,
+    ownCalls: 1,
+    days: mkDay(101, 10100),
+    ownDays: mkDay(1, 100),
+  };
+  const f2 = {
+    cascadeId: 'fork-2',
+    forkParentId: 'missing-parent',
+    calls: 302,
+    ownCalls: 2,
+    days: mkDay(302, 30200),
+    ownDays: mkDay(2, 200),
+  };
+  const order12 = usageCore.aggregateUsageRollup([f1, f2], 'all', 0.0, true, now);
+  const order21 = usageCore.aggregateUsageRollup([f2, f1], 'all', 0.0, true, now);
+  assert.equal(order12.calls, 303);
+  assert.equal(order21.calls, 303);
+  assert.equal(order12.tokens, 30300);
+  assert.equal(order21.tokens, 30300);
+
+  // Single orphan fork with empty ownDays still preserves inherited history via full days.
+  const untouchedOrphan = {
+    cascadeId: 'fork-orphan-empty',
+    forkParentId: 'missing-solo-parent',
+    calls: 50,
+    ownCalls: 0,
+    days: mkDay(50, 5000),
+    ownDays: {},
+  };
+  const soloAgg = usageCore.aggregateUsageRollup([untouchedOrphan], 'all', 0.0, true, now);
+  assert.equal(soloAgg.calls, 50);
+  assert.equal(soloAgg.tokens, 5000);
+
+  // Sibling with ownDays: {} paired with unsplit sibling (ownDays: undefined) never crashes or produces NaN.
+  const unsplitSibling = {
+    cascadeId: 'fork-unsplit',
+    forkParentId: 'missing-mixed-parent',
+    calls: 20,
+    days: mkDay(20, 2000),
+  };
+  const emptyOwnSibling = {
+    cascadeId: 'fork-empty-own',
+    forkParentId: 'missing-mixed-parent',
+    calls: 40,
+    ownCalls: 0,
+    days: mkDay(40, 4000),
+    ownDays: {},
+  };
+  const mixedAB = usageCore.aggregateUsageRollup([unsplitSibling, emptyOwnSibling], 'all', 0.0, true, now);
+  const mixedBA = usageCore.aggregateUsageRollup([emptyOwnSibling, unsplitSibling], 'all', 0.0, true, now);
+  assert.equal(Number.isFinite(mixedAB.tokens), true);
+  assert.equal(mixedAB.calls, mixedBA.calls);
+  assert.equal(mixedAB.tokens, mixedBA.tokens);
+});
+
+test('compareUsageRecordFreshness protects newer and higher-calls records from ownDays downgrade', () => {
+  const mk = (lastModifiedSec, calls, extra = {}) => ({
+    lastModifiedSec,
+    calls,
+    days: { '2026-12-09': { calls, total: calls * 100 } },
+    ...extra,
+  });
+  const ownDays = { '2026-12-09': { calls: 1, total: 100 } };
+
+  // Older record with ownDays NEVER overwrites newer record without ownDays
+  const newerNoOwn = mk(200, 3);
+  const olderWithOwn = mk(190, 3, { forkParentId: 'p1', ownCalls: 1, ownDays });
+  assert.equal(usageCore.compareUsageRecordFreshness(olderWithOwn, newerNoOwn), -1);
+  assert.equal(usageCore.isUsageRecordFresher(newerNoOwn, olderWithOwn, { allowEqual: true }), false);
+  assert.equal(usageCore.isUsageRecordFresher(newerNoOwn, olderWithOwn, { allowEqual: false }), false);
+
+  // Same-second fewer-calls record with ownDays NEVER overwrites higher-calls record without ownDays
+  const sameSecMoreCalls = mk(200, 4);
+  const sameSecFewerCallsWithOwn = mk(200, 3, { forkParentId: 'p1', ownCalls: 1, ownDays });
+  assert.equal(usageCore.compareUsageRecordFreshness(sameSecFewerCallsWithOwn, sameSecMoreCalls), -1);
+  assert.equal(usageCore.isUsageRecordFresher(sameSecMoreCalls, sameSecFewerCallsWithOwn, { allowEqual: true }), false);
+
+  // Same-second equal-calls equal-tokens record WITH forkParentId + ownDays upgrades unsplit record,
+  // and unsplit record cannot downgrade it back.
+  const sameRevWithOwn = mk(200, 3, { forkParentId: 'p1', ownCalls: 1, ownDays });
+  assert.equal(usageCore.compareUsageRecordFreshness(sameRevWithOwn, newerNoOwn), 1);
+  assert.equal(usageCore.isUsageRecordFresher(newerNoOwn, sameRevWithOwn, { allowEqual: false }), true);
+  assert.equal(usageCore.compareUsageRecordFreshness(newerNoOwn, sameRevWithOwn), -1);
+  assert.equal(usageCore.isUsageRecordFresher(sameRevWithOwn, newerNoOwn, { allowEqual: true }), false);
+});
