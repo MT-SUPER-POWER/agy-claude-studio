@@ -1450,9 +1450,19 @@
     return base.join('|');
   }
 
+  function summaryForkParentId(sum, id) {
+    if (typeof usageCore?.getForkParentId === 'function') return usageCore.getForkParentId(sum, id);
+    if (!sum || typeof sum !== 'object' || sum.trajectoryMetadata?.isBattleModeFork === true) return '';
+    const raw = String(sum.forkParentConversationId || sum.trajectoryMetadata?.forkParentConversationId || '').trim();
+    const selfId = String(id || '').trim();
+    return raw && raw !== selfId ? raw : '';
+  }
+
   function isCurrentUsage(id, sum) {
     const rec = usageRecords.get(id);
     if (!rec) return false;
+    const forkParentId = summaryForkParentId(sum, id);
+    if (forkParentId && rec.forkParentId !== forkParentId) return false;
     if (rec.homeVersion != null) return rec.homeVersion === homeUsageVersion(id, sum);
     return rec.lastModifiedSec === Math.floor(timeSec(sum.lastModifiedTime)) &&
       (isCloudUsage(id, sum) || (rec.summaryStepCount ?? rec.stepCount) === Number(sum.stepCount || 0));
@@ -1669,27 +1679,30 @@
     if (complete) return { complete };
     const hasLightRpc = canCallGeneratorMetadataLight(h);
     const localFile = localConversationFiles.get(id);
+    const isFork = Boolean(summaryForkParentId(sum, id));
     // Giant local conversations (1000+ steps or >=8MB .db) and orphan files without Redux
     // summaries stall full getCascadeTrajectory IPC; read compact generator metadata directly.
+    // Forked conversations still need step timestamps to separate inherited parent calls from new calls.
     const preferLightOnly = Boolean(
       manual &&
       hasLightRpc &&
+      !isFork &&
       (sum?.orphanLocal ||
         Number(sum?.stepCount || 0) > LARGE_LOCAL_CONVO_STEPS ||
         Number(localFile?.size || 0) >= LARGE_LOCAL_CONVO_BYTES)
     );
-    if (preferLightOnly) return { light: true, lightOnly: true, manual: true, steps: null };
+    if (preferLightOnly) return { light: true, lightOnly: true, manual: true, steps: null, isFork };
     // Metadata alone has no step timestamps. Use it only with complete step dates
     // or when the summary dates place all usage within one hour.
     const meta = sum.trajectoryMetadata;
-    const sameHour = !sum.forkParentConversationId && !meta?.forkParentConversationId && !meta?.parentConversationId &&
+    const sameHour = !isFork && !sum.forkParentConversationId && !meta?.forkParentConversationId && !meta?.parentConversationId &&
       !meta?.rootConversationId && sameUsageHour(sum.createdTime, sum.lastModifiedTime);
     const light = hasLightRpc && (steps || sameHour);
-    return light || manual || mayReadFullOnHome(sum) ? { light, manual, steps } : null;
+    return light || manual || mayReadFullOnHome(sum) ? { light, manual, steps, isFork } : null;
   }
 
   async function readHomeUsage(id, sum, h, plan, shouldContinue) {
-    const { cloud, complete, light, lightOnly, manual, steps } = plan;
+    const { cloud, complete, light, lightOnly, manual, steps, isFork } = plan;
     const effectiveSum = enrichSummaryWithLocalFile(id, sum);
     if (complete) return usageCore.analyzeTrajectoryForUsage(complete, effectiveSum, id);
     let lightTriedApprox = false;
@@ -1733,7 +1746,7 @@
       return null;
     }
     // Fall back to lightweight generator metadata (approximate dates allowed) when full trajectory read failed or timed out.
-    if (manual && !cloud && !lightTriedApprox && canCallGeneratorMetadataLight(h)) {
+    if (manual && !cloud && !isFork && !lightTriedApprox && canCallGeneratorMetadataLight(h)) {
       return await tryLightMetadata(false);
     }
     return null;

@@ -2964,3 +2964,133 @@ test('P2-04: toggling Home off and back on after failed save preserves and re-fl
   assert.equal(saveAttempts.length, 4, 'in-flight cancelled delta must be requeued and flushed on Home re-enable');
   assert.equal(saveAttempts[3].upsert?.[convoId]?.calls, 4);
 });
+
+test('usage-cache persistence preserves forkParentId/ownDays and Home re-syncs stale pre-fix large fork records without lightOnly interpolation', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cs-fork-dedup-'));
+  try {
+    const cacheFile = path.join(tmpDir, 'usage-cache.json');
+    const parentId = 'parent-fork-source-11111111';
+    const forkId = 'fork-child-target-22222222';
+    const day1Sec = Math.floor(Date.UTC(2026, 11, 8, 12, 0, 0) / 1000);
+    const forkAtSec = Math.floor(Date.UTC(2026, 11, 9, 8, 51, 0) / 1000);
+    const postForkSec = Math.floor(Date.UTC(2026, 11, 9, 10, 0, 0) / 1000);
+    const d1 = usageCore.homeDayKey(new Date(day1Sec * 1000));
+    const d2 = usageCore.homeDayKey(new Date(postForkSec * 1000));
+
+    const parentRec = {
+      cascadeId: parentId,
+      stepCount: 1500,
+      summaryStepCount: 1500,
+      lastModifiedSec: forkAtSec,
+      subagent: false,
+      calls: 1,
+      homeVersion: `1500|${forkAtSec}:0|1|false`,
+      days: {
+        [d1]: { calls: 1, input: 1000, output: 200, cacheRead: 9000, cacheWrite: 0, total: 10200, hours: new Array(24).fill(0), models: {} },
+      },
+    };
+    const stalePreFixFork = {
+      cascadeId: forkId,
+      stepCount: 1502,
+      summaryStepCount: 1502,
+      lastModifiedSec: postForkSec,
+      subagent: false,
+      calls: 2,
+      homeVersion: `1502|${postForkSec}:0|1|false`,
+      days: {
+        [d1]: { calls: 1, input: 1000, output: 200, cacheRead: 9000, cacheWrite: 0, total: 10200, hours: new Array(24).fill(0), models: {} },
+        [d2]: { calls: 1, input: 500, output: 100, cacheRead: 4400, cacheWrite: 0, total: 5000, hours: new Array(24).fill(0), models: {} },
+      },
+    };
+    await cdp.mergeAndSaveUsageCache({ upsert: { [parentId]: parentRec, [forkId]: stalePreFixFork } }, cacheFile);
+
+    // Upgraded fork record at the same lastModifiedSec/calls replaces pre-fix record, while stale pre-fix record cannot strip ownDays.
+    const upgradedFork = {
+      ...stalePreFixFork,
+      forkParentId: parentId,
+      ownCalls: 1,
+      ownDays: {
+        [d2]: { calls: 1, input: 500, output: 100, cacheRead: 4400, cacheWrite: 0, total: 5000, hours: new Array(24).fill(0), models: {} },
+      },
+    };
+    await cdp.mergeAndSaveUsageCache({ upsert: { [forkId]: upgradedFork } }, cacheFile);
+    let onDisk = cdp.readUsageCache(cacheFile);
+    assert.equal(onDisk[forkId].forkParentId, parentId);
+    assert.equal(onDisk[forkId].ownCalls, 1);
+    assert.equal(onDisk[forkId].ownDays[d2].total, 5000);
+    assert.equal(onDisk[forkId].ownDays[d1], undefined);
+
+    await cdp.mergeAndSaveUsageCache({ upsert: { [forkId]: stalePreFixFork } }, cacheFile);
+    onDisk = cdp.readUsageCache(cacheFile);
+    assert.equal(onDisk[forkId].forkParentId, parentId, 'stale pre-fix payload must not strip forkParentId/ownDays');
+    assert.equal(onDisk[forkId].ownDays[d2].total, 5000);
+
+    // Runtime: stale pre-fix large fork (>1000 steps) is flagged unsynced and manual sync uses full trajectory (not lightOnly) to compute ownDays.
+    const lightCalls = [];
+    const fullCalls = [];
+    const svc = {
+      async getCascadeTrajectoryGeneratorMetadata({ cascadeId }) {
+        lightCalls.push(cascadeId);
+        return { generatorMetadata: [] };
+      },
+      async getCascadeTrajectory({ cascadeId }) {
+        fullCalls.push(cascadeId);
+        return {
+          trajectory: {
+            steps: [
+              { metadata: { createdAt: { seconds: String(day1Sec), nanos: 0 } } },
+              { metadata: { createdAt: { seconds: String(postForkSec), nanos: 0 } } },
+            ],
+            generatorMetadata: [
+              { stepIndices: [0], chatModel: { modelDisplayName: 'Gemini 4 Neon', usage: { inputTokens: '1000', outputTokens: '200', cacheReadTokens: '9000', cacheWriteTokens: '0' } } },
+              { stepIndices: [1], chatModel: { modelDisplayName: 'Gemini 4 Neon', usage: { inputTokens: '500', outputTokens: '100', cacheReadTokens: '4400', cacheWriteTokens: '0' } } },
+            ],
+          },
+        };
+      },
+    };
+    const summaries = {
+      [parentId]: { stepCount: 1500, createdTime: { seconds: String(day1Sec) }, lastModifiedTime: { seconds: String(forkAtSec), nanos: 0 }, status: 1 },
+      [forkId]: { stepCount: 1502, forkParentConversationId: parentId, createdTime: { seconds: String(forkAtSec) }, lastModifiedTime: { seconds: String(postForkSec), nanos: 0 }, status: 1 },
+    };
+    const { sandbox, body } = createPassiveQuotaSandbox({});
+    const { document, localStorage: storage } = sandbox;
+    const visibility = new EventTarget();
+    document.addEventListener = visibility.addEventListener.bind(visibility);
+    document.removeEventListener = visibility.removeEventListener.bind(visibility);
+    const home = body.appendChild(document.createElement('div'));
+    home.className = 'agy-home';
+    home.appendChild(document.createElement('div')).setAttribute('data-testid', 'home-greeting');
+    const diskInit = { [parentId]: parentRec, [forkId]: stalePreFixFork };
+    let runtimeRef = null;
+    const mockWin = {
+      __agClaudeStudioSetting: (raw) => {
+        const msg = JSON.parse(raw);
+        queueMicrotask(() => {
+          if (msg.action === 'usageCacheLoad') {
+            runtimeRef?.onUsageCacheResult({ requestId: msg.requestId, action: 'load', ok: true, records: diskInit });
+          } else if (msg.action === 'listLocalConversations') {
+            runtimeRef?.onUsageCacheResult({ requestId: msg.requestId, action: 'listLocal', ok: true, complete: true, files: [] });
+          } else if (msg.action === 'usageCacheSave') {
+            runtimeRef?.onUsageCacheResult({ requestId: msg.requestId, action: 'save', ok: true, count: Object.keys(msg.upsert || {}).length });
+          }
+        });
+      },
+    };
+    const { runtime } = rendererHarness({ svc, summaries, storage, usage: usageCore, dom: document, win: mockWin });
+    runtime.cfg.binding = '__agClaudeStudioSetting';
+    runtimeRef = runtime;
+    runtime.syncGreeting(true);
+    const btn = () => runtime.panelEl?.querySelector('.ag-cs-home-history-sync');
+    await waitForHistory(() => btn()?.textContent === 'Sync history (1)');
+    btn().dispatch('click');
+    await waitForHistory(() => runtime.usageRecords.get(forkId)?.forkParentId === parentId);
+    assert.deepEqual(lightCalls, [], 'large forked conversation must skip timestamp-less lightOnly RPC');
+    assert.deepEqual(fullCalls, [forkId]);
+    const agg = usageCore.aggregateUsageRollup(Array.from(runtime.usageRecords.values()), 'all', 0.0, true, new Date(postForkSec * 1000));
+    assert.equal(agg.tokens, 15200, 'deduplicated Home total equals parent (10200) + post-fork own usage (5000)');
+    assert.equal(agg.calls, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

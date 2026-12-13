@@ -1767,3 +1767,159 @@ test('usage record freshness comparator strictly prefers historical data, then l
   assert.equal(usageCore.isCloudUsageRecord({ homeVersion: '|100|1|true' }), true);
   assert.equal(usageCore.isCloudUsageRecord({ homeVersion: '5|100|1|false' }), false);
 });
+
+test('analyzeTrajectoryForUsage splits own post-fork usage and aggregateUsageRollup deduplicates inherited parent calls', () => {
+  const day1 = Math.floor(new Date(2026, 11, 8, 20, 30, 0).getTime() / 1000);
+  const day2Pre = Math.floor(new Date(2026, 11, 9, 10, 0, 0).getTime() / 1000);
+  const forkAt = Math.floor(new Date(2026, 11, 9, 16, 51, 3).getTime() / 1000);
+  const day2PostParent = Math.floor(new Date(2026, 11, 9, 17, 10, 0).getTime() / 1000);
+  const day2PostFork = Math.floor(new Date(2026, 11, 9, 18, 0, 0).getTime() / 1000);
+  const chainForkAt = Math.floor(new Date(2026, 11, 9, 18, 30, 0).getTime() / 1000);
+  const chainPost = Math.floor(new Date(2026, 11, 9, 19, 0, 0).getTime() / 1000);
+
+  const mkCall = (stepIdx, input, cacheRead, output, model = 'Gemini 4 Neon (XHigh)') => ({
+    stepIndices: [stepIdx],
+    metadata: {
+      value: {
+        modelDisplayName: model,
+        usage: { inputTokens: String(input), cacheReadTokens: String(cacheRead), cacheWriteTokens: '0', outputTokens: String(output) },
+      },
+    },
+  });
+  const mkStep = (sec) => ({ metadata: { createdAt: { seconds: String(sec), nanos: 0 } } });
+
+  const parentTraj = {
+    trajectory: {
+      steps: [mkStep(day1), mkStep(day2Pre), mkStep(day2PostParent)],
+      generatorMetadata: [mkCall(0, 1000, 9000, 200), mkCall(1, 2000, 18000, 400), mkCall(2, 500, 4500, 100)],
+    },
+  };
+  const parentRec = usageCore.analyzeTrajectoryForUsage(
+    parentTraj,
+    { stepCount: 3, createdTime: { seconds: String(day1) }, lastModifiedTime: { seconds: String(day2PostParent) } },
+    'parent-1'
+  );
+  assert.equal(parentRec.forkParentId, undefined);
+  assert.equal(parentRec.ownDays, undefined);
+
+  const forkTraj = {
+    trajectory: {
+      steps: [mkStep(day1), mkStep(day2Pre), mkStep(day2PostFork)],
+      generatorMetadata: [mkCall(0, 1000, 9000, 200), mkCall(1, 2000, 18000, 400), mkCall(2, 700, 6300, 300)],
+    },
+  };
+  const forkRec = usageCore.analyzeTrajectoryForUsage(
+    forkTraj,
+    {
+      stepCount: 3,
+      forkParentConversationId: 'parent-1',
+      createdTime: { seconds: String(forkAt) },
+      lastModifiedTime: { seconds: String(day2PostFork) },
+    },
+    'fork-1'
+  );
+  assert.equal(forkRec.forkParentId, 'parent-1');
+  assert.equal(forkRec.calls, 3);
+  assert.equal(forkRec.ownCalls, 1);
+  assert.equal(forkRec.ownDays['2026-12-08'], undefined);
+  assert.equal(forkRec.ownDays['2026-12-09'].calls, 1);
+  assert.equal(forkRec.ownDays['2026-12-09'].total, 7300);
+
+  // Chained fork: parent-1 -> fork-1 -> fork-2 (nested trajectoryMetadata.forkParentConversationId)
+  const chainTraj = {
+    trajectory: {
+      steps: [mkStep(day1), mkStep(day2Pre), mkStep(day2PostFork), mkStep(chainPost)],
+      generatorMetadata: [
+        mkCall(0, 1000, 9000, 200),
+        mkCall(1, 2000, 18000, 400),
+        mkCall(2, 700, 6300, 300),
+        mkCall(3, 300, 2700, 100),
+      ],
+    },
+  };
+  const chainRec = usageCore.analyzeTrajectoryForUsage(
+    chainTraj,
+    {
+      stepCount: 4,
+      trajectoryMetadata: { forkParentConversationId: 'fork-1' },
+      createdTime: { seconds: String(chainForkAt) },
+      lastModifiedTime: { seconds: String(chainPost) },
+    },
+    'fork-2'
+  );
+  assert.equal(chainRec.forkParentId, 'fork-1');
+  assert.equal(chainRec.ownCalls, 1);
+  assert.equal(chainRec.ownDays['2026-12-09'].total, 3100);
+
+  // Untouched fork (0 post-fork calls) should not duplicate parent or inflate sessions when parent is present
+  const untouchedRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [mkStep(day1), mkStep(day2Pre)],
+        generatorMetadata: [mkCall(0, 1000, 9000, 200), mkCall(1, 2000, 18000, 400)],
+      },
+    },
+    {
+      stepCount: 2,
+      forkParentConversationId: 'parent-1',
+      createdTime: { seconds: String(forkAt) },
+      lastModifiedTime: { seconds: String(forkAt) },
+    },
+    'fork-untouched'
+  );
+  assert.equal(untouchedRec.ownCalls, 0);
+  assert.deepEqual(untouchedRec.ownDays, {});
+
+  // Battle-mode forks and self-parent references are ignored
+  const battleRec = usageCore.analyzeTrajectoryForUsage(
+    forkTraj,
+    {
+      stepCount: 3,
+      forkParentConversationId: 'parent-1',
+      trajectoryMetadata: { isBattleModeFork: true },
+      createdTime: { seconds: String(forkAt) },
+      lastModifiedTime: { seconds: String(day2PostFork) },
+    },
+    'battle-1'
+  );
+  assert.equal(battleRec.forkParentId, undefined);
+  assert.equal(battleRec.ownDays, undefined);
+
+  const now = new Date(2026, 11, 9, 19, 30, 0);
+  const deduped = usageCore.aggregateUsageRollup([parentRec, forkRec, chainRec, untouchedRec], 'all', 0.0, true, now);
+  // parent: 10200 + 20400 + 5100 = 35700 (3 calls)
+  // fork-1 own: 7300 (1 call)
+  // fork-2 own: 3100 (1 call)
+  // untouched own: 0 (0 calls, not counted as session)
+  assert.equal(deduped.tokens, 35700 + 7300 + 3100);
+  assert.equal(deduped.calls, 5);
+  assert.equal(deduped.sessions, 3);
+  const dec8 = deduped.grid.cells.find((c) => c.date === '2026-12-08');
+  const dec9 = deduped.grid.cells.find((c) => c.date === '2026-12-09');
+  assert.equal(dec8.tokens, 10200, 'Dec 8 parent tokens counted exactly once');
+  assert.equal(dec9.tokens, 20400 + 5100 + 7300 + 3100, 'Dec 9 counts parent + post-fork calls without duplicating inherited history');
+
+  // If parent was never cached, a lone fork preserves inherited history; sibling forks still avoid double-counting the missing parent
+  const siblingFork = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [mkStep(day1), mkStep(day2Pre), mkStep(chainPost)],
+        generatorMetadata: [mkCall(0, 1000, 9000, 200), mkCall(1, 2000, 18000, 400), mkCall(2, 400, 3600, 200)],
+      },
+    },
+    {
+      stepCount: 3,
+      forkParentConversationId: 'parent-1',
+      createdTime: { seconds: String(forkAt) },
+      lastModifiedTime: { seconds: String(chainPost) },
+    },
+    'fork-sibling'
+  );
+  const loneFork = usageCore.aggregateUsageRollup([forkRec], 'all', 0.0, true, now);
+  assert.equal(loneFork.tokens, 10200 + 20400 + 7300);
+  assert.equal(loneFork.calls, 3);
+
+  const siblingsWithoutParent = usageCore.aggregateUsageRollup([forkRec, siblingFork], 'all', 0.0, true, now);
+  assert.equal(siblingsWithoutParent.tokens, 10200 + 20400 + 7300 + 4200);
+  assert.equal(siblingsWithoutParent.calls, 4);
+});
