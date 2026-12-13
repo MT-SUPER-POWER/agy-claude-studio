@@ -95,12 +95,13 @@ html[data-ag-cs-style][data-ag-cs-composer="on"] .surface-composer-card > [data-
    (adapted from 0DNANCY/agy-claude-style, Copyright (c) 2026 0DNANCY, MIT License) */
 html[data-ag-cs-style][data-ag-cs-composer="on"] .surface-composer > [data-testid="holiday-snow-overlay"] {
   top: var(--ag-cs-snow-top, 0px) !important;
-  bottom: calc(var(--ag-cs-composer-footer-h, 28px) + var(--ag-cs-composer-gap, 6px)) !important;
+  bottom: var(--ag-cs-snow-bottom, calc(var(--ag-cs-composer-footer-h, 28px) + var(--ag-cs-composer-gap, 6px))) !important;
   overflow: visible !important;
 }
 html[data-ag-cs-style][data-ag-cs-composer="on"] .surface-composer-card > [data-testid="holiday-frost-overlay"] {
   border-radius: 14px !important;
-  bottom: calc(var(--ag-cs-composer-footer-h, 28px) + var(--ag-cs-composer-gap, 6px)) !important;
+  top: var(--ag-cs-frost-top, 0px) !important;
+  bottom: var(--ag-cs-frost-bottom, calc(var(--ag-cs-composer-footer-h, 28px) + var(--ag-cs-composer-gap, 6px))) !important;
   z-index: 1 !important;
 }
 /* Collapsed floating composer pill has no Tier-2 footer below: restore full-pill seasonal overlay bounds */
@@ -112,15 +113,16 @@ html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="aux-pane-floating
 html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-floating-composer-pill > .surface-composer-card > [data-testid="holiday-frost-overlay"],
 html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="aux-pane-floating-composer"][data-mode="collapsed"] > .surface-composer-card > [data-testid="holiday-frost-overlay"] {
   border-radius: inherit !important;
+  top: 0 !important;
   bottom: 0 !important;
 }
 /* Cross-polarity theme adaptation: keep seasonal snow & frost legible when Studio palette polarity differs from host */
-html[data-ag-cs-style][data-ag-cs-host-theme="light"][data-ag-cs-palette$="-dark"] .surface-composer > [data-testid="holiday-snow-overlay"] > canvas,
-html[data-ag-cs-style][data-ag-cs-host-theme="light"][data-ag-cs-palette$="-dark"] .surface-composer-card > [data-testid="holiday-frost-overlay"] > canvas {
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-host-theme="light"][data-ag-cs-palette$="-dark"] .surface-composer > [data-testid="holiday-snow-overlay"] > canvas,
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-host-theme="light"][data-ag-cs-palette$="-dark"] .surface-composer-card > [data-testid="holiday-frost-overlay"] > canvas {
   filter: brightness(1.38) contrast(1.06) !important;
 }
-html[data-ag-cs-style][data-ag-cs-host-theme="dark"]:not([data-ag-cs-palette="host"]):not([data-ag-cs-palette$="-dark"]) .surface-composer > [data-testid="holiday-snow-overlay"] > canvas,
-html[data-ag-cs-style][data-ag-cs-host-theme="dark"]:not([data-ag-cs-palette="host"]):not([data-ag-cs-palette$="-dark"]) .surface-composer-card > [data-testid="holiday-frost-overlay"] > canvas {
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-host-theme="dark"]:not([data-ag-cs-palette="host"]):not([data-ag-cs-palette$="-dark"]) .surface-composer > [data-testid="holiday-snow-overlay"] > canvas,
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-host-theme="dark"]:not([data-ag-cs-palette="host"]):not([data-ag-cs-palette$="-dark"]) .surface-composer-card > [data-testid="holiday-frost-overlay"] > canvas {
   filter: brightness(0.72) sepia(0.28) hue-rotate(175deg) saturate(2.4) !important;
 }
 

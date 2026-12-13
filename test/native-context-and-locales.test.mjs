@@ -310,79 +310,259 @@ test('style.css positions v2.38 context-usage-indicator right of Turbo (order 10
   );
   assert.match(
     STYLE_CSS,
-    /html\[data-ag-cs-style\]\[data-ag-cs-composer="on"\]\s+\.surface-composer\s*>\s*\[data-testid="holiday-snow-overlay"\]\s*\{[\s\S]*?top:\s*var\(--ag-cs-snow-top,\s*0px\)\s*!important;/,
+    /html\[data-ag-cs-style\]\[data-ag-cs-composer="on"\]\s+\.surface-composer\s*>\s*\[data-testid="holiday-snow-overlay"\]\s*\{[\s\S]*?top:\s*var\(--ag-cs-snow-top,\s*0px\)\s*!important;[\s\S]*?bottom:\s*var\(--ag-cs-snow-bottom,/,
   );
   assert.match(
     STYLE_CSS,
-    /html\[data-ag-cs-style\]\[data-ag-cs-composer="on"\]\s+\.surface-composer-card\s*>\s*\[data-testid="holiday-frost-overlay"\]\s*\{[\s\S]*?border-radius:\s*14px\s*!important;/,
+    /html\[data-ag-cs-style\]\[data-ag-cs-composer="on"\]\s+\.surface-composer-card\s*>\s*\[data-testid="holiday-frost-overlay"\]\s*\{[\s\S]*?border-radius:\s*14px\s*!important;[\s\S]*?top:\s*var\(--ag-cs-frost-top,\s*0px\)\s*!important;[\s\S]*?bottom:\s*var\(--ag-cs-frost-bottom,/,
   );
   assert.match(
     STYLE_CSS,
-    /\[data-ag-cs-host-theme="light"\]\[data-ag-cs-palette\$="-dark"\]\s+\.surface-composer\s*>\s*\[data-testid="holiday-snow-overlay"\]\s*>\s*canvas/,
+    /html\[data-ag-cs-style\]\[data-ag-cs-composer="on"\]\[data-ag-cs-host-theme="light"\]\[data-ag-cs-palette\$="-dark"\]\s+\.surface-composer\s*>\s*\[data-testid="holiday-snow-overlay"\]\s*>\s*canvas/,
   );
   assert.match(
     STYLE_CSS,
-    /\[data-ag-cs-host-theme="dark"\]:not\(\[data-ag-cs-palette="host"\]\):not\(\[data-ag-cs-palette\$="-dark"\]\)\s+\.surface-composer-card\s*>\s*\[data-testid="holiday-frost-overlay"\]\s*>\s*canvas/,
+    /html\[data-ag-cs-style\]\[data-ag-cs-composer="on"\]\[data-ag-cs-host-theme="dark"\]:not\(\[data-ag-cs-palette="host"\]\):not\(\[data-ag-cs-palette\$="-dark"\]\)\s+\.surface-composer-card\s*>\s*\[data-testid="holiday-frost-overlay"\]\s*>\s*canvas/,
   );
-  assert.ok(cdp.REMOVE_EXPRESSION.includes('--ag-cs-snow-top'), 'REMOVE_EXPRESSION strips --ag-cs-snow-top');
+  for (const prop of ['--ag-cs-snow-top', '--ag-cs-snow-bottom', '--ag-cs-frost-top', '--ag-cs-frost-bottom']) {
+    assert.ok(cdp.REMOVE_EXPRESSION.includes(prop), `REMOVE_EXPRESSION strips ${prop}`);
+  }
 });
 
-test('seasonal overlay alignment computes --ag-cs-snow-top, restores host inline gap on frost canvas wakeup, and cleans up when composerRestyle turns off', async () => {
+test('seasonal overlay alignment tracks Tier-1 top/bottom across HUD layouts, scopes frost wakeup per canvas, restores gap immediately on teardown, and exempts collapsed pills', async () => {
   const dom = createMiniDom();
-  const rafQueue = [];
-  dom.sandbox.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
-  try {
-    const makeRealStyle = () => {
-      const vals = new Map();
-      const prios = new Map();
-      return {
-        setProperty(k, v, p = '') { vals.set(k, String(v)); if (p) prios.set(k, p); else prios.delete(k); },
-        removeProperty(k) { vals.delete(k); prios.delete(k); },
-        getPropertyValue(k) { return vals.get(k) || ''; },
-        getPropertyPriority(k) { return prios.get(k) || ''; },
-      };
+  const rafQueue = new Map();
+  let nextRafId = 1;
+  dom.sandbox.requestAnimationFrame = (fn) => {
+    const id = nextRafId++;
+    rafQueue.set(id, fn);
+    return id;
+  };
+  dom.sandbox.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+  const stepRaf = () => {
+    const batch = Array.from(rafQueue.entries());
+    rafQueue.clear();
+    for (const [, fn] of batch) fn();
+  };
+  const makeRealStyle = () => {
+    const vals = new Map();
+    const prios = new Map();
+    return {
+      setProperty(k, v, p = '') { vals.set(k, String(v)); if (p) prios.set(k, p); else prios.delete(k); },
+      removeProperty(k) { vals.delete(k); prios.delete(k); },
+      getPropertyValue(k) { return vals.get(k) || ''; },
+      getPropertyPriority(k) { return prios.get(k) || ''; },
     };
+  };
+
+  try {
+    // 1. Standard composer with hudTopBar + hudBottomBar (card.previousElementSibling === snowOverlay)
     const inputBox = dom.makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
     const composer = dom.makeEl('div', { className: 'surface-composer' });
     const snow = dom.makeEl('div', { attrs: { 'data-testid': 'holiday-snow-overlay' } });
     snow.style = makeRealStyle();
-    const banner = dom.makeEl('div', { className: 'home-banner' });
     const card = dom.makeEl('div', { className: 'surface-composer-card' });
-    card.offsetTop = 36;
     card.style = makeRealStyle();
     card.style.setProperty('gap', '10px', 'important');
-
     const frost = dom.makeEl('div', { attrs: { 'data-testid': 'holiday-frost-overlay' } });
-    const canvas = dom.makeEl('canvas');
-    canvas.width = 300;
-    canvas.height = 150;
-    frost.appendChild(canvas);
+    frost.style = makeRealStyle();
+    const canvas1 = dom.makeEl('canvas');
+    canvas1.width = 300;
+    canvas1.height = 150;
+    frost.appendChild(canvas1);
+    const tier1 = dom.makeEl('div', { className: 'relative w-full' });
+
+    // Simulate top HUD (49px above Tier-1) and bottom HUD + footer (70px below Tier-1)
+    let compRect = { top: 800, bottom: 967, height: 167, width: 768 };
+    let cardRect = { top: 800, bottom: 967, height: 167, width: 768 };
+    let tier1Rect = { top: 849, bottom: 897, height: 48, width: 768 };
+    composer.getBoundingClientRect = () => compRect;
+    composer.clientTop = 0;
+    composer.clientHeight = 167;
+    card.getBoundingClientRect = () => cardRect;
+    card.clientTop = 0;
+    card.clientHeight = 167;
+    tier1.getBoundingClientRect = () => tier1Rect;
+
     card.appendChild(frost);
+    card.appendChild(tier1);
     composer.appendChild(snow);
-    composer.appendChild(banner);
     composer.appendChild(card);
     inputBox.appendChild(composer);
     dom.body.appendChild(inputBox);
+
+    // 2. Collapsed floating pill composer (must skip gap nudge & clear custom vars)
+    const pillBox = dom.makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+    const pillComp = dom.makeEl('div', {
+      className: 'surface-composer agy-floating-composer-pill',
+      attrs: { 'data-testid': 'aux-pane-floating-composer', 'data-mode': 'collapsed' },
+    });
+    const pillSnow = dom.makeEl('div', { attrs: { 'data-testid': 'holiday-snow-overlay' } });
+    pillSnow.style = makeRealStyle();
+    pillSnow.style.setProperty('--ag-cs-snow-top', '20px');
+    const pillCard = dom.makeEl('div', { className: 'surface-composer-card' });
+    pillCard.style = makeRealStyle();
+    const pillFrost = dom.makeEl('div', { attrs: { 'data-testid': 'holiday-frost-overlay' } });
+    pillFrost.style = makeRealStyle();
+    pillFrost.style.setProperty('--ag-cs-frost-top', '20px');
+    const pillCanvas = dom.makeEl('canvas');
+    pillCanvas.width = 300;
+    pillCanvas.height = 150;
+    pillFrost.appendChild(pillCanvas);
+    pillCard.appendChild(pillFrost);
+    pillComp.appendChild(pillSnow);
+    pillComp.appendChild(pillCard);
+    pillBox.appendChild(pillComp);
+    dom.body.appendChild(pillBox);
 
     vm.runInNewContext(
       cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, composerRestyle: true, mascot: 'off', homeLayout: 'off' }),
       dom.sandbox,
     );
-    const stepRaf = () => {
-      const batch = rafQueue.splice(0, rafQueue.length);
-      for (const fn of batch) fn();
-    };
     stepRaf();
-    assert.equal(snow.style.getPropertyValue('--ag-cs-snow-top'), '36px');
+
+    // Exact Tier-1 bounds even though card.previousElementSibling === snow
+    assert.equal(snow.style.getPropertyValue('--ag-cs-snow-top'), '49px');
+    assert.equal(snow.style.getPropertyValue('--ag-cs-snow-bottom'), '70px');
+    assert.equal(frost.style.getPropertyValue('--ag-cs-frost-top'), '49px');
+    assert.equal(frost.style.getPropertyValue('--ag-cs-frost-bottom'), '70px');
     assert.equal(card.style.getPropertyValue('gap'), 'calc(var(--ag-cs-composer-gap, 6px) + 1px)');
+
+    // Collapsed pill must clear stale vars and never nudge gap
+    assert.equal(pillSnow.style.getPropertyValue('--ag-cs-snow-top'), '');
+    assert.equal(pillFrost.style.getPropertyValue('--ag-cs-frost-top'), '');
+    assert.equal(pillCard.style.getPropertyValue('gap'), '');
+
+    // Complete 2-frame wakeup and verify original gap + priority restored
     stepRaf();
     stepRaf();
     assert.equal(card.style.getPropertyValue('gap'), '10px', 'restores host inline gap value');
     assert.equal(card.style.getPropertyPriority('gap'), 'important', 'restores host inline gap priority');
 
+    // Remounting a new frost canvas inside the same card wakes up again (canvas-scoped WeakMap)
+    frost.removeChild(canvas1);
+    const canvas2 = dom.makeEl('canvas');
+    canvas2.width = 300;
+    canvas2.height = 150;
+    frost.appendChild(canvas2);
+    // Also simulate hudBottomBar turning off (card height shrinks from 167 to 131)
+    compRect = { top: 800, bottom: 931, height: 131, width: 768 };
+    cardRect = { top: 800, bottom: 931, height: 131, width: 768 };
+    composer.clientHeight = 131;
+    card.clientHeight = 131;
+
+    dom.sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, composerRestyle: true, mascot: 'off', homeLayout: 'off' });
+    stepRaf();
+    assert.equal(snow.style.getPropertyValue('--ag-cs-snow-bottom'), '34px');
+    assert.equal(frost.style.getPropertyValue('--ag-cs-frost-bottom'), '34px');
+    assert.equal(card.style.getPropertyValue('gap'), 'calc(var(--ag-cs-composer-gap, 6px) + 1px)', 'wakes replaced canvas');
+
+    // Mid-RAF REMOVE_EXPRESSION must restore gap IMMEDIATELY before RAF fires and clear all 4 CSS vars
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    assert.equal(card.style.getPropertyValue('gap'), '10px', 'restores gap synchronously on REMOVE_EXPRESSION');
+    assert.equal(card.style.getPropertyPriority('gap'), 'important', 'restores gap priority synchronously');
+    assert.equal(snow.style.getPropertyValue('--ag-cs-snow-top'), '');
+    assert.equal(snow.style.getPropertyValue('--ag-cs-snow-bottom'), '');
+    assert.equal(frost.style.getPropertyValue('--ag-cs-frost-top'), '');
+    assert.equal(frost.style.getPropertyValue('--ag-cs-frost-bottom'), '');
+  } finally {
+    dom.cleanup();
+  }
+});
+
+test('Clawd mascot lifts onto the seasonal snow crest when snow sits at the composer card top edge', async () => {
+  const dom = createMiniDom();
+  const rafQueue = new Map();
+  let nextRafId = 1;
+  dom.sandbox.requestAnimationFrame = (fn) => {
+    const id = nextRafId++;
+    rafQueue.set(id, fn);
+    return id;
+  };
+  dom.sandbox.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+  const stepRaf = () => {
+    const batch = Array.from(rafQueue.entries());
+    rafQueue.clear();
+    for (const [, fn] of batch) fn();
+  };
+  const makeRealStyle = () => {
+    const vals = new Map();
+    const prios = new Map();
+    return {
+      setProperty(k, v, p = '') { vals.set(k, String(v)); if (p) prios.set(k, p); else prios.delete(k); },
+      removeProperty(k) { vals.delete(k); prios.delete(k); },
+      getPropertyValue(k) { return vals.get(k) || ''; },
+      getPropertyPriority(k) { return prios.get(k) || ''; },
+    };
+  };
+
+  const origCreateElement = dom.sandbox.document.createElement.bind(dom.sandbox.document);
+  dom.sandbox.document.createElement = (tag) => {
+    const el = origCreateElement(tag);
+    if (!el.animate) el.animate = () => ({ cancel() {}, finished: Promise.resolve() });
+    return el;
+  };
+
+  try {
+    const inputBox = dom.makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+    const composer = dom.makeEl('div', { className: 'surface-composer' });
+    const snow = dom.makeEl('div', { attrs: { 'data-testid': 'holiday-snow-overlay' } });
+    snow.style = makeRealStyle();
+    snow.style.setProperty('--snow-ridge-top', '-8px');
+    const card = dom.makeEl('div', { className: 'surface-composer-card' });
+    card.style = makeRealStyle();
+    const tier1 = dom.makeEl('div', { className: 'relative w-full' });
+
+    let compRect = { top: 800, bottom: 931, height: 131, width: 768 };
+    let cardRect = { top: 800, bottom: 931, height: 131, width: 768 };
+    let tier1Rect = { top: 849, bottom: 897, height: 48, width: 768 };
+    let snowRect = { top: 849, bottom: 897, height: 48, width: 768 };
+    composer.getBoundingClientRect = () => compRect;
+    composer.clientTop = 0;
+    composer.clientHeight = 131;
+    card.getBoundingClientRect = () => cardRect;
+    card.clientTop = 0;
+    card.clientHeight = 131;
+    tier1.getBoundingClientRect = () => tier1Rect;
+    snow.getBoundingClientRect = () => snowRect;
+
+    card.appendChild(tier1);
+    composer.appendChild(snow);
+    composer.appendChild(card);
+    inputBox.appendChild(composer);
+    dom.body.appendChild(inputBox);
+
+    // 1. composerRestyle: true + top HUD (snow is 49px below card top) -> no lift
+    vm.runInNewContext(
+      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, composerRestyle: true, mascot: 'crab', homeLayout: 'off' }),
+      dom.sandbox,
+    );
+    stepRaf();
+    assert.equal(card.style.getPropertyValue('--ag-cs-crab-lift'), '');
+
+    // 2. composerRestyle: true + no top HUD (Tier-1 at card top) -> lifts 7px onto snow crest
+    tier1Rect = { top: 800, bottom: 848, height: 48, width: 768 };
+    snowRect = { top: 800, bottom: 848, height: 48, width: 768 };
+    dom.sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, composerRestyle: true, mascot: 'crab', homeLayout: 'off' });
+    stepRaf();
+    assert.equal(card.style.getPropertyValue('--ag-cs-crab-lift'), '7px');
+
+    // 3. composerRestyle: false (native card top meets snow top) -> still lifts 7px while overlay vars stay cleared
+    cardRect = { top: 801, bottom: 924, height: 123, width: 766 };
+    snowRect = { top: 800, bottom: 925, height: 125, width: 768 };
+    dom.sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, composerRestyle: false, mascot: 'crab', homeLayout: 'off' });
+    stepRaf();
+    assert.equal(card.style.getPropertyValue('--ag-cs-crab-lift'), '7px');
+    assert.equal(snow.style.getPropertyValue('--ag-cs-snow-top'), '');
+
+    // 4. mascot: 'off' -> clears lift
     dom.sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, composerRestyle: false, mascot: 'off', homeLayout: 'off' });
     stepRaf();
-    assert.equal(snow.style.getPropertyValue('--ag-cs-snow-top'), '', 'clears --ag-cs-snow-top when composerRestyle is off');
+    assert.equal(card.style.getPropertyValue('--ag-cs-crab-lift'), '');
   } finally {
     dom.cleanup();
   }

@@ -135,7 +135,8 @@
       strip(el);
       // React owns the slot's inline style. Only the parent holds our overlay variables.
       if (el.getAttribute?.('data-testid') === 'sidecar-iframe-slot') return;
-      for (const prop of ['--ag-cs-rim-color', '--ag-cs-crab-lift', '--ag-cs-effort-cut', '--ag-cs-snow-top',
+      for (const prop of ['--ag-cs-rim-color', '--ag-cs-crab-lift', '--ag-cs-effort-cut',
+        '--ag-cs-snow-top', '--ag-cs-snow-bottom', '--ag-cs-frost-top', '--ag-cs-frost-bottom',
         '--ag-cs-dock-w', '--ag-cs-dock-solo-pr', '--ag-cs-dock-inset-top', '--ag-cs-split-w',
         '--ag-cs-dock-slot-left', '--ag-cs-dock-slot-top', '--ag-cs-dock-slot-width', '--ag-cs-dock-slot-height',
         '--ag-cs-sidebar-glass-alpha', '--ag-cs-sidebar-glass-filter']) {
@@ -333,7 +334,7 @@
     toggleToolbarPluginPin, syncPluginsSubmenuPinButtons, findActiveTitlebarToolbar,
     teardownToolbarPinnedPlugins, syncToolbarPinnedPlugins, setPinnedDockCollapsed,
     syncLeftSidebar, teardownLeftSidebar, onEmptyProjectClick,
-    syncPinnedStudioDock, syncStudioActivityDomHint, syncComposers, teardownNativeContext, SETTINGS_SEC_ID, teardownPageTranslate,
+    syncPinnedStudioDock, syncStudioActivityDomHint, syncComposers, teardownNativeContext, teardownSeasonalOverlays, SETTINGS_SEC_ID, teardownPageTranslate,
     syncPluginDetailTranslateButton, pendingThoughtTranslates, createThoughtCancelledError,
     isThoughtTranslateEnabled, handleThoughtTriggerClick, teardownThoughtAutoExpand,
     hasActiveThoughtTranslateState, syncThoughtTranslateButtons, teardownThoughtTranslate,
@@ -1790,6 +1791,9 @@
     if (cfg.toolbarPluginPin === false && typeof teardownToolbarPinnedPlugins === 'function') {
       teardownToolbarPinnedPlugins();
     }
+    if (cfg.composerRestyle === false && typeof teardownSeasonalOverlays === 'function') {
+      teardownSeasonalOverlays();
+    }
     if (cfg.conversationFork === false && typeof teardownConversationFork === 'function') {
       teardownConversationFork();
     }
@@ -1834,6 +1838,7 @@
       teardownCompactGuideHints,
       teardownCompactPlanCards,
       teardownNativeContext,
+      teardownSeasonalOverlays,
       () => domTranslator && typeof domTranslator.destroy === 'function' && domTranslator.destroy(),
     ]) {
       try {

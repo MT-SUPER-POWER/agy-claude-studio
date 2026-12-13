@@ -15,7 +15,323 @@
     syncOrchestratorSwitch, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
     syncPinRightPane, setAttrIfChanged, removeAttrIfPresent,
     findHomeRoot, isHomeComposer, isHostViewHidden, pickPrimaryComposer,
+    requestAnimationFrame, cancelAnimationFrame,
   } = runtime;
+
+  const SEASONAL_SNOW_PROPS = ['--ag-cs-snow-top', '--ag-cs-snow-bottom'];
+  const SEASONAL_FROST_PROPS = ['--ag-cs-frost-top', '--ag-cs-frost-bottom'];
+  const frostWakeState = new WeakMap();
+  const activeFrostNudges = new Map();
+  let seasonalResizeObserver = null;
+  const observedSeasonalTargets = new Set();
+  let seasonalResizeRaf = 0;
+  const pendingSeasonalCards = new Set();
+
+  function setOrClearCssVar(el, prop, value) {
+    if (!el?.style) return;
+    const cur = el.style.getPropertyValue?.(prop) || '';
+    if (value) {
+      if (cur !== value) el.style.setProperty?.(prop, value);
+    } else if (cur) {
+      el.style.removeProperty?.(prop);
+    }
+  }
+
+  function findDirectChildByTestId(parent, testId) {
+    if (!parent?.children) return null;
+    for (const ch of parent.children) {
+      if (ch?.getAttribute?.('data-testid') === testId) return ch;
+    }
+    return null;
+  }
+
+  function findTier1Box(card) {
+    if (!card) return null;
+    if (card.children) {
+      for (const ch of card.children) {
+        if (ch?.tagName === 'DIV' && ch.classList?.contains('relative') && ch.classList?.contains('w-full')) {
+          return ch;
+        }
+      }
+    }
+    return card.querySelector?.(':scope > div.relative.w-full') || card.querySelector?.('div.relative.w-full') || null;
+  }
+
+  function isCollapsedComposerPill(card, compEl) {
+    if (compEl?.classList?.contains('agy-floating-composer-pill')) return true;
+    if (
+      compEl?.getAttribute?.('data-testid') === 'aux-pane-floating-composer' &&
+      compEl.getAttribute?.('data-mode') === 'collapsed'
+    ) {
+      return true;
+    }
+    return Boolean(
+      card?.closest?.('.agy-floating-composer-pill, [data-testid="aux-pane-floating-composer"][data-mode="collapsed"]')
+    );
+  }
+
+  function restoreFrostNudge(card) {
+    const entry = activeFrostNudges.get(card);
+    if (entry) entry.restore();
+  }
+
+  function clearSeasonalOverlayVars(compEl, card) {
+    const snowOverlay = findDirectChildByTestId(compEl, 'holiday-snow-overlay');
+    const frostOverlay = findDirectChildByTestId(card, 'holiday-frost-overlay');
+    if (snowOverlay) {
+      for (const prop of SEASONAL_SNOW_PROPS) setOrClearCssVar(snowOverlay, prop, '');
+    }
+    if (frostOverlay) {
+      for (const prop of SEASONAL_FROST_PROPS) setOrClearCssVar(frostOverlay, prop, '');
+    }
+  }
+
+  function ensureSeasonalResizeObserver() {
+    if (seasonalResizeObserver || typeof ResizeObserver !== 'function') return seasonalResizeObserver;
+    try {
+      seasonalResizeObserver = new ResizeObserver((entries) => {
+        if (runtime.destroyed || runtime.cfg.composerRestyle === false) return;
+        for (const entry of entries) {
+          const target = entry.target;
+          const card = target?.classList?.contains('surface-composer-card')
+            ? target
+            : target?.querySelector?.('.surface-composer-card') || target?.closest?.('.surface-composer-card');
+          if (card && card.isConnected && !activeFrostNudges.has(card)) {
+            pendingSeasonalCards.add(card);
+          }
+        }
+        if (pendingSeasonalCards.size && !seasonalResizeRaf && typeof requestAnimationFrame === 'function') {
+          seasonalResizeRaf = requestAnimationFrame(() => {
+            seasonalResizeRaf = 0;
+            if (runtime.destroyed || runtime.cfg.composerRestyle === false) {
+              pendingSeasonalCards.clear();
+              return;
+            }
+            const batch = Array.from(pendingSeasonalCards);
+            pendingSeasonalCards.clear();
+            for (const c of batch) {
+              if (c.isConnected) syncSeasonalOverlays(c);
+            }
+          });
+        }
+      });
+    } catch {
+      seasonalResizeObserver = null;
+    }
+    return seasonalResizeObserver;
+  }
+
+  function observeSeasonalTargets(compEl, card, tier1) {
+    const ro = ensureSeasonalResizeObserver();
+    if (!ro) return;
+    for (const el of [compEl, card, tier1]) {
+      if (el && !observedSeasonalTargets.has(el)) {
+        try {
+          ro.observe(el);
+          observedSeasonalTargets.add(el);
+        } catch {}
+      }
+    }
+  }
+
+  function teardownSeasonalOverlays() {
+    if (seasonalResizeRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(seasonalResizeRaf);
+    }
+    seasonalResizeRaf = 0;
+    pendingSeasonalCards.clear();
+    for (const entry of Array.from(activeFrostNudges.values())) {
+      try { entry.restore(); } catch {}
+    }
+    activeFrostNudges.clear();
+    if (seasonalResizeObserver) {
+      try { seasonalResizeObserver.disconnect(); } catch {}
+      seasonalResizeObserver = null;
+    }
+    observedSeasonalTargets.clear();
+    for (const el of document.querySelectorAll('[data-testid="holiday-snow-overlay"]')) {
+      for (const prop of SEASONAL_SNOW_PROPS) setOrClearCssVar(el, prop, '');
+    }
+    for (const el of document.querySelectorAll('[data-testid="holiday-frost-overlay"]')) {
+      for (const prop of SEASONAL_FROST_PROPS) setOrClearCssVar(el, prop, '');
+    }
+  }
+
+  function syncCrabSnowLift(card, compEl, snowOverlay, isCollapsed, snowTopRelToCard) {
+    if (!card?.style) return;
+    const crabOnCard =
+      runtime.cfg.mascot === 'crab' &&
+      !isCollapsed &&
+      (card === currentPrimaryCard || card.getAttribute?.('data-ag-cs-crab-anchor') === 'composer');
+    let visibleSnow = false;
+    if (crabOnCard && snowOverlay) {
+      const inlineDisp = snowOverlay.style?.display || snowOverlay.style?.getPropertyValue?.('display') || '';
+      const computedDisp = typeof getComputedStyle === 'function' ? getComputedStyle(snowOverlay)?.display || '' : '';
+      visibleSnow = inlineDisp !== 'none' && computedDisp !== 'none';
+    }
+    if (!visibleSnow) {
+      setOrClearCssVar(card, '--ag-cs-crab-lift', '');
+      return;
+    }
+    let relTop = snowTopRelToCard;
+    if (typeof relTop !== 'number' || !Number.isFinite(relTop)) {
+      const snowRect = snowOverlay.getBoundingClientRect?.();
+      const cardRect = card.getBoundingClientRect?.();
+      if (snowRect && snowRect.height > 0 && cardRect && cardRect.height > 0) {
+        relTop = Math.round(snowRect.top - cardRect.top);
+      } else {
+        const cardTop = typeof card.offsetTop === 'number' && card.offsetTop > 0 ? card.offsetTop : 0;
+        relTop = -cardTop;
+      }
+    }
+    if (Math.abs(relTop) <= 8) {
+      const ridgeRaw = parseFloat(snowOverlay.style?.getPropertyValue?.('--snow-ridge-top') || '');
+      const ridgePx = Number.isFinite(ridgeRaw) && ridgeRaw < 0 ? Math.min(16, Math.round(-ridgeRaw)) : 8;
+      // Lift Clawd onto the snow crest so its feet stand cleanly above the ridge
+      const liftPx = Math.max(0, ridgePx - 1);
+      setOrClearCssVar(card, '--ag-cs-crab-lift', liftPx > 0 ? `${liftPx}px` : '');
+    } else {
+      setOrClearCssVar(card, '--ag-cs-crab-lift', '');
+    }
+  }
+
+  // Align v2.38+ seasonal snow & frost overlays with Tier-1 input box across HUD/banner layouts
+  // (adapted from 0DNANCY/agy-claude-style, Copyright (c) 2026 0DNANCY, MIT License)
+  function syncSeasonalOverlays(card) {
+    if (!card) return;
+    const compEl = card.parentElement;
+    const snowOverlay = findDirectChildByTestId(compEl, 'holiday-snow-overlay');
+    const frostOverlay = findDirectChildByTestId(card, 'holiday-frost-overlay');
+    const isCollapsed = isCollapsedComposerPill(card, compEl);
+    if (!snowOverlay && !frostOverlay) {
+      restoreFrostNudge(card);
+      setOrClearCssVar(card, '--ag-cs-crab-lift', '');
+      return;
+    }
+    if (runtime.cfg.composerRestyle === false || isCollapsed) {
+      restoreFrostNudge(card);
+      clearSeasonalOverlayVars(compEl, card);
+      syncCrabSnowLift(card, compEl, snowOverlay, isCollapsed, null);
+      return;
+    }
+
+    const tier1 = findTier1Box(card);
+    const compRect = compEl?.getBoundingClientRect?.();
+    const cardRect = card.getBoundingClientRect?.();
+    const tier1Rect = tier1?.getBoundingClientRect?.();
+    const hasLiveRects = Boolean(
+      tier1Rect && tier1Rect.height > 0 && cardRect && cardRect.height > 0 && compRect && compRect.height > 0
+    );
+
+    let snowTopRelToCard = null;
+    if (snowOverlay) {
+      if (hasLiveRects) {
+        const compPadTop = compRect.top + (compEl.clientTop || 0);
+        const compPadBottom = compEl.clientHeight > 0 ? compPadTop + compEl.clientHeight : compRect.bottom;
+        const snowTopPx = Math.max(0, Math.round(tier1Rect.top - compPadTop));
+        const snowBottomPx = Math.max(0, Math.round(compPadBottom - tier1Rect.bottom));
+        setOrClearCssVar(snowOverlay, '--ag-cs-snow-top', snowTopPx > 0 ? `${snowTopPx}px` : '');
+        setOrClearCssVar(snowOverlay, '--ag-cs-snow-bottom', `${snowBottomPx}px`);
+        snowTopRelToCard = Math.round(tier1Rect.top - cardRect.top);
+      } else {
+        const cardTop = typeof card.offsetTop === 'number' && card.offsetTop > 0 ? card.offsetTop : 0;
+        const tier1Top = tier1 && typeof tier1.offsetTop === 'number' && tier1.offsetTop > 0 ? tier1.offsetTop : 0;
+        const snowTopPx = Math.round(cardTop + tier1Top);
+        setOrClearCssVar(snowOverlay, '--ag-cs-snow-top', snowTopPx > 0 ? `${snowTopPx}px` : '');
+        snowTopRelToCard = Math.round(tier1Top);
+        if (
+          compEl &&
+          typeof compEl.offsetHeight === 'number' &&
+          compEl.offsetHeight > 0 &&
+          tier1 &&
+          typeof tier1.offsetHeight === 'number' &&
+          tier1.offsetHeight > 0
+        ) {
+          const snowBottomPx = Math.max(0, Math.round(compEl.offsetHeight - (cardTop + tier1Top + tier1.offsetHeight)));
+          setOrClearCssVar(snowOverlay, '--ag-cs-snow-bottom', `${snowBottomPx}px`);
+        } else {
+          setOrClearCssVar(snowOverlay, '--ag-cs-snow-bottom', '');
+        }
+      }
+    }
+    syncCrabSnowLift(card, compEl, snowOverlay, false, snowTopRelToCard);
+
+    if (frostOverlay) {
+      if (hasLiveRects) {
+        const cardPadTop = cardRect.top + (card.clientTop || 0);
+        const cardPadBottom = card.clientHeight > 0 ? cardPadTop + card.clientHeight : cardRect.bottom;
+        const frostTopPx = Math.max(0, Math.round(tier1Rect.top - cardPadTop));
+        const frostBottomPx = Math.max(0, Math.round(cardPadBottom - tier1Rect.bottom));
+        setOrClearCssVar(frostOverlay, '--ag-cs-frost-top', frostTopPx > 0 ? `${frostTopPx}px` : '');
+        setOrClearCssVar(frostOverlay, '--ag-cs-frost-bottom', `${frostBottomPx}px`);
+      } else {
+        const tier1Top = tier1 && typeof tier1.offsetTop === 'number' && tier1.offsetTop > 0 ? Math.round(tier1.offsetTop) : 0;
+        setOrClearCssVar(frostOverlay, '--ag-cs-frost-top', tier1Top > 0 ? `${tier1Top}px` : '');
+        if (
+          typeof card.offsetHeight === 'number' &&
+          card.offsetHeight > 0 &&
+          tier1 &&
+          typeof tier1.offsetHeight === 'number' &&
+          tier1.offsetHeight > 0
+        ) {
+          const frostBottomPx = Math.max(0, Math.round(card.offsetHeight - (tier1Top + tier1.offsetHeight)));
+          setOrClearCssVar(frostOverlay, '--ag-cs-frost-bottom', `${frostBottomPx}px`);
+        } else {
+          setOrClearCssVar(frostOverlay, '--ag-cs-frost-bottom', '');
+        }
+      }
+    }
+
+    observeSeasonalTargets(compEl, card, tier1);
+
+    if (frostOverlay && !isHostViewHidden(card) && typeof requestAnimationFrame === 'function') {
+      const frostCanvas = frostOverlay.querySelector?.('canvas');
+      if (frostCanvas && frostCanvas.width === 300 && frostCanvas.height === 150 && card.style?.setProperty) {
+        const wake = frostWakeState.get(frostCanvas);
+        if ((!wake || (!wake.pending && !wake.done)) && !activeFrostNudges.has(card)) {
+          const state = { pending: true, done: false };
+          frostWakeState.set(frostCanvas, state);
+          const prevGapVal = card.style.getPropertyValue?.('gap') || '';
+          const prevGapPrio = card.style.getPropertyPriority?.('gap') || '';
+          const nudgeVal = 'calc(var(--ag-cs-composer-gap, 6px) + 1px)';
+          let raf1 = 0;
+          let raf2 = 0;
+          let restored = false;
+          const restore = () => {
+            if (restored) return;
+            restored = true;
+            if (raf1 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf1);
+            if (raf2 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf2);
+            raf1 = 0;
+            raf2 = 0;
+            activeFrostNudges.delete(card);
+            state.pending = false;
+            if ((card.style.getPropertyValue?.('gap') || '') === nudgeVal) {
+              if (prevGapVal) card.style.setProperty('gap', prevGapVal, prevGapPrio);
+              else card.style.removeProperty('gap');
+            }
+          };
+          activeFrostNudges.set(card, { restore });
+          card.style.setProperty('gap', nudgeVal, 'important');
+          raf1 = requestAnimationFrame(() => {
+            raf1 = 0;
+            if (restored || runtime.destroyed) {
+              restore();
+              return;
+            }
+            raf2 = requestAnimationFrame(() => {
+              raf2 = 0;
+              restore();
+              state.done = true;
+              if (!runtime.destroyed && card.isConnected && runtime.cfg.composerRestyle !== false) {
+                syncSeasonalOverlays(card);
+              }
+            });
+          });
+        }
+      }
+    }
+  }
 
   function commitComposerHud(card, footer, data, { isPrimary = false, turnBadgeData = undefined } = {}) {
     const d = data || createEmptyConvoData('', getKnownMaxContextForCard(card, data));
@@ -290,52 +606,6 @@
       // 0. Fix Queued-Message, Takeover Q&A Card, Side-Question, and Running-Tasks overlap with Clawd Mascot
       syncCrabClearance(card, inputBox, runtime.cfg.mascot === 'crab' && card === primaryCard);
 
-      // 0b. Align v2.38 seasonal snow ridge with Tier-1 input box when Home toolbar / banner sits above .surface-composer-card
-      // (adapted from 0DNANCY/agy-claude-style, Copyright (c) 2026 0DNANCY, MIT License)
-      const compEl = card.parentElement;
-      if (compEl && compEl.children) {
-        let snowOverlay = null;
-        for (const ch of compEl.children) {
-          if (ch?.getAttribute?.('data-testid') === 'holiday-snow-overlay') {
-            snowOverlay = ch;
-            break;
-          }
-        }
-        if (snowOverlay && snowOverlay.style) {
-          if (runtime.cfg.composerRestyle === false || card.previousElementSibling === snowOverlay) {
-            if (snowOverlay.style.getPropertyValue?.('--ag-cs-snow-top')) {
-              snowOverlay.style.removeProperty('--ag-cs-snow-top');
-            }
-          } else {
-            const topPx = typeof card.offsetTop === 'number' && card.offsetTop > 0 ? Math.round(card.offsetTop) : 0;
-            const nextVal = topPx > 0 ? `${topPx}px` : '';
-            const curVal = snowOverlay.style.getPropertyValue?.('--ag-cs-snow-top') || '';
-            if (nextVal !== curVal) {
-              if (nextVal) snowOverlay.style.setProperty('--ag-cs-snow-top', nextVal);
-              else snowOverlay.style.removeProperty('--ag-cs-snow-top');
-            }
-          }
-        }
-      }
-      if (runtime.cfg.composerRestyle !== false && !card._agCsFrostWoke && typeof requestAnimationFrame === 'function') {
-        const frostCanvas = card.querySelector?.('[data-testid="holiday-frost-overlay"] > canvas');
-        if (frostCanvas && frostCanvas.width === 300 && frostCanvas.height === 150 && card.style?.setProperty) {
-          card._agCsFrostWoke = true;
-          const prevGapVal = card.style.getPropertyValue?.('gap') || '';
-          const prevGapPrio = card.style.getPropertyPriority?.('gap') || '';
-          const nudgeVal = 'calc(var(--ag-cs-composer-gap, 6px) + 1px)';
-          card.style.setProperty('gap', nudgeVal, 'important');
-          requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-              if (!card.isConnected) return;
-              if ((card.style.getPropertyValue?.('gap') || '') !== nudgeVal) return;
-              if (prevGapVal) card.style.setProperty('gap', prevGapVal, prevGapPrio);
-              else card.style.removeProperty('gap');
-            });
-          });
-        }
-      }
-
       // 1. Studio placeholder override via attribute + ::before
       const p = card.querySelector('div.relative.w-full p.pointer-events-none');
       if (p) {
@@ -499,6 +769,7 @@
             });
           }
         }
+        syncSeasonalOverlays(card);
         continue;
       }
 
@@ -509,12 +780,14 @@
 
       syncPassiveQuotaCache();
       commitComposerHud(card, footer, baseData, { isPrimary, turnBadgeData: cached });
+      syncSeasonalOverlays(card);
 
       if (inConvo && cascadeId) {
         fetchActiveConvo(cascadeId, false, card).then((fresh) => {
           if (runtime.destroyed || !fresh || !isCardStillInCascade(card, cascadeId)) return;
           if (fresh !== cached) {
             commitComposerHud(card, footer, fresh, { isPrimary, turnBadgeData: fresh });
+            syncSeasonalOverlays(card);
             if (isPrimary && card === currentPrimaryCard) {
               syncCrab(card, fresh, cascadeId);
             }
@@ -681,6 +954,6 @@
   }
 
   return {
-    isCardStillInCascade, syncComposers, teardownNativeContext, beginQuietNativePanel, syncQuietPanels, clearQuietNativePanel,
+    isCardStillInCascade, syncComposers, teardownNativeContext, teardownSeasonalOverlays, beginQuietNativePanel, syncQuietPanels, clearQuietNativePanel,
   };
 });
