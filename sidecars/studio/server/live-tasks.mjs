@@ -433,19 +433,7 @@ function indexSideQuestions(summaries) {
   return sideQuestions;
 }
 
-function parseTimestampMs(raw) {
-  if (!raw) return 0;
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-  if (typeof raw === 'string') {
-    const ms = Date.parse(raw);
-    return Number.isFinite(ms) ? ms : 0;
-  }
-  if (typeof raw === 'object' && raw.seconds != null) {
-    const sec = Number(raw.seconds);
-    return Number.isFinite(sec) ? sec * 1000 + (Number(raw.nanos) || 0) / 1e6 : 0;
-  }
-  return 0;
-}
+const { parseTimestampMs } = smartRename;
 
 function mergeSideQuestionItems(cdpItems, activeConvoId, summaries) {
   const byKey = new Map();
@@ -593,11 +581,11 @@ async function getLiveTasksApi({
   const index = sumRes.ok ? sumRes.data?.trajectorySummaries : null;
   const hasSummaries = index && typeof index === 'object' && !Array.isArray(index);
   const convos = Array.isArray(listRes.data?.conversations) ? listRes.data.conversations : [];
-  const internalIds = new Set();
+  const internalIds = smartRename.internalIds(dataDir);
   function isInternal(id, ...records) {
     const key = String(id || '').toLowerCase();
     if (internalIds.has(key)) return true;
-    if (!smartRename.isInternalConversation(dataDir, id, ...records)) return false;
+    if (!records.some(record => smartRename.hasTag(record))) return false;
     if (key) internalIds.add(key);
     return true;
   }

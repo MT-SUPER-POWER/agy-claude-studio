@@ -489,7 +489,7 @@ test('config schema supports quotaAutoRetry, compactEnhance, and logoInk=host', 
 test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, and accurate all-off badges', () => {
   const i18nStart = STUDIO_HTML.indexOf('const PALETTE_OPTS = {');
   const groupEnd = STUDIO_HTML.indexOf('const ALL_SETTINGS_GROUP_IDS =');
-  const dimStart = STUDIO_HTML.indexOf('function isUsageStatsOn(cfg) {');
+  const dimStart = STUDIO_HTML.indexOf('function formatSmartRenameSummary(');
   const dimEnd = STUDIO_HTML.indexOf('let lastFormRenderKey =');
   assert.ok(i18nStart > 0 && groupEnd > i18nStart && dimStart > 0 && dimEnd > dimStart);
 
@@ -941,6 +941,21 @@ test('all-off owns no resources; the same controller can wake and sleep repeated
   } finally { dom.cleanup(); }
 });
 
+test('an upgraded renderer with a dormant local profile stays asleep until explicitly enabled', () => {
+  const dom = createDomSandbox();
+  const { smartRenameMenu, ...legacy } = ALL_OFF_CONFIG;
+  const { smartRenameMenu: defaultMenu, ...base } = cdp.DEFAULT_CONFIG;
+  dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(legacy));
+  dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(base));
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
+    assert.equal(dom.observerConstructions(), 0);
+    dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: false });
+    dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: true });
+    assert.ok(dom.observerConstructions() > 0);
+  } finally { dom.window.__agClaudeStudio?.destroy(); }
+});
+
 test('dormancy classification accounts for every default and config validator', () => {
   const a = RUNTIME.indexOf('  function isAllFeaturesDisabled(');
   const b = RUNTIME.indexOf('\n  }', a) + 4;
@@ -958,6 +973,13 @@ test('dormancy classification accounts for every default and config validator', 
   }
   assert.equal(disabled({ ...ALL_OFF_CONFIG, translationDepth: 'keep-terms' }), true, 'term overlay has no independent lifecycle');
   const { sidebarPolish, sidebarEmptyCollapse, sidebarExtensionsSection, ...previousConfig } = ALL_OFF_CONFIG;
+  delete previousConfig.smartRenameMenu;
+  const upgrade = cdp.upgradePersistedConfig(previousConfig);
+  assert.equal(upgrade.migrated, true);
+  assert.equal(upgrade.config.smartRenameMenu, false);
+  assert.equal(cdp.upgradePersistedConfig(upgrade.config).migrated, false);
+  assert.equal(cdp.sanitizeConfig({ ...previousConfig, glassEffect: true }).smartRenameMenu, true);
+  assert.equal(cdp.sanitizeConfig({ ...previousConfig, smartRenameMenu: true }).smartRenameMenu, true);
   assert.equal(disabled(previousConfig), true, 'previous configs lacking the opt-in sidebar keys stay dormant');
   assert.equal(disabled({ ...ALL_OFF_CONFIG, receivePrerelease: false, thoughtTranslate: true }), false, 'thoughtTranslate wakes runtime without receivePrerelease');
   assert.equal(disabled({ ...ALL_OFF_CONFIG, conversationFork: false, glassEffect: false, sidebarGlassOpacity: 40 }), true, 'non-default sidebarGlassOpacity stays dormant when glassEffect is off');

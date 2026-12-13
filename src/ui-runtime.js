@@ -40,6 +40,12 @@
           return false;
         };
         const merged = { ...saved };
+        // An added default must not wake a previously dormant renderer-local profile.
+        if (prevBase.smartRenameMenu === undefined && saved.smartRenameMenu === undefined &&
+            !isAllFeaturesDisabled(prevBase) && isAllFeaturesDisabled({ ...prevBase, ...saved })) {
+          prevBase.smartRenameMenu = true;
+          merged.smartRenameMenu = false;
+        }
         for (const key of Object.keys(cleanBase)) {
           if (!sameConfigVal(prevBase[key], cleanBase[key])) {
             merged[key] = cleanBase[key];
@@ -65,11 +71,11 @@
       cfg.pinRightPane === 'off' && cfg.effortSliderStyle === 'off' &&
       cfg.compactChatLayout !== true && cfg.windowUnreadBadge !== true &&
       cfg.sidebarPolish !== true && cfg.sidebarEmptyCollapse !== true &&
-      cfg.sidebarExtensionsSection !== true &&
+      cfg.sidebarExtensionsSection !== true && cfg.smartRenameMenu !== true &&
       ['glassEffect', 'composerRestyle', 'workedForSummary', 'usageStatsEnabled', 'smoothCaret',
         'sidebarRestyle', 'sidebarCompact', 'compactEnhance', 'periodicSelector', 'orchestratorSwitch',
         'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu',
-        'conversationFork', 'smartRenameMenu', 'toolbarPluginPin', 'geminiLoader', 'quotaAutoRetry',
+        'conversationFork', 'toolbarPluginPin', 'geminiLoader', 'quotaAutoRetry',
         'thoughtTranslate'].every(key => cfg[key] === false);
   }
 
@@ -286,7 +292,7 @@
     } else reconcile();
   }
 
-  if (typeof module === 'object' && module.exports) module.exports = Object.assign(mount, { clearRuntimeDom });
+  if (typeof module === 'object' && module.exports) module.exports = Object.assign(mount, { clearRuntimeDom, isAllFeaturesDisabled });
   else root.__agCsUiMain = mount;
 })(typeof globalThis !== 'undefined' ? globalThis : window, function (initialConfig, cfg, STORAGE_SETTINGS_KEY, reconcile, factories) {
   function setAttrIfChanged(el, name, value) {

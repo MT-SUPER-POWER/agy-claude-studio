@@ -12,6 +12,7 @@
       const tab = nextTab === 'tools' || nextTab === 'settings' ? nextTab : 'chat';
       if (tab === activeTab) return; // The refresh button, not reselecting Chat, forces a read.
       activeTab = tab;
+      if (tab === 'settings' && typeof refreshRenameSettings === 'function') refreshRenameSettings();
       try {
         if (persist) window.localStorage?.setItem(ACTIVE_TAB_STORAGE_KEY, activeTab);
       } catch {}
@@ -134,7 +135,7 @@
       if (typeof expandedClusters !== 'undefined') expandedClusters.clear();
       if (typeof compactDraftDirty !== 'undefined') compactDraftDirty = false;
       if (typeof compactDraftValue !== 'undefined') compactDraftValue = null;
-      if (typeof smartRenameState !== 'undefined') clearSmartRenameDraft();
+      if (typeof smartRenameState !== 'undefined' && typeof clearSmartRenameDraft === 'function') clearSmartRenameDraft();
       setActiveTab('chat', { persist: false });
       return cleared;
     }

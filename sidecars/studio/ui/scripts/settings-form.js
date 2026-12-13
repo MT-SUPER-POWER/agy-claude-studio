@@ -1107,6 +1107,7 @@
           }
 
           if (key === 'smartRenameMenu') {
+            if (typeof hasSmartRenameControls !== 'function' || !hasSmartRenameControls()) continue;
             const mainRow = buildStandardRow('smartRenameMenu', cfg, t, statsOn);
             const isOpen = expandedClusters.has('smartRenameMenu');
             const cluster = createClusterWrapper('smartRenameMenu');

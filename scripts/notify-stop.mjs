@@ -10,7 +10,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import smart from '../src/smart-rename-core.js';
-import { isInternalStop, renameConversation } from '../sidecars/studio/server/smart-rename.mjs';
+import { isInternalStop, renameConversation, pruneRenameFiles } from '../sidecars/studio/server/smart-rename.mjs';
 
 const require = createRequire(import.meta.url);
 const __filename = fileURLToPath(import.meta.url);
@@ -138,20 +138,17 @@ export async function dispatchStop(event, dataDir, {
   internal = isInternalStop, notification = startNotification, autoRename = startAutoRename, stopTime = Date.now(),
 } = {}) {
   const cid = event.conversationId ?? event.conversation_id;
-  if (smart.isInternalConversation(dataDir, cid)) return;
-  try {
-    if (await internal(event, { dataDir })) return;
-  } catch {
-    // An unavailable probe does not identify an unrelated notification as internal.
-  }
-  if (smart.isInternalConversation(dataDir, cid, event)) return;
-  await Promise.allSettled([notification, autoRename].map(branch =>
+  let status = null;
+  try { status = await internal(event, { dataDir }); } catch {}
+  if (status || smart.isInternalConversation(dataDir, cid, event)) return;
+  const branches = status === false ? [notification, autoRename] : [notification];
+  await Promise.allSettled(branches.map(branch =>
     Promise.resolve().then(() => branch(event, dataDir, stopTime))));
 }
 
 function handOffStop(event, dataDir) {
   const cid = event.conversationId ?? event.conversation_id;
-  if (smart.isInternalConversation(dataDir, cid)) return;
+  if (!smart.hasTag(event) && smart.isInternalConversation(dataDir, cid)) return;
   const cfg = notifyCore.readNotifyConfig(dataDir);
   const notifyEnabled = cfg.enabled && notifyCore.isChannelConfigured(cfg);
   const renameEnabled = smart.readConfig(dataDir).autoMode !== 'off' && smart.isNormalStop(event);
@@ -184,6 +181,7 @@ async function runDispatchWorker() {
     try { fs.unlinkSync(file); } catch {}
   }
   if (payload?.event && Number.isFinite(payload.stopTime)) {
+    pruneRenameFiles(dataDir);
     await dispatchStop(payload.event, dataDir, { stopTime: payload.stopTime });
   }
 }

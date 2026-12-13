@@ -85,6 +85,8 @@
     .setting-cluster .compact-preset-box {
       padding: 4px 0 3px;
     }
+    .setting-cluster .smart-rename-notice[hidden] { display: none; }
+
     .setting-cluster .ai-tr-warn-banner {
       margin: 2px 0 6px;
     }

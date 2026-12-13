@@ -3,7 +3,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { classifyNotificationSession, resolveNotifyDataDir } = require('./notify-core');
-const { extractUserPromptText } = require('./usage-core');
 
 const TEMP_TAG = 'claude-studio-smart-rename-tmp';
 const MODES = ['off', 'turn1', 'turn2'];
@@ -89,7 +88,9 @@ function saveConfig(dir, input) {
 function hasTag(value, tag = TEMP_TAG) {
   return [value, value?.metadata, value?.annotations, value?.trajectoryMetadata, value?.conversation,
     value?.conversation?.metadata, value?.conversation?.annotations, value?.conversationMetadata]
-    .some(scope => Array.isArray(scope?.tags) && scope.tags.includes(tag));
+    .some(scope => Array.isArray(scope?.tags) && scope.tags.some(value =>
+      value === tag || (tag === TEMP_TAG && typeof value === 'string' && value.startsWith(TEMP_TAG + '-') &&
+        validId(value.slice(TEMP_TAG.length + 1)))));
 }
 
 function internalIdentityFile(dir, cid) {
@@ -100,10 +101,41 @@ function isInternalConversation(dir, cid, ...records) {
   return records.some(record => hasTag(record)) || (validId(cid) && fs.existsSync(internalIdentityFile(dir, cid)));
 }
 
+function internalIds(dir) {
+  const ids = new Set();
+  try {
+    for (const name of fs.readdirSync(path.join(dir, 'smart-rename'))) {
+      if (name.startsWith('internal-') && validId(name.slice(9))) ids.add(name.slice(9).toLowerCase());
+    }
+  } catch { /* Host tags still apply when the marker directory is absent. */ }
+  return ids;
+}
+
+function parseTimestampMs(value) {
+  if (value?.seconds != null) {
+    if (!/^\d+$/.test(value.seconds) || !/^\d{1,9}$/.test(value.nanos ?? 0)) return 0;
+    value = Number(value.seconds) * 1000 + Number(value.nanos ?? 0) / 1e6;
+  } else {
+    if (typeof value === 'string') {
+      if (!/^\d+(?:\.\d+)?$/.test(value)) return Date.parse(value) || 0;
+      value = Number(value);
+    }
+    // Contemporary Unix seconds have ten digits. Host millisecond clocks have thirteen.
+    if (typeof value === 'number' && value >= 1e9 && value < 1e10) value *= 1000;
+  }
+  return Number.isFinite(value) ? value : 0;
+}
+
+function unsafeForAuto(record) {
+  return [record, record?.state, record?.metadata, record?.trajectoryMetadata].some(item =>
+    item && (item.isSideQuestion || item.hasRunningSubagents || item.hasActiveChildren || item.notFullyIdle ||
+      item.fullyIdle === false || item.fully_idle === false || item.subagentSpec || item.parentConversationId));
+}
+
 function isNormalStop(event) {
   const reason = event?.terminationReason ?? event?.termination_reason;
-  return validId(event?.conversationId ?? event?.conversation_id) && event.fullyIdle !== false &&
-    event.fully_idle !== false && !event.error && (!reason || normalEnd(reason)) &&
+  return validId(event?.conversationId ?? event?.conversation_id) && !unsafeForAuto(event) &&
+    !event.error && (!reason || normalEnd(reason)) &&
     !hasTag(event) && classifyNotificationSession(event) === 'main';
 }
 
@@ -114,6 +146,36 @@ function finalText(steps) {
   if (last?.status !== 'CORTEX_STEP_STATUS_DONE' || !reply || reply.toolCalls?.length ||
       (reply.stopReason && !['STOP_REASON_STOP_PATTERN','STOP_REASON_END_TURN'].includes(reply.stopReason))) return '';
   return typeof reply.response === 'string' ? reply.response.trim() : '';
+}
+
+// Never expand scope content, even when a reference also carries a text field.
+function inputText(input, exact = false) {
+  if (typeof input === 'string') return input;
+  const direct = obj => [obj?.query, obj?.text, obj?.userInput].find(v => typeof v === 'string' && v.trim()) || '';
+  if (!Array.isArray(input?.items) || !input.items.length) return direct(input);
+  const parts = [];
+  for (const item of input.items) {
+    const scope = item?.chunk?.value?.scopeItem ?? item?.scopeItem;
+    const ref = scope?.value ?? scope;
+    if (ref) {
+      if (exact) return '';
+      const label = [ref.name, ref.path, ref.filePath, ref.uri].find(v => typeof v === 'string');
+      if (label) parts.push(label.split(/[?#]/)[0].split(/[\\/]/).pop());
+      continue;
+    }
+    const text = typeof item === 'string' ? item : item?.chunk?.case === 'text' ? item.chunk.value : direct(item);
+    if (typeof text === 'string' && text) parts.push(text);
+    else if (exact) return '';
+  }
+  return parts.join(exact ? '' : ' ');
+}
+
+function singlePrompt(steps) {
+  const inputs = steps.filter(s => s?.userInput != null || s?.type === 'CORTEX_STEP_TYPE_USER_INPUT');
+  const first = inputs[0];
+  if (inputs.length !== 1 || first.status !== 'CORTEX_STEP_STATUS_DONE' ||
+      first.metadata?.source !== 'CORTEX_STEP_SOURCE_USER_EXPLICIT') return '';
+  return inputText(first.userInput, true);
 }
 
 function summarize(steps) {
@@ -132,7 +194,7 @@ function summarize(steps) {
     start = i;
     current = '';
     if (s.metadata?.source !== 'CORTEX_STEP_SOURCE_USER_EXPLICIT' || s.status !== 'CORTEX_STEP_STATUS_DONE') continue;
-    const text = extractUserPromptText(s).replace(/\s+/g, ' ').trim();
+    const text = inputText(s.userInput).replace(/\s+/g, ' ').trim();
     current = text.length >= 2 && !GREETING.test(text) ? text : '';
     if (current) {
       substantive = true;
@@ -174,15 +236,17 @@ function hasToolCalls(steps) {
 }
 
 function cleanGeneratedTitle(text) {
-  let title = String(text || '').trim().split(/\r?\n/)[0]
+  let title = String(text || '').trim().split(/[\r\n\u2028\u2029]/)[0]
+    .replace(/[\p{Cc}\p{Bidi_Control}\u200b\ufeff]/gu, '').trim()
     .replace(/^(?:对话标题|最终标题|标题|Title)\s*[:：]\s*/i, '');
-  const label = /^(?:【[^】]*】|\[[^\]]*\]|「[^」]*」)\s*(.*)$/u.exec(title);
-  if (label && /[\p{L}\p{N}]/u.test(label[1])) title = label[1];
-  title = title.replace(/^[\p{P}\x60]+/u, '').replace(/^(?:关于|请帮我|帮我|如何)\s*/, '')
-    .replace(/[\p{P}\x60]/gu, '').replace(/\s+/g, ' ').trim();
-  return Array.from(title).slice(0, 48).join('').trim();
+  title = title.replace(/^[【\[「](?:标题|功能|修复|优化|Title|Feature|Fix)[】\]」]\s*(?=.+)/iu, '');
+  title = title.replace(/^[\s"'“‘「『《\x60]+/u, '').replace(/^(?:关于|请帮我|帮我|如何)\s*/, '')
+    .replace(/[\s"'”’」』》\x60。！？.!,，、;；:：?…]+$/u, '').replace(/\s+/gu, ' ');
+  title = Array.from(title).slice(0, 48).join('').trim();
+  return /[\p{L}\p{N}]/u.test(title) ? title : '';
 }
 
 module.exports = { TEMP_TAG, MODES, PROMPT_PRESETS, PRESET_PROMPTS, validId, normalEnd, hasTag, isNormalStop, finalText, summarize,
+  internalIds, unsafeForAuto, parseTimestampMs, singlePrompt,
   cleanGeneratedTitle, promptFor, hasToolCalls, readConfig, saveConfig, internalIdentityFile, isInternalConversation,
   resolveDataDir: resolveNotifyDataDir };

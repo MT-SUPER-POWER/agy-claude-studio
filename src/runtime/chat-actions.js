@@ -1396,6 +1396,10 @@
     if (renames.has(cid)) return;
     const ui = uiText(getLang());
     const page = location.href;
+    const activeId = () => runtime.resolveActiveConversationIdForHost?.('', findHostReduxStore?.());
+    const initialActive = activeId();
+    const switched = () => location.href !== page || !row.isConnected ||
+      row.getAttribute('data-cascade-id') !== cid || activeId() !== initialActive;
     const coldDeadline = Date.now() + 4000;
     let target, timer, sent = false;
     let requestId = crypto.randomUUID();
@@ -1410,22 +1414,25 @@
     function finish(reason, title, cleanupFailed = false) {
       dispose();
       if (!isSmartRenameMenuEnabled()) return;
+      if (reason === 'canceled' || reason === 'disabled' || switched()) {
+        if (smartRenameToastEl === progress) clearSmartRenameToast();
+        return;
+      }
       const labels = { empty_content: ui.smartRenameEmpty, title_changed: ui.smartRenameChanged,
         timeout: ui.smartRenameTimeout, no_ls_env: ui.smartRenameUnavailable,
         host_unavailable: ui.smartRenameUnavailable, studio_unavailable: ui.smartRenameOpen, busy: ui.smartRenameBusy };
       const message = title ? ui.smartRenameDone + title : labels[reason] || ui.smartRenameFailed;
       showSmartRenameToast(cleanupFailed ? message + ' · ' + ui.smartRenameCleanup : message, !title || cleanupFailed);
     }
-    function navigated() { finish('studio_unavailable'); }
+    function navigated() { finish('canceled'); }
     function valid() {
       const now = runtime.getStudioCommandFrame();
-      return isSmartRenameMenuEnabled() && location.href === page && row.isConnected &&
-        row.getAttribute('data-cascade-id') === cid && target && now?.frame === target.frame &&
+      return isSmartRenameMenuEnabled() && !switched() && target && now?.frame === target.frame &&
         now.slot === target.slot && now.src === target.src && now.origin === target.origin && now.win === target.win;
     }
     function post(type) {
       try { target.win.postMessage({ type, requestId, conversationId: cid }, target.origin); }
-      catch { navigated(); }
+      catch { finish(sent ? 'host_unavailable' : 'studio_unavailable'); }
     }
     function receive(ev) {
       const msg = ev.data;
@@ -1446,17 +1453,19 @@
       }
     }
     function probe() {
-      if (Date.now() >= coldDeadline) return navigated();
+      if (switched()) return navigated();
+      if (Date.now() >= coldDeadline) return finish('studio_unavailable');
       const next = runtime.getStudioCommandFrame();
       target = next;
       if (target && valid()) post('ag-cs:rename-probe');
-      timer = setTimeout(probe, 100);
+      if (renames.has(cid)) timer = setTimeout(probe, 100);
     }
     renames.set(cid, dispose);
     window.addEventListener('message', receive);
     window.addEventListener('pagehide', navigated);
     window.navigation?.addEventListener('navigate', navigated);
     showSmartRenameToast(ui.smartRenameRunning, false, 0);
+    const progress = smartRenameToastEl;
     if (!runtime.getStudioCommandFrame()) runtime.openStudioPane?.({ forceSwitch: true });
     probe();
   }

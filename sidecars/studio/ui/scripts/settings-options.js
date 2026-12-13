@@ -86,6 +86,12 @@
       return found ? found[1] : String(value || '');
     }
 
+    function hasSmartRenameControls() {
+      return typeof smartRenameState !== 'undefined' && !smartRenameState.unavailable &&
+        typeof updateSmartRenameConfig === 'function' && typeof formatSmartRenameSummary === 'function' &&
+        typeof buildSmartRenameControls === 'function' && typeof syncSmartRenameCluster === 'function';
+    }
+
     function getGroupBadgeInfo(groupId, cfg, t, statsOn) {
       if (groupId === 'basics') {
         const pal = getOptionLabel(t.items, 'palette', cfg.palette || 'claude');
@@ -135,7 +141,7 @@
           cfg.conversationFork !== false,
           cfg.quotaAutoRetry !== false,
           cfg.compactEnhance !== false,
-          cfg.smartRenameMenu !== false || smartRenameState.autoMode !== 'off',
+          ...(hasSmartRenameControls() ? [cfg.smartRenameMenu !== false || smartRenameState.autoMode !== 'off'] : []),
         ];
         const on = flags.filter(Boolean).length;
         return { text: t.activeRatioBadge(on, flags.length), cls: '' };

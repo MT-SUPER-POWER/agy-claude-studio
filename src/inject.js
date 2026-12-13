@@ -369,6 +369,7 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false }
     // Apply latest config override before evaluating (possibly cached) full bootstrap expr.
     await entry.session.evaluate(configExpr).catch(() => null);
   }
+  if (configExpr === '') await entry.session.evaluate('delete globalThis.__agCsOverrideConfig');
   return await entry.session.evaluate(expr);
 }
 
@@ -518,6 +519,7 @@ async function watch({
                 });
                 log(`[↻] AI Studio 元素周期表同步完成: ${syncRes.totalElements} 个元素`);
                 configExpr = cdpApi.buildConfigScriptExpression(currentConfig, currentCodeHash);
+                if (!configExpr) expr = cdpApi.buildInjectExpression(currentConfig);
                 for (const item of attached.values()) {
                   if (item) await apply(item, { refreshOnly: true }).catch(() => {});
                 }
@@ -728,10 +730,9 @@ async function watch({
           nextCssHash === currentCssHash;
         currentCodeHash = nextCodeHash;
         currentCssHash = nextCssHash;
-        if (!refreshOnly) {
-          expr = cdpApi.buildInjectExpression(currentConfig);
-        }
         configExpr = cdpApi.buildConfigScriptExpression(currentConfig, currentCodeHash);
+        if (!configExpr) refreshOnly = false;
+        if (!refreshOnly) expr = cdpApi.buildInjectExpression(currentConfig);
       } catch (err) {
         log(`[!] 读取文件失败: ${err.message}`);
         return;

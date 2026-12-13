@@ -90,7 +90,8 @@
         if (!notifyLoaded && !notifyDirty) {
           void loadNotifyConfig();
         }
-        if (!smartRenameState.loaded && !smartRenameState.loading) void updateSmartRenameConfig();
+        if (typeof smartRenameState !== 'undefined' && typeof updateSmartRenameConfig === 'function' &&
+            !smartRenameState.loaded && !smartRenameState.loading) void updateSmartRenameConfig();
         if (!aiTrState.loaded && !aiTrState.dirty) {
           void loadAiTranslateConfig({ silent: true });
         }

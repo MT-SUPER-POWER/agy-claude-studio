@@ -1130,11 +1130,13 @@ test('uploaded data: images resolve committed Fiber mediaItem.uri into file pill
 });
 
 test('conversation rename joins native keyboard order, closes the menu and ignores stale or file items', () => {
-  const body = element('body'), messages = [];
+  const body = element('body'), messages = [], handlers = {};
+  let active = crypto.randomUUID();
   const context = vm.createContext({
     document: { body, createElement: element, createElementNS: (_, tag) => element(tag), querySelectorAll: sel => body.querySelectorAll(sel),
       getElementById: id => body.querySelectorAll('[role="menu"]').find(menu => menu.id === id) },
-    window: { addEventListener() {}, removeEventListener() {} }, location: { href: 'https://localhost/' }, crypto,
+    window: { addEventListener(type, fn) { handlers[type] = fn; }, removeEventListener(type) { delete handlers[type]; } },
+    location: { href: 'https://localhost/' }, crypto,
     KeyboardEvent: class { constructor(type, options) { Object.assign(this, options, { type }); } },
     __agCsSidecarCore: require('../src/sidecar-core.js'),
   });
@@ -1143,7 +1145,9 @@ test('conversation rename joins native keyboard order, closes the menu and ignor
   const api = vm.runInContext('(' + factory.toString() + ')', context)({
     cfg, getStudioCommandFrame: () => ({ frame, slot, win: frame.contentWindow, src: frame.getAttribute('src'),
       origin: 'plugin://agy-claude-studio--studio' }),
-    getLang: () => 'en', uiText: () => ({ smartRenameMenuLabel: 'AI Rename', smartRenameRunning: 'Working' }),
+    resolveActiveConversationIdForHost: () => active,
+    getLang: () => 'en', uiText: () => ({ smartRenameMenuLabel: 'AI Rename', smartRenameRunning: 'Working',
+      smartRenameFailed: 'Failed', smartRenameOpen: 'Open Studio' }),
     setTimeout: () => 1, clearTimeout() {},
   });
   const slot = fixtureEl(body, 'div', { 'data-testid': 'sidecar-iframe-slot', 'data-sidecar-id': 'agy-claude-studio/studio',
@@ -1207,6 +1211,23 @@ test('conversation rename joins native keyboard order, closes the menu and ignor
   assert.equal(messages[0].conversationId, b.parentElement.getAttribute('data-cascade-id'));
   assert.deepEqual(closed, ['Escape']);
   assert.equal(b.focused, true);
+  const reply = result => handlers.message({ source: frame.contentWindow, origin: 'plugin://agy-claude-studio--studio',
+    data: { ...messages.at(-1), type: 'ag-cs:rename-result', result } });
+  const toast = () => body.children.find(el => el.className?.includes('ag-cs-smart-rename-toast'));
+  reply({ ready: true });
+  assert.equal(toast().textContent, 'Working');
+  active = crypto.randomUUID();
+  reply({ confirm: 'confirm-' + crypto.randomUUID() });
+  assert.equal(messages.length, 2, 'switching prevents a write acknowledgement');
+  assert.equal(toast(), undefined);
+  key(item(), ' ');
+  reply({ ready: true });
+  reply({ ok: false, reason: 'canceled' });
+  assert.equal(toast(), undefined);
+  key(item(), ' ');
+  handlers.pagehide();
+  assert.equal(toast(), undefined);
+  assert.equal(handlers.message, undefined);
   menu.setAttribute('aria-labelledby', 'file-menu-trigger');
   native.textContent = 'Rename';
   api.syncSmartRenameMenu();

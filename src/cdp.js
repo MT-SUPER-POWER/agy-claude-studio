@@ -421,6 +421,10 @@ function sanitizeConfig(raw) {
     Number.isInteger(out.configSchemaVersion) && out.configSchemaVersion >= 1
       ? out.configSchemaVersion
       : CURRENT_CONFIG_SCHEMA_VERSION;
+  if (raw.smartRenameMenu === undefined &&
+      require('./ui-runtime.js').isAllFeaturesDisabled({ ...out, smartRenameMenu: false })) {
+    out.smartRenameMenu = false;
+  }
   return out;
 }
 
@@ -434,7 +438,7 @@ function upgradePersistedConfig(raw) {
       ? raw.configSchemaVersion
       : 1;
   const config = sanitizeConfig(raw);
-  let migrated = false;
+  let migrated = raw?.smartRenameMenu === undefined && config.smartRenameMenu === false;
   if (prevSchema < 2) {
     // Schema v2: independent 3-column Claude Studio dock no longer blocks browser/files/terminal,
     // so enable pinRightPane ('studio') once when upgrading from v1 configs.
@@ -1780,9 +1784,11 @@ function buildInjectExpression(customConfig) {
               const cloudPack = readCloudLocalePackOverride(config.language);
               const pinnedPluginIcons = readPinnedPluginIcons(config.pinnedToolbarPlugins);
               const out = { ...config, binding: SETTING_BINDING, codeHash };
-              if (extraOptOut.length) out.i18nOptOutSelectors = extraOptOut;
-              if (periodicOverride) out.periodicOverride = periodicOverride;
-              if (Object.keys(pinnedPluginIcons).length) out.pinnedPluginIcons = pinnedPluginIcons;
+              out.i18nOptOutSelectors = extraOptOut.length ? extraOptOut : config.i18nOptOutSelectors || [];
+              out.periodicOverride = periodicOverride || config.periodicOverride || null;
+              out.pinnedPluginIcons = Object.keys(pinnedPluginIcons).length ? pinnedPluginIcons : config.pinnedPluginIcons || {};
+              out.i18nPackOverride = config.i18nPackOverride || null;
+              out.i18nPackHash = config.i18nPackHash || '';
               if (cloudPack && cloudPack.pack) {
                 out.i18nPackOverride = cloudPack.pack;
                 out.i18nPackHash = cloudPack.hash || '';
@@ -1834,15 +1840,17 @@ function buildConfigScriptExpression(customConfig, expectedCodeHash) {
   const extraOptOut = resolveExtraI18nOptOutSelectors(config);
   const periodicOverride = readPeriodicOverride();
   const cloudPack = readCloudLocalePackOverride(config.language);
-  const pinnedPluginIcons = readPinnedPluginIcons(config.pinnedToolbarPlugins);
   const payload = { ...config, codeHash: expectedHash };
   delete payload.configSchemaVersion;
   delete payload.autoRelaunchWithCdp;
   delete payload.exitOnHostClose;
+  delete payload.receivePrerelease;
   if (payload.compactPreset !== 'custom') delete payload.compactCustomText;
   payload.i18nOptOutSelectors = Array.isArray(extraOptOut) ? extraOptOut : [];
   payload.periodicOverride = periodicOverride || null;
-  payload.pinnedPluginIcons = pinnedPluginIcons && typeof pinnedPluginIcons === 'object' ? pinnedPluginIcons : {};
+  // The full bootstrap and the dock cache own icon data, never resend base64 on a toggle.
+  delete payload.pinnedPluginIcons;
+  if (!payload.pinnedToolbarPlugins?.length) payload.pinnedPluginIcons = {};
   if (cloudPack && cloudPack.pack) {
     payload.i18nPackOverride = cloudPack.pack;
     payload.i18nPackHash = cloudPack.hash || '';
@@ -1850,7 +1858,14 @@ function buildConfigScriptExpression(customConfig, expectedCodeHash) {
     payload.i18nPackOverride = null;
     payload.i18nPackHash = '';
   }
-  return `(()=>{${FRAME_EARLY_SKIP_GUARD_JS}if(_agSkip)return null;const c=${JSON.stringify(payload)},h=c.codeHash,a=window.__agClaudeStudio;globalThis.__agCsOverrideConfig=c;if(a?.refreshConfig&&(!h||a.codeHash===h)){a.refreshConfig(c);return{version:${JSON.stringify(PLUGIN_VERSION)},status: 'refreshed',state:a.getState?.()||null}}return null})()`;
+  const encode = (details = '') => `(()=>{${FRAME_EARLY_SKIP_GUARD_JS}if(_agSkip)return null;const c=${JSON.stringify(payload)},h=c.codeHash,a=window.__agClaudeStudio;globalThis.__agCsOverrideConfig=c;if(a?.refreshConfig&&(!h||a.codeHash===h)){a.refreshConfig(c);return{status: 'refreshed'${details}}}})()`;
+  let script = encode(`,version:${JSON.stringify(PLUGIN_VERSION)},state:a.getState?.()||null`);
+  if (script.length >= 3072) {
+    delete payload.pinnedPluginIcons;
+    script = encode();
+  }
+  // Signal the watchers to rebuild the full bootstrap instead of truncating user data.
+  return script.length < 3072 ? script : '';
 }
 
 function buildRefreshExpression(customConfig, expectedCodeHash) {

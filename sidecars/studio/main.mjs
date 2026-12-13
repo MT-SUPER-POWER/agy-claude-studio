@@ -46,6 +46,7 @@ import {
   getSmartRenameConfigApi,
   saveSmartRenameConfigApi,
   createManualRunHandler,
+  recoverSmartRenameTemps,
 } from './server/smart-rename.mjs';
 import { readStudioHtml } from './server/html-bundle.mjs';
 
@@ -140,6 +141,7 @@ async function startStudioSidecar() {
     headers: NO_STORE_HEADERS,
   }));
   registerStudioApis(app, Response);
+  void recoverSmartRenameTemps().catch(() => {});
 
   let shuttingDown = false;
   let watchdog = null;

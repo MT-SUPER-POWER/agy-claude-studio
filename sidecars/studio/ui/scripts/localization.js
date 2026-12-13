@@ -321,6 +321,7 @@
             reset: '倒计时',
           },
           smartRename: {
+            autoNotice: '自动整理会使用 Antigravity 内置模型读取对话摘要并更新标题。',
             menuOn: '手动开',
             menuOff: '手动关',
             autoPrefix: '自动：',
@@ -598,6 +599,7 @@
             reset: '倒數',
           },
           smartRename: {
+            autoNotice: '自動整理會使用 Antigravity 內建模型讀取對話摘要並更新標題。',
             menuOn: '手動開',
             menuOff: '手動關',
             autoPrefix: '自動：',
@@ -875,6 +877,7 @@
             reset: '倒數',
           },
           smartRename: {
+            autoNotice: '自動改名會用 Antigravity 內置模型讀取對話摘要同更新標題。',
             menuOn: '手動開',
             menuOff: '手動關',
             autoPrefix: '自動：',
@@ -1152,6 +1155,7 @@
             reset: 'Reset',
           },
           smartRename: {
+            autoNotice: 'Auto-rename uses Antigravity’s built-in model to read the conversation summary and update the title.',
             menuOn: 'Manual on',
             menuOff: 'Manual off',
             autoPrefix: 'Auto: ',
@@ -1429,6 +1433,7 @@
             reset: '残り時間',
           },
           smartRename: {
+            autoNotice: '自動名前変更では、Antigravity の内蔵モデルが会話の要約を読み、タイトルを更新します。',
             menuOn: '手動オン',
             menuOff: '手動オフ',
             autoPrefix: '自動：',

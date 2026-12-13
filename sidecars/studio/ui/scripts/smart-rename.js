@@ -17,6 +17,8 @@
       const summary = cluster.querySelector('.cluster-summary-text');
       if (summary) summary.title = summary.textContent = formatSmartRenameSummary(cfg, t);
       const { loaded, loading, autoMode, promptPreset, draftDirty, draftValue } = smartRenameState;
+      const notice = cluster.querySelector('.smart-rename-notice');
+      if (notice) notice.hidden = !loaded || autoMode === 'off';
       const timing = cluster.querySelector('[data-row-key="smartRenameAutoMode"] select');
       const preset = cluster.querySelector('[data-row-key="smartRenamePreset"] select');
       if (!timing || !preset) return;
@@ -39,6 +41,7 @@
     }
 
     async function updateSmartRenameConfig(patch) {
+      if (typeof smartRenameState === 'undefined' || smartRenameState.unavailable) return;
       const saving = patch !== undefined;
       if (smartRenameState.loading || (saving && !smartRenameState.loaded)) return;
       const syncForm = () => {
@@ -57,6 +60,11 @@
         const request = saving ? configSaveQueue.then(send) : send();
         if (saving) configSaveQueue = request.catch(() => {});
         const res = await request;
+        if (res.status === 404 || res.status === 405) {
+          smartRenameState.unavailable = true;
+          renderForm(getEffectiveConfig(), { force: true, preserveCompactDraft: true });
+          return;
+        }
         const data = await res.json();
         if (!res.ok || !data.ok || !['off', 'turn1', 'turn2'].includes(data.config?.autoMode)) throw Error();
         smartRenameState.autoMode = data.config.autoMode;
@@ -70,7 +78,7 @@
         if (saving) {
           const t = getT();
           const key = Object.hasOwn(patch, 'autoMode') ? 'smartRenameAutoMode' : 'smartRenamePreset';
-          if (key === 'smartRenamePreset') clearSmartRenameDraft();
+          if (Object.hasOwn(patch, 'customPrompt') && typeof clearSmartRenameDraft === 'function') clearSmartRenameDraft();
           showToast(t.savedToast(getSettingDisplayName(key, t)), 'ok');
         }
       } catch {
@@ -98,6 +106,9 @@
         return row;
       }
       const timing = buildSelect('smartRenameAutoMode', 'autoMode');
+      const notice = document.createElement('div');
+      notice.className = 'ai-tr-warn-banner smart-rename-notice';
+      notice.textContent = copy.autoNotice;
       const preset = buildSelect('smartRenamePreset', 'promptPreset');
       const box = document.createElement('div');
       box.className = 'compact-preset-box';
@@ -140,7 +151,7 @@
       save.addEventListener('click', commit);
       foot.append(hint, save);
       box.append(input, foot);
-      return [timing, preset, box];
+      return [timing, notice, preset, box];
     }
 
     function installSmartRenameReceiver(win, doc) {
@@ -153,6 +164,7 @@
             !/^(?:confirm-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(msg.requestId)) return;
         const reply = result => ev.source.postMessage({ type: 'ag-cs:rename-result',
           requestId: msg.requestId, conversationId: msg.conversationId, result }, origin);
+        if (typeof smartRenameState !== 'undefined' && smartRenameState.unavailable) return;
         if (msg.type === 'ag-cs:rename-probe') return reply({ ready: true });
         if (msg.type !== 'ag-cs:rename-run') return;
         try {

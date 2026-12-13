@@ -849,6 +849,28 @@ test('buildRefreshExpression produces lightweight config refresh payload matchin
   assert.ok(full.includes(hash));
 });
 
+test('rename toggle stays within the refresh budget with pins, and oversized settings use the new bootstrap', async () => {
+  const hash = cdp.computeHash(cdp.readRuntimeBundle());
+  const cfg = { ...cdp.DEFAULT_CONFIG, smartRenameMenu: false };
+  const script = cdp.buildRefreshExpression(cfg, hash);
+  assert.ok(script.length < 3072);
+  assert.match(script, /"smartRenameMenu":false/);
+  assert.doesNotMatch(script, /data:image/);
+  const large = { ...cfg, compactPreset: 'custom', compactCustomText: 'x'.repeat(600),
+    i18nIgnoreSelectors: Array.from({ length: 40 }, (_, i) => '.custom-' + i) };
+  const configExpr = cdp.buildConfigScriptExpression(large, hash);
+  assert.equal(configExpr, '');
+  const expr = cdp.buildInjectExpression(large);
+  const calls = [];
+  const entry = { bootstrapScriptId: 'old', configScriptId: 'stale', session: {
+    async send(method, args) { calls.push(args.identifier || args.source); return { identifier: 'new' }; },
+    async evaluate(source) { calls.push(source); },
+  } };
+  await injectMod.applyPageScripts(entry, { expr, configExpr, refreshOnly: true });
+  assert.deepEqual(calls, ['stale', 'old', expr, 'delete globalThis.__agCsOverrideConfig', expr]);
+  assert.ok(expr.includes(large.compactCustomText));
+});
+
 test('P2-07: buildConfigScriptExpression trims unused compactCustomText when compactPreset !== custom and preserves it for custom', () => {
   const hash = cdp.computeHash(cdp.readRuntimeBundle());
   const longCustom = 'Preserve architectural decisions and open blockers. '.repeat(11).slice(0, 560);

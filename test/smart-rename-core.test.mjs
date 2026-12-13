@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import core from '../src/smart-rename-core.js';
 import { getLiveTasksApi } from '../sidecars/studio/server/live-tasks.mjs';
-import { createManualRunHandler, isInternalStop, renameConversation } from '../sidecars/studio/server/smart-rename.mjs';
+import { createManualRunHandler, isInternalStop, pruneRenameFiles, recoverSmartRenameTemps, renameConversation } from '../sidecars/studio/server/smart-rename.mjs';
 import { dispatchStop } from '../scripts/notify-stop.mjs';
 
 const user = text => ({ status: 'CORTEX_STEP_STATUS_DONE', metadata: { source: 'CORTEX_STEP_SOURCE_USER_EXPLICIT' },
@@ -27,7 +27,7 @@ function fixture(t) {
   const stop = { conversationId: cid, fullyIdle: true, terminationReason: 'NO_TOOL_CALL' };
   const calls = [];
   const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5555', ANTIGRAVITY_CSRF_TOKEN: 'fixture' };
-  const opts = { env, dataDir, pollMs: 1, enabled: () => true, menuEnabled: () => true,
+  const opts = { env, dataDir, stopTime: 1700000001000, pollMs: 1, enabled: () => true, menuEnabled: () => true,
     async callConv(method, body, options) {
       assert.ok(options.timeoutMs > 0);
       calls.push([method, body]);
@@ -35,6 +35,7 @@ function fixture(t) {
       if (method === 'CreateConversation') {
         assert.equal(body.model, 'flash_lite');
         temp.metadata.tags = body.tags;
+        generated[0] = user(body.prompt[0].text);
         return good({ conversation: temp });
       }
       assert.equal(method, 'DeleteConversation');
@@ -51,7 +52,7 @@ function fixture(t) {
         return good({});
       }
       if (method === 'GetAllCascadeTrajectories') {
-        const info = length => ({ stepCount: length, status: 'CASCADE_RUN_STATUS_IDLE',
+        const info = length => ({ stepCount: length, trajectoryId: cid, lastUserInputTime: { seconds: '1700000000', nanos: 500000000 }, status: 'CASCADE_RUN_STATUS_IDLE',
           latestExecutorTerminationReason: 'EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL' });
         return good({ trajectorySummaries: { [cid]: info(steps.length), [tmp]: info(generated.length) } });
       }
@@ -124,7 +125,7 @@ test('early internal Stop without payload tags and late Stop after deletion neve
   }
   await dispatchStop(f.stop, f.opts.dataDir, { internal: () => { throw Error('probe failed'); },
     notification: () => pushes++, autoRename: () => jobs++ });
-  assert.deepEqual([pushes, jobs], [2, 2]);
+  assert.deepEqual([pushes, jobs], [2, 1]);
 });
 
 test('auto matches exactly the selected completed turn and deduplicates later Stops', async t => {
@@ -246,7 +247,7 @@ test('a rejected create leaves ordinary notifications available without host cre
   assert.equal(await isInternalStop({ conversationId: randomUUID() }, { env: {}, dataDir: f.opts.dataDir }), false);
 });
 
-test('an unresolved creation does not suppress a normal Stop and the marker expires', async t => {
+test('unresolved Stops stay ineligible for automatic writes until the cleanup intent expires', async t => {
   const f = fixture(t);
   await f.run({ callConv: (m, body, opts) => m === 'CreateConversation' ?
     { ok: false, reason: 'timeout' } : f.opts.callConv(m, body, opts) });
@@ -255,9 +256,9 @@ test('an unresolved creation does not suppress a normal Stop and the marker expi
   const file = path.join(dir, name);
   const event = { conversationId: randomUUID() };
   const options = { env: {}, dataDir: f.opts.dataDir, waitMs: 0 };
-  assert.equal(await isInternalStop(event, options), false);
+  assert.equal(await isInternalStop(event, options), null);
   assert.equal(fs.existsSync(file), true);
-  const stale = new Date(Date.now() - 70_000);
+  const stale = new Date(Date.now() - 25 * 3600_000);
   fs.utimesSync(file, stale, stale);
   assert.equal(await isInternalStop(event, options), false);
   assert.equal(fs.existsSync(file), false);
@@ -329,4 +330,227 @@ test('terminal status can arrive before the final trajectory step becomes visibl
   } });
   assert.ok(polls >= 2);
   assert.deepEqual(result, { ok: true, title: '修复登录' });
+});
+
+test('title cleanup retains technical spelling and excludes controls, emoji-only and symbol-only output', () => {
+  for (const term of ['Node.js', 'C#', 'C++', 'v2.5.2-beta.1', '@scope/pkg']) {
+    assert.equal(core.cleanGeneratedTitle('Title: “' + term + '”！'), term);
+  }
+  assert.equal(core.cleanGeneratedTitle('N\u202eode\u0000.\u2066js\u2069'), 'Node.js');
+  assert.equal(core.cleanGeneratedTitle('[Node.js] v2.5.2-beta.1'), '[Node.js] v2.5.2-beta.1');
+  for (const text of ['🚀🔥', '「」！？', '+@#$', '\u0001\u202b']) assert.equal(core.cleanGeneratedTitle(text), '');
+  const input = user('检查引用');
+  input.userInput.items.push({ text: 'private copy', chunk: { value: { scopeItem: {
+    value: { path: '/private/file.js', content: 'sensitive data' },
+  } } } });
+  const { digest } = core.summarize([input, assistant('done')]);
+  assert.match(digest, /检查引用 file\.js/);
+  assert.doesNotMatch(digest, /sensitive|private/);
+});
+
+test('automatic rename checks parent indexes, children, title and turn identity before both writes', async t => {
+  const f = fixture(t);
+  core.saveConfig(f.opts.dataDir, 'turn1');
+  for (const patch of [
+    { isSideQuestion: true }, { hasRunningSubagents: true }, { hasActiveChildren: true },
+    { notFullyIdle: true }, { fullyIdle: false }, { annotations: { title: 'user title' } },
+    { lastUserInputTime: { seconds: '1700000001', nanos: 1000000 } },
+    { lastUserInputTime: undefined }, { lastUserInputTime: 'invalid' },
+    { parent: { sideQuestionCascadeIds: [f.cid] } }, { parent: { sideQuestionTitles: { [f.cid]: '' } } },
+  ]) {
+    for (const at of [1, 2]) {
+      let phase = 0;
+      f.calls.length = 0;
+      const result = await f.run({ autoMode: 'turn1', confirm: async () => { phase++; },
+        callLs: async (...args) => {
+          const answer = await f.opts.callLs(...args);
+          const index = answer.data.trajectorySummaries;
+          if (index && phase >= at) {
+            if (patch.parent) index[randomUUID()] = { annotations: patch.parent };
+            else Object.assign(index[f.cid], patch);
+          }
+          return answer;
+        },
+      });
+      assert.equal(result.ok, false, JSON.stringify(patch));
+      assert.equal(f.calls.some(([m]) => m === 'CreateConversation'), at === 2);
+      assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'));
+    }
+  }
+  assert.equal((await f.run({ autoMode: 'turn1', stopTime: null })).reason, 'wrong_turn');
+  let n = 0;
+  const times = [1700000000500, '2023-11-14T22:13:20.500Z', { seconds: 1700000000, nanos: 500000000 }, 1700000000.5];
+  assert.equal((await f.run({ autoMode: 'turn1', callLs: async (...args) => {
+    const res = await f.opts.callLs(...args);
+    const index = res.data.trajectorySummaries;
+    if (index) index[f.cid].lastUserInputTime = times[n++ % 3];
+    return res;
+  } })).ok, true);
+});
+
+test('delayed create and a tag invisible on the first reads cannot escape the detached Stop dispatcher', async t => {
+  const f = fixture(t);
+  let stop, probes = 0, leaks = 0;
+  const result = await f.run({ callConv: async (...args) => {
+    if (args[0] === 'CreateConversation') {
+      stop = dispatchStop({ conversationId: f.tmp }, f.opts.dataDir, {
+        notification: () => leaks++, autoRename: () => leaks++,
+        internal: event => isInternalStop(event, { ...f.opts, callConv: async () => {
+          probes++;
+          return good(f.temp);
+        } }),
+      });
+      await delay(1950);
+    }
+    return f.opts.callConv(...args);
+  } });
+  await stop;
+  assert.ok(result.ok && probes >= 2);
+  assert.equal(leaks, 0);
+});
+
+async function loseReply(f) {
+  const result = await f.run({ callConv: async (...args) => {
+    const data = await f.opts.callConv(...args);
+    return args[0] === 'CreateConversation' ? { ok: false, reason: 'timeout' } : data;
+  } });
+  assert.equal(result.reason, 'timeout');
+  const dir = path.join(f.opts.dataDir, 'smart-rename', 'creating');
+  const [name] = fs.readdirSync(dir);
+  const raw = fs.readFileSync(path.join(dir, name), 'utf8');
+  assert.equal(JSON.parse(raw).sourceId, f.cid);
+  assert.doesNotMatch(raw, /修复|对话摘要|fixture/);
+  return dir;
+}
+
+for (const recovery of ['tagged Stop', 'late host tag', 'startup', 'takeover', 'tag removed']) {
+  test('lost CreateConversation reply recovery via ' + recovery, async t => {
+    const f = fixture(t);
+    const dir = await loseReply(f);
+    const tags = f.temp.metadata.tags;
+    if (recovery === 'takeover') f.generated.push(user('继续'));
+    if (recovery === 'tag removed') f.temp.metadata.tags = [];
+    if (recovery === 'startup') {
+      const options = { ...f.opts, callConv: async (...args) => args[0] === 'ListConversations'
+        ? good({ conversations: [f.conv, f.temp] }) : f.opts.callConv(...args) };
+      await recoverSmartRenameTemps(options);
+      await recoverSmartRenameTemps(options);
+    } else {
+      let tries = 0;
+      const late = recovery === 'late host tag';
+      assert.equal(await isInternalStop({ conversationId: f.tmp, tags: late ? [] : [tags[1]] }, {
+        ...f.opts, callConv: async (...args) => late && tries++ === 0 ? good({ id: f.tmp }) : f.opts.callConv(...args),
+      }), true);
+    }
+    const deletable = !['takeover', 'tag removed'].includes(recovery);
+    assert.equal(f.calls.filter(([m]) => m === 'DeleteConversation').length, Number(deletable));
+    assert.equal(fs.readdirSync(dir).length, Number(recovery === 'tag removed'));
+    assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'));
+  });
+}
+
+test('an unresolved overlapping Stop may notify but cannot enter auto rename', async t => {
+  const f = fixture(t);
+  await loseReply(f);
+  let jobs = 0, alerts = 0;
+  await dispatchStop({ conversationId: randomUUID() }, f.opts.dataDir, {
+    internal: event => isInternalStop(event, { env: {}, dataDir: f.opts.dataDir, waitMs: 0 }),
+    notification: () => alerts++, autoRename: () => jobs++,
+  });
+  assert.deepEqual([alerts, jobs], [1, 0]);
+});
+
+test('prompt substitution or a second input invalidates adoption and deletion independently', async t => {
+  for (const change of ['replace', 'append', 'after commit']) {
+    const f = fixture(t);
+    let count = 0;
+    const result = await f.run({ confirm: async () => {
+      if (++count !== 2) return;
+      if (change === 'replace') f.generated[0] = user('different prompt');
+      if (change === 'append') f.generated.push(user('another question'));
+    }, callLs: async (...args) => {
+      const answer = await f.opts.callLs(...args);
+      if (args[0] === 'UpdateConversationAnnotations') f.generated.push(user('another question'));
+      return answer;
+    } });
+    assert.equal(result.ok, change === 'after commit');
+    assert.equal(f.calls.some(([m]) => m === 'UpdateConversationAnnotations'), result.ok);
+    assert.ok(!f.calls.some(([m]) => m === 'DeleteConversation'));
+  }
+});
+
+test('invalid Windows PID locks skip safely and an already removed lock never breaks release', async t => {
+  const f = fixture(t);
+  const dir = path.join(f.opts.dataDir, 'smart-rename');
+  let key;
+  const result = await f.run({ confirm: async () => {
+    if (key) return;
+    const lock = fs.readdirSync(dir).find(name => name.endsWith('-0'));
+    key = lock.slice(0, -1);
+    fs.unlinkSync(path.join(dir, lock));
+  } });
+  assert.equal(result.ok, true);
+  for (const [i, pid] of ['', '0', 'not-a-pid', '-1', '1.5'].entries()) fs.writeFileSync(path.join(dir, key + i), pid);
+  assert.equal((await f.run()).ok, true);
+});
+
+test('terminal punctuation or MAX_TOKENS fails on the first idle poll', async t => {
+  for (const reason of ['NO_TOOL_CALL', 'MAX_TOKENS']) {
+    const f = fixture(t);
+    if (reason === 'NO_TOOL_CALL') f.generated[1] = assistant('……！？');
+    let reads = 0;
+    const result = await f.run({ waitMs: 1000, callLs: async (...args) => {
+      const res = await f.opts.callLs(...args);
+      if (res.data.trajectorySummaries) {
+        reads++;
+        res.data.trajectorySummaries[f.tmp].latestExecutorTerminationReason = reason;
+      }
+      return res;
+    } });
+    assert.equal(result.reason, 'generation_failed');
+    assert.equal(reads, 2);
+    assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'));
+  }
+});
+
+test('expiry is restricted to owned files and preserves recent markers, settings and unrelated files', async t => {
+  const f = fixture(t);
+  const dir = await loseReply(f);
+  const root = path.dirname(dir);
+  const files = [path.join(dir, fs.readdirSync(dir)[0]), core.internalIdentityFile(f.opts.dataDir, f.tmp),
+    path.join(root, 'auto-' + 'a'.repeat(32) + '-' + f.cid),
+    path.join(f.opts.dataDir, '.notify-stop-' + randomUUID() + '.json'),
+    path.join(f.opts.dataDir, '.notify-deliver-123-123-abc.json')];
+  const other = path.join(root, 'internal-not-ours');
+  const fresh = core.internalIdentityFile(f.opts.dataDir, f.cid);
+  const old = new Date(Date.now() - 31 * 86400000);
+  for (const file of [...files, other]) {
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, old, old);
+  }
+  fs.writeFileSync(fresh, '');
+  core.saveConfig(f.opts.dataDir, 'turn1');
+  pruneRenameFiles(f.opts.dataDir);
+  assert.ok(files.every(file => !fs.existsSync(file)));
+  assert.ok(fs.existsSync(other) && fs.existsSync(fresh));
+  assert.equal(core.readConfig(f.opts.dataDir).autoMode, 'turn1');
+});
+
+test('live tasks read the identity directory once for thousands of historical IDs', async t => {
+  const f = fixture(t);
+  const index = Object.fromEntries(Array.from({ length: 2000 }, () => [randomUUID(), {}]));
+  const { readdirSync, existsSync } = fs;
+  let reads = 0, probes = 0;
+  t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+    if (dir === path.join(f.opts.dataDir, 'smart-rename')) reads++;
+    return readdirSync(dir, ...args);
+  });
+  t.mock.method(fs, 'existsSync', file => {
+    if (String(file).includes('internal-')) probes++;
+    return existsSync(file);
+  });
+  await getLiveTasksApi({ ...f.opts, allowCdpFallback: false,
+    fetchFn: async url => Response.json(url.endsWith('ListConversations') ? { conversations: [] } : { trajectorySummaries: index }),
+  });
+  assert.deepEqual([reads, probes], [1, 0]);
 });
