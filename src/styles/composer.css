@@ -593,9 +593,15 @@ html[data-ag-cs-style]:is([data-ag-cs-composer="on"], [data-ag-cs-effort-slider=
 html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-testid="model-selector-trigger"] > svg {
   display: none !important;
 }
+/* Neutralize Antigravity's native text-box: trim-both cap alphabetic and my-[calc((1lh-1cap)/2)]
+   so the 26px line-box stays vertically centered instead of pinning text to the top edge. */
 html[data-ag-cs-style]:is([data-ag-cs-composer="on"], [data-ag-cs-effort-slider="on"]) [data-testid="model-selector-trigger"] > span {
   height: 26px !important;
   line-height: 26px !important;
+  text-box: normal !important;
+  text-box-trim: none !important;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
 }
 
 /* Effort level colors & interactive effort badge pill.
