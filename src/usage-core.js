@@ -2704,6 +2704,46 @@
     return { isDual: Boolean(outer && inner), outer, inner };
   }
 
+  // Resolve active quota percentage for explicit single-cycle selection ('5h' / 'weekly') or 'auto'.
+  // Reuses computeDualQuotaRings guards so single-window, unknown, or per-model fallback pools stay neutral.
+  function resolveQuotaCycle(quotaInfo, cycleMode = 'auto') {
+    if (!quotaInfo) return { pct: null, bucket: null, mode: 'auto', cycleApplied: null };
+    const mode = cycleMode === '5h' || cycleMode === 'weekly' ? cycleMode : 'auto';
+    const isFallback = Boolean(quotaInfo.isPerModelFallback);
+    const raw5h = !isFallback && quotaInfo.b5h && !quotaInfo.b5h.disabled &&
+      quotaInfo.b5h.window === '5h' && Number.isFinite(quotaInfo.b5h.remainingPct)
+      ? quotaInfo.b5h
+      : null;
+    const rawWeek = !isFallback && quotaInfo.bWeek && quotaInfo.bWeek !== quotaInfo.b5h && !quotaInfo.bWeek.disabled &&
+      quotaInfo.bWeek.window === 'weekly' && Number.isFinite(quotaInfo.bWeek.remainingPct)
+      ? quotaInfo.bWeek
+      : null;
+    if (mode === '5h' && raw5h) {
+      return { pct: raw5h.remainingPct, bucket: raw5h, mode, cycleApplied: '5h' };
+    }
+    if (mode === 'weekly' && rawWeek) {
+      return { pct: rawWeek.remainingPct, bucket: rawWeek, mode, cycleApplied: 'weekly' };
+    }
+    const fallbackPct = typeof quotaInfo.effectiveRemainingPct === 'number' ? quotaInfo.effectiveRemainingPct : null;
+    return { pct: fallbackPct, bucket: null, mode: 'auto', cycleApplied: null };
+  }
+
+  // 3-tier prompt cache TTL freshness hint for 5-minute Prompt Cache windows (<3m hot, 3-4m warn, >=4m cold).
+  // Adapted from WhiteBr1ck/agy-powertools (Copyright (c) 2026 WhiteBr1ck and contributors, MIT License).
+  function computeCacheTtlInfo(lastStepEpochMs, prefs = null, nowMs = Date.now()) {
+    const ts = Number(lastStepEpochMs);
+    const warnMin = Number(prefs?.cacheWarnMin) > 0 ? Number(prefs.cacheWarnMin) : 3;
+    const coldMin = Math.max(warnMin + 1, Number(prefs?.cacheColdMin) > 0 ? Number(prefs.cacheColdMin) : 4);
+    if (!Number.isFinite(ts) || ts <= 0) {
+      return { level: 'none', elapsedMs: 0, warnMin, coldMin };
+    }
+    const now = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now();
+    const elapsedMs = Math.max(0, now - ts);
+    if (elapsedMs >= coldMin * 60000) return { level: 'cold', elapsedMs, warnMin, coldMin };
+    if (elapsedMs >= warnMin * 60000) return { level: 'warn', elapsedMs, warnMin, coldMin };
+    return { level: 'hot', elapsedMs, warnMin, coldMin };
+  }
+
   // Compute capacity telemetry for the bottom-right circular ring (.ag-cs-context-ring).
   // Supports 4 ringMode values: 'context' (remaining), 'context-used', 'quota' (remaining), 'quota-used'.
   function computeRingTelemetry({
@@ -2711,6 +2751,7 @@
     quotaInfo = null,
     draftTokens = 0,
     ringMode = 'context',
+    quotaCycleMode = 'auto',
     knownLimits = null,
   } = {}) {
     const maxTokens =
@@ -2725,9 +2766,10 @@
     const contextRemainingPct =
       maxTokens > 0 ? Math.max(0, Math.min(100, (remainingTokens / maxTokens) * 100)) : 100;
 
+    const cycle = resolveQuotaCycle(quotaInfo, quotaCycleMode);
     const quotaRemainingPct =
-      quotaInfo && typeof quotaInfo.effectiveRemainingPct === 'number'
-        ? Math.max(0, Math.min(100, quotaInfo.effectiveRemainingPct))
+      typeof cycle.pct === 'number' && Number.isFinite(cycle.pct)
+        ? Math.max(0, Math.min(100, cycle.pct))
         : null;
     const quotaUsedPct =
       quotaRemainingPct !== null ? Math.max(0, Math.min(100, 100 - quotaRemainingPct)) : null;
@@ -2744,6 +2786,9 @@
 
     const pctRound = Math.round(pct);
     const color = level === 'danger' ? '#dc3c3d' : level === 'warn' ? '#fbb315' : '#257de0';
+    const dualQuota = cycle.cycleApplied
+      ? { isDual: false, outer: null, inner: null }
+      : computeDualQuotaRings(quotaInfo, display);
 
     return {
       mode,
@@ -2762,7 +2807,8 @@
       contextRemainingPct,
       quotaRemainingPct,
       quotaUsedPct,
-      dualQuota: computeDualQuotaRings(quotaInfo, display),
+      quotaCycleApplied: mode === 'quota' ? cycle.cycleApplied : null,
+      dualQuota,
     };
   }
 
@@ -2890,6 +2936,8 @@
     normalizeQuotaData,
     getActiveQuotaInfo,
     computeDualQuotaRings,
+    resolveQuotaCycle,
+    computeCacheTtlInfo,
     computeRingTelemetry,
     buildTelemetryReport,
   };

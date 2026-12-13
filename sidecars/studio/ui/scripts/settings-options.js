@@ -22,9 +22,13 @@
       'placeholderStyle',
       'effortAccent',
       'compactPreset',
+      'footerLayout',
+      'cacheTtlHint',
       'ringMode',
+      'quotaCycleMode',
       'quotaRingStyle',
       'nativeContextRing',
+      'ringOrder',
       'hudTopBarMode',
       'hudTopBarQuota',
       'hudTopBarQuotaLabel',
@@ -38,15 +42,27 @@
       if (key === 'compactPreset') return cfg?.compactEnhance === false;
       if (key === 'pluginPageTranslate') return cfg?.language === 'en';
       if (HUD_CHILD_KEYS.has(key) && !isUsageStatsOn(cfg)) return true;
-      if (key === 'ringMode') return cfg?.inlineStats === false;
-      if (key === 'quotaRingStyle') {
+      if (key === 'footerLayout' || key === 'cacheTtlHint' || key === 'ringMode') return cfg?.inlineStats === false;
+      if (key === 'quotaCycleMode') {
         const effRing = cfg?.ringMode || 'quota';
         return cfg?.inlineStats === false
           || (effRing !== 'quota' && effRing !== 'quota-used');
       }
+      if (key === 'quotaRingStyle') {
+        const effRing = cfg?.ringMode || 'quota';
+        return cfg?.inlineStats === false
+          || (effRing !== 'quota' && effRing !== 'quota-used')
+          || (cfg?.quotaCycleMode && cfg.quotaCycleMode !== 'auto');
+      }
       if (key === 'nativeContextRing') {
         return cfg?.inlineStats === false
           || cfg?.ringMode === 'off';
+      }
+      if (key === 'ringOrder') {
+        return cfg?.inlineStats === false
+          || cfg?.ringMode === 'off'
+          || cfg?.nativeContextRing === 'hide'
+          || cfg?.nativeContextRing === false;
       }
       if (key === 'hudTopBarMode' || key === 'hudTopBarQuota') return cfg?.hudTopBar !== true;
       if (key === 'hudTopBarQuotaLabel') return cfg?.hudTopBar !== true || cfg?.hudTopBarQuota === false;
@@ -62,16 +78,29 @@
       if (key === 'effortAccent' && cfg.effortSliderStyle !== 'claude') return true;
       if (key === 'compactPreset' && cfg.compactEnhance === false) return true;
       if (HUD_CHILD_KEYS.has(key) && !isUsageStatsOn(cfg)) return true;
-      if (key === 'ringMode' && cfg.inlineStats === false) return true;
+      if ((key === 'footerLayout' || key === 'cacheTtlHint' || key === 'ringMode') && cfg.inlineStats === false) return true;
+      if (
+        key === 'quotaCycleMode' &&
+        (cfg.inlineStats === false ||
+          ((cfg.ringMode || 'quota') !== 'quota' && (cfg.ringMode || 'quota') !== 'quota-used'))
+      ) return true;
       if (
         key === 'quotaRingStyle' &&
         (cfg.inlineStats === false ||
-          ((cfg.ringMode || 'quota') !== 'quota' && (cfg.ringMode || 'quota') !== 'quota-used'))
+          ((cfg.ringMode || 'quota') !== 'quota' && (cfg.ringMode || 'quota') !== 'quota-used') ||
+          (cfg.quotaCycleMode && cfg.quotaCycleMode !== 'auto'))
       ) return true;
       if (
         key === 'nativeContextRing' &&
         (cfg.inlineStats === false ||
           cfg.ringMode === 'off')
+      ) return true;
+      if (
+        key === 'ringOrder' &&
+        (cfg.inlineStats === false ||
+          cfg.ringMode === 'off' ||
+          cfg.nativeContextRing === 'hide' ||
+          cfg.nativeContextRing === false)
       ) return true;
       if ((key === 'hudTopBarMode' || key === 'hudTopBarQuota') && cfg.hudTopBar !== true) return true;
       if (key === 'hudTopBarQuotaLabel') return cfg?.hudTopBar !== true || cfg?.hudTopBarQuota === false;

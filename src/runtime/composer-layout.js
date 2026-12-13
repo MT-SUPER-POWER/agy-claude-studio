@@ -812,6 +812,86 @@
     syncSmoothCaret(false);
   }
 
+  // 5-minute Prompt Cache TTL freshness decoration for .ag-cs-stat-cache (opt-in via cacheTtlHint)
+  // Adapted from WhiteBr1ck/agy-powertools (Copyright (c) 2026 WhiteBr1ck and contributors, MIT License).
+  function resolveCacheLastStepEpochMs(data) {
+    if (!data) return 0;
+    const direct = Number(data.lastStepEpochMs || data._capsuleBridge?.lastStepEpochMs || 0);
+    if (Number.isFinite(direct) && direct > 0) return direct;
+    const lc = data.lastCall;
+    if (lc) {
+      const raw = lc.completedAt || lc.endTime || lc.createdAt || lc.timestamp || lc.ts || 0;
+      if (typeof usageCore?.tsSec === 'function') {
+        const sec = usageCore.tsSec(raw);
+        if (sec > 0) return Math.round(sec * 1000);
+      } else if (typeof raw === 'number' && raw > 0) {
+        return raw > 1e11 ? raw : Math.round(raw * 1000);
+      }
+    }
+    return 0;
+  }
+
+  function formatCacheTtlTooltip(ttl, lang) {
+    if (!ttl || ttl.level === 'none' || ttl.elapsedMs <= 0) return '';
+    const min = Math.floor(ttl.elapsedMs / 60000);
+    const sec = Math.floor((ttl.elapsedMs % 60000) / 1000);
+    const tStr = min > 0 ? `${min}m${sec}s` : `${sec}s`;
+    if (lang === 'zh-CN') {
+      return ttl.level === 'cold'
+        ? `5 分钟缓存窗口预计已冷却（${tStr} ≥ ${ttl.coldMin}m）`
+        : ttl.level === 'warn'
+        ? `5 分钟缓存窗口即将过期（${tStr} ≥ ${ttl.warnMin}m）`
+        : `5 分钟缓存窗口活跃（${tStr}）`;
+    }
+    if (lang === 'zh-TW') {
+      return ttl.level === 'cold'
+        ? `5 分鐘快取視窗預計已冷卻（${tStr} ≥ ${ttl.coldMin}m）`
+        : ttl.level === 'warn'
+        ? `5 分鐘快取視窗即將過期（${tStr} ≥ ${ttl.warnMin}m）`
+        : `5 分鐘快取視窗活躍（${tStr}）`;
+    }
+    if (lang === 'yue') {
+      return ttl.level === 'cold'
+        ? `5 分鐘快取預計已冷卻（${tStr} ≥ ${ttl.coldMin}m）`
+        : ttl.level === 'warn'
+        ? `5 分鐘快取就嚟過期（${tStr} ≥ ${ttl.warnMin}m）`
+        : `5 分鐘快取活躍（${tStr}）`;
+    }
+    if (lang === 'ja') {
+      return ttl.level === 'cold'
+        ? `5分キャッシュ期限切れ見込み（${tStr} ≥ ${ttl.coldMin}m）`
+        : ttl.level === 'warn'
+        ? `5分キャッシュ間もなく期限（${tStr} ≥ ${ttl.warnMin}m）`
+        : `5分キャッシュ有効（${tStr}）`;
+    }
+    return ttl.level === 'cold'
+      ? `5-min prompt cache likely cold (${tStr} >= ${ttl.coldMin}m)`
+      : ttl.level === 'warn'
+      ? `5-min prompt cache expiring soon (${tStr} >= ${ttl.warnMin}m)`
+      : `5-min prompt cache warm (${tStr})`;
+  }
+
+  function syncInlineCacheTtl(statsBtn, data, lang) {
+    const cacheEl = statsBtn?.querySelector?.('.ag-cs-stat-cache');
+    if (!cacheEl) return;
+    if (runtime.cfg.cacheTtlHint !== true || typeof usageCore?.computeCacheTtlInfo !== 'function') {
+      removeAttrIfPresent(cacheEl, 'data-ag-cs-cache-ttl');
+      removeAttrIfPresent(cacheEl, 'title');
+      return;
+    }
+    const lastMs = resolveCacheLastStepEpochMs(data);
+    const ttl = usageCore.computeCacheTtlInfo(lastMs, null, Date.now());
+    if (ttl.level === 'none') {
+      removeAttrIfPresent(cacheEl, 'data-ag-cs-cache-ttl');
+      removeAttrIfPresent(cacheEl, 'title');
+      return;
+    }
+    setAttrIfChanged(cacheEl, 'data-ag-cs-cache-ttl', ttl.level);
+    const tip = formatCacheTtlTooltip(ttl, lang);
+    if (tip) setAttrIfChanged(cacheEl, 'title', tip);
+    else removeAttrIfPresent(cacheEl, 'title');
+  }
+
   function updateFooterWidgets(card, footer, data, precomputedTelemetry = null) {
     const d = data || createEmptyConvoData('', getKnownMaxContextForCard(card, data));
     card._agCsLastData = d;
@@ -875,6 +955,7 @@
       if (totalEl && totalEl.textContent !== totalTxt) totalEl.textContent = totalTxt;
       if (cacheEl && cacheEl.textContent !== cacheTxt) cacheEl.textContent = cacheTxt;
     }
+    syncInlineCacheTtl(statsBtn, d, lang);
 
     if (resolveEffectiveRingMode(runtime.cfg.ringMode) === 'off') {
       if (ringBtn) ringBtn.remove();
@@ -886,29 +967,43 @@
 
     const pct = Math.max(0, Math.min(100, ring.pct));
     const ringDisplay = ring.display === 'used' ? 'used' : 'remaining';
+    const ringStyle =
+      runtime.cfg?.quotaRingStyle === 'apple'
+        ? 'apple'
+        : runtime.cfg?.quotaRingStyle === 'single'
+        ? 'single'
+        : 'claude';
     const dual = ring.mode === 'quota' && ring.dualQuota?.isDual ? ring.dualQuota : null;
+    const renderDual = Boolean(dual && ringStyle !== 'single');
     const color = ring.color;
     const strokeColor = color === '#fbb315' ? 'var(--ag-cs-warn-fg, #b45309)' : color;
     const pctRound = ring.pctRound;
     const remStr = formatCompactK(ring.remainingTokens);
     const maxStr = formatCompactK(ring.maxTokens);
     const usedStr = formatCompactK(ring.usedTokens);
-    const ringTitle =
+    const baseRingTitle =
       typeof ui.ringTooltip === 'function'
         ? ui.ringTooltip(remStr, maxStr, ring.contextRemainingPct.toFixed(1), usedStr, ring.contextUsedPct.toFixed(1), ring.quotaRemainingPct, ringDisplay, dual)
         : ringDisplay === 'used'
         ? `Used ${usedStr} / ${maxStr} (${ring.contextUsedPct.toFixed(1)}%) · Remaining ${remStr} (${ring.contextRemainingPct.toFixed(1)}%)`
         : `Remaining ${remStr} / ${maxStr} (${ring.contextRemainingPct.toFixed(1)}%) · Used ${usedStr} (${ring.contextUsedPct.toFixed(1)}%)`;
+    // Only annotate single-cycle filter when resolveQuotaCycle actually matched a distinct real window bucket.
+    const appliedCycle = ring.mode === 'quota' ? ring.quotaCycleApplied : null;
+    const cycleSuffix = appliedCycle === '5h'
+      ? (lang === 'zh-CN' || lang === 'zh-TW' || lang === 'yue' ? ' · 仅 5h' : lang === 'ja' ? ' · 5hのみ' : ' · 5h only')
+      : appliedCycle === 'weekly'
+      ? (lang === 'zh-CN' ? ' · 仅周' : lang === 'zh-TW' || lang === 'yue' ? ' · 僅週' : lang === 'ja' ? ' · 週間のみ' : ' · Weekly only')
+      : '';
+    const ringTitle = cycleSuffix ? `${baseRingTitle}${cycleSuffix}` : baseRingTitle;
     const lowCtxRingAttr =
       ring.mode === 'context' && (d.calls > 0 || ring.usedTokens > 0) && ring.contextRemainingPct <= 20
         ? ring.contextRemainingPct <= 10
           ? 'danger'
           : 'warn'
         : '';
-    const ringStyle = runtime.cfg?.quotaRingStyle === 'apple' ? 'apple' : 'claude';
-    const graphicKey = dual
+    const graphicKey = renderDual
       ? `${dual.outer.pct}|${dual.outer.color}|${dual.inner.pct}|${dual.inner.color}|${pctRound}|${ringStyle}`
-      : `${pct}|${strokeColor}`;
+      : `${pct}|${strokeColor}|${ringStyle}`;
     const ringKey = `${ring.mode}|${ringDisplay}|${lowCtxRingAttr}|${graphicKey}|${ringTitle}`;
 
     if (!ringBtn) {
@@ -931,7 +1026,7 @@
       else removeAttrIfPresent(ringBtn, 'data-ctx-low');
       setAttrIfChanged(ringBtn, 'title', ringTitle);
       if (ringBtn._agCsGraphicKey !== graphicKey) {
-        const updateSingle = !dual && ringBtn._agCsGraphicKey && !ringBtn.hasAttribute('data-ring-dual');
+        const updateSingle = !renderDual && ringBtn._agCsGraphicKey && !ringBtn.hasAttribute('data-ring-dual');
         ringBtn._agCsGraphicKey = graphicKey;
         const fill = updateSingle && ringBtn.querySelector('.ag-cs-ring-fill');
         const label = updateSingle && ringBtn.querySelector('span');
@@ -942,9 +1037,9 @@
           fill.setAttribute('stroke-dasharray', ringDasharray(5.5, pct));
           label.textContent = `${pctRound}%`;
         } else {
-          if (dual) setAttrIfChanged(ringBtn, 'data-ring-dual', '1');
+          if (renderDual) setAttrIfChanged(ringBtn, 'data-ring-dual', '1');
           else removeAttrIfPresent(ringBtn, 'data-ring-dual');
-          ringBtn.innerHTML = `${dual ? dualRingSvg(dual, 'pct') : singleRingSvg(pct, strokeColor)}<span>${pctRound}%</span>`;
+          ringBtn.innerHTML = `${renderDual ? dualRingSvg(dual, 'pct') : singleRingSvg(pct, strokeColor)}<span>${pctRound}%</span>`;
         }
       }
     }

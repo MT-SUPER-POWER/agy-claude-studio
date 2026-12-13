@@ -601,6 +601,7 @@
         quotaInfo: activeQuota,
         draftTokens: draftEst.tokens,
         ringMode: resolveEffectiveRingMode(runtime.cfg.ringMode),
+        quotaCycleMode: runtime.cfg.quotaCycleMode || 'auto',
         knownLimits: knownMax > 0 ? { maxContextTokens: knownMax } : null,
       });
       // Normalized quota data is cached; countdown text must follow the current time.
