@@ -1329,6 +1329,14 @@ test('composerRestyle=false and effortSliderStyle=off preserve native footer, gl
     css.includes('html[data-ag-cs-style][data-ag-cs-effort-slider="on"] [data-ag-cs-effort]'),
     'Effort badge styles must be scoped to [data-ag-cs-effort-slider="on"]'
   );
+  const labelMatch = css.match(
+    /html\[data-ag-cs-style\]:is\(\[data-ag-cs-composer="on"\],\s*\[data-ag-cs-effort-slider="on"\]\)\s*\[data-testid="model-selector-trigger"\]\s*>\s*span\s*\{([^}]*)\}/
+  );
+  assert.ok(labelMatch, 'Scoped model-selector-trigger > span rule must exist');
+  assert.ok(labelMatch[1].includes('text-box: normal !important;'), 'model-selector-trigger > span must reset text-box: normal');
+  assert.ok(labelMatch[1].includes('text-box-trim: none !important;'), 'model-selector-trigger > span must reset text-box-trim: none');
+  assert.ok(labelMatch[1].includes('margin-top: 0 !important;'), 'model-selector-trigger > span must reset margin-top: 0');
+  assert.ok(labelMatch[1].includes('margin-bottom: 0 !important;'), 'model-selector-trigger > span must reset margin-bottom: 0');
 
   // Runtime behavior: switching effortSliderStyle -> off strips tags, closes popover, and passes clicks through
   const timers = new Set();

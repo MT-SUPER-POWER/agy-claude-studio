@@ -485,3 +485,160 @@ test('TanStack Virtual flat list collapses empty project placeholders (up to 6 n
   assert.equal(e1Hdr.hasAttribute('data-ag-cs-empty-project'), false);
   assert.equal(e1Placeholder.hasAttribute('data-ag-cs-empty-placeholder'), false);
 });
+
+test('Chat mode preserves restore state across left sidebar unmount and restores host layout on feature disable or teardown', async () => {
+  const f = fixture({ withDivider: true });
+  const split = f.left.parentElement;
+  const auxSplit = f.el('div', f.main, f.tid('aux-pane-split'));
+  const auxHost = f.el('div', auxSplit, { 'data-aux-pane-open': 'false', 'data-split-overlaid': 'false' });
+  const strip = f.el('div', auxHost, { 'data-side-panel-strip': '', 'data-active-tab-id': 'browser__gemini' });
+  const urlInput = f.el('input', auxHost, { 'data-testid': 'browser-url-input', value: 'https://gemini.google.com/app' });
+  urlInput.value = 'https://gemini.google.com/app';
+
+  const geminiTabBtn = f.el('button', strip, { 'data-tab-id': 'browser__gemini' });
+  geminiTabBtn.__reactFiber$1 = {
+    memoizedProps: {
+      tab: {
+        id: 'browser__gemini',
+        content: {
+          customView: {
+            serializedInputs: JSON.stringify({
+              tabId: 'browser__gemini',
+              entryUrl: 'https://gemini.google.com/app',
+            }),
+          },
+        },
+      },
+    },
+  };
+  geminiTabBtn.click = () => {
+    strip.setAttribute('data-active-tab-id', 'browser__gemini');
+    urlInput.value = 'https://gemini.google.com/app';
+  };
+
+  let maxClicks = 0;
+  const maxBtn = f.el('button', auxHost, f.tid('toggle-maximize-pane'));
+  maxBtn.click = () => {
+    maxClicks += 1;
+    const overlaid = auxHost.getAttribute('data-split-overlaid') === 'true';
+    auxHost.setAttribute('data-split-overlaid', overlaid ? 'false' : 'true');
+  };
+
+  let auxToggleClicks = 0;
+  const auxToggleBtn = f.el('button', auxHost, f.tid('toggle-aux-sidebar'));
+  auxToggleBtn.click = () => {
+    auxToggleClicks += 1;
+    const isOpen = auxHost.getAttribute('data-aux-pane-open') === 'true';
+    auxHost.setAttribute('data-aux-pane-open', isOpen ? 'false' : 'true');
+  };
+
+  let leftOpen = true;
+  let leftToggleClicks = 0;
+  const leftToggleBtn = f.el('button', f.root, { ...f.tid('sidebar-toggle'), 'aria-expanded': 'true' });
+  leftToggleBtn.click = () => {
+    leftToggleClicks += 1;
+    leftOpen = !leftOpen;
+    leftToggleBtn.setAttribute('aria-expanded', leftOpen ? 'true' : 'false');
+    if (!leftOpen) {
+      // Simulate host React completely unmounting left sidebar DOM when collapsed
+      f.left.remove();
+    } else if (!f.left.parentElement) {
+      split.insertBefore(f.left, f.main);
+    }
+  };
+
+  f.sync();
+  const btn = f.chatBtn();
+  assert.ok(btn);
+
+  // 1. Entering Chat collapses and unmounts left sidebar; subsequent sync() must NOT wipe restore state or cancel maximize
+  f.click(btn);
+  assert.equal(leftOpen, false);
+  assert.equal(f.left.parentElement, null, 'left sidebar unmounted by host on collapse');
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'true');
+  f.sync(); // slot is null now!
+  assert.equal(f.section(), null, 'only section DOM is removed when sidebar unmounts');
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(maxClicks, 1, 'maximize retry must survive temporary sidebar unmount');
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'true');
+
+  // Exiting Chat via exitChatMode restores unmounted left sidebar and unmaximizes
+  assert.equal(f.r.exitChatMode(), true);
+  assert.equal(leftOpen, true, 'exitChatMode restores left sidebar after unmount');
+  assert.equal(f.left.parentElement, split);
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false');
+  await new Promise(r => setTimeout(r, 110));
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'false');
+
+  // 2. Disabling sidebarExtensionsSection while in Chat mode (even with sidebar unmounted & other sidebar features off) restores layout
+  f.cfg.sidebarPolish = false;
+  f.cfg.sidebarEmptyCollapse = false;
+  f.sync();
+  f.click(f.chatBtn());
+  assert.equal(leftOpen, false);
+  f.sync(); // unmounted -> section is now null
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'true');
+
+  f.cfg.sidebarExtensionsSection = false;
+  f.sync();
+  assert.equal(leftOpen, true, 'disabling sidebarExtensionsSection restores left sidebar');
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false', 'disabling sidebarExtensionsSection unmaximizes Chat pane');
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'false', 'disabling sidebarExtensionsSection closes plugin-opened aux pane');
+  assert.equal(f.section(), null);
+
+  // 3. Teardown during plugin unload (with runtime.destroyed = true) still restores Chat layout
+  f.cfg.sidebarExtensionsSection = true;
+  f.sync();
+  f.click(f.chatBtn());
+  assert.equal(leftOpen, false);
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'true');
+
+  f.r.destroyed = true;
+  f.r.teardownLeftSidebar();
+  assert.equal(leftOpen, true, 'teardown restores left sidebar even when runtime.destroyed is true');
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false', 'teardown unmaximizes Chat pane even when runtime.destroyed is true');
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'false', 'teardown closes plugin-opened aux pane');
+
+  // 4. Async restoring transition on disable: a subsequent sync tick while disabled must NOT cancel the scheduled 80ms aux-close retry
+  f.r.destroyed = false;
+  f.cfg.sidebarExtensionsSection = true;
+  f.sync();
+  f.click(f.chatBtn());
+  assert.equal(leftOpen, false);
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'true');
+  const origMaxClick = maxBtn.click;
+  maxBtn.click = () => {
+    origMaxClick();
+    // Simulate real Antigravity entering async 'restoring' transition when unmaximizing
+    auxSplit.setAttribute('data-split-transition', 'restoring');
+  };
+  f.cfg.sidebarExtensionsSection = false;
+  f.sync();
+  maxBtn.click = origMaxClick;
+  // Immediately run another sync tick while disabled (simulating scheduleSync next frame)
+  f.sync();
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false');
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'true', 'aux pane waits while restoring');
+  auxSplit.setAttribute('data-split-transition', '');
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'false', 'subsequent disabled sync must not cancel scheduled 80ms aux-close retry');
+
+  // 5. If user manually maximized browser WITHOUT entering Chat via plugin, disable/teardown must NOT touch host layout
+  f.r.destroyed = false;
+  f.cfg.sidebarExtensionsSection = true;
+  f.sync();
+  auxHost.setAttribute('data-aux-pane-open', 'true');
+  auxHost.setAttribute('data-split-overlaid', 'true');
+  const maxBefore = maxClicks;
+  const leftBefore = leftToggleClicks;
+  const auxBefore = auxToggleClicks;
+  f.cfg.sidebarExtensionsSection = false;
+  f.sync();
+  f.r.teardownLeftSidebar();
+  assert.equal(maxClicks, maxBefore, 'must not unmaximize user-initiated browser pane');
+  assert.equal(leftToggleClicks, leftBefore, 'must not toggle left sidebar when plugin did not collapse it');
+  assert.equal(auxToggleClicks, auxBefore, 'must not close user-opened aux pane');
+});

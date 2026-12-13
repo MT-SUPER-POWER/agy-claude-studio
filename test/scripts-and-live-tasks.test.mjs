@@ -1462,7 +1462,11 @@ test('scripts-core parses Windows system proxy formats and falls back cleanly in
   );
   assert.deepEqual(scriptsCore.parseWindowsProxyServer('http=127.0.0.1:7890;socks=127.0.0.1:1080'), {
     httpProxy: 'http://127.0.0.1:7890',
-    httpsProxy: 'http://127.0.0.1:7890',
+    httpsProxy: '',
+  });
+  assert.deepEqual(scriptsCore.parseWindowsProxyServer('https=127.0.0.1:7891;socks=127.0.0.1:1080'), {
+    httpProxy: '',
+    httpsProxy: 'http://127.0.0.1:7891',
   });
   assert.equal(scriptsCore.parseWindowsProxyServer('socks=127.0.0.1:1080'), null);
   assert.equal(scriptsCore.parseWindowsProxyServer('socks5://127.0.0.1:1080'), null);
@@ -1551,4 +1555,208 @@ test('scripts-core parses Windows system proxy formats and falls back cleanly in
   });
   assert.equal(linuxSysCalls, 0);
   assert.equal(linuxEnv.HTTP_PROXY, undefined);
+
+  // Windows ProxyOverride maps domains/IPs/CIDRs into NO_PROXY without emitting <local> or invalid globs
+  assert.deepEqual(
+    scriptsCore.parseWindowsProxyOverride(
+      '*.corp.local;intranet.example.com;10.*;192.168.*;172.16.0.0/12;[::1];127.0.0.1:8080;<local>;bad*glob;http://evil/path'
+    ),
+    ['.corp.local', 'intranet.example.com', '10.0.0.0/8', '192.168.0.0/16', '172.16.0.0/12', '[::1]', '127.0.0.1:8080']
+  );
+
+  const regWithOverride = [
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+    '    ProxyEnable    REG_DWORD    0x1',
+    '    ProxyServer    REG_SZ    http=127.0.0.1:7890;socks=127.0.0.1:1080',
+    '    ProxyOverride    REG_SZ    *.corp.local;10.*;192.168.0.0/16;<local>',
+  ].join('\r\n');
+  const parsedWithOverride = scriptsCore.parseWindowsRegProxyOutput(regWithOverride);
+  assert.deepEqual(parsedWithOverride, {
+    httpProxy: 'http://127.0.0.1:7890',
+    httpsProxy: '',
+    noProxy: ['.corp.local', '10.0.0.0/8', '192.168.0.0/16'],
+  });
+
+  // Per-protocol http-only proxy never fabricates HTTPS_PROXY, and merges ProxyOverride + existing NO_PROXY + loopback
+  const perProtoEnv = scriptsCore.scriptChildEnv('C:\\data', {
+    platform: 'win32',
+    baseEnv: {
+      PATH: 'C:\\Windows\\System32',
+      NO_PROXY: 'existing.local,.corp.local',
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: 'secret-token',
+    },
+    readSystemProxy: () => parsedWithOverride,
+  });
+  assert.equal(perProtoEnv.HTTP_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(perProtoEnv.HTTPS_PROXY, undefined, 'per-protocol http= must not fabricate HTTPS_PROXY');
+  assert.equal(perProtoEnv.NODE_USE_ENV_PROXY, '1');
+  assert.equal(perProtoEnv.ANTIGRAVITY_SIDECAR_UI_TOKEN, undefined);
+  assert.equal(perProtoEnv.NO_PROXY, perProtoEnv.no_proxy);
+  const noProxyTokens = perProtoEnv.NO_PROXY.split(',');
+  assert.ok(noProxyTokens.includes('existing.local'));
+  assert.ok(noProxyTokens.includes('.corp.local'));
+  assert.ok(noProxyTokens.includes('10.0.0.0/8'));
+  assert.ok(noProxyTokens.includes('192.168.0.0/16'));
+  assert.ok(noProxyTokens.includes('localhost'));
+  assert.ok(noProxyTokens.includes('127.0.0.1'));
+  assert.ok(noProxyTokens.includes('::1'));
+  assert.ok(noProxyTokens.includes('[::1]'));
+  assert.equal(noProxyTokens.filter((tok) => tok === '.corp.local').length, 1, 'deduplicates NO_PROXY entries');
+  assert.equal(noProxyTokens.some((tok) => /<local>/i.test(tok)), false, 'never emits raw <local> into NO_PROXY');
+});
+
+test('concurrent loadLiveTasks during idle poll + wakeup hint keeps 800ms fresh confirm timer without clobbering', async () => {
+  const liveTasksSrc = fs.readFileSync(new URL('../sidecars/studio/ui/scripts/live-tasks.js', import.meta.url), 'utf8');
+  const inspectorSrc = fs.readFileSync(new URL('../sidecars/studio/ui/scripts/inspector.js', import.meta.url), 'utf8');
+
+  let now = 10_000;
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+  const windowListeners = new Map();
+  const pendingFetches = [];
+
+  const mockSetTimeout = (fn, delay) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, { id, fn, delay, targetAt: now + delay });
+    return id;
+  };
+  const mockClearTimeout = (id) => {
+    activeTimers.delete(id);
+  };
+
+  const sandbox = {
+    Set, Map, Array, Object, Promise, Number, Boolean, String, JSON, Math,
+    Date: { now: () => now },
+    URLSearchParams,
+    setTimeout: mockSetTimeout,
+    clearTimeout: mockClearTimeout,
+    setInterval: () => 9999,
+    clearInterval: () => {},
+    activeTab: 'chat',
+    currentConfig: { language: 'en' },
+    document: {
+      visibilityState: 'visible',
+      hasFocus: () => true,
+      getElementById: () => null,
+      createElement: () => ({
+        className: '',
+        setAttribute() {},
+        append() {},
+        appendChild() {},
+        addEventListener() {},
+      }),
+      addEventListener() {},
+      querySelectorAll: () => [],
+    },
+    window: {
+      location: { search: '', origin: 'http://127.0.0.1:1234' },
+      innerWidth: 320,
+      innerHeight: 600,
+      addEventListener(type, fn) {
+        const list = windowListeners.get(type) || [];
+        list.push(fn);
+        windowListeners.set(type, list);
+      },
+    },
+    apiFetch(pathStr, opts) {
+      const body = JSON.parse(opts?.body || '{}');
+      return new Promise((resolve) => {
+        pendingFetches.push({ pathStr, body, resolve });
+      });
+    },
+    renderStaticChrome() {},
+    renderNotifySection() {},
+    renderScriptsCard() {},
+    refreshStatus() {},
+    checkUpdateSilently() {},
+    loadNotifyConfig() {},
+    loadAiTranslateConfig() {},
+    loadScripts() {},
+    toggleGroupCollapse() {},
+    openScriptForm() {},
+    closeScriptForm() {},
+    triggerSaveScript() {},
+    showToast() {},
+  };
+  sandbox.window.parent = sandbox.window;
+
+  const ctx = vm.createContext(sandbox);
+  // Load inspector helpers + live-tasks loader together, skipping bottom auto-bootstrap side effects
+  const liveTasksLoaderStart = liveTasksSrc.indexOf('    const readLiveTasks = createChatLoader(');
+  assert.ok(liveTasksLoaderStart > 0);
+  const inspectorInitStart = inspectorSrc.indexOf('    renderStaticChrome();');
+  assert.ok(inspectorInitStart > 0);
+  const inspectorAfterInit = inspectorSrc.indexOf('    function isStudioFrameVisible()');
+  assert.ok(inspectorAfterInit > inspectorInitStart);
+  const inspectorRefreshCall = inspectorSrc.lastIndexOf('    refreshChatData();');
+  assert.ok(inspectorRefreshCall > inspectorAfterInit);
+
+  const combined = [
+    'let liveTasksState = { available: true, running: [], recent: [], sideQuestions: [], sideQuestionConvoId: "", checkedAt: null, source: "" };',
+    'function renderLiveTasksCard() {}',
+    inspectorSrc.slice(0, inspectorInitStart),
+    inspectorSrc.slice(inspectorAfterInit, inspectorRefreshCall),
+    liveTasksSrc.slice(liveTasksLoaderStart),
+  ].join('\n');
+  vm.runInContext(combined, ctx);
+
+  // 1. Start an idle live-tasks poll (in-flight)
+  const firstCall = ctx.loadLiveTasks();
+  await new Promise(setImmediate);
+  assert.equal(pendingFetches.length, 1);
+  assert.equal(pendingFetches[0].body.fresh, undefined);
+
+  // 2. While idle poll is in-flight, host sends ag-cs:activity-hint (running: true)
+  const msgListeners = windowListeners.get('message') || [];
+  assert.ok(msgListeners.length >= 1);
+  for (const fn of msgListeners) {
+    fn({
+      source: sandbox.window.parent,
+      origin: 'http://127.0.0.1:1234',
+      data: { type: 'ag-cs:activity-hint', running: true },
+    });
+  }
+
+  // Resolve initial idle poll -> triggers fresh rerun inside the same createChatLoader batch
+  pendingFetches.shift().resolve({
+    ok: true,
+    json: async () => ({ ok: true, available: true, running: [], recent: [] }),
+  });
+  await new Promise(setImmediate);
+  assert.equal(pendingFetches.length, 1, 'wakeup triggers fresh rerun inside shared batch');
+  assert.equal(pendingFetches[0].body.fresh, true);
+
+  // Resolve fresh rerun (still idle, before LS catches up)
+  pendingFetches.shift().resolve({
+    ok: true,
+    json: async () => ({ ok: true, available: true, running: [], recent: [] }),
+  });
+  await firstCall;
+  await new Promise(setImmediate);
+
+  // Final active live-tasks timer MUST be 800ms with fresh:true, NOT overwritten to 20000ms/60000ms
+  const chatTimerId = vm.runInContext('chatPollTimer', ctx);
+  assert.ok(chatTimerId !== null, 'chatPollTimer should be active');
+  const chatTimer = activeTimers.get(chatTimerId);
+  assert.equal(chatTimer?.delay, 800, 'concurrent loadLiveTasks must preserve 800ms wakeup confirm timer');
+  assert.equal(vm.runInContext('chatPollFresh', ctx), true, '800ms wakeup confirm must request fresh poll');
+
+  // 3. Even if a regular scheduleChatPoll() (e.g. host blur) fires immediately, it must NOT clobber the earlier 800ms timer
+  ctx.scheduleChatPoll({ rescheduleInspector: true });
+  assert.equal(vm.runInContext('chatPollTimer', ctx), chatTimerId, 'later regular poll must not clobber earlier 800ms timer');
+  assert.equal(activeTimers.get(chatTimerId)?.delay, 800);
+
+  // Firing the 800ms timer invokes loadLiveTasks({ fresh: true })
+  now += 800;
+  chatTimer.fn();
+  await new Promise(setImmediate);
+  assert.equal(pendingFetches.length, 1);
+  assert.equal(pendingFetches[0].body.fresh, true, '800ms wakeup confirm executes fresh /api/live-tasks read');
+  pendingFetches.shift().resolve({
+    ok: true,
+    json: async () => ({ ok: true, available: true, running: [], recent: [] }),
+  });
+  await new Promise(setImmediate);
+  const steadyTimerId = vm.runInContext('chatPollTimer', ctx);
+  assert.equal(activeTimers.get(steadyTimerId)?.delay, 20000, 'after confirm settles idle, returns to steady 20s poll');
 });

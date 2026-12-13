@@ -2588,3 +2588,379 @@ test('renderer hydrates from persistent usage-cache.json across port changes and
   assert.equal(runtime.usageRecords.get(orphanId).calls, 2);
   assert.equal(runtime.usageRecords.get(orphanId).orphanLocal, true);
 });
+
+test('P1-03: cloud invariant clears stale deleted flag on hydration/Node cache and survives >2000 deleted pruning on both sides', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cs-cloud-inv-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cacheFile = path.join(tmpDir, 'usage-cache.json');
+  const cloudId = '44444444-4444-4444-8444-444444444444';
+  const baseDay = { '2026-12-08': { calls: 1, input: 100, output: 50, cacheRead: 0, cacheWrite: 0, total: 150, hours: Array(24).fill(0), models: {} } };
+
+  // 1. Node side: legacy corrupt disk file with { cloud: true, deleted: true } + >2000 deleted records
+  const rawDisk = {
+    schemaVersion: 1,
+    updatedAt: Date.now(),
+    conversations: {
+      [cloudId]: {
+        cascadeId: cloudId, stepCount: 10, summaryStepCount: 10, lastModifiedSec: 2,
+        subagent: false, calls: 1, cloud: true, deleted: true, homeVersion: '|2|1|false', days: baseDay,
+      },
+    },
+    tombstones: {},
+  };
+  for (let i = 0; i < 2005; i += 1) {
+    const cid = `10000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+    rawDisk.conversations[cid] = {
+      cascadeId: cid, stepCount: 5, summaryStepCount: 5, lastModifiedSec: 100 + i,
+      subagent: false, calls: 1, deleted: true, days: baseDay,
+    };
+  }
+  fs.writeFileSync(cacheFile, JSON.stringify(rawDisk), 'utf8');
+
+  // sanitizeUsageCacheRecord / readUsageCache strips deleted from cloud records immediately
+  const sanitizedCloud = cdp.readUsageCache(cacheFile)[cloudId];
+  assert.equal(sanitizedCloud?.cloud, true);
+  assert.equal(sanitizedCloud?.deleted, undefined);
+  assert.equal(sanitizedCloud?.homeVersion, '|2|1|true');
+
+  // Trigger Node capacity pruning (>2000 deleted): cloud record with earliest timestamp (2) MUST survive!
+  await cdp.mergeAndSaveUsageCache({
+    upsert: {
+      [cloudId]: {
+        cascadeId: cloudId, stepCount: 10, summaryStepCount: 10, lastModifiedSec: 2,
+        subagent: false, calls: 1, deleted: true, days: baseDay,
+      },
+    },
+  }, cacheFile);
+  const afterNodePrune = cdp.readUsageCache(cacheFile);
+  assert.equal(afterNodePrune[cloudId]?.cloud, true, 'Node upsert merge must preserve cloud=true');
+  assert.equal(afterNodePrune[cloudId]?.deleted, undefined, 'Node upsert merge must clear deleted on cloud record');
+  const nodeDeletedCount = Object.values(afterNodePrune).filter((r) => r.deleted).length;
+  assert.equal(nodeDeletedCount, 2000, 'Node cap prunes only non-cloud deleted records down to 2000');
+
+  // 2. Renderer side: localStorage holds { lastModifiedSec: 2, calls: 1, deleted: true } (no cloud flag)
+  //    and disk holds { lastModifiedSec: 2, calls: 1, cloud: true } (exact tie in revision) + 2005 deleted records.
+  const { sandbox: { localStorage: storage } } = createPassiveQuotaSandbox({});
+  const lsSeed = {
+    [cloudId]: {
+      cascadeId: cloudId, stepCount: 10, summaryStepCount: 10, lastModifiedSec: 2,
+      subagent: false, calls: 1, deleted: true, homeVersion: '10|2|1|false', days: baseDay,
+    },
+  };
+  for (let i = 0; i < 2005; i += 1) {
+    const cid = `20000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+    lsSeed[cid] = {
+      cascadeId: cid, stepCount: 5, summaryStepCount: 5, lastModifiedSec: 500 + i,
+      subagent: false, calls: 1, deleted: true, days: baseDay,
+    };
+  }
+  storage.setItem(rollupKey, JSON.stringify(lsSeed));
+
+  const savedCalls = [];
+  let rt = null;
+  const h = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: { alive: { stepCount: 1, lastModifiedTime: { seconds: 9999 } } },
+    storage,
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsCloudInv' },
+    win: {
+      __agCsCloudInv: (raw) => {
+        const msg = JSON.parse(raw);
+        queueMicrotask(() => {
+          if (msg.action === 'usageCacheLoad') {
+            rt?.onUsageCacheResult({
+              requestId: msg.requestId,
+              action: 'load',
+              ok: true,
+              records: {
+                [cloudId]: {
+                  cascadeId: cloudId, stepCount: 10, summaryStepCount: 10, lastModifiedSec: 2,
+                  subagent: false, calls: 1, cloud: true, days: baseDay,
+                },
+              },
+              tombstones: {},
+            });
+          } else if (msg.action === 'listLocalConversations') {
+            rt?.onUsageCacheResult({ requestId: msg.requestId, action: 'listLocal', ok: true, complete: true, files: [] });
+          } else if (msg.action === 'usageCacheSave') {
+            savedCalls.push(msg);
+            rt?.onUsageCacheResult({ requestId: msg.requestId, action: 'save', ok: true, count: 1 });
+          }
+        });
+      },
+    },
+  });
+  rt = h.runtime;
+
+  await h.runtime.ensurePersistentUsageCacheLoaded();
+  await new Promise((r) => setTimeout(r, 20));
+  const hydrated = h.runtime.usageRecords.get(cloudId);
+  assert.equal(hydrated?.cloud, true, 'hydration must promote local record to cloud=true');
+  assert.equal(hydrated?.deleted, undefined, 'hydration must clear stale deleted flag on cloud record');
+  assert.equal(hydrated?.homeVersion, '10|2|1|true');
+  const persistedLs = JSON.parse(storage.getItem(rollupKey));
+  assert.equal(persistedLs[cloudId]?.cloud, true, 'cleaned cloud record persisted to localStorage');
+  assert.equal(persistedLs[cloudId]?.deleted, undefined, 'stale deleted flag cleared in localStorage');
+  assert.ok(savedCalls.some((m) => m.upsert?.[cloudId]?.cloud === true && m.upsert?.[cloudId]?.deleted === undefined),
+    'cleanup of stale deleted flag on cloud record is persisted via usageCacheSave');
+
+  // Complete local scan + rollup pruning (>2000 deleted records): cloud record survives renderer pruning too!
+  await h.runtime.refreshLocalConversationFiles(true);
+  await h.runtime.refreshUsageRollup(true);
+  assert.ok(h.runtime.usageRecords.has(cloudId), 'cloud record with oldest timestamp survives renderer >2000 deleted pruning');
+  assert.equal(h.runtime.usageRecords.get(cloudId)?.deleted, undefined);
+  const rendererDeletedCount = Array.from(h.runtime.usageRecords.values()).filter((r) => r?.deleted).length;
+  assert.equal(rendererDeletedCount, 2000);
+});
+
+test('P2-01 & P2-02: hydration respects lastModifiedSec over older higher calls and evicts tombstoned localStorage records', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cs-tomb-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cacheFile = path.join(tmpDir, 'usage-cache.json');
+  const newerLocalId = '55555555-5555-4555-8555-555555555555';
+  const tombEvictId = '66666666-6666-4666-8666-666666666666';
+  const tombNewerKeepId = '77777777-7777-4777-8777-777777777777';
+  const baseDay = (calls, total) => ({ '2026-12-08': { calls, input: total, output: 0, cacheRead: 0, cacheWrite: 0, total, hours: Array(24).fill(0), models: {} } });
+
+  // Prepare disk cache with older/higher-calls record and two tombstones
+  await cdp.mergeAndSaveUsageCache({
+    upsert: {
+      [newerLocalId]: { cascadeId: newerLocalId, lastModifiedSec: 90, calls: 4, days: baseDay(4, 400) },
+      [tombEvictId]: { cascadeId: tombEvictId, lastModifiedSec: 500, calls: 2, deleted: true, days: baseDay(2, 200) },
+      [tombNewerKeepId]: { cascadeId: tombNewerKeepId, lastModifiedSec: 500, calls: 2, deleted: true, days: baseDay(2, 200) },
+    },
+  }, cacheFile);
+  await cdp.mergeAndSaveUsageCache({
+    removed: [
+      { id: tombEvictId, lastModifiedSec: 500, calls: 2 },
+      { id: tombNewerKeepId, lastModifiedSec: 500, calls: 2 },
+    ],
+  }, cacheFile);
+
+  // Verify handleUsageCacheBinding returns tombstones in usageCacheLoad response
+  const baseUrl = 'https://127.0.0.1:4124/';
+  const events = new Map();
+  let capturedReply = null;
+  const session = {
+    on: (name, cb) => events.set(name, cb),
+    send: async (method, params) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', loaderId: 'L1', url: baseUrl } } };
+      const m = /onUsageCacheResult\?\.\((.*)\)$/.exec(params.expression);
+      if (m) capturedReply = JSON.parse(m[1]);
+      return {};
+    },
+  };
+  const trustedSource = cdp.trackBindingSource(session, { type: 'page', url: baseUrl, title: 'Antigravity', webSocketDebuggerUrl: 'fixture' });
+  events.get('Runtime.executionContextCreated')({ context: { id: 1, uniqueId: 'u-1', auxData: { isDefault: true, frameId: 'main' } } });
+  await cdp.handleUsageCacheBinding({
+    msg: { action: 'usageCacheLoad', requestId: 'req-tomb-1' },
+    session, executionContextId: 1, trustedSource, enabled: () => true,
+    config: () => ({ homeLayout: 'studio' }),
+    usageCacheFile: cacheFile, conversationsDir: tmpDir,
+  });
+  assert.equal(capturedReply?.ok, true);
+  assert.equal(capturedReply?.tombstones?.[tombEvictId], 500, 'usageCacheLoad must propagate disk tombstones');
+  assert.equal(capturedReply?.tombstones?.[tombNewerKeepId], 500);
+
+  // Seed renderer localStorage with newerLocalId (mod=100, calls=3), stale tombEvictId (mod=500), and newer tombNewerKeepId (mod=600)
+  const { sandbox: { localStorage: storage } } = createPassiveQuotaSandbox({});
+  storage.setItem(rollupKey, JSON.stringify({
+    [newerLocalId]: { cascadeId: newerLocalId, lastModifiedSec: 100, calls: 3, days: baseDay(3, 300) },
+    [tombEvictId]: { cascadeId: tombEvictId, lastModifiedSec: 500, calls: 2, days: baseDay(2, 200) },
+    [tombNewerKeepId]: { cascadeId: tombNewerKeepId, lastModifiedSec: 600, calls: 5, days: baseDay(5, 500) },
+  }));
+
+  let rt = null;
+  const h = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    storage,
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsTombHydrate' },
+    win: {
+      __agCsTombHydrate: (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.action === 'usageCacheLoad') {
+          queueMicrotask(() => rt?.onUsageCacheResult({
+            requestId: msg.requestId,
+            action: 'load',
+            ok: true,
+            records: capturedReply.records,
+            tombstones: capturedReply.tombstones,
+          }));
+        }
+      },
+    },
+  });
+  rt = h.runtime;
+
+  await h.runtime.ensurePersistentUsageCacheLoaded();
+  assert.equal(h.runtime.usageRecords.get(newerLocalId)?.lastModifiedSec, 100, 'older disk record with more calls must NOT overwrite newer local record');
+  assert.equal(h.runtime.usageRecords.get(newerLocalId)?.calls, 3);
+  assert.equal(h.runtime.usageRecords.has(tombEvictId), false, 'disk tombstone must evict stale localStorage-only record');
+  assert.equal(h.runtime.usageRecords.has(tombNewerKeepId), true, 'genuinely newer local record survives older tombstone');
+  const lsAfter = JSON.parse(storage.getItem(rollupKey));
+  assert.equal(Object.hasOwn(lsAfter, tombEvictId), false, 'evicted tombstoned record is also removed from localStorage');
+  assert.equal(Object.hasOwn(lsAfter, tombNewerKeepId), true);
+});
+
+test('P2-03: failed or in-flight local scan never reuses stale localFilesComplete to mark conversations deleted', async () => {
+  const existingId = '88888888-8888-4888-8888-888888888888';
+  const newConvoId = '99999999-9999-4999-8999-999999999999';
+  const baseDay = { '2026-12-08': { calls: 2, input: 200, output: 50, cacheRead: 0, cacheWrite: 0, total: 250, hours: Array(24).fill(0), models: {} } };
+
+  let scanMode = 'ok-initial';
+  let pendingScanResolve = null;
+  let rt = null;
+  const { sandbox, body } = createPassiveQuotaSandbox({});
+  const home = body.appendChild(sandbox.document.createElement('div'));
+  home.className = 'agy-home';
+  home.appendChild(sandbox.document.createElement('div')).setAttribute('data-testid', 'home-greeting');
+
+  const h = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: { [existingId]: { stepCount: 4, lastModifiedTime: { seconds: 1796600100 } } },
+    storage: sandbox.localStorage,
+    dom: sandbox.document,
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsScanGuard' },
+    win: {
+      __agCsScanGuard: (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.action === 'usageCacheLoad') {
+          queueMicrotask(() => rt?.onUsageCacheResult({ requestId: msg.requestId, action: 'load', ok: true, records: {}, tombstones: {} }));
+        } else if (msg.action === 'listLocalConversations') {
+          if (scanMode === 'ok-initial') {
+            queueMicrotask(() => rt?.onUsageCacheResult({
+              requestId: msg.requestId, action: 'listLocal', ok: true, complete: true,
+              files: [{ id: existingId, mtimeSec: 1796600100, size: 1024 }],
+            }));
+          } else if (scanMode === 'fail') {
+            queueMicrotask(() => rt?.onUsageCacheResult({ requestId: msg.requestId, action: 'listLocal', ok: false }));
+          } else if (scanMode === 'hold') {
+            pendingScanResolve = (files) => rt?.onUsageCacheResult({
+              requestId: msg.requestId, action: 'listLocal', ok: true, complete: true, files,
+            });
+          }
+        } else if (msg.action === 'usageCacheSave') {
+          queueMicrotask(() => rt?.onUsageCacheResult({ requestId: msg.requestId, action: 'save', ok: true, count: 1 }));
+        }
+      },
+    },
+  });
+  rt = h.runtime;
+
+  // 1. First scan succeeds completely with only existingId.
+  await h.runtime.refreshLocalConversationFiles(true);
+  // New conversation is recorded locally while absent from old inventory & partial summary.
+  h.runtime.recordActiveUsage(
+    newConvoId,
+    { cascadeId: newConvoId, stepCount: 6, summaryStepCount: 6, lastModifiedSec: 1796600200, calls: 2, days: baseDay },
+    { stepCount: 6, lastModifiedTime: { seconds: 1796600200 } }
+  );
+
+  // 2. Subsequent scan FAILS -> must invalidate previous localFilesComplete so newConvoId is NOT marked deleted!
+  scanMode = 'fail';
+  const okFail = await h.runtime.refreshLocalConversationFiles(true);
+  assert.equal(okFail, false);
+  await h.runtime.refreshUsageRollup(true);
+  assert.equal(h.runtime.usageRecords.get(newConvoId)?.deleted, undefined, 'failed scan must not reuse stale complete flag for deletion');
+
+  // 3. Re-entering Home while a new scan is IN-FLIGHT must NOT mark newConvoId deleted!
+  scanMode = 'ok-initial';
+  await h.runtime.refreshLocalConversationFiles(true);
+  scanMode = 'hold';
+  h.runtime.syncGreeting(false);
+  h.runtime.syncGreeting(true);
+  await h.runtime.refreshUsageRollup(true);
+  assert.equal(h.runtime.usageRecords.get(newConvoId)?.deleted, undefined, 'in-flight scan on Home entry must block deletion inference');
+
+  // 4. Once the held scan resolves as complete (without newConvoId), deletion reconciliation runs automatically without waiting for manual force.
+  assert.ok(typeof pendingScanResolve === 'function');
+  pendingScanResolve([{ id: existingId, mtimeSec: 1796600100, size: 1024 }]);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(h.runtime.usageRecords.get(newConvoId)?.deleted, true, 'completing fresh scan automatically triggers deletion reconciliation');
+});
+
+test('P2-04: toggling Home off and back on after failed save preserves and re-flushes uncommitted persistence deltas', async () => {
+  const convoId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const baseDay = { '2026-12-08': { calls: 3, input: 300, output: 100, cacheRead: 0, cacheWrite: 0, total: 400, hours: Array(24).fill(0), models: {} } };
+  let saveShouldSucceed = false;
+  let holdSave = false;
+  let heldSaveReqId = null;
+  const saveAttempts = [];
+  let rt = null;
+  const h = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsTogglePersist' },
+    win: {
+      __agCsTogglePersist: (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.action === 'usageCacheLoad') {
+          queueMicrotask(() => rt?.onUsageCacheResult({ requestId: msg.requestId, action: 'load', ok: true, records: {}, tombstones: {} }));
+        } else if (msg.action === 'usageCacheSave') {
+          saveAttempts.push(msg);
+          if (holdSave) {
+            heldSaveReqId = msg.requestId;
+            return;
+          }
+          queueMicrotask(() => rt?.onUsageCacheResult({ requestId: msg.requestId, action: 'save', ok: saveShouldSucceed, count: 1 }));
+        }
+      },
+    },
+  });
+  rt = h.runtime;
+
+  // Hydrate once so persistentCacheLoaded === true
+  await h.runtime.ensurePersistentUsageCacheLoaded();
+
+  // Case A: save fails (returns ok: false), then user disables Home before retry fires, then re-enables Home.
+  h.runtime.recordActiveUsage(
+    convoId,
+    { cascadeId: convoId, stepCount: 8, summaryStepCount: 8, lastModifiedSec: 1796600300, calls: 3, days: baseDay },
+    { stepCount: 8, lastModifiedTime: { seconds: 1796600300 } }
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(saveAttempts.length, 1);
+
+  // Disable Home while delta is waiting for retry
+  h.runtime.cfg.homeLayout = 'off';
+  h.runtime.cancelHomeUsageWork();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(saveAttempts.length, 1, 'no saves while Home is disabled');
+
+  // Re-enable Home and allow save to succeed
+  saveShouldSucceed = true;
+  h.runtime.cfg.homeLayout = 'studio';
+  await h.runtime.ensurePersistentUsageCacheLoaded();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(saveAttempts.length, 2, 're-enabling Home must re-flush preserved pending delta even when persistentCacheLoaded is already true');
+  assert.equal(saveAttempts[1].upsert?.[convoId]?.calls, 3);
+
+  // Case B: save is IN-FLIGHT when Home is toggled off -> cancelled bridge reply must requeue delta for next enable!
+  holdSave = true;
+  h.runtime.recordActiveUsage(
+    convoId,
+    { cascadeId: convoId, stepCount: 10, summaryStepCount: 10, lastModifiedSec: 1796600400, calls: 4, days: baseDay },
+    { stepCount: 10, lastModifiedTime: { seconds: 1796600400 } }
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(saveAttempts.length, 3);
+  assert.ok(heldSaveReqId, 'save request is in-flight');
+
+  h.runtime.cfg.homeLayout = 'off';
+  h.runtime.cancelHomeUsageWork();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(saveAttempts.length, 3, 'cancelling in-flight save while disabling Home emits no extra call');
+
+  holdSave = false;
+  saveShouldSucceed = true;
+  h.runtime.cfg.homeLayout = 'studio';
+  await h.runtime.ensurePersistentUsageCacheLoaded();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(saveAttempts.length, 4, 'in-flight cancelled delta must be requeued and flushed on Home re-enable');
+  assert.equal(saveAttempts[3].upsert?.[convoId]?.calls, 4);
+});

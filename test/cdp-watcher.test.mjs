@@ -849,6 +849,33 @@ test('buildRefreshExpression produces lightweight config refresh payload matchin
   assert.ok(full.includes(hash));
 });
 
+test('P2-07: buildConfigScriptExpression trims unused compactCustomText when compactPreset !== custom and preserves it for custom', () => {
+  const hash = cdp.computeHash(cdp.readRuntimeBundle());
+  const longCustom = 'Preserve architectural decisions and open blockers. '.repeat(11).slice(0, 560);
+  const parsePayload = (expr) => {
+    const m = expr.match(/const c=(\{[\s\S]*?\}),h=c\.codeHash/);
+    assert.ok(m, 'refresh expression must serialize config payload');
+    return JSON.parse(m[1]);
+  };
+
+  for (const preset of ['clean', 'ai', 'dev', 'empty']) {
+    const inputCfg = { ...cdp.DEFAULT_CONFIG, compactPreset: preset, compactCustomText: longCustom, pinnedToolbarPlugins: [] };
+    const expr = cdp.buildRefreshExpression(inputCfg, hash);
+    const payload = parsePayload(expr);
+    assert.equal(Object.hasOwn(payload, 'compactCustomText'), false, `compactCustomText must be omitted for compactPreset=${preset}`);
+    assert.ok(Buffer.byteLength(expr) < 3072, `refresh payload for ${preset} with 560-char saved custom prompt must stay < 3072 bytes (got ${Buffer.byteLength(expr)})`);
+    assert.equal(inputCfg.compactCustomText, longCustom, 'caller config object must not be mutated');
+  }
+
+  const customExpr = cdp.buildRefreshExpression(
+    { ...cdp.DEFAULT_CONFIG, compactPreset: 'custom', compactCustomText: longCustom, pinnedToolbarPlugins: [] },
+    hash
+  );
+  const customPayload = parsePayload(customExpr);
+  assert.equal(customPayload.compactPreset, 'custom');
+  assert.equal(customPayload.compactCustomText, longCustom, 'compactCustomText must be preserved when compactPreset=custom');
+});
+
 test('writeFileAtomic and updateConfigSetting persist valid updates and preserve file atomically if rename fails', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-atomic-cfg-'));
   const cfgPath = path.join(dir, 'config.json');

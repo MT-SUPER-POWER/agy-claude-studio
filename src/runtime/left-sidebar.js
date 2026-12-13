@@ -34,7 +34,28 @@
   let maximizeGen = 0;
   let exitAuxTimer = null;
   let exitAuxGen = 0;
+  let chatSessionActive = false;
   let collapsedLeftOnEnter = false;
+  let maximizedOnEnter = false;
+  let openedAuxOnEnter = false;
+
+  function hasChatSessionState() {
+    return Boolean(
+      chatSessionActive ||
+      collapsedLeftOnEnter ||
+      maximizedOnEnter ||
+      openedAuxOnEnter ||
+      maximizeTimer !== null ||
+      exitAuxTimer !== null
+    );
+  }
+
+  function resetChatSessionState() {
+    chatSessionActive = false;
+    collapsedLeftOnEnter = false;
+    maximizedOnEnter = false;
+    openedAuxOnEnter = false;
+  }
 
   function chatTipText() {
     const lang = typeof runtime.getLang === 'function' ? runtime.getLang() : 'en';
@@ -496,8 +517,10 @@
         acted = true;
       }
     }
+    maximizedOnEnter = false;
     if (acted) {
       restoreLeftSidebarAfterChat();
+      resetChatSessionState();
       const gen = exitAuxGen;
       exitAuxTimer = setTimeout(() => {
         exitAuxTimer = null;
@@ -512,11 +535,72 @@
       if (toggleBtn && typeof toggleBtn.click === 'function' && !toggleBtn.disabled) {
         try { toggleBtn.click(); } catch {}
         restoreLeftSidebarAfterChat();
+        resetChatSessionState();
         runtime.scheduleSync?.();
         return true;
       }
     }
+    if (collapsedLeftOnEnter) {
+      const restored = restoreLeftSidebarAfterChat();
+      resetChatSessionState();
+      if (restored) runtime.scheduleSync?.();
+      return restored;
+    }
+    resetChatSessionState();
     return false;
+  }
+
+  function restoreChatSessionOnDisableOrTeardown({ isTeardown = false } = {}) {
+    clearMaximizeRetry();
+    const hadSession = chatSessionActive || collapsedLeftOnEnter || maximizedOnEnter || openedAuxOnEnter;
+    if (!hadSession) {
+      if (isTeardown) clearExitAuxRetry();
+      resetChatSessionState();
+      return false;
+    }
+    clearExitAuxRetry();
+    const shouldCloseAux = openedAuxOnEnter;
+    const shouldUnmaximize = (maximizedOnEnter || chatSessionActive) && isHostAuxMaximized() && isChatBrowserActive();
+    let unmaximized = false;
+    if (shouldUnmaximize) {
+      const maxBtn = document.querySelector('[data-testid="toggle-maximize-pane"]');
+      if (maxBtn && typeof maxBtn.click === 'function' && !maxBtn.disabled) {
+        try {
+          maxBtn.click();
+          unmaximized = true;
+        } catch {}
+      }
+    }
+    const restoredLeft = restoreLeftSidebarAfterChat();
+    let closedAux = false;
+    if (shouldCloseAux) {
+      const split = document.querySelector('[data-testid="aux-pane-split"]');
+      const trans = split?.getAttribute?.('data-split-transition') || '';
+      const aux = document.querySelector('[data-aux-pane-open]');
+      if (!isHostAuxMaximized() && (isTeardown || trans !== 'restoring')) {
+        if (aux && aux.getAttribute('data-aux-pane-open') === 'true' && isChatBrowserActive()) {
+          const toggleBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
+          if (toggleBtn && typeof toggleBtn.click === 'function' && !toggleBtn.disabled) {
+            try {
+              toggleBtn.click();
+              closedAux = true;
+            } catch {}
+          }
+        }
+      } else if (!isTeardown && !runtime.destroyed && (unmaximized || trans === 'restoring')) {
+        const gen = exitAuxGen;
+        exitAuxTimer = setTimeout(() => {
+          exitAuxTimer = null;
+          tryCloseAuxAfterExit(gen, 0);
+        }, EXIT_AUX_RETRY_DELAYS[0]);
+      }
+    }
+    resetChatSessionState();
+    const acted = unmaximized || restoredLeft || closedAux;
+    if (acted && !isTeardown && !runtime.destroyed) {
+      runtime.scheduleSync?.();
+    }
+    return acted;
   }
 
   function tryClickNativeMaximize(gen, attemptIndex) {
@@ -527,7 +611,10 @@
     }
     const maxBtn = document.querySelector('[data-testid="toggle-maximize-pane"]');
     if (maxBtn && typeof maxBtn.click === 'function' && !maxBtn.disabled) {
-      try { maxBtn.click(); } catch {}
+      try {
+        maxBtn.click();
+        maximizedOnEnter = true;
+      } catch {}
       runtime.scheduleSync?.();
       return;
     }
@@ -637,12 +724,16 @@
       if (!isAuxOpen) {
         const toggleBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
         if (toggleBtn && typeof toggleBtn.click === 'function' && !toggleBtn.disabled) {
-          try { toggleBtn.click(); } catch {}
+          try {
+            toggleBtn.click();
+            openedAuxOnEnter = true;
+          } catch {}
         }
       }
       if (!existing.isActive) {
         try { existing.btn.click(); } catch {}
       }
+      chatSessionActive = true;
       collapseLeftSidebarForChat();
       scheduleNativeMaximize();
       runtime.scheduleSync?.();
@@ -650,9 +741,13 @@
     }
     const opener = findBrowserPaneOpener();
     if (typeof opener === 'function') {
+      const auxBefore = document.querySelector('[data-aux-pane-open]');
+      const wasAuxClosed = Boolean(auxBefore && auxBefore.getAttribute('data-aux-pane-open') === 'false');
       try {
         const opened = opener(GEMINI_CHAT_URL);
         if (opened !== false) {
+          chatSessionActive = true;
+          if (wasAuxClosed) openedAuxOnEnter = true;
           collapseLeftSidebarForChat();
           scheduleNativeMaximize();
           runtime.scheduleSync?.();
@@ -685,10 +780,7 @@
     return svg;
   }
 
-  function removeSection() {
-    clearMaximizeRetry();
-    clearExitAuxRetry();
-    collapsedLeftOnEnter = false;
+  function removeSectionNode() {
     if (section) {
       section.node.remove(); // The only sidebar node we remove is our own section.
       section = null;
@@ -728,9 +820,17 @@
   }
 
   function syncSection(left) {
-    const slot = runtime.cfg.sidebarExtensionsSection && sectionSlot(left);
+    if (!runtime.cfg.sidebarExtensionsSection) {
+      removeSectionNode();
+      restoreChatSessionOnDisableOrTeardown({ isTeardown: false });
+      return;
+    }
+    const slot = sectionSlot(left);
     if (!slot) {
-      removeSection();
+      // Left sidebar may be temporarily collapsed/unmounted by host React (e.g. right after
+      // collapseLeftSidebarForChat() or during SPA remount). Only remove our DOM node and
+      // preserve active Chat session restore tracking.
+      removeSectionNode();
       return;
     }
     const s = section ||= createSection();
@@ -750,14 +850,15 @@
 
   function syncLeftSidebar() {
     const cfg = runtime.cfg;
-    if (!cfg.sidebarPolish && !cfg.sidebarEmptyCollapse && !cfg.sidebarExtensionsSection && !tagged.size && !section) return;
+    if (!cfg.sidebarPolish && !cfg.sidebarEmptyCollapse && !cfg.sidebarExtensionsSection && !tagged.size && !section && !hasChatSessionState()) return;
     const left = (cfg.sidebarPolish || cfg.sidebarEmptyCollapse || cfg.sidebarExtensionsSection) ? pane() : null;
     syncFolders(left);
     syncSection(left);
   }
 
   function teardownLeftSidebar() {
-    removeSection();
+    removeSectionNode();
+    restoreChatSessionOnDisableOrTeardown({ isTeardown: true });
     syncFolders(null);
   }
 
