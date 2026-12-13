@@ -552,7 +552,11 @@
         }
       }
       if (!callTs) {
-        callTs = tsToSecNanos(val.createdAt || val.timestamp || val.startTime || gmList[i]?.createdAt);
+        callTs =
+          tsToSecNanos(val.createdAt) ||
+          tsToSecNanos(val.timestamp) ||
+          tsToSecNanos(val.startTime) ||
+          tsToSecNanos(gmList[i]?.createdAt);
       }
       const tsMs = callTs
         ? callTs.ms
@@ -582,7 +586,7 @@
     }
 
     const summaryStepCount = summaryObj?.stepCount !== undefined ? Number(summaryObj.stepCount || 0) : totalStepsLength;
-    const hasForkOwnSplit = Boolean(forkParentId && createdTs && (timedUsageCalls > 0 || (calls === 0 && stepTime.size > 0)));
+    const hasForkOwnSplit = Boolean(forkParentId && createdTs && (calls > 0 ? timedUsageCalls === calls : stepTime.size > 0));
     const record = {
       cascadeId: effectiveCascadeId,
       stepCount: summaryStepCount > 0 ? summaryStepCount : totalStepsLength,
@@ -679,6 +683,9 @@
 
     // For missing parents, deterministically pick ONE sibling representative per forkParentId
     // to contribute full `days` (independent of input array order).
+    // If any sibling in the group is unsplit (lacks `ownDays`), prefer unsplit siblings as the
+    // representative (since they must contribute full `days` anyway) so all split siblings only
+    // contribute `ownDays` without double-counting inherited parent usage.
     const missingParentBest = new Map();
     for (let i = 0; i < list.length; i++) {
       const rec = list[i];
@@ -686,6 +693,7 @@
       const forkParentId = typeof rec.forkParentId === 'string' ? rec.forkParentId.trim() : '';
       if (!forkParentId || presentIds.has(forkParentId)) continue;
       const hasOwn = Boolean(rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays));
+      const isUnsplit = !hasOwn;
       const rawCalls = Number(rec.calls);
       const totalCalls = Number.isFinite(rawCalls) && rawCalls > 0 ? rawCalls : usageDaysCalls(rec.days);
       const rawOwnCalls = Number(rec.ownCalls);
@@ -697,18 +705,31 @@
       const ownTokensRec = hasOwn ? usageDaysTokens(rec.ownDays) : 0;
       const inheritedTokens = hasOwn ? Math.max(0, totalTokensRec - ownTokensRec) : totalTokensRec;
       const id = typeof rec.cascadeId === 'string' ? rec.cascadeId.trim() : '';
-      const cand = { idx: i, inheritedCalls, inheritedTokens, totalCalls, id };
+      const cand = { idx: i, isUnsplit, inheritedCalls, inheritedTokens, totalCalls, totalTokensRec, id };
       const prev = missingParentBest.get(forkParentId);
-      const better =
-        !prev ||
-        cand.inheritedCalls > prev.inheritedCalls ||
-        (cand.inheritedCalls === prev.inheritedCalls && (
-          cand.inheritedTokens > prev.inheritedTokens ||
-          (cand.inheritedTokens === prev.inheritedTokens && (
+      let better = !prev;
+      if (prev) {
+        if (cand.isUnsplit !== prev.isUnsplit) {
+          better = cand.isUnsplit;
+        } else if (cand.isUnsplit) {
+          better =
             cand.totalCalls > prev.totalCalls ||
-            (cand.totalCalls === prev.totalCalls && cand.id < prev.id)
-          ))
-        ));
+            (cand.totalCalls === prev.totalCalls && (
+              cand.totalTokensRec > prev.totalTokensRec ||
+              (cand.totalTokensRec === prev.totalTokensRec && cand.id < prev.id)
+            ));
+        } else {
+          better =
+            cand.inheritedCalls > prev.inheritedCalls ||
+            (cand.inheritedCalls === prev.inheritedCalls && (
+              cand.inheritedTokens > prev.inheritedTokens ||
+              (cand.inheritedTokens === prev.inheritedTokens && (
+                cand.totalCalls > prev.totalCalls ||
+                (cand.totalCalls === prev.totalCalls && cand.id < prev.id)
+              ))
+            ));
+        }
+      }
       if (better) missingParentBest.set(forkParentId, cand);
     }
 

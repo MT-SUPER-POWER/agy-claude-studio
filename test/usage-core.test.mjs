@@ -2049,6 +2049,61 @@ test('analyzeTrajectoryForUsage falls back to GM timestamps without stepIndices 
   assert.equal(noTsRec.forkParentId, 'parent-nots');
   assert.equal(noTsRec.calls, 1);
   assert.equal(noTsRec.ownDays, undefined);
+
+  // 5. Partial timestamps (1 timed inherited call + 1 untimed new call) stays unsplit (ownDays === undefined)
+  //    so the untimed new call is never silently dropped by emitting ownDays: {}.
+  const partialTsRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [{ metadata: { createdAt: { seconds: String(preSec), nanos: 0 } } }],
+        generatorMetadata: [
+          { stepIndices: [0], chatModel: { modelDisplayName: 'M', usage: { inputTokens: '100', outputTokens: '0' } } },
+          { chatModel: { modelDisplayName: 'M', usage: { inputTokens: '40', outputTokens: '0' } } },
+        ],
+      },
+    },
+    {
+      stepCount: 2,
+      forkParentConversationId: 'parent-partial',
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec), nanos: 0 },
+    },
+    'fork-partial'
+  );
+  assert.equal(partialTsRec.forkParentId, 'parent-partial');
+  assert.equal(partialTsRec.calls, 2);
+  assert.equal(partialTsRec.ownDays, undefined, 'partial timestamps must keep record unsplit rather than dropping untimed call');
+  const partialRollup = usageCore.aggregateUsageRollup([partialTsRec], 'all', 0.0, true, new Date(postSec * 1000));
+  assert.equal(partialRollup.calls, 2);
+  assert.equal(partialRollup.tokens, 140);
+
+  // 6. Invalid truthy createdAt ({ seconds: 0 }) falls back per-field to valid timestamp
+  const fallbackFieldRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [],
+        generatorMetadata: [
+          {
+            chatModel: {
+              createdAt: { seconds: 0, nanos: 0 },
+              timestamp: { seconds: String(postSec), nanos: 0 },
+              modelDisplayName: 'M',
+              usage: { inputTokens: '250', outputTokens: '50' },
+            },
+          },
+        ],
+      },
+    },
+    {
+      stepCount: 1,
+      forkParentConversationId: 'parent-field-fallback',
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec), nanos: 0 },
+    },
+    'fork-field-fallback'
+  );
+  assert.equal(fallbackFieldRec.ownCalls, 1);
+  assert.equal(fallbackFieldRec.ownDays[postDayKey].total, 300);
 });
 
 test('aggregateUsageRollup deterministically picks missing-parent sibling representative regardless of array order', () => {
@@ -2104,7 +2159,30 @@ test('aggregateUsageRollup deterministically picks missing-parent sibling repres
   assert.equal(soloAgg.calls, 50);
   assert.equal(soloAgg.tokens, 5000);
 
-  // Sibling with ownDays: {} paired with unsplit sibling (ownDays: undefined) never crashes or produces NaN.
+  // Mixed split + unsplit missing-parent siblings: unsplit sibling acts as representative (must contribute full days)
+  // so split sibling contributes only ownDays, avoiding double-counting in BOTH input orders (100 + 40 = 140).
+  const unsplitBase = {
+    cascadeId: 'fork-unsplit-base',
+    forkParentId: 'missing-mixed-parent-140',
+    calls: 100,
+    days: mkDay(100, 100),
+  };
+  const splitExtra = {
+    cascadeId: 'fork-split-extra',
+    forkParentId: 'missing-mixed-parent-140',
+    calls: 140,
+    ownCalls: 40,
+    days: mkDay(140, 140),
+    ownDays: mkDay(40, 40),
+  };
+  const mixed140AB = usageCore.aggregateUsageRollup([unsplitBase, splitExtra], 'all', 0.0, true, now);
+  const mixed140BA = usageCore.aggregateUsageRollup([splitExtra, unsplitBase], 'all', 0.0, true, now);
+  assert.equal(mixed140AB.calls, 140);
+  assert.equal(mixed140AB.tokens, 140);
+  assert.equal(mixed140BA.calls, 140);
+  assert.equal(mixed140BA.tokens, 140);
+
+  // Sibling with ownDays: {} paired with unsplit sibling (ownDays: undefined) never double-counts, crashes, or produces NaN.
   const unsplitSibling = {
     cascadeId: 'fork-unsplit',
     forkParentId: 'missing-mixed-parent',
@@ -2122,8 +2200,10 @@ test('aggregateUsageRollup deterministically picks missing-parent sibling repres
   const mixedAB = usageCore.aggregateUsageRollup([unsplitSibling, emptyOwnSibling], 'all', 0.0, true, now);
   const mixedBA = usageCore.aggregateUsageRollup([emptyOwnSibling, unsplitSibling], 'all', 0.0, true, now);
   assert.equal(Number.isFinite(mixedAB.tokens), true);
-  assert.equal(mixedAB.calls, mixedBA.calls);
-  assert.equal(mixedAB.tokens, mixedBA.tokens);
+  assert.equal(mixedAB.calls, 20);
+  assert.equal(mixedAB.tokens, 2000);
+  assert.equal(mixedBA.calls, 20);
+  assert.equal(mixedBA.tokens, 2000);
 });
 
 test('compareUsageRecordFreshness protects newer and higher-calls records from ownDays downgrade', () => {

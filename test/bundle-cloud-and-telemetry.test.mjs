@@ -2966,7 +2966,7 @@ test('P2-04: toggling Home off and back on after failed save preserves and re-fl
 });
 
 test('usage-cache persistence preserves forkParentId/ownDays and Home re-syncs stale pre-fix large fork records without lightOnly interpolation', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cs-fork-dedup-'));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cs-fork-dedup-')));
   try {
     const cacheFile = path.join(tmpDir, 'usage-cache.json');
     const parentId = 'parent-fork-source-11111111';
@@ -3328,4 +3328,153 @@ test('P1-2: half-baked fork cache record triggers rescan when full trajectory ar
   assert.equal(fullCalls.filter((id) => id === timestamplessForkId).length, 2, 'permanently timestamp-less fork must stop retrying after bounded cap');
   assert.equal(runtime.usageRecords.get(timestamplessForkId)?.ownDays, undefined);
   assert.equal(runtime.panelEl?.querySelector('.ag-cs-home-history-sync'), null, 'capped timestamp-less fork clears Sync history badge');
+});
+
+test('P1-03 & P2-03: recordActiveUsage/localStorage merge block freshness downgrades and 513 unsplit forks cap cleanly without thrashing', async () => {
+  const forkId = 'fork-downgrade-guard-11111111';
+  const callsId = 'calls-downgrade-guard-22222222';
+  const tabMergeId = 'tab-merge-guard-33333333';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const dKey = usageCore.homeDayKey(new Date(nowSec * 1000));
+  const mkDay = (calls, total) => ({
+    [dKey]: { calls, input: total, output: 0, cacheRead: 0, cacheWrite: 0, total, hours: Array(24).fill(0), models: {} },
+  });
+
+  // Part A: recordActiveUsage refuses to downgrade same-second split record or higher-calls record
+  const { sandbox: { localStorage: storage } } = createPassiveQuotaSandbox({});
+  const splitRec = {
+    cascadeId: forkId,
+    forkParentId: 'parent-a',
+    stepCount: 5,
+    summaryStepCount: 5,
+    lastModifiedSec: nowSec,
+    calls: 3,
+    ownCalls: 1,
+    homeVersion: `5|${nowSec}:0|1|false`,
+    days: mkDay(3, 300),
+    ownDays: mkDay(1, 100),
+  };
+  const higherCallsRec = {
+    cascadeId: callsId,
+    stepCount: 8,
+    summaryStepCount: 8,
+    lastModifiedSec: nowSec,
+    calls: 5,
+    homeVersion: `8|${nowSec}:0|1|false`,
+    days: mkDay(5, 500),
+  };
+  storage.setItem(rollupKey, JSON.stringify({ [forkId]: splitRec, [callsId]: higherCallsRec }));
+
+  const { runtime } = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    storage,
+    usage: usageCore,
+  });
+
+  // Attempt to overwrite splitRec with same-second unsplit record via recordActiveUsage -> rejected
+  runtime.recordActiveUsage(
+    forkId,
+    { cascadeId: forkId, stepCount: 5, summaryStepCount: 5, lastModifiedSec: nowSec, calls: 3, days: mkDay(3, 300) },
+    { stepCount: 5, lastModifiedTime: { seconds: String(nowSec), nanos: 0 }, status: 1 }
+  );
+  assert.equal(runtime.usageRecords.get(forkId)?.forkParentId, 'parent-a', 'recordActiveUsage must not strip forkParentId/ownDays on same revision');
+  assert.equal(runtime.usageRecords.get(forkId)?.ownCalls, 1);
+
+  // Attempt to overwrite higherCallsRec with same-second fewer-calls record -> rejected
+  runtime.recordActiveUsage(
+    callsId,
+    { cascadeId: callsId, stepCount: 8, summaryStepCount: 8, lastModifiedSec: nowSec, calls: 4, days: mkDay(4, 400) },
+    { stepCount: 8, lastModifiedTime: { seconds: String(nowSec), nanos: 0 }, status: 1 }
+  );
+  assert.equal(runtime.usageRecords.get(callsId)?.calls, 5, 'recordActiveUsage must not downgrade higher-calls record on same revision');
+
+  // Part B: cross-tab localStorage merge in saveUsageCache refuses to overwrite a fresher split record already in localStorage
+  const lsParsed = JSON.parse(storage.getItem(rollupKey));
+  lsParsed[tabMergeId] = {
+    cascadeId: tabMergeId,
+    forkParentId: 'parent-b',
+    stepCount: 6,
+    summaryStepCount: 6,
+    lastModifiedSec: nowSec,
+    calls: 4,
+    ownCalls: 2,
+    homeVersion: `6|${nowSec}:0|1|false`,
+    days: mkDay(4, 400),
+    ownDays: mkDay(2, 200),
+  };
+  storage.setItem(rollupKey, JSON.stringify(lsParsed));
+  // Runtime does NOT yet have tabMergeId in memory, and receives an unsplit record at the same revision
+  runtime.recordActiveUsage(
+    tabMergeId,
+    { cascadeId: tabMergeId, stepCount: 6, summaryStepCount: 6, lastModifiedSec: nowSec, calls: 4, days: mkDay(4, 400) },
+    { stepCount: 6, lastModifiedTime: { seconds: String(nowSec), nanos: 0 }, status: 1 }
+  );
+  const lsAfterMerge = JSON.parse(storage.getItem(rollupKey));
+  assert.equal(lsAfterMerge[tabMergeId]?.forkParentId, 'parent-b', 'saveUsageCache must not downgrade fresher split record in localStorage');
+  assert.equal(lsAfterMerge[tabMergeId]?.ownCalls, 2);
+  assert.equal(runtime.usageRecords.get(tabMergeId)?.ownCalls, 2, 'in-memory record adopts fresher split record from localStorage');
+
+  // Part C: 513 unsplit forks cap at 2 attempts each without LRU eviction thrashing
+  const forkTotal = 513;
+  const forkSummaries = {};
+  const forkSeed = {};
+  const callCounts = new Map();
+  const forkCreatedSec = nowSec - 3600;
+  const forkModSec = nowSec - 60;
+  for (let i = 0; i < forkTotal; i += 1) {
+    const id = `unsplit-513-${String(i).padStart(4, '0')}`;
+    forkSummaries[id] = {
+      stepCount: 1,
+      forkParentConversationId: 'parent-513',
+      createdTime: { seconds: String(forkCreatedSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(forkModSec), nanos: 0 },
+      status: 1,
+    };
+    forkSeed[id] = {
+      cascadeId: id,
+      forkParentId: 'parent-513',
+      stepCount: 1,
+      summaryStepCount: 1,
+      lastModifiedSec: forkModSec,
+      calls: 1,
+      homeVersion: `1|${forkModSec}:0|1|false`,
+      days: mkDay(1, 100),
+    };
+  }
+  const { sandbox: sb513, body: body513 } = createPassiveQuotaSandbox({});
+  sb513.localStorage.setItem(rollupKey, JSON.stringify(forkSeed));
+  const home513 = body513.appendChild(sb513.document.createElement('div'));
+  home513.className = 'agy-home';
+  home513.appendChild(sb513.document.createElement('div')).setAttribute('data-testid', 'home-greeting');
+  const h513 = rendererHarness({
+    svc: {
+      async getCascadeTrajectory({ cascadeId }) {
+        callCounts.set(cascadeId, (callCounts.get(cascadeId) || 0) + 1);
+        return {
+          trajectory: {
+            steps: [],
+            generatorMetadata: [{ chatModel: { modelDisplayName: 'Neon', usage: { inputTokens: '100', outputTokens: '0' } } }],
+          },
+        };
+      },
+    },
+    summaries: forkSummaries,
+    storage: sb513.localStorage,
+    usage: usageCore,
+    dom: sb513.document,
+  });
+  // Run forced passive batches (6 per visit) until all 513 complete 2 attempts (ceil(513*2/6) = 171 visits) + 3 extra visits to prove 0 thrashing.
+  for (let round = 0; round < 175; round += 1) {
+    await h513.runtime.refreshUsageRollup(true);
+  }
+  assert.equal(callCounts.size, forkTotal, 'every one of the 513 unsplit forks was attempted');
+  let maxAttempts = 0;
+  let totalAttempts = 0;
+  for (const cnt of callCounts.values()) {
+    if (cnt > maxAttempts) maxAttempts = cnt;
+    totalAttempts += cnt;
+  }
+  assert.equal(maxAttempts, 2, 'no unsplit fork exceeds bounded 2-attempt cap even with 513 entries');
+  assert.equal(totalAttempts, forkTotal * 2, 'zero cyclic thrashing beyond 2 attempts per fork across 513 forks');
 });

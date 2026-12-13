@@ -936,8 +936,7 @@
   const deferredUsage = new Map(); // id -> { version, retryAt }; never a synthetic zero record
   const manualFailedUsage = new Map(); // id -> { version, retryAt }; suppresses ghost/unreadable manual failures during cooldown
   const UNSPLIT_FORK_MAX_RETRIES = 2;
-  const UNSPLIT_FORK_RETRY_CAP = 512;
-  const unsplitForkRetryCounts = new Map(); // `${cascadeId}:${lastModifiedSec}` -> bounded rescan attempts for unsplit fork records
+  const unsplitForkRetries = new Map(); // cascadeId -> { lastModifiedSec, attempts }; bounded by active summaries/records
   let homeVisitUsed = 0;
   let homeVisitScanned = 0;
   let homeVisitEpoch = 0;
@@ -1011,7 +1010,7 @@
       deletedFlagMutations.clear();
       removedUsageIds.clear();
       repairedCloudIds.clear();
-      unsplitForkRetryCounts.clear();
+      unsplitForkRetries.clear();
       usageCacheDirty = false;
     }
   }
@@ -1106,23 +1105,30 @@
     return changed;
   }
 
+  function compareUsageFreshness(incoming, existing) {
+    if (typeof usageCore.compareUsageRecordFreshness === 'function') {
+      return usageCore.compareUsageRecordFreshness(incoming, existing);
+    }
+    const inHas = hasHistoricalUsage(incoming);
+    const exHas = hasHistoricalUsage(existing);
+    if (inHas !== exHas) return inHas ? 1 : -1;
+    const inMod = Number(incoming.lastModifiedSec || 0);
+    const exMod = Number(existing.lastModifiedSec || 0);
+    if (inMod !== exMod) return inMod > exMod ? 1 : -1;
+    const inCalls = Number(incoming.calls || 0);
+    const exCalls = Number(existing.calls || 0);
+    if (inCalls !== exCalls) return inCalls > exCalls ? 1 : -1;
+    const inSplit = Boolean(incoming.forkParentId && hasForkOwnDays(incoming));
+    const exSplit = Boolean(existing.forkParentId && hasForkOwnDays(existing));
+    if (inSplit !== exSplit) return inSplit ? 1 : -1;
+    return 0;
+  }
+
   function isDiskUsageRecordBetter(existing, incoming) {
     if (typeof usageCore.isUsageRecordFresher === 'function') {
       return usageCore.isUsageRecordFresher(existing, incoming, { allowEqual: false });
     }
-    const inHas = hasHistoricalUsage(incoming);
-    const exHas = hasHistoricalUsage(existing);
-    if (inHas !== exHas) return inHas;
-    const inMod = Number(incoming.lastModifiedSec || 0);
-    const exMod = Number(existing.lastModifiedSec || 0);
-    if (inMod !== exMod) return inMod > exMod;
-    const inCalls = Number(incoming.calls || 0);
-    const exCalls = Number(existing.calls || 0);
-    if (inCalls !== exCalls) return inCalls > exCalls;
-    const inSplit = Boolean(incoming.forkParentId && hasForkOwnDays(incoming));
-    const exSplit = Boolean(existing.forkParentId && hasForkOwnDays(existing));
-    if (inSplit !== exSplit) return inSplit;
-    return false;
+    return compareUsageFreshness(incoming, existing) > 0;
   }
 
   function ensurePersistentUsageCacheLoaded() {
@@ -1203,6 +1209,7 @@
           if (Number(existing.lastModifiedSec || 0) <= tombMod) {
             usageRecords.delete(id);
             deletedFlagMutations.delete(id);
+            unsplitForkRetries.delete(id);
             tombstoneEvictedIds.add(id);
             imported = true;
           }
@@ -1414,7 +1421,25 @@
         if (removedUsageIds.has(id)) continue;
         const rec = usageRecords.get(id);
         if (rec) {
-          if (isCloudUsage(id, rec)) enforceCloudRecordInvariant(id, rec, true);
+          const lsExisting = Object.hasOwn(merged, id) ? merged[id] : null;
+          if (lsExisting && compareUsageFreshness(rec, lsExisting) < 0) {
+            let lsUpdated = false;
+            if (isCloudUsage(id, rec) && enforceCloudRecordInvariant(id, lsExisting, true)) {
+              lsUpdated = true;
+            }
+            if (lsExisting.deleted && rec.deleted !== true) {
+              delete lsExisting.deleted;
+              lsUpdated = true;
+            }
+            usageRecords.set(id, lsExisting);
+            importedFromDisk = true;
+            if (lsUpdated) persistUpsert.set(id, lsExisting);
+            else persistUpsert.delete(id);
+            continue;
+          }
+          if (isCloudUsage(id, lsExisting) || isCloudUsage(id, rec)) {
+            enforceCloudRecordInvariant(id, rec, true);
+          }
           merged[id] = rec;
         }
       }
@@ -1472,40 +1497,32 @@
     return Boolean(rec && rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays));
   }
 
-  function unsplitForkRetryKey(id, sum, rec = null) {
-    const modSec = Math.floor(timeSec(sum?.lastModifiedTime) || Number(rec?.lastModifiedSec || 0));
-    return `${id}:${modSec}`;
+  function unsplitForkModSec(sum, rec = null) {
+    return Math.floor(timeSec(sum?.lastModifiedTime) || Number(rec?.lastModifiedSec || 0));
   }
 
-  function clearUnsplitForkRetriesForId(id) {
-    if (!id || unsplitForkRetryCounts.size === 0) return false;
-    const prefix = `${id}:`;
-    let removed = false;
-    for (const key of Array.from(unsplitForkRetryCounts.keys())) {
-      if (key.startsWith(prefix)) {
-        unsplitForkRetryCounts.delete(key);
-        removed = true;
-      }
+  function getUnsplitForkAttempts(id, sum, rec = null) {
+    const entry = unsplitForkRetries.get(id);
+    if (!entry) return 0;
+    const modSec = unsplitForkModSec(sum, rec);
+    if (entry.lastModifiedSec !== modSec) {
+      unsplitForkRetries.delete(id);
+      return 0;
     }
-    return removed;
+    return entry.attempts;
   }
 
   function noteUnsplitForkAttempt(id, sum, rec) {
     if (!rec || !summaryForkParentId(sum, id)) return;
     if (hasForkOwnDays(rec)) {
-      if (clearUnsplitForkRetriesForId(id)) manualFailedRevision++;
+      if (unsplitForkRetries.delete(id)) manualFailedRevision++;
       return;
     }
-    const key = unsplitForkRetryKey(id, sum, rec);
-    const next = (unsplitForkRetryCounts.get(key) || 0) + 1;
-    unsplitForkRetryCounts.delete(key);
-    unsplitForkRetryCounts.set(key, next);
-    while (unsplitForkRetryCounts.size > UNSPLIT_FORK_RETRY_CAP) {
-      const oldest = unsplitForkRetryCounts.keys().next().value;
-      if (oldest === undefined) break;
-      unsplitForkRetryCounts.delete(oldest);
-    }
-    if (next >= UNSPLIT_FORK_MAX_RETRIES) manualFailedRevision++;
+    const modSec = unsplitForkModSec(sum, rec);
+    const prev = unsplitForkRetries.get(id);
+    const nextAttempts = prev && prev.lastModifiedSec === modSec ? prev.attempts + 1 : 1;
+    unsplitForkRetries.set(id, { lastModifiedSec: modSec, attempts: nextAttempts });
+    if (nextAttempts >= UNSPLIT_FORK_MAX_RETRIES) manualFailedRevision++;
   }
 
   function isCurrentUsage(id, sum) {
@@ -1514,9 +1531,8 @@
     const forkParentId = summaryForkParentId(sum, id);
     if (forkParentId) {
       if (rec.forkParentId !== forkParentId) return false;
-      if (!hasForkOwnDays(rec)) {
-        const attempts = unsplitForkRetryCounts.get(unsplitForkRetryKey(id, sum, rec)) || 0;
-        if (attempts < UNSPLIT_FORK_MAX_RETRIES) return false;
+      if (!hasForkOwnDays(rec) && getUnsplitForkAttempts(id, sum, rec) < UNSPLIT_FORK_MAX_RETRIES) {
+        return false;
       }
     }
     if (rec.homeVersion != null) return rec.homeVersion === homeUsageVersion(id, sum);
@@ -1527,14 +1543,33 @@
   function recordUsage(id, rec, sum) {
     const previous = usageRecords.get(id);
     if (!rec || (!hasHistoricalUsage(rec) && hasHistoricalUsage(previous))) return false;
-    if (isCloudUsage(id, previous) || isCloudUsage(id, sum) || isCloudUsage(id, rec)) {
+    const shouldBeCloud = isCloudUsage(id, previous) || isCloudUsage(id, sum) || isCloudUsage(id, rec);
+    if (previous && compareUsageFreshness(rec, previous) < 0) {
+      let metadataUpgraded = false;
+      if (shouldBeCloud && enforceCloudRecordInvariant(id, previous, true)) {
+        metadataUpgraded = true;
+      }
+      if (previous.deleted && rec.deleted !== true) {
+        delete previous.deleted;
+        metadataUpgraded = true;
+      }
+      if (!metadataUpgraded) return false;
+      dirtyUsageIds.add(id);
+      deletedFlagMutations.delete(id);
+      removedUsageIds.delete(id);
+      usageCacheDirty = true;
+      usageHasData = true;
+      usageRevision++;
+      return true;
+    }
+    if (shouldBeCloud) {
       enforceCloudRecordInvariant(id, rec, true);
     }
     if (sum) rec.homeVersion = homeUsageVersion(id, sum);
     if (sum?.orphanLocal) rec.orphanLocal = true;
     deferredUsage.delete(id);
     if (manualFailedUsage.delete(id)) manualFailedRevision++;
-    if (hasForkOwnDays(rec) && clearUnsplitForkRetriesForId(id)) manualFailedRevision++;
+    if (hasForkOwnDays(rec) && unsplitForkRetries.delete(id)) manualFailedRevision++;
     if (rec.homeVersion !== previous?.homeVersion || rec.calls !== previous?.calls ||
         JSON.stringify(rec) !== JSON.stringify(previous)) {
       usageRecords.set(id, rec);
@@ -1615,6 +1650,7 @@
       usageRecords.delete(id);
       dirtyUsageIds.delete(id);
       deletedFlagMutations.delete(id);
+      unsplitForkRetries.delete(id);
       removedUsageIds.set(id, { lastModifiedSec, calls });
     }
   }
@@ -1865,10 +1901,8 @@
         manualFailedRevision++;
       }
     }
-    for (const key of Array.from(unsplitForkRetryCounts.keys())) {
-      const sep = key.lastIndexOf(':');
-      const keyId = sep > 0 ? key.slice(0, sep) : key;
-      if (!presentIds.has(keyId)) unsplitForkRetryCounts.delete(key);
+    for (const id of unsplitForkRetries.keys()) {
+      if (!presentIds.has(id)) unsplitForkRetries.delete(id);
     }
     const hasCompleteLocalInventory = !hasUsageBridge() || Boolean(
       localFilesLoaded &&
