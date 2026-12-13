@@ -140,7 +140,7 @@
         id: 'efficiency',
         iconKey: 'efficiency',
         titleKey: 'grpEfficiency',
-        keys: ['compactChatLayout', 'stepTimelineStyle', 'workedForSummary', 'orchestratorSwitch', 'toolbarPluginPin', 'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu', 'windowUnreadBadge', 'conversationFork', 'quotaAutoRetry', 'compactEnhance', 'compactPreset'],
+        keys: ['compactChatLayout', 'stepTimelineStyle', 'workedForSummary', 'orchestratorSwitch', 'toolbarPluginPin', 'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu', 'windowUnreadBadge', 'conversationFork', 'quotaAutoRetry', 'compactEnhance', 'compactPreset', 'smartRenameMenu'],
         subgroups: [
           { beforeKey: 'compactChatLayout', titleKey: 'subReadingClarity' },
           { beforeKey: 'orchestratorSwitch', titleKey: 'subWorkflowTools' },
@@ -199,6 +199,23 @@
       'hudRimProgress',
       'thoughtAutoExpand',
     ]);
+
+    const smartRenameState = {
+      loaded: false,
+      loading: false,
+      loadFailed: false,
+      autoMode: 'off',
+      promptPreset: 'verb',
+      customPrompt: '',
+      presetPrompts: null,
+      draftDirty: false,
+      draftValue: null,
+    };
+
+    function clearSmartRenameDraft() {
+      smartRenameState.draftDirty = false;
+      smartRenameState.draftValue = null;
+    }
 
     const ALL_SETTINGS_GROUP_IDS = ['basics', 'appearance', 'motion', 'efficiency', 'translation', 'telemetry', 'thought', 'notify', 'updates', 'labs'];
     const SETTINGS_RAIL_DIVIDER_BEFORE = new Set(['telemetry']);

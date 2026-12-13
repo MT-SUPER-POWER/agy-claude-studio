@@ -20,6 +20,7 @@ export const STUDIO_SCRIPT_PARTS = Object.freeze([
   'ui/scripts/tabs.js',
   'ui/scripts/theme.js',
   'ui/scripts/notifications.js',
+  'ui/scripts/smart-rename.js',
   'ui/scripts/update-and-chrome.js',
   'ui/scripts/settings-options.js',
   'ui/scripts/translation.js',

@@ -13,7 +13,7 @@ Claude Studio 采用**零构建、零外部 npm 运行时依赖**架构（Node.j
 1. **宿主守护与 CDP 注入链路**：Antigravity 原生 MCP 宿主（`plugin/mcp-host.js`）维持单实例守护，由 `src/cdp.js` 按清单实时拼接渲染层 JS / CSS 并通过本地 CDP 注入 Antigravity 渲染进程。
 2. **Sidecar 三栏控制室链路**：`sidecars/studio/main.mjs` 注册 HTTP API 并通过 `sidecars/studio/server/html-bundle.mjs` 将 `ui/` 碎片动态拼接为单次响应 HTML 提供给 `sidecar_sdk`。首帧只注入经过白名单验证的配色名，运行时宿主主题由窗口桥接同步；对话检查器绑定可确认的前台会话，不以后台运行状态代替选择。配置变更写入 `plugin_data` 后经 `cdp-bridge.mjs` 触发渲染进程热刷新。
 3. **升级兼容过渡链路**：已运行中的旧版 `main.mjs` 在插件热更新后、宿主重启前仍直接读取 `sidecars/studio/index.html`，该文件作为零 JS 静态双语重启过渡页兜底，重启后由新版 `main.mjs` 恢复完整控制室。
-4. **外围扩展链路**：Stop Hook 手机推送（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与 Windows C# 5 安装器（`installer/`）。
+4. **外围扩展链路**：Stop Hook 手机推送与自动整理（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与 Windows C# 5 安装器（`installer/`）。
 
 ```mermaid
 flowchart TD
@@ -24,7 +24,7 @@ flowchart TD
     end
 
     subgraph Data["本地私有数据 (plugin_data, 不入库)"]
-        Config["config.json / notify.json / scripts.json"]
+        Config["config.json / notify.json / scripts.json / smart-rename.json"]
     end
 
     subgraph Daemon["守护与零构建装配层"]
@@ -41,14 +41,18 @@ flowchart TD
 
     subgraph Studio["Studio Sidecar 控制室 (sidecars/studio/)"]
         Main["main.mjs (入口与路由)"]
-        Server["server/*.mjs (12 个后端模块)"]
+        Server["server/*.mjs"]
         Bundle["server/html-bundle.mjs (单响应 HTML 拼装)"]
-        UI["ui/index.template.html + styles/*.css (9) + scripts/*.js (13)"]
+        UI["ui/index.template.html + styles/*.css + scripts/*.js"]
         Fallback["index.html (旧进程重启过渡静态页)"]
     end
 
     subgraph Extra["外围能力"]
-        Notify["scripts/notify-stop.mjs (手机推送)"]
+        Notify["scripts/notify-stop.mjs · 接收 Stop 与应答"]
+        Dispatch["后台 Stop 分发 · 确认内部会话身份"]
+        Worker["独立自动整理 worker"]
+        Push["原有手机推送 worker"]
+        Rename["renameConversation"]
         Skills["skills/studio-* (内置技能)"]
         Locales["locales/*.json (多语种词库)"]
         Installer["installer/ (Windows C# 5 安装器)"]
@@ -69,11 +73,28 @@ flowchart TD
     Server -- "cdp-bridge 热刷新" --> CDP
     Fallback -. "升级后、重启前旧进程兜底" .-> SidecarSlot
 
-    StopHook --> Notify
+    Renderer -- "对话行菜单、当前窗口与已验证 iframe" --> SidecarSlot
+    SidecarSlot -- "SDK 认证 POST /api/smart-rename/run" --> Rename
+    StopHook --> Notify --> Dispatch
+    Dispatch --> Push
+    Dispatch --> Worker --> Rename
+    Rename --> LS["宿主轨迹、有标签的 Hydrogen 会话、更新源标题、清理临时会话"]
     Config --> Notify
     Locales --> Server
     Installer -. "离线构建与安装" .-> Daemon
 ```
+
+### 对话重命名
+
+手动路径通过当前行的 `conversation-kebab`、`aria-controls` 和菜单的 `aria-labelledby` 确认目标。选择 AI 重命名时通过宿主的 Escape 处理收起菜单。Dock 按当前窗口的会话与可见槽位选择 Studio iframe，校验槽位 ID、URL 与实际来源，冷启动时按需打开 Studio。iframe 校验父窗口与来源，通过 SDK 发起 POST。手动请求在创建和提交前分别要求原窗口确认一次性请求标识。
+
+共享 Stop Hook 将事件交给后台分发进程后返回 `{}`。后台在记录通知状态前检查标签、已确认的临时 CID 和宿主元数据。创建回执未到时，后台在创建的 25 秒时限内退避复查标签与 CID。已确认的内部事件不分发，身份未决或探测异常的事件只走通知判断。普通事件交给独立的手机推送与整理分支。自动 worker 只携带 CID、模式和原始 Stop 时间，使用 Hook 自身的宿主上下文。诊断日志只写入原因代码和时间。
+
+两路共享按宿主地址和 CID 的跨进程锁，并读取私有 `smart-rename.json` 中的自动模式与标题文案。手动模式在总步数不超过 600 时读取完整轨迹，超过时读取最后 96 步。自动模式要求完整轨迹在 96 步内，且能通过末次输入时间、步数与可用的轨迹 ID 确认设定轮次。创建与提交前均排除旁支、活跃子任务、已有标题和过期轮次。引用附件只提取名称。执行器把提取的短摘要交给带内部标签的 Hydrogen（`flash_lite`）会话。工具权限沿用宿主设置。生成结果只接受成功完成且轨迹中无工具调用的最终回复。
+
+提交时重读目标和相关设置，再用宿主 `UpdateConversationAnnotations` 的合并模式单独更新标题。采纳与删除前复核唯一标签和单轮提示词。创建前在私有 `smart-rename/creating/` 目录写入源 CID、标签、时间及提示词哈希。迟到 Stop 或 Sidecar 启动时（每次最多 8 条）在原锁下复核并尝试补偿删除。清理意图保留 24 小时，Stop 中转文件保留 1 小时，内部 CID 和自动去重标记保留 30 天，分批过期。活跃任务每轮只读取一次标记目录，在会话列表、轨迹摘要与 CDP 回退间共享内部 CID 集合。
+
+设置面板在进入或重新聚焦时重读私有配置，保留未保存的文案。在线升级期间，旧脚本清单或缺失的后端路由只影响智能重命名设置。配置迁移复用渲染层的全关判断，避免新菜单唤醒原本休眠的窗口。工具栏图标由完整注入和 Dock 缓存提供。轻量刷新脚本达到 3072 字符时，两种 watcher 都改用最新配置完整注入，避免截断用户设置。
 
 ### Windows 离线安装器与发布版本
 
@@ -143,6 +164,7 @@ flowchart TD
 - `src/stream-steps-core.js` — 流式工具步骤折叠、摘要提取与归类。
 - `src/fork-core.js` — 对话分叉提示与跳转数据构造。
 - `src/notify-core.js` — Stop Hook 手机推送多通道分发与配置校验。
+- `src/smart-rename-core.js` — Node 端私有设置、内部会话身份、宿主步骤摘要、实质轮次判定、标题提示词与清洗。
 - `src/scripts-core.js` — 本地脚本工具箱清单读写、参数校验与执行封装。
 
 ### 3.3 渲染层功能域 (`src/runtime/*.js` + `src/ui-runtime.js`)
@@ -164,7 +186,7 @@ flowchart TD
 - `src/runtime/thought-translation.js` — 通过 `runtime/stream-steps.js` 的共用面板识别定位思考正文；翻译框与原文节点配对，宿主复用节点时恢复原文。
 - `src/runtime/quota-retry.js` — 被动额度展示卡片与限流自动重试交互。
 - `src/runtime/stream-steps.js` — 流式步骤折叠条与汇总；只读 Fiber 获取工具分组计数，以 CSS 伪元素展示。时间线启用时可暂时禁用相邻且等效的匿名会话样式表，不移动宿主节点，停用时恢复。
-- `src/runtime/chat-actions.js` — 对话本地文件链接右键菜单、灯箱交互与 `FILE_MENU_CLS` 边界。
+- `src/runtime/chat-actions.js` — 对话本地文件链接右键菜单、灯箱交互、会话 AI 重命名菜单与插件节点边界。
 - `src/runtime/script-output.js` — 本地脚本执行结果在对话区的浮层/卡片展示。
 - `src/ui-runtime.js` — 精简运行时总编排入口：初始化共享上下文、挂载 17 个功能域并导出 `clearRuntimeDom`。`isAllFeaturesDisabled()` 以父开关判断是否休眠：`nativeContextRing` 等 HUD 偏好不独立唤醒运行时；清理同样适用于 CDP 卸载且控制器已不存在的情况。
 
@@ -200,9 +222,10 @@ flowchart TD
 - `sidecars/studio/server/updater.mjs` — 检查 GitHub Release、执行在线自更新与 `requiresBackendRestart` 判定。
 - `sidecars/studio/server/sync-apis.mjs` — 词库包同步/重置、翻译保护名单同步与元素周期表更新 API。
 - `sidecars/studio/server/integrations.mjs` — 脚本工具箱 CRUD/执行、手机推送与思考链 AI 翻译配置及测试 API。
-- `sidecars/studio/server/live-tasks.mjs` — 当前会话与后台活跃任务聚合 API。会话列表与 Language Server 轨迹摘要合并，列表不可用时由摘要继续提供任务和子代理，两路 RPC 均不可用时回退到 CDP。
+- `sidecars/studio/server/live-tasks.mjs` — 当前会话与后台活跃任务聚合 API。会话列表与 Language Server 轨迹摘要合并，列表不可用时由摘要继续提供任务和子代理，两路 RPC 均不可用时回退到 CDP。各来源统一过滤可确认的内部重命名会话。
 - `sidecars/studio/server/workspace-git.mjs` — 工作区 Git 分支、状态与变更读取。
 - `sidecars/studio/server/file-menu.mjs` — Node 守护与 Sidecar POST 共用的文件菜单服务：按宿主工作区或已安装插件目录授权；固定工具发现与原生打开 / 复制。
+- `sidecars/studio/server/smart-rename.mjs` — 对话智能重命名服务：单轮调用 Hydrogen (`flash_lite`) 生成标题、写入 `annotations.title` 并清理临时会话。
 - `sidecars/studio/server/workspace-inspector.mjs` — 对话工作区检查器、文件打开与环境操作 API。
 
 ### 3.6 Sidecar 控制室前端 (`sidecars/studio/ui/` + `sidecars/studio/index.html`)
@@ -225,6 +248,7 @@ flowchart TD
   - `sidecars/studio/ui/scripts/tabs.js` — 三栏主 Tab 切换与面板显隐管理。
   - `sidecars/studio/ui/scripts/theme.js` — 控制室跟随宿主主题切换与渲染。
   - `sidecars/studio/ui/scripts/notifications.js` — 毛玻璃胶囊 Toast 提示与友好项名映射。
+  - `sidecars/studio/ui/scripts/smart-rename.js` — 自动整理时机控件与 SDK 认证的手动请求接收端。
   - `sidecars/studio/ui/scripts/update-and-chrome.js` — 顶栏检查更新、自更新进度与重启引导。
   - `sidecars/studio/ui/scripts/settings-options.js` — 配色、语言、模型及自定义双行下拉面板。
   - `sidecars/studio/ui/scripts/translation.js` — 词库同步、保护名单与 AI 思考链翻译表单交互。

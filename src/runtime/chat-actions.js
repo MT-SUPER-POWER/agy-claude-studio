@@ -747,7 +747,7 @@
     if (!el || !el.closest) return false;
     return Boolean(
       el.closest(
-        '.ag-cs-sidebar-extensions, .ag-cs-pinned-dock, .ag-cs-dock-toolbar-btn, .ag-cs-toolbar-pin-group, .ag-cs-toolbar-pin-btn, .ag-cs-menu-pin-btn, .ag-cs-home-panel-seat, .ag-cs-ripple-host, .ag-cs-crab, .ag-cs-inline-stats, .ag-cs-periodic-trigger, .ag-cs-orch-switch, .ag-cs-ps-backdrop, .ag-cs-ps-drawer, .ag-cs-context-ring, .ag-cs-um-ctx-proxy, .ag-cs-native-compact, .ag-cs-ctx-popover, .ag-cs-quota-floating-tip, .ag-cs-effort-popover, .ag-cs-smooth-caret, .ag-cs-compact-hint, .ag-cs-compact-plan-card, .ag-cs-turn-bar, .ag-cs-hud-top-bar, .ag-cs-hud-bottom-bar, .ag-cs-hud-footer-chip, .ag-cs-page-translate-btn, .ag-cs-thought-tr-bar, .ag-cs-thought-tr-btn, .ag-cs-thought-tr-box, .ag-cs-quota-retry-wrap, .ag-cs-quota-chat-card, .ag-cs-file-menu, .ag-cs-file-toast, .ag-cs-branch-recovery, .ag-cs-branch-edit, .ag-cs-fork-btn, .ag-cs-fork-toast, .ag-cs-script-chat-card, #' +
+        '.ag-cs-sidebar-extensions, .ag-cs-pinned-dock, .ag-cs-dock-toolbar-btn, .ag-cs-toolbar-pin-group, .ag-cs-toolbar-pin-btn, .ag-cs-menu-pin-btn, .ag-cs-home-panel-seat, .ag-cs-ripple-host, .ag-cs-crab, .ag-cs-inline-stats, .ag-cs-periodic-trigger, .ag-cs-orch-switch, .ag-cs-ps-backdrop, .ag-cs-ps-drawer, .ag-cs-context-ring, .ag-cs-um-ctx-proxy, .ag-cs-native-compact, .ag-cs-ctx-popover, .ag-cs-quota-floating-tip, .ag-cs-effort-popover, .ag-cs-smooth-caret, .ag-cs-compact-hint, .ag-cs-compact-plan-card, .ag-cs-turn-bar, .ag-cs-hud-top-bar, .ag-cs-hud-bottom-bar, .ag-cs-hud-footer-chip, .ag-cs-page-translate-btn, .ag-cs-thought-tr-bar, .ag-cs-thought-tr-btn, .ag-cs-thought-tr-box, .ag-cs-quota-retry-wrap, .ag-cs-quota-chat-card, .ag-cs-file-menu, .ag-cs-file-toast, .ag-cs-branch-recovery, .ag-cs-branch-edit, .ag-cs-fork-btn, .ag-cs-fork-toast, .ag-cs-smart-rename-item, .ag-cs-smart-rename-toast, .ag-cs-script-chat-card, #' +
           SETTINGS_SEC_ID +
           ', #ag-claude-studio-css, #ag-claude-style-css'
       )
@@ -1335,10 +1335,260 @@
     });
   }
 
+  // ── Smart Conversation Rename (... context menu) ───────────────
+  const SMART_RENAME_ITEM_CLS = 'ag-cs-smart-rename-item';
+  const SMART_RENAME_TOAST_CLS = 'ag-cs-smart-rename-toast';
+  const RENAME_LABEL_RE = /^(?:Rename(?: (?:This )?Conversation)?|Edit Conversation Title|重命名(?:对话)?|重新命名(?:此?對話)?|编辑对话标题|編輯對話標題|改名|幫(?:呢個)?對話改名|(?:この)?会話名を変更|会話タイトルを編集|名前(?:を変更|の変更))$/i;
+  let smartRenameToastEl = null;
+  let smartRenameToastTimer = null;
+
+  function isSmartRenameMenuEnabled() {
+    return !runtime.destroyed && runtime.cfg.smartRenameMenu !== false;
+  }
+
+  function clearSmartRenameToast() {
+    if (smartRenameToastTimer) clearTimeout(smartRenameToastTimer);
+    smartRenameToastTimer = null;
+    try { smartRenameToastEl?.remove(); } catch {}
+    smartRenameToastEl = null;
+  }
+
+  function showSmartRenameToast(message, isError = false, durationMs = 2600) {
+    if (runtime.destroyed || !message || !document.body) return;
+    clearSmartRenameToast();
+    const el = document.createElement('div');
+    el.className = FILE_TOAST_CLS + ' ' + SMART_RENAME_TOAST_CLS + (isError ? ' is-error' : '');
+    el.setAttribute('data-ag-no-i18n', '1');
+    el.setAttribute('role', 'status');
+    el.textContent = message;
+    document.body.appendChild(el);
+    smartRenameToastEl = el;
+    if (durationMs > 0) {
+      smartRenameToastTimer = setTimeout(clearSmartRenameToast, durationMs);
+    }
+  }
+
+  const rowSelector = '[data-testid="conversation-row-sidebar"][data-cascade-id]';
+  const triggerSelector = '[data-testid="conversation-kebab"][aria-haspopup="menu"][aria-expanded="true"]';
+  const validCid = id => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
+  const renames = new Map();
+  let menuItem = null;
+  let menuOwner = null;
+  let removeMenuNavigation = null;
+
+  function boundMenu(trigger) {
+    if (!trigger?.isConnected || !trigger.matches(triggerSelector)) return null;
+    const row = trigger.closest(rowSelector);
+    const cid = row?.getAttribute('data-cascade-id');
+    const menu = document.getElementById(trigger.getAttribute('aria-controls'));
+    if (!validCid(cid) || !menu || menu.getAttribute('role') !== 'menu' || !trigger.id ||
+        menu.getAttribute('aria-labelledby') !== trigger.id || isOwnPluginNode(menu)) return null;
+    return { row, trigger, menu, cid };
+  }
+
+  function currentOwner(owner) {
+    const current = boundMenu(owner.trigger);
+    return current && current.row === owner.row && current.cid === owner.cid && current.menu === owner.menu;
+  }
+
+  function requestSmartRename(owner) {
+    const { cid, row } = owner;
+    if (renames.has(cid)) return;
+    const ui = uiText(getLang());
+    const page = location.href;
+    const activeId = () => runtime.resolveActiveConversationIdForHost?.('', findHostReduxStore?.());
+    const initialActive = activeId();
+    const switched = () => location.href !== page || !row.isConnected ||
+      row.getAttribute('data-cascade-id') !== cid || activeId() !== initialActive;
+    const coldDeadline = Date.now() + 4000;
+    let target, timer, sent = false;
+    let requestId = crypto.randomUUID();
+    function dispose() {
+      clearTimeout(timer);
+      window.removeEventListener('message', receive);
+      window.removeEventListener('pagehide', navigated);
+      window.navigation?.removeEventListener('navigate', navigated);
+      target?.frame.removeEventListener('load', navigated);
+      renames.delete(cid);
+    }
+    function finish(reason, title, cleanupFailed = false) {
+      dispose();
+      if (!isSmartRenameMenuEnabled()) return;
+      if (reason === 'canceled' || reason === 'disabled' || switched()) {
+        if (smartRenameToastEl === progress) clearSmartRenameToast();
+        return;
+      }
+      const labels = { empty_content: ui.smartRenameEmpty, title_changed: ui.smartRenameChanged,
+        timeout: ui.smartRenameTimeout, no_ls_env: ui.smartRenameUnavailable,
+        host_unavailable: ui.smartRenameUnavailable, studio_unavailable: ui.smartRenameOpen, busy: ui.smartRenameBusy };
+      const message = title ? ui.smartRenameDone + title : labels[reason] || ui.smartRenameFailed;
+      showSmartRenameToast(cleanupFailed ? message + ' · ' + ui.smartRenameCleanup : message, !title || cleanupFailed);
+    }
+    function navigated() { finish('canceled'); }
+    function valid() {
+      const now = runtime.getStudioCommandFrame();
+      return isSmartRenameMenuEnabled() && !switched() && target && now?.frame === target.frame &&
+        now.slot === target.slot && now.src === target.src && now.origin === target.origin && now.win === target.win;
+    }
+    function post(type) {
+      try { target.win.postMessage({ type, requestId, conversationId: cid }, target.origin); }
+      catch { finish(sent ? 'host_unavailable' : 'studio_unavailable'); }
+    }
+    function receive(ev) {
+      const msg = ev.data;
+      if (!target || ev.source !== target.win || ev.origin !== target.origin ||
+          msg?.type !== 'ag-cs:rename-result' || msg.requestId !== requestId || msg.conversationId !== cid) return;
+      if (!valid()) return navigated();
+      if (!sent && msg.result?.ready === true) {
+        sent = true;
+        target.frame.addEventListener('load', navigated);
+        clearTimeout(timer);
+        timer = setTimeout(() => finish('timeout'), 29_000);
+        post('ag-cs:rename-run');
+      } else if (sent && typeof msg.result?.confirm === 'string' && msg.result.confirm.startsWith('confirm-')) {
+        requestId = msg.result.confirm;
+        post('ag-cs:rename-run');
+      } else if (sent && typeof msg.result?.ok === 'boolean') {
+        finish(msg.result.reason, msg.result.ok && msg.result.title, msg.result.cleanupFailed);
+      }
+    }
+    function probe() {
+      if (switched()) return navigated();
+      if (Date.now() >= coldDeadline) return finish('studio_unavailable');
+      const next = runtime.getStudioCommandFrame();
+      target = next;
+      if (target && valid()) post('ag-cs:rename-probe');
+      if (renames.has(cid)) timer = setTimeout(probe, 100);
+    }
+    renames.set(cid, dispose);
+    window.addEventListener('message', receive);
+    window.addEventListener('pagehide', navigated);
+    window.navigation?.addEventListener('navigate', navigated);
+    showSmartRenameToast(ui.smartRenameRunning, false, 0);
+    const progress = smartRenameToastEl;
+    if (!runtime.getStudioCommandFrame()) runtime.openStudioPane?.({ forceSwitch: true });
+    probe();
+  }
+
+  function removeRenameItem() {
+    removeMenuNavigation?.();
+    removeMenuNavigation = null;
+    menuItem?.remove();
+    menuItem = menuOwner = null;
+  }
+
+  function teardownSmartRename() {
+    removeRenameItem();
+    clearSmartRenameToast();
+    for (const dispose of renames.values()) dispose();
+  }
+
+  function syncSmartRenameMenu() {
+    if (!isSmartRenameMenuEnabled()) return removeRenameItem();
+    const label = uiText(getLang()).smartRenameMenuLabel;
+    if (menuOwner && menuItem?.isConnected && currentOwner(menuOwner) && menuOwner.menu.contains(menuItem)) {
+      const labelEl = menuItem.querySelector('[data-ag-cs-smart-rename-label]');
+      if (labelEl && labelEl.textContent !== label) labelEl.textContent = label;
+      return;
+    }
+    removeRenameItem();
+    for (const trigger of document.querySelectorAll(triggerSelector)) {
+      const owner = boundMenu(trigger);
+      if (!owner) continue;
+      const items = Array.from(owner.menu.querySelectorAll('[role="menuitem"]'))
+        .filter(el => el.closest('[role="menu"]') === owner.menu && !isOwnPluginNode(el));
+      const rename = items.find(el => el.getAttribute('data-testid') === 'conversation-rename-menu-item') ||
+        items.find(el => RENAME_LABEL_RE.test(el.textContent.trim()));
+      if (!rename) continue;
+      const item = document.createElement(rename.tagName === 'BUTTON' ? 'button' : 'div');
+      if (item.tagName === 'BUTTON') item.type = 'button';
+      item.className = rename.className.split(/\s+/)
+        .filter(name => name !== 'outline-none' && name !== 'no-focus-ring' &&
+          !name.startsWith('focus:') && !name.startsWith('data-[highlighted]:'))
+        .concat(SMART_RENAME_ITEM_CLS).join(' ');
+      item.setAttribute('role', 'menuitem');
+      item.setAttribute('tabindex', '-1');
+      item.setAttribute('data-ag-no-i18n', '1');
+      const ns = 'http://www.w3.org/2000/svg';
+      const nativeSvg = rename.querySelector('svg');
+      const svg = document.createElementNS(ns, 'svg');
+      const iconClass = nativeSvg?.getAttribute('class') || '';
+      const attrs = {
+        class: (iconClass + ' ag-cs-smart-rename-svg').trim(), viewBox: '0 0 24 24',
+        width: '16', height: '16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8',
+        'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+      };
+      for (const [key, value] of Object.entries(attrs)) svg.setAttribute(key, value);
+      const stars = document.createElementNS(ns, 'path');
+      stars.setAttribute('d', 'M9 2.75l2.15 5.1 5.1 2.15-5.1 2.15L9 17.25l-2.15-5.1L1.75 10l5.1-2.15L9 2.75z M18.5 12.75l1.22 3.28L23 17.25l-3.28 1.22-1.22 3.28-1.22-3.28L14 17.25l3.28-1.22 1.22-3.28z');
+      svg.appendChild(stars);
+      const labelSpan = document.createElement('span');
+      labelSpan.className = rename.querySelector('span')?.className || 'truncate';
+      labelSpan.setAttribute('data-ag-cs-smart-rename-label', '1');
+      labelSpan.textContent = label;
+      item.appendChild(svg);
+      item.appendChild(labelSpan);
+      const paint = mode => {
+        item.setAttribute('data-ag-cs-smart-rename-active', mode);
+        owner.menu.setAttribute('data-ag-cs-smart-rename-current', '');
+      };
+      const clear = () => {
+        item.removeAttribute('data-ag-cs-smart-rename-active');
+        owner.menu.removeAttribute('data-ag-cs-smart-rename-current');
+      };
+      item.addEventListener('focus', () => paint(item.matches(':focus-visible') ? 'keyboard' : 'pointer'));
+      item.addEventListener('blur', clear);
+      item.addEventListener('pointerenter', ev => {
+        if (ev.pointerType === 'touch' || !currentOwner(owner)) return;
+        item.focus({ preventScroll: true });
+        paint('pointer');
+      });
+      item.addEventListener('pointerleave', () => {
+        if (item.getAttribute('data-ag-cs-smart-rename-active') === 'pointer') clear();
+      });
+      const triggerRename = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!ev.isTrusted || !isSmartRenameMenuEnabled() || !currentOwner(owner) || !owner.menu.contains(item)) return;
+        owner.menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        owner.trigger.focus({ preventScroll: true });
+        requestSmartRename(owner);
+      };
+      item.addEventListener('click', triggerRename);
+      const onKeyDown = ev => {
+        if (!ev.isTrusted || !currentOwner(owner)) return;
+        const from = ev.target.closest?.('[role="menuitem"]');
+        if (from === item && (ev.key === 'Enter' || ev.key === ' ')) return triggerRename(ev);
+        if (from?.closest('[role="menu"]') !== owner.menu ||
+            !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(ev.key)) return;
+        const focusable = Array.from(owner.menu.querySelectorAll('[role="menuitem"]')).filter(el =>
+          el.closest('[role="menu"]') === owner.menu && !el.hasAttribute('data-disabled') &&
+          el.getAttribute('aria-disabled') !== 'true' && !el.disabled && (el === item || !isOwnPluginNode(el)));
+        const index = focusable.indexOf(from);
+        if (index === -1) return;
+        const next = ev.key === 'Home' ? focusable[0] : ev.key === 'End' ? focusable.at(-1) :
+          focusable[(index + focusable.length + (ev.key === 'ArrowDown' ? 1 : -1)) % focusable.length];
+        if (from !== item && next !== item) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        next.focus({ preventScroll: true });
+        if (next === item) paint('keyboard');
+      };
+      owner.menu.addEventListener('keydown', onKeyDown, true);
+      removeMenuNavigation = () => {
+        owner.menu.removeEventListener('keydown', onKeyDown, true);
+        clear();
+      };
+      rename.after(item);
+      menuItem = item;
+      menuOwner = owner;
+      return;
+    }
+  }
   return {
     refreshFileMenus, handleFileMenuResult, clearFileLinkToast, closeFileLinkMenu,
     onDocContextMenu, isOwnPluginNode, syncForkedSidebarRows, teardownConversationFork,
-    syncConversationForkButtons,
+    syncConversationForkButtons, syncSmartRenameMenu, teardownSmartRename,
     get openFileMenu() { return openFileMenu; },
   };
 });

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { STUDIO_SCRIPT_PARTS } from '../sidecars/studio/server/html-bundle.mjs';
 import cdp from '../src/cdp.js';
 import { readStudioHtml } from '../sidecars/studio/main.mjs';
 import { matchesSelector } from './helpers/mock-dom.mjs';
@@ -13,7 +14,7 @@ function readUiFile(...segments) {
   return fs.readFileSync(path.join(ROOT_DIR, 'sidecars/studio/ui', ...segments), 'utf8');
 }
 
-function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellModalTree = false } = {}) {
+function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellModalTree = false, bundle = null, renameConfig = null } = {}) {
   const missingIdSet = new Set(missingIds);
   const focusCalls = [];
   const apiCalls = [];
@@ -179,10 +180,12 @@ function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellMo
     },
   };
 
+  const windowEvents = {};
   let customFetchHandler = null;
   const storageMap = new Map();
   const ctx = vm.createContext({
     Set, Array, Object, Map, JSON, Math, Number, String, Boolean,
+    URL, URLSearchParams, setInterval: () => 1,
     setTimeout: () => 1,
     clearTimeout: () => {},
     document: docRef,
@@ -192,7 +195,8 @@ function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellMo
         setItem: (k, v) => storageMap.set(k, String(v)),
         removeItem: (k) => storageMap.delete(k),
       },
-      addEventListener() {},
+      location: { search: '', origin: 'http://localhost' },
+      addEventListener(type, handler) { windowEvents[type] = handler; },
       sidecar: {
         async fetch(url, opts) {
           if (customFetchHandler) return customFetchHandler(url, opts);
@@ -224,18 +228,32 @@ function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellMo
     buildAiTranslateClearKeyRow: () => makeEl('div'),
   });
 
+  if (bundle) {
+    customFetchHandler = async url => {
+      apiCalls.push(url);
+      if (url === '/api/status') return Response.json({ ok: true, config: storedCfg, cdp: { needsCdpRestart: true } });
+      if (url.startsWith('/api/smart-rename') && renameConfig) return Response.json({ ok: true, config: renameConfig });
+      if (url.startsWith('/api/smart-rename')) return new Response('Missing', { status: 404 });
+      return Response.json({ ok: false });
+    };
+    docRef.querySelector = sel => sectionsEl.querySelector(sel);
+    docRef.querySelectorAll = sel => sectionsEl.querySelectorAll(sel);
+    vm.runInContext(bundle.map(file => readUiFile(...file.split('/').slice(1))).join(''), ctx);
+    return { ctx, apiCalls, sectionsEl, docRef, windowEvents };
+  }
+
   const actionsSrc = readUiFile('scripts', 'actions.js');
   const postActionIdx = actionsSrc.indexOf('    async function postAction(');
   assert.ok(postActionIdx > 0);
   vm.runInContext(
     [
-      ...['localization.js', 'settings-state.js', 'tabs.js', 'theme.js', 'settings-options.js', 'settings-form.js']
+      ...['localization.js', 'settings-state.js', 'tabs.js', 'theme.js', 'smart-rename.js', 'settings-options.js', 'settings-form.js']
         .map((f) => readUiFile('scripts', f)),
       actionsSrc.slice(0, postActionIdx),
     ].join('\n'),
     ctx,
   );
-  vm.runInContext('notifyLoaded = true;', ctx);
+  vm.runInContext('notifyLoaded = true; smartRenameState.loaded = true;', ctx);
   ctx.__initCfg = { ...storedCfg };
   vm.runInContext('currentConfig = __initCfg; renderForm(currentConfig, { force: true });', ctx);
 
@@ -756,6 +774,131 @@ test('Precise subtitle deduplication hides redundant .row-desc (preserving hover
     assert.ok(riskCopy?.footnote && riskCopy?.cancel && riskCopy?.confirm, `${lang} defines risk footer/actions`);
     assert.ok(riskCopy?.modalUnavailable && riskCopy?.restartRequired, `${lang} defines fail-closed and restart notices`);
   }
+});
+
+for (const legacy of [true, false]) {
+  test('Studio bootstrap survives ' + (legacy ? 'a pre-rename script list' : 'missing rename routes'), async () => {
+    const bundle = STUDIO_SCRIPT_PARTS.filter(file => !legacy || !file.endsWith('/smart-rename.js'));
+    const { ctx, sectionsEl, docRef, apiCalls, windowEvents } = createStudioSettingsHarness({}, { bundle });
+    await new Promise(setImmediate);
+    vm.runInContext("setActiveTab('settings')", ctx);
+    windowEvents.focus();
+    await vm.runInContext('refreshStatus()', ctx);
+    assert.equal(sectionsEl.querySelector('[data-row-key="smartRenameMenu"]'), null);
+    assert.ok(sectionsEl.querySelector('[data-row-key="compactEnhance"]'));
+    assert.equal(docRef.getElementById('cdp-banner').classList.contains('show'), true);
+    assert.equal(apiCalls.filter(url => url === '/api/smart-rename/read').length, legacy ? 0 : 1);
+  });
+}
+
+test('entering Settings and refocusing the panel both reload external rename preferences', async () => {
+  const renameConfig = { autoMode: 'off' };
+  const { ctx, windowEvents } = createStudioSettingsHarness({}, { bundle: STUDIO_SCRIPT_PARTS, renameConfig });
+  await new Promise(setImmediate);
+  renameConfig.autoMode = 'turn1';
+  vm.runInContext("setActiveTab('settings')", ctx);
+  await new Promise(setImmediate);
+  assert.equal(vm.runInContext('smartRenameState.autoMode', ctx), 'turn1');
+  renameConfig.autoMode = 'turn2';
+  windowEvents.focus();
+  await new Promise(setImmediate);
+  assert.equal(vm.runInContext('smartRenameState.autoMode', ctx), 'turn2');
+});
+
+test('rename selects save in place with independent drafts, focus and localized feedback', async () => {
+  const { ctx, setCustomFetchHandler, sectionsEl, docRef, flush } = createStudioSettingsHarness();
+  const stored = { autoMode: 'turn2', promptPreset: 'verb', customPrompt: '' };
+  const writes = [];
+  let reject = false;
+  setCustomFetchHandler(async (url, options) => {
+    if (url.endsWith('/save')) {
+      const patch = JSON.parse(options.body);
+      writes.push(patch);
+      if (reject) return Response.json({ ok: false }, { status: 409 });
+      Object.assign(stored, patch);
+    }
+    return Response.json({ ok: true, config: stored, presetPrompts: { verb: 'Default prompt', topic: 'Topic prompt' } });
+  });
+  vm.runInContext("smartRenameState.loaded = false; showToast = (message, kind) => { globalThis.toastKind = kind; };", ctx);
+  const q = sel => sectionsEl.querySelector(sel);
+  const rename = () => q('[data-cluster-parent="smartRenameMenu"]');
+  const compact = () => q('[data-cluster-parent="compactEnhance"] .compact-preset-input');
+  const timing = () => rename().querySelector('[data-row-key="smartRenameAutoMode"] select');
+  const preset = () => rename().querySelector('[data-row-key="smartRenamePreset"] select');
+  const prompt = () => rename().querySelector('.smart-rename-input');
+  const save = () => rename().querySelector('.smart-rename-save');
+  q('[data-cluster-parent="compactEnhance"] .cluster-summary-btn').fire('click');
+  q('[data-row-key="smartRenameMenu"] .row-label').fire('click');
+  assert.equal(timing().disabled, true);
+  await vm.runInContext('updateSmartRenameConfig()', ctx);
+  assert.equal(timing().value, 'turn2');
+  const notice = () => rename().querySelector('.smart-rename-notice');
+  assert.equal(notice().hidden, false);
+  assert.match(notice().textContent, /内置模型/);
+  for (const lang of ['zh-CN', 'zh-TW', 'yue', 'en', 'ja']) {
+    assert.match(vm.runInContext("TEXTS['" + lang + "'].subCluster.smartRename.autoNotice", ctx), /Antigravity/);
+  }
+  assert.equal(rename().querySelector('.sub-seg-control'), null);
+  assert.equal(prompt().value, 'Default prompt');
+  assert.equal(save().disabled, true);
+  const compactDraft = compact();
+  compactDraft.value = 'Independent compact draft';
+  compactDraft.fire('input');
+  const mode = timing();
+  mode.focus();
+  mode.value = 'turn1';
+  mode.fire('change');
+  await flush();
+  assert.deepEqual(writes, [{ autoMode: 'turn1' }]);
+  assert.equal(timing(), mode);
+  assert.equal(docRef.activeElement, mode);
+  assert.equal(mode.value, 'turn1');
+  assert.equal(compact(), compactDraft);
+  assert.equal(compact().value, 'Independent compact draft');
+  assert.equal(ctx.toastKind, 'ok');
+
+  prompt().value = 'My title format';
+  prompt().fire('input');
+  const summary = () => rename().querySelector('.cluster-summary-btn');
+  summary().focus();
+  summary().fire('click');
+  assert.equal(docRef.activeElement, summary());
+  assert.equal(prompt(), null);
+  summary().fire('click');
+  assert.equal(prompt().value, 'My title format');
+  reject = true;
+  const picker = preset();
+  picker.focus();
+  picker.value = 'topic';
+  picker.fire('change');
+  await flush();
+  assert.equal(ctx.toastKind, 'err');
+  assert.equal(picker.value, 'verb');
+  assert.equal(docRef.activeElement, picker);
+  assert.equal(prompt().value, 'My title format');
+  assert.equal(save().disabled, false);
+  reject = false;
+  picker.value = 'topic';
+  picker.fire('change');
+  await flush();
+  assert.equal(picker.value, 'topic');
+  assert.equal(prompt().value, 'My title format');
+  stored.autoMode = 'off';
+  await vm.runInContext('updateSmartRenameConfig()', ctx);
+  assert.equal(notice().hidden, true);
+  assert.equal(timing().value, 'off');
+  assert.equal(prompt().value, 'My title format');
+  prompt().focus();
+  prompt().fire('keydown', { ctrlKey: true, key: 'Enter' });
+  await flush();
+  assert.deepEqual(writes.at(-1), { promptPreset: 'custom', customPrompt: 'My title format' });
+  assert.equal(docRef.activeElement, prompt());
+  assert.equal(save().disabled, true);
+  prompt().value = 'Draft to discard';
+  prompt().fire('input');
+  vm.runInContext('resetStudioUiPreferences()', ctx);
+  assert.equal(vm.runInContext('smartRenameState.draftValue', ctx), null);
+  assert.equal(vm.runInContext("expandedClusters.has('smartRenameMenu')", ctx), false);
 });
 
 test('Risk confirmation modal fails closed when DOM is missing, traps Tab/Shift+Tab with inert siblings, and guides restart on old backend rejection', async () => {

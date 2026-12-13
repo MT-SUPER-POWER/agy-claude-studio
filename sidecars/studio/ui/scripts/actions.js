@@ -14,7 +14,7 @@
       if (currentConfig?.palette === 'host') requestHostThemeFromParent();
       renderStaticChrome();
       if (myEpoch === configSaveEpoch) {
-        renderForm(currentConfig, { force: true });
+        renderForm(currentConfig, { force: true, preserveCompactDraft: toastKey === 'smartRenameMenu' });
       }
       const t = getT();
       const label = getSettingDisplayName(toastKey, t);
@@ -36,7 +36,7 @@
           if (typeof onError === 'function') onError();
           if (myEpoch === configSaveEpoch) {
             pendingConfigUpdates = {};
-            renderForm(currentConfig, { force: true });
+            renderForm(currentConfig, { force: true, preserveCompactDraft: toastKey === 'smartRenameMenu' });
           }
           showToast(getT().saveErrToast(err.message), 'err');
         } finally {
@@ -90,6 +90,8 @@
         if (!notifyLoaded && !notifyDirty) {
           void loadNotifyConfig();
         }
+        if (typeof smartRenameState !== 'undefined' && typeof updateSmartRenameConfig === 'function' &&
+            !smartRenameState.loaded && !smartRenameState.loading) void updateSmartRenameConfig();
         if (!aiTrState.loaded && !aiTrState.dirty) {
           void loadAiTranslateConfig({ silent: true });
         }

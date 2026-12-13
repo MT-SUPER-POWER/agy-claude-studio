@@ -309,6 +309,9 @@ test('unified artifact naming, native plugin payload, and version parity stay co
   const names = new Set(payload.entries.map((e) => e.name));
   assert.ok(names.has('plugin.json'));
   assert.ok(names.has('src/ai-translate-core.js'));
+  for (const rel of ['src/smart-rename-core.js', 'sidecars/studio/server/smart-rename.mjs', 'sidecars/studio/ui/scripts/smart-rename.js']) {
+    assert.ok(names.has(rel), rel);
+  }
   assert.ok(names.has('mcp_config.json'));
   assert.ok(names.has('hooks.json'));
   assert.ok(names.has('sidecars/studio/main.mjs'));
@@ -341,6 +344,25 @@ test('unified artifact naming, native plugin payload, and version parity stay co
   assert.equal(payload.icon.source, path.join(ROOT_DIR, 'assets', 'agy-gemini-clawd.ico'));
   assert.equal(fs.existsSync(path.join(ROOT_DIR, 'companion')), false, 'Obsolete companion/ directory must not exist');
   assert.equal(names.has('agy-claude-studio-watcher.exe'), false, 'Native plugin payload must not bundle standalone watcher exe');
+});
+
+test('published Studio loads and every registered Stop command resolves in the payload', t => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-studio-payload-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const { name, data } of collectPluginPayloadFiles('1.0.0').entries) {
+    const file = path.join(dir, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, data);
+  }
+  execFileSync(process.execPath, ['--input-type=module', '-e', "await import('./sidecars/studio/main.mjs')"], { cwd: dir });
+  const hooks = Object.values(JSON.parse(fs.readFileSync(path.join(dir, 'hooks.json'), 'utf8'))).flatMap(group => group.Stop || []);
+  assert.equal(hooks.length, 1);
+  for (const { command } of hooks) {
+    const [, script] = /^node (\.\/scripts\/[\w-]+\.mjs)$/.exec(command);
+    const answer = execFileSync(process.execPath, [script], { input: '{}', cwd: dir, encoding: 'utf8',
+      env: { ...process.env, PLUGIN_DATA: dir, AGY_CLAUDE_STUDIO_NOTIFY_DATA_DIR: dir } });
+    assert.deepEqual(JSON.parse(answer), {});
+  }
 });
 
 test('Windows C# sources define native plugin installer contract and stay strictly C# 5 compatible', () => {

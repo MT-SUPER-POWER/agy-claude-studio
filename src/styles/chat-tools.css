@@ -210,6 +210,34 @@ html[data-ag-cs-style][data-ag-cs-glass="on"] .ag-cs-file-menu {
   border-color: var(--ag-cs-warn-border, rgba(217, 83, 79, 0.4));
 }
 
+/* Conversation AI rename menu item */
+html[data-ag-cs-style] .ag-cs-smart-rename-item {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+}
+html[data-ag-cs-style] .ag-cs-smart-rename-item[data-ag-cs-smart-rename-active] {
+  background: var(--ag-cs-hover-wash, var(--accent, rgba(128, 128, 128, 0.12)));
+  color: var(--foreground, currentColor);
+}
+html[data-ag-cs-style] .ag-cs-smart-rename-item:focus-visible,
+html[data-ag-cs-style] .ag-cs-smart-rename-item[data-ag-cs-smart-rename-active="keyboard"] {
+  outline: 2px solid var(--ag-cs-accent, currentColor);
+  outline-offset: -2px;
+}
+/* The native menu retains its roving selection on the last registered item. */
+html[data-ag-cs-style] [role="menu"][data-ag-cs-smart-rename-current] [role="menuitem"][data-highlighted] {
+  background-color: transparent !important;
+  color: var(--secondary-foreground, var(--foreground, currentColor));
+}
+html[data-ag-cs-style] .ag-cs-smart-rename-svg {
+  flex-shrink: 0;
+  color: var(--muted-foreground, currentColor);
+}
+html[data-ag-cs-style] .ag-cs-smart-rename-item[data-ag-cs-smart-rename-active] > .ag-cs-smart-rename-svg {
+  color: var(--ag-cs-accent, var(--foreground, currentColor));
+}
+
 /* ── 16. In-Chat Local Script Output Card (0-Token, No AI Trigger) ──────── */
 .ag-cs-script-chat-card {
   position: fixed;

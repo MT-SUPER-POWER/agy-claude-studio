@@ -85,6 +85,8 @@
     .setting-cluster .compact-preset-box {
       padding: 4px 0 3px;
     }
+    .setting-cluster .smart-rename-notice[hidden] { display: none; }
+
     .setting-cluster .ai-tr-warn-banner {
       margin: 2px 0 6px;
     }
@@ -441,7 +443,8 @@
       flex-direction: column;
       gap: 6px;
     }
-    .compact-preset-input {
+    .compact-preset-input,
+    .smart-rename-input {
       width: 100%;
       min-height: 62px;
       resize: vertical;
@@ -456,7 +459,8 @@
       outline: none;
       transition: border-color 140ms ease;
     }
-    .compact-preset-input:focus {
+    .compact-preset-input:focus,
+    .smart-rename-input:focus {
       border-color: var(--brand-accent);
     }
     .compact-preset-foot {
@@ -485,7 +489,8 @@
       color: var(--fg);
       cursor: pointer;
     }
-    button.compact-preset-save:disabled {
+    button.compact-preset-save:disabled,
+    button.smart-rename-save[aria-disabled="true"] {
       opacity: 0.45;
       cursor: default;
     }

@@ -44,6 +44,7 @@
       if (msg.type === 'ag-cs:host-focus' && typeof msg.focused === 'boolean') {
         if (msg.focused === chatFrameFocused) return;
         chatFrameFocused = msg.focused;
+        if (chatFrameFocused && activeTab === 'settings') refreshRenameSettings();
         if (chatFrameFocused) refreshChatData({ fresh: true });
         else scheduleChatPoll({ rescheduleInspector: true });
         return;
@@ -1030,6 +1031,13 @@
     void refreshStatus();
     void checkUpdateSilently();
     void loadNotifyConfig();
+    function refreshRenameSettings() {
+      if (typeof smartRenameState !== 'undefined' && typeof updateSmartRenameConfig === 'function') {
+        void updateSmartRenameConfig();
+      }
+    }
+    refreshRenameSettings();
+    if (typeof installSmartRenameReceiver === 'function') installSmartRenameReceiver(window, document);
     void loadAiTranslateConfig({ silent: true });
     void loadScripts();
     function isStudioFrameVisible() {
@@ -1172,6 +1180,7 @@
       });
     }
     window.addEventListener('focus', () => {
+      if (activeTab === 'settings') refreshRenameSettings();
       if (chatFrameFocused) return;
       chatFrameFocused = true;
       refreshChatData({ fresh: true });

@@ -18,6 +18,9 @@ Everyday preferences can be toggled live in **Claude Studio → Settings** and p
 | `notify.json` | 手机推送渠道与 Webhook 密钥（严格隔离，不写入 `config.json`，不注入渲染进程） |
 | `ai-translate.json` | 思考翻译服务、模型与可选的独立密钥 / Thought translation provider, models and optional provider-specific keys |
 | `notify-state.json` | 手机推送运行时状态记录 |
+| `smart-rename.json` | 自动重命名时机与标题文案，供手动和自动重命名共用 / Auto-rename timing and title prompts shared by manual and automatic runs |
+| `smart-rename/` | 临时会话标识、创建记录与重命名去重状态 / Temporary conversation IDs, pending creates and rename deduplication state |
+| `smart-rename-last-error.json` | 最近一次自动重命名失败的诊断代码与时间 / Diagnostic code and time of the latest automatic rename failure |
 | `scripts.json` | 「工具」页自定义脚本列表（自定义脚本文件保存在 `scripts/ops/`） |
 | `i18n-packs/` | 按需下载并通过 SHA-256 校验的多语种离线语言包缓存 |
 
@@ -26,6 +29,22 @@ Everyday preferences can be toggled live in **Claude Studio → Settings** and p
 The **Main conversations only** push setting (`suppressChildNotifications` in `notify.json`) defaults to on, including existing files without the key. Turn it off to allow recognized child-session notifications, subject to the other push settings.
 
 已保存的翻译密钥不会返回到设置表单，也不写入可导出的普通配置。 / Saved translation keys are never returned to the form or included in ordinary settings exports.
+
+#### AI 重命名 / AI Rename
+
+在 **设置 → 效率 → 对话菜单显示 AI 重命名** 可分别调整侧栏里的手动入口和自动整理时机。关闭手动菜单入口后，已设置的自动整理时机仍生效。自动整理只处理尚无自定义标题的主对话，达到选定的实质轮次且正常完成后运行。
+
+Use **Settings → Efficiency → Show AI Rename in chat menus** to configure the manual menu and auto-rename timing independently. Automatic runs only apply to main conversations without a custom title, after the selected substantive turn completes successfully.
+
+| `smart-rename.json` 字段 / Field | 可选值 / Values | 默认值 / Default |
+| --- | --- | --- |
+| `autoMode` | `'off'`（关闭 / Disabled）, `'turn1'`, `'turn2'` | `'off'` |
+| `promptPreset` | `'verb'`（动宾 / Verb-object）, `'topic'`, `'concise_en'`, `'custom'` | `'verb'` |
+| `customPrompt` | 自定义标题要求，最多 1200 个字符 / Custom title instructions, up to 1,200 characters | `''` |
+
+每次生成会把精简对话摘要与标题要求交给宿主的 Hydrogen（`flash_lite`）临时会话，结果检查通过后写入源对话标题。临时会话使用宿主的工具权限。
+
+Each run sends a short conversation digest and title instructions to Hydrogen (`flash_lite`) in a temporary host conversation. The title is applied after the result passes validation. The temporary conversation uses the host's tool permissions.
 
 ---
 
@@ -60,6 +79,7 @@ The **Main conversations only** push setting (`suppressChildNotifications` in `n
 | --- | --- | --- | --- |
 | `stepTimelineStyle` | `'card'` \| `'guide'` \| `'off'` | `'card'` | 消息流思考与工具步骤视觉风格（卡片 / 导引线 / 原生） / Stream step visual style |
 | `workedForSummary` | `boolean` | `true` | 原生「已运行」折叠头右侧显示进度/工具/思考统计摘要 / Summary counts beside collapsed Worked-for header |
+| `smartRenameMenu` | `boolean` | `true` | 在侧栏对话菜单显示 AI 重命名 / Show AI Rename in sidebar conversation menus |
 | `conversationFork` | `boolean` | `true` | 消息级会话分支按钮与侧栏分支标记（宿主原生启用时自动退让） / Message-level conversation forking & badges |
 | `periodicSelector` | `boolean` | `true` | Gemini 4 元素周期表模型选择器 / Gemini 4 Periodic Table model picker |
 | `orchestratorSwitch` | `boolean` | `true` | 底栏编排模式（Orchestrator）快捷开关 / Composer Orchestrator quick switch |

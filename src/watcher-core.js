@@ -488,7 +488,8 @@ async function startWatchController(options = {}) {
           const nextCssHash = freshCdp.computeHash(freshCdp.readCss());
           if (nextCodeHash === currentCodeHash && nextCssHash === currentCssHash) {
             configExpr = freshCdp.buildConfigScriptExpression(currentConfig, currentCodeHash);
-            refreshOnly = true;
+            refreshOnly = Boolean(configExpr);
+            if (!refreshOnly) expr = freshCdp.buildInjectExpression(currentConfig);
           } else {
             currentCodeHash = nextCodeHash;
             currentCssHash = nextCssHash;

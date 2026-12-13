@@ -497,6 +497,25 @@
     fileMenuCopyFailed: ['复制失败', '複製失敗', '複製失敗', 'Could not copy the path', 'パスをコピーできませんでした'],
     fileMenuCopied: ['已复制完整路径', '已複製完整路徑', '已複製完整路徑', 'Full path copied', 'フルパスをコピーしました'],
 
+    // ── Smart Conversation Rename ────────────────────────────────────────────
+    smartRenameMenuLabel: ['AI 重命名', 'AI 重新命名', 'AI 改名', 'AI Rename', 'AI で名前を変更'],
+    smartRenameRunning: [
+      '正在用 Hydrogen 生成标题…',
+      '正在用 Hydrogen 生成標題…',
+      '正喺度用 Hydrogen 生成標題…',
+      'Generating title with Hydrogen…',
+      'Hydrogen でタイトルを生成中…',
+    ],
+    smartRenameDone: ['已重命名为：', '已重新命名為：', '已改名做：', 'Renamed to: ', '名前を変更しました: '],
+    smartRenameOpen: ['请打开 Studio 面板后重试', '請開啟 Studio 面板後重試', '請打開 Studio 面板再試', 'Open Studio and try again', 'Studio を開いて再試行してください'],
+    smartRenameTimeout: ['生成标题超时', '產生標題逾時', '生成標題逾時', 'Title generation timed out', 'タイトル生成がタイムアウトしました'],
+    smartRenameChanged: ['标题已更改，已保留现有标题', '已保留變更後的標題', '已保留改好嘅標題', 'Kept the updated title', '変更後のタイトルを保持しました'],
+    smartRenameBusy: ['此对话正在生成标题', '此對話正在產生標題', '呢個對話生成緊標題', 'Already generating a title for this chat', 'この会話のタイトルを生成中です'],
+    smartRenameCleanup: ['临时会话清理失败', '暫存對話清理失敗', '清理臨時對話失敗', 'Temporary chat cleanup failed', '一時会話を削除できませんでした'],
+    smartRenameFailed: ['AI 重命名失败', 'AI 重新命名失敗', 'AI 改名失敗咗', 'AI rename failed', 'AI 名前の変更に失敗しました'],
+    smartRenameEmpty: ['对话内容不足，暂无法总结标题', '對話內容不足，暫無法總結標題', '對話內容唔夠，暫時未總結到標題', 'Not enough conversation content to summarize', '要約できる会話内容が不足しています'],
+    smartRenameUnavailable: ['AI 重命名暂不可用', 'AI 重新命名暫不可用', 'AI 改名暫時唔用得', 'AI rename unavailable', 'AI 名前の変更を利用できません'],
+
     // ── Quota Exhausted Auto-Retry ───────────────────────────────────────────
     quotaAutoRetryLabel: [
       '额度恢复后自动重试',

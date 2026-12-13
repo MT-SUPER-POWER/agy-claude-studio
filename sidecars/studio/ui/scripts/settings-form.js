@@ -158,7 +158,7 @@
         key === 'glassEffect' || key === 'orchestratorSwitch' || key === 'pluginPageTranslate' ||
         key === 'thoughtTranslate' || key === 'toolbarPluginPin' || key === 'workedForSummary' ||
         key === 'conversationFork' || key === 'quotaAutoRetry' || key === 'compactEnhance' ||
-        key === 'geminiLoader' || key === 'hudTopBarQuota'
+        key === 'geminiLoader' || key === 'hudTopBarQuota' || key === 'smartRenameMenu'
       ) return cfg[key] !== false;
       if (key === 'mascot') return cfg[key] === 'crab';
       if (key === 'pinRightPane') return getEffectivePinRightPane(cfg) === 'studio';
@@ -179,7 +179,9 @@
       return cfg[key];
     }
 
-    function buildStandardRow(key, cfg, t, statsOn, { attached = false, smallSwitch = false, segmented = false, hideDesc = undefined } = {}) {
+    function buildStandardRow(key, cfg, t, statsOn, {
+      attached = false, smallSwitch = false, segmented = false, hideDesc = undefined, onSelect = null,
+    } = {}) {
       const itemDef = t.items?.[key];
       if (!itemDef) return null;
       const [labelText, descText, options] = itemDef;
@@ -238,6 +240,7 @@
         }));
       } else {
         const sel = document.createElement('select');
+        if (onSelect) sel.setAttribute('aria-label', labelText);
         sel.disabled = dimmed;
         const currentVal = getSelectCurrentValue(key, cfg);
         const langPacks = Array.isArray(lastStatus?.i18nPack?.packs) ? lastStatus.i18nPack.packs : [];
@@ -255,7 +258,7 @@
           if (currentVal === val) opt.selected = true;
           sel.appendChild(opt);
         }
-        sel.addEventListener('change', () => saveOne(key, sel.value));
+        sel.addEventListener('change', () => onSelect ? onSelect(sel.value) : saveOne(key, sel.value));
         row.appendChild(sel);
       }
       return row;
@@ -615,10 +618,11 @@
       const nextKey = buildFormRenderKey(cfg);
       if (!force && container.childElementCount > 0) {
         if (nextKey === lastFormRenderKey) return;
-        const activeCompactInput = container.querySelector('.compact-preset-input');
+        const activeCompactInput = container.querySelector('[data-cluster-parent="compactEnhance"] .compact-preset-input');
         if (activeCompactInput && (document.activeElement === activeCompactInput || compactDraftDirty)) {
           return;
         }
+        if (document.activeElement?.classList?.contains?.('smart-rename-input')) return;
         if (document.activeElement?.closest?.('.ai-tr-card') || aiTrState.dirty) {
           return;
         }
@@ -1102,6 +1106,39 @@
             continue;
           }
 
+          if (key === 'smartRenameMenu') {
+            if (typeof hasSmartRenameControls !== 'function' || !hasSmartRenameControls()) continue;
+            const mainRow = buildStandardRow('smartRenameMenu', cfg, t, statsOn);
+            const isOpen = expandedClusters.has('smartRenameMenu');
+            const cluster = createClusterWrapper('smartRenameMenu');
+            if (mainRow) {
+              const lbl = mainRow.querySelector('.row-label');
+              if (lbl) {
+                lbl.classList.add('cluster-parent-trigger');
+                lbl.addEventListener('click', () => toggleClusterExpanded('smartRenameMenu'));
+              }
+              cluster.appendChild(mainRow);
+            }
+            cluster.appendChild(
+              buildClusterSummaryBtn(
+                'smartRenameMenu',
+                formatSmartRenameSummary(cfg, t),
+                isOpen,
+                subT.edit || '编辑',
+                subT.collapse || '收起'
+              )
+            );
+            if (isOpen) {
+              const drawer = document.createElement('div');
+              drawer.className = 'cluster-drawer';
+              drawer.append(...buildSmartRenameControls(cfg, t, statsOn));
+              cluster.appendChild(drawer);
+            }
+            syncSmartRenameCluster(cluster, cfg, t);
+            body.appendChild(cluster);
+            continue;
+          }
+
           if (key === 'inlineStats') {
             consumedKeys.add('ringMode');
             consumedKeys.add('quotaRingStyle');
@@ -1445,8 +1482,9 @@
         } else if (focusTarget.kind === 'row-control') {
           const rowNode = container.querySelector?.(`[data-row-key="${focusTarget.rowKey}"]`);
           if (rowNode) {
-            const tagSel = focusTarget.tag === 'SELECT' ? 'select' : focusTarget.tag === 'BUTTON' ? 'button' : 'input';
+            const tagSel = focusTarget.tag.toLowerCase();
             restoreEl = rowNode.querySelector?.(tagSel) || rowNode.querySelector?.('input, select, button');
+            if (restoreEl?.disabled) restoreEl = rowNode.querySelector?.('textarea:not(:disabled)') || null;
           } else if (focusTarget.clusterParent) {
             restoreEl = container.querySelector?.(`button.cluster-summary-btn[data-cluster-key="${focusTarget.clusterParent}"]`)
               || container.querySelector?.(`[data-row-key="${focusTarget.clusterParent}"] input, [data-row-key="${focusTarget.clusterParent}"] select`);

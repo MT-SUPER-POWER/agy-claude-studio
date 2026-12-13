@@ -60,6 +60,7 @@ const ALL_OFF_CONFIG = {
   compactChatLayout: false,
   windowUnreadBadge: false,
   conversationFork: false,
+  smartRenameMenu: false,
   thoughtTranslate: false,
   thoughtAutoTranslate: false,
   thoughtAutoExpand: false,
@@ -488,12 +489,12 @@ test('config schema supports quotaAutoRetry, compactEnhance, and logoInk=host', 
 test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, and accurate all-off badges', () => {
   const i18nStart = STUDIO_HTML.indexOf('const PALETTE_OPTS = {');
   const groupEnd = STUDIO_HTML.indexOf('const ALL_SETTINGS_GROUP_IDS =');
-  const dimStart = STUDIO_HTML.indexOf('function isUsageStatsOn(cfg) {');
+  const dimStart = STUDIO_HTML.indexOf('function formatSmartRenameSummary(');
   const dimEnd = STUDIO_HTML.indexOf('let lastFormRenderKey =');
   assert.ok(i18nStart > 0 && groupEnd > i18nStart && dimStart > 0 && dimEnd > dimStart);
 
   const api = vm.runInNewContext(
-    `${STUDIO_HTML.slice(i18nStart, groupEnd)}\n${STUDIO_HTML.slice(dimStart, dimEnd)}\n({ TEXTS, GROUP_DEFS, SUB_ROW_KEYS, ATTACHED_SUB_KEYS, isRowCollapsedByParent, isRowDimmed, getGroupBadgeInfo })`,
+    `${STUDIO_HTML.slice(i18nStart, groupEnd)}\n${STUDIO_HTML.slice(dimStart, dimEnd)}\n({ TEXTS, GROUP_DEFS, SUB_ROW_KEYS, ATTACHED_SUB_KEYS, smartRenameState, isRowCollapsedByParent, isRowDimmed, getGroupBadgeInfo })`,
     { Set, Array, Object },
   );
 
@@ -501,6 +502,9 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     const items = api.TEXTS[lang]?.items;
     assert.ok(items?.quotaAutoRetry?.[0] && items?.quotaAutoRetry?.[1], `${lang} must define quotaAutoRetry`);
     assert.ok(items?.compactEnhance?.[0] && items?.compactEnhance?.[1], `${lang} must define compactEnhance`);
+    assert.deepEqual(Array.from(items.smartRenameAutoMode[2], ([value]) => value), ['off', 'turn1', 'turn2']);
+    assert.deepEqual(Array.from(items.smartRenamePreset[2], ([value]) => value), ['verb', 'topic', 'concise_en', 'custom']);
+    assert.ok(Object.values(api.TEXTS[lang].subCluster.smartRename).every(Boolean));
     assert.ok(items?.workedForSummary?.[0] && items?.workedForSummary?.[1], `${lang} must define workedForSummary`);
     assert.ok(items?.conversationFork?.[0] && items?.conversationFork?.[1], `${lang} must define conversationFork`);
     assert.ok(items?.contextMenus?.[0] && items?.contextMenus?.[1], `${lang} must define contextMenus`);
@@ -569,6 +573,7 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     'quotaAutoRetry',
     'compactEnhance',
     'compactPreset',
+    'smartRenameMenu',
   ]);
   assert.deepEqual(byId.thought, [
     'thoughtTranslate',
@@ -634,18 +639,26 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     '0/4 on',
     'homeRipple must not count when homeLayout is off',
   );
-  assert.equal(api.getGroupBadgeInfo('efficiency', ALL_OFF_CONFIG, t, false).text, '0/10 on');
+  assert.equal(api.getGroupBadgeInfo('efficiency', ALL_OFF_CONFIG, t, false).text, '0/11 on');
+  const noRenamePreference = { ...ALL_OFF_CONFIG };
+  delete noRenamePreference.smartRenameMenu;
+  assert.equal(api.getGroupBadgeInfo('efficiency', noRenamePreference, t, false).text, '1/11 on');
+  assert.equal(api.getGroupBadgeInfo('efficiency', { ...ALL_OFF_CONFIG, smartRenameMenu: true }, t, false).text, '1/11 on');
+  api.smartRenameState.autoMode = 'turn1';
+  assert.equal(api.getGroupBadgeInfo('efficiency', ALL_OFF_CONFIG, t, false).text, '1/11 on');
+  assert.equal(api.getGroupBadgeInfo('efficiency', noRenamePreference, t, false).text, '1/11 on');
+  api.smartRenameState.autoMode = 'off';
   for (const ctxKey of ['fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu']) {
     assert.equal(
       api.getGroupBadgeInfo('efficiency', { ...ALL_OFF_CONFIG, [ctxKey]: true }, t, false).text,
-      '1/10 on',
+      '1/11 on',
       `single enabled ${ctxKey} counts as 1 composite context menu item`,
     );
     const omitted = { ...ALL_OFF_CONFIG };
     delete omitted[ctxKey];
     assert.equal(
       api.getGroupBadgeInfo('efficiency', omitted, t, false).text,
-      '1/10 on',
+      '1/11 on',
       `omitted ${ctxKey} defaults ON and counts as 1 composite item`,
     );
   }
@@ -657,7 +670,7 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
       pluginCardContextMenu: true,
       fileTreeContextMenu: true,
     }, t, false).text,
-    '1/10 on',
+    '1/11 on',
     'all 4 enabled context menus count as 1 composite item',
   );
   assert.equal(api.getGroupBadgeInfo('thought', ALL_OFF_CONFIG, t, false).text, '0/2 on');
@@ -807,6 +820,8 @@ test('style.css has zero unguarded host visual rules active when all switches ar
     if (/\[data-testid="context-usage-indicator"\]\[data-ag-cs-native-ctx-(?:pct\]|level="(?:warn|danger)"\])/.test(sel)) return true;
     // Exact P13 runtime-owned host markers, stripped on feature disable or uninstall.
     if (/\[data-ag-cs-(?:tree-row="1"|project-active="1"|empty-placeholder="hidden")\]/.test(sel)) return true;
+    // Only the open conversation menu can be marked while AI Rename has focus.
+    if (/\[role="menu"\]\[data-ag-cs-smart-rename-current\]/.test(sel)) return true;
     if (/data-ag-cs-(dock-open|dock-solo|dock-inset|dock-dragging|dock-hidden|docked-slot|dock-aux-max|periodic-open|glass-search|caret-host|caret-typing|caret-visible|convo-crab|crab-anchor|crab-tucked|crab-lifted|home-crab-tips|home-sheet|in-home|inline-model-wrap|has-effort|has-hud-widgets|has-periodic|has-pin|has-glyph|takeover|thought-scroll|queued|quota-retry|quota-banner|quota-slot|quota-slim-active|quota-head|quota-head-has-close|quota-unwrap|quota-title|quota-no-icon|quota-body|quota-summary|quota-actions|quota-plans-hidden|quota-close|quota-trim-turn|quota-typea-hidden|gemini-loader-host|hud-compact|cjk|placeholder|rim|smooth-caret)/.test(sel)) return true;
     if (/\.ag-cs-|#ag-cs-/.test(sel)) return true;
     // Pure variable definitions on html[data-ag-cs-style] / palette="host" (no visual property mutations on host elements)
@@ -903,7 +918,7 @@ test('all-off owns no resources; the same controller can wake and sleep repeated
     assertIdle();
     assert.equal(dom.observerConstructions(), 0);
     assert.equal(host.hasAttribute('data-ag-cs-rim'), false);
-    for (const singleSwitch of [{ compactChatLayout: true }, { windowUnreadBadge: true }, { fileLinkContextMenu: true }, { imageContextMenu: true }, { pluginCardContextMenu: true }, { fileTreeContextMenu: true }, { conversationFork: true }, { glassEffect: true }, { usageStatsEnabled: true }, { quotaAutoRetry: true }, { thoughtTranslate: true },
+    for (const singleSwitch of [{ compactChatLayout: true }, { windowUnreadBadge: true }, { fileLinkContextMenu: true }, { imageContextMenu: true }, { pluginCardContextMenu: true }, { fileTreeContextMenu: true }, { conversationFork: true }, { smartRenameMenu: true }, { glassEffect: true }, { usageStatsEnabled: true }, { quotaAutoRetry: true }, { thoughtTranslate: true },
       { sidebarPolish: true }, { sidebarEmptyCollapse: true }, { sidebarExtensionsSection: true }]) {
       ctl.refreshConfig(singleSwitch);
       const active = dom.resources();
@@ -926,6 +941,21 @@ test('all-off owns no resources; the same controller can wake and sleep repeated
   } finally { dom.cleanup(); }
 });
 
+test('an upgraded renderer with a dormant local profile stays asleep until explicitly enabled', () => {
+  const dom = createDomSandbox();
+  const { smartRenameMenu, ...legacy } = ALL_OFF_CONFIG;
+  const { smartRenameMenu: defaultMenu, ...base } = cdp.DEFAULT_CONFIG;
+  dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(legacy));
+  dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(base));
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
+    assert.equal(dom.observerConstructions(), 0);
+    dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: false });
+    dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: true });
+    assert.ok(dom.observerConstructions() > 0);
+  } finally { dom.window.__agClaudeStudio?.destroy(); }
+});
+
 test('dormancy classification accounts for every default and config validator', () => {
   const a = RUNTIME.indexOf('  function isAllFeaturesDisabled(');
   const b = RUNTIME.indexOf('\n  }', a) + 4;
@@ -943,6 +973,13 @@ test('dormancy classification accounts for every default and config validator', 
   }
   assert.equal(disabled({ ...ALL_OFF_CONFIG, translationDepth: 'keep-terms' }), true, 'term overlay has no independent lifecycle');
   const { sidebarPolish, sidebarEmptyCollapse, sidebarExtensionsSection, ...previousConfig } = ALL_OFF_CONFIG;
+  delete previousConfig.smartRenameMenu;
+  const upgrade = cdp.upgradePersistedConfig(previousConfig);
+  assert.equal(upgrade.migrated, true);
+  assert.equal(upgrade.config.smartRenameMenu, false);
+  assert.equal(cdp.upgradePersistedConfig(upgrade.config).migrated, false);
+  assert.equal(cdp.sanitizeConfig({ ...previousConfig, glassEffect: true }).smartRenameMenu, true);
+  assert.equal(cdp.sanitizeConfig({ ...previousConfig, smartRenameMenu: true }).smartRenameMenu, true);
   assert.equal(disabled(previousConfig), true, 'previous configs lacking the opt-in sidebar keys stay dormant');
   assert.equal(disabled({ ...ALL_OFF_CONFIG, receivePrerelease: false, thoughtTranslate: true }), false, 'thoughtTranslate wakes runtime without receivePrerelease');
   assert.equal(disabled({ ...ALL_OFF_CONFIG, conversationFork: false, glassEffect: false, sidebarGlassOpacity: 40 }), true, 'non-default sidebarGlassOpacity stays dormant when glassEffect is off');

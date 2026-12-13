@@ -1503,7 +1503,7 @@ test('Studio settings context menu renders 1 master switch + collapsible 2x2 pil
   assert.ok(postActionIdx > 0);
   vm.runInContext(
     [
-      ...['localization.js', 'settings-state.js', 'theme.js', 'settings-options.js', 'settings-form.js'].map(readSettingsScript),
+      ...['localization.js', 'settings-state.js', 'theme.js', 'smart-rename.js', 'settings-options.js', 'settings-form.js'].map(readSettingsScript),
       actionsSrc.slice(0, postActionIdx),
       'function getT() { return TEXTS[currentConfig?.language] || TEXTS["zh-CN"]; }',
     ].join('\n'),

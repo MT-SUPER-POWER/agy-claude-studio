@@ -44,6 +44,7 @@
   "imageContextMenu": true,
   "pluginCardContextMenu": true,
   "fileTreeContextMenu": true,
+  "smartRenameMenu": true,
   "compactChatLayout": false,
   "windowUnreadBadge": false,
   "conversationFork": true,

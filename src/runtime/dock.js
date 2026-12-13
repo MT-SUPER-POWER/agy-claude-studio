@@ -1386,6 +1386,16 @@
     return { ...chosen, activeCid, matched };
   }
 
+  function getStudioCommandFrame() {
+    const found = findLiveStudioSlot();
+    if (!found || (found.slotCid && !found.matched && !found.isVisible)) return null;
+    const { iframe: frame, slot } = found;
+    const src = frame.getAttribute('src');
+    const origin = dockWidthTargetOrigin(src, slot.getAttribute('data-sidecar-url'), slot.getAttribute('data-sidecar-id'));
+    if (!origin || !frame.isConnected || !frame.contentWindow) return null;
+    return { frame, slot, src, origin, win: frame.contentWindow };
+  }
+
   function isAuxPaneMaximized(split) {
     if (!split) return false;
     const trans = split.getAttribute?.('data-split-transition') || '';
@@ -3002,7 +3012,7 @@
   }
 
   return {
-    openRightSidecarPane, openStudioPane, syncPinRightPane, pinnedDock,
+    openRightSidecarPane, openStudioPane, getStudioCommandFrame, syncPinRightPane, pinnedDock,
     detachAllThemeSyncIframes, detachAllConvoSyncIframes, teardownPinnedStudioDock,
     syncAllStudioIframesHostTheme, syncAllStudioIframesHostFocus, notifyStudioIframesActivityHint, syncStudioActivityDomHint, ensureHostThemeBodyObserved, ensureHostThemeObserver,
     teardownHostThemeObserver, onWindowHostThemeMessage, invalidateHostSidecarPluginsCache,
