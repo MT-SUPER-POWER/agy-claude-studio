@@ -508,7 +508,7 @@ test('terminal punctuation or MAX_TOKENS fails on the first idle poll', async t 
       return res;
     } });
     assert.equal(result.reason, 'generation_failed');
-    assert.equal(reads, 2);
+    assert.equal(reads, 4); // 1 source + 1 idle poll + 2 cleanup integrity checks (no extra poll iterations)
     assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'));
   }
 });
@@ -553,4 +553,253 @@ test('live tasks read the identity directory once for thousands of historical ID
     fetchFn: async url => Response.json(url.endsWith('ListConversations') ? { conversations: [] } : { trajectorySummaries: index }),
   });
   assert.deepEqual([reads, probes], [1, 0]);
+});
+
+test('auto-rename skips before create when an active child subagent references parentConversationId', async t => {
+  for (const status of ['CASCADE_RUN_STATUS_RUNNING', 2, 'CASCADE_RUN_STATUS_CANCELLING']) {
+    const f = fixture(t);
+    core.saveConfig(f.opts.dataDir, 'turn1');
+    const childId = randomUUID();
+    const result = await f.run({
+      autoMode: 'turn1',
+      callLs: async (...args) => {
+        const res = await f.opts.callLs(...args);
+        if (res.data.trajectorySummaries) {
+          res.data.trajectorySummaries[childId] = {
+            status,
+            trajectoryMetadata: { parentConversationId: f.cid },
+          };
+        }
+        return res;
+      },
+    });
+    assert.deepEqual(result, { ok: false, reason: 'subagent' }, String(status));
+    assert.ok(!f.calls.some(([m]) => m === 'CreateConversation'));
+    assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'));
+  }
+});
+
+test('auto-rename aborts before write if an active child subagent appears during generation', async t => {
+  for (const status of ['CASCADE_RUN_STATUS_RUNNING', 2, 'CASCADE_RUN_STATUS_CANCELLING']) {
+    const f = fixture(t);
+    core.saveConfig(f.opts.dataDir, 'turn1');
+    const childId = randomUUID();
+    let phase = 0;
+    const result = await f.run({
+      autoMode: 'turn1',
+      confirm: async () => { phase++; },
+      callLs: async (...args) => {
+        const res = await f.opts.callLs(...args);
+        if (res.data.trajectorySummaries && phase >= 2) {
+          res.data.trajectorySummaries[childId] = {
+            status,
+            trajectoryMetadata: { parentConversationId: f.cid },
+          };
+        }
+        return res;
+      },
+    });
+    assert.deepEqual(result, { ok: false, reason: 'subagent' }, String(status));
+    assert.ok(f.calls.some(([m]) => m === 'CreateConversation'));
+    assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'));
+    assert.equal(f.calls.at(-1)[0], 'DeleteConversation');
+  }
+});
+
+test('completed child, unrelated parent child, and /btw side-question child do not block auto-rename', async t => {
+  const cases = [
+    { name: 'completed child', child: cid => ({ status: 'CASCADE_RUN_STATUS_IDLE', trajectoryMetadata: { parentConversationId: cid } }) },
+    { name: 'other parent child', child: () => ({ status: 'CASCADE_RUN_STATUS_RUNNING', trajectoryMetadata: { parentConversationId: randomUUID() } }) },
+    { name: 'isSideQuestion flag', child: cid => ({ status: 'CASCADE_RUN_STATUS_RUNNING', isSideQuestion: true, trajectoryMetadata: { parentConversationId: cid } }) },
+    { name: 'sideQuestionCascadeIds index', child: cid => ({ status: 'CASCADE_RUN_STATUS_RUNNING', trajectoryMetadata: { parentConversationId: cid } }),
+      parentAnnotations: childId => ({ sideQuestionCascadeIds: [childId] }) },
+    { name: 'sideQuestionTitles index', child: cid => ({ status: 'CASCADE_RUN_STATUS_RUNNING', trajectoryMetadata: { parentConversationId: cid } }),
+      parentAnnotations: childId => ({ sideQuestionTitles: { [childId]: 'btw' } }) },
+  ];
+  for (const spec of cases) {
+    const f = fixture(t);
+    core.saveConfig(f.opts.dataDir, 'turn1');
+    const childId = randomUUID();
+    const result = await f.run({
+      autoMode: 'turn1',
+      callLs: async (...args) => {
+        const res = await f.opts.callLs(...args);
+        if (res.data.trajectorySummaries) {
+          res.data.trajectorySummaries[childId] = spec.child(f.cid);
+          if (spec.parentAnnotations) {
+            res.data.trajectorySummaries[f.cid].annotations = spec.parentAnnotations(childId);
+          }
+        }
+        return res;
+      },
+    });
+    assert.deepEqual(result, { ok: true, title: '修复登录' }, spec.name);
+    assert.ok(f.calls.some(([m]) => m === 'UpdateConversationAnnotations'), spec.name);
+  }
+});
+
+test('tagged Stop arriving before CreateConversation timeout hands off cleanup to the original job', async t => {
+  const f = fixture(t);
+  let stopHandled = false;
+  let deletesDuringStop = -1;
+  const result = await f.run({
+    callConv: async (method, body, options) => {
+      if (method === 'CreateConversation') {
+        await f.opts.callConv(method, body, options);
+        stopHandled = await isInternalStop({ conversationId: f.tmp, tags: [body.tags[1]] }, f.opts);
+        deletesDuringStop = f.calls.filter(([m]) => m === 'DeleteConversation').length;
+        return { ok: false, reason: 'timeout' };
+      }
+      return f.opts.callConv(method, body, options);
+    },
+  });
+  const dir = path.join(f.opts.dataDir, 'smart-rename', 'creating');
+  assert.equal(stopHandled, true);
+  assert.equal(deletesDuringStop, 0);
+  assert.deepEqual(result, { ok: false, reason: 'timeout' });
+  assert.equal(f.calls.filter(([m]) => m === 'DeleteConversation').length, 1);
+  assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'));
+  assert.equal(fs.readdirSync(dir).length, 0);
+  assert.equal(core.isInternalConversation(f.opts.dataDir, f.tmp), true);
+});
+
+test('Stop-before-timeout handoff refuses to delete when user continued chatting in the temp conversation', async t => {
+  const f = fixture(t);
+  let stopHandled = false;
+  const result = await f.run({
+    callConv: async (method, body, options) => {
+      if (method === 'CreateConversation') {
+        await f.opts.callConv(method, body, options);
+        stopHandled = await isInternalStop({ conversationId: f.tmp, tags: [body.tags[1]] }, f.opts);
+        f.generated.push(user('继续追问'));
+        return { ok: false, reason: 'timeout' };
+      }
+      return f.opts.callConv(method, body, options);
+    },
+  });
+  const dir = path.join(f.opts.dataDir, 'smart-rename', 'creating');
+  assert.equal(stopHandled, true);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'timeout');
+  assert.equal(f.calls.filter(([m]) => m === 'DeleteConversation').length, 0);
+  assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'));
+  assert.equal(fs.readdirSync(dir).length, 0);
+});
+
+test('cleanup refuses deletion across early-Stop handoff and startup recovery when trajectory steps lag behind summary stepCount', async t => {
+  const f = fixture(t);
+  let lagSteps = true;
+  const laggedLs = async (method, body, options) => {
+    const res = await f.opts.callLs(method, body, options);
+    if (lagSteps && method === 'GetAllCascadeTrajectories' && res.data?.trajectorySummaries?.[f.tmp]) {
+      res.data.trajectorySummaries[f.tmp].stepCount = 4; // User continued chatting (4 steps) while steps RPC still returns 2-step prefix
+    }
+    return res;
+  };
+  const result = await f.run({
+    callLs: laggedLs,
+    callConv: async (method, body, options) => {
+      if (method === 'CreateConversation') {
+        await f.opts.callConv(method, body, options);
+        await isInternalStop({ conversationId: f.tmp, tags: [body.tags[1]] }, { ...f.opts, callLs: laggedLs });
+        return { ok: false, reason: 'timeout' };
+      }
+      return f.opts.callConv(method, body, options);
+    },
+  });
+  const dir = path.join(f.opts.dataDir, 'smart-rename', 'creating');
+  assert.equal(result.ok, false);
+  assert.equal(result.cleanupFailed, true);
+  assert.equal(f.calls.filter(([m]) => m === 'DeleteConversation').length, 0, 'must not delete lagged trajectory');
+  assert.ok(fs.readdirSync(dir).length >= 1, 'preserves recovery intent while trajectory is incomplete');
+
+  // Startup recovery also refuses deletion while stepCount > steps.length
+  await recoverSmartRenameTemps({ ...f.opts, callLs: laggedLs });
+  assert.equal(f.calls.filter(([m]) => m === 'DeleteConversation').length, 0, 'startup recovery refuses partial trajectory');
+  assert.ok(fs.readdirSync(dir).length >= 1, 'intent still preserved after partial startup recovery');
+
+  // Once the full 4-step trajectory (with user follow-up) becomes visible, startup recovery relinquishes ownership without deleting
+  lagSteps = false;
+  f.generated.push(user('第二轮提问'), assistant('第二轮回答'));
+  await recoverSmartRenameTemps(f.opts);
+  assert.equal(f.calls.filter(([m]) => m === 'DeleteConversation').length, 0, 'relinquishes continued conversation safely');
+  assert.equal(fs.readdirSync(dir).length, 0, 'cleans relinquished intent');
+});
+
+test('active child subagent guard normalizes UUID case, handles string enum "2", and allows terminal CANCELLED', async t => {
+  // Uppercase parentConversationId + string "2" must still block auto-rename
+  {
+    const f = fixture(t);
+    core.saveConfig(f.opts.dataDir, 'turn1');
+    const childId = randomUUID();
+    const res = await f.run({
+      autoMode: 'turn1',
+      callLs: async (method, body, options) => {
+        const out = await f.opts.callLs(method, body, options);
+        if (method === 'GetAllCascadeTrajectories') {
+          out.data.trajectorySummaries[childId] = {
+            status: '2',
+            stepCount: 2,
+            trajectoryMetadata: { parentConversationId: f.cid.toUpperCase() },
+          };
+        }
+        return out;
+      },
+    });
+    assert.equal(res.reason, 'subagent');
+    assert.ok(!f.calls.some(([m]) => m === 'CreateConversation'));
+  }
+
+  // Terminal CASCADE_RUN_STATUS_CANCELLED child must NOT false-block auto-rename
+  {
+    const f = fixture(t);
+    core.saveConfig(f.opts.dataDir, 'turn1');
+    const childId = randomUUID();
+    const res = await f.run({
+      autoMode: 'turn1',
+      callLs: async (method, body, options) => {
+        const out = await f.opts.callLs(method, body, options);
+        if (method === 'GetAllCascadeTrajectories') {
+          out.data.trajectorySummaries[childId] = {
+            status: 'CASCADE_RUN_STATUS_CANCELLED',
+            stepCount: 2,
+            trajectoryMetadata: { parentConversationId: f.cid.toUpperCase() },
+          };
+        }
+        return out;
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.title, '修复登录');
+  }
+});
+
+test('cross-host startup recovery preserves foreign-host intents on http_404 and prioritizes current host', async t => {
+  const f = fixture(t);
+  const dir = await loseReply(f);
+  const [baseName] = fs.readdirSync(dir);
+  const suffixed = path.join(dir, baseName + '-' + f.tmp);
+  fs.renameSync(path.join(dir, baseName), suffixed);
+
+  // Host B (different LS address) receives http_404 -> must preserve Host A's intent
+  const hostBEnv = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:6666', ANTIGRAVITY_CSRF_TOKEN: 'host-b' };
+  await recoverSmartRenameTemps({
+    ...f.opts,
+    env: hostBEnv,
+    callConv: async (method) => {
+      if (method === 'GetConversation') return { ok: false, reason: 'http_404' };
+      return good({});
+    },
+  });
+  assert.equal(fs.existsSync(suffixed), true, 'foreign host http_404 must not discard Host A recovery intent');
+
+  // Host A (matching LS address) receives http_404 -> safely marks already cleaned and discards intent
+  await recoverSmartRenameTemps({
+    ...f.opts,
+    callConv: async (method) => {
+      if (method === 'GetConversation') return { ok: false, reason: 'http_404' };
+      return good({});
+    },
+  });
+  assert.equal(fs.existsSync(suffixed), false, 'matching host http_404 cleans already-deleted intent');
 });

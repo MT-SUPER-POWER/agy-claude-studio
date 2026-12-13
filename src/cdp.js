@@ -346,6 +346,26 @@ function writeFileAtomic(filePath, content) {
   }
 }
 
+// Self-contained mirror of src/ui-runtime.js:isAllFeaturesDisabled so hot-reloading cdp.js
+// in an already-running Sidecar process (whose require.cache still holds an older ui-runtime.js)
+// never throws a TypeError during config sanitization.
+function isAllFeaturesDisabled(cfg) {
+  // Child settings (ripple, placeholder, page translation, translation depth, effort accent, HUD children under
+  // usageStatsEnabled, compact preset/text and pinned IDs) have no independent renderer lifecycle when their parent
+  // toggle is off. Schema/launcher/channel/polling settings alone likewise need no renderer hooks.
+  return cfg.language === 'en' && cfg.palette === 'host' && cfg.homeLayout === 'off' &&
+    cfg.stepTimelineStyle === 'off' && cfg.mascot === 'off' && cfg.logoInk === 'host' &&
+    cfg.pinRightPane === 'off' && cfg.effortSliderStyle === 'off' &&
+    cfg.compactChatLayout !== true && cfg.windowUnreadBadge !== true &&
+    cfg.sidebarPolish !== true && cfg.sidebarEmptyCollapse !== true &&
+    cfg.sidebarExtensionsSection !== true && cfg.smartRenameMenu !== true &&
+    ['glassEffect', 'composerRestyle', 'workedForSummary', 'usageStatsEnabled', 'smoothCaret',
+      'sidebarRestyle', 'sidebarCompact', 'compactEnhance', 'periodicSelector', 'orchestratorSwitch',
+      'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu',
+      'conversationFork', 'toolbarPluginPin', 'geminiLoader', 'quotaAutoRetry',
+      'thoughtTranslate'].every(key => cfg[key] === false);
+}
+
 function sanitizeConfig(raw) {
   const out = {
     ...DEFAULT_CONFIG,
@@ -422,7 +442,7 @@ function sanitizeConfig(raw) {
       ? out.configSchemaVersion
       : CURRENT_CONFIG_SCHEMA_VERSION;
   if (raw.smartRenameMenu === undefined &&
-      require('./ui-runtime.js').isAllFeaturesDisabled({ ...out, smartRenameMenu: false })) {
+      isAllFeaturesDisabled({ ...out, smartRenameMenu: false })) {
     out.smartRenameMenu = false;
   }
   return out;
@@ -3165,6 +3185,7 @@ module.exports = {
   normalizeCliPluginDataDir,
   resolvePluginDataDir,
   atomicWriteFileSync,
+  isAllFeaturesDisabled,
   sanitizeConfig,
   isThoughtTranslateAllowed,
   upgradePersistedConfig,

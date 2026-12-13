@@ -124,25 +124,68 @@ function matchesPrompt(steps, intent) {
   return !!prompt && hash(prompt) === intent.promptHash;
 }
 
+function sameId(a, b) {
+  return typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
+}
+
+function isActiveSummaryStatus(status) {
+  if (status === 2 || status === '2') return true;
+  const upper = String(status ?? '').toUpperCase();
+  return upper === 'CASCADE_RUN_STATUS_RUNNING' ||
+    upper === 'CASCADE_RUN_STATUS_CANCELLING' ||
+    upper === 'CASCADE_RUN_STATUS_CANCELING' ||
+    upper === 'RUNNING' ||
+    upper === 'CANCELLING' ||
+    upper === 'CANCELING';
+}
+
+function isTerminalSummaryStatus(status) {
+  if (status === 1 || status === '1') return true;
+  const upper = String(status ?? '').toUpperCase();
+  return /^CASCADE_RUN_STATUS_(?:IDLE|ERROR|FAILED|CANCELED|CANCELLED)$/.test(upper) ||
+    /^(?:IDLE|ERROR|FAILED|CANCELED|CANCELLED)$/.test(upper);
+}
+
+function findSummaryById(summaries, cid) {
+  if (!summaries || typeof summaries !== 'object') return null;
+  if (Object.hasOwn(summaries, cid)) return summaries[cid];
+  for (const [k, v] of Object.entries(summaries)) {
+    if (sameId(k, cid)) return v;
+  }
+  return null;
+}
+
 // Re-read the entire temporary trajectory for every delete attempt. Relinquish
 // ownership permanently on evidence of a different prompt or another user turn.
 async function cleanupTemp(intent, cid, { env, callConv, callLs }, attempts = 2) {
   if (!intent.promptHash || !core.validId(cid) || cid.toLowerCase() === intent.sourceId) return false;
   const body = { conversationId: cid };
   const opts = { env, fresh: true, timeoutMs: 1000 };
+  const sameHost = !env?.ANTIGRAVITY_LS_ADDRESS || !intent.key || intent.key.startsWith(hostKey(env) + '-');
   for (let i = 0; i < attempts; i++) {
     const got = await callConv('GetConversation', body, opts);
     const conv = got?.data?.conversation ?? got?.data;
-    if (got?.reason === 'http_404' && intent.cid) return true;
-    if (!got?.ok || conv?.id !== cid || !core.hasTag(conv, intent.tag) ||
+    if (got?.reason === 'http_404' && intent.cid && sameHost) return true;
+    if (!got?.ok || !sameId(conv?.id, cid) || !core.hasTag(conv, intent.tag) ||
         !/^RUN_STATE_(?:IDLE|CANCELED|CANCELLED|ERROR|FAILED)$/.test(conv.state?.runState)) return false;
+    const index = await callLs('GetAllCascadeTrajectories', {}, opts);
+    const info = index?.ok ? findSummaryById(index.data?.trajectorySummaries, cid) : null;
+    const count = Number(info?.stepCount);
+    if (!info || isActiveSummaryStatus(info.status) || !isTerminalSummaryStatus(info.status) ||
+        !Number.isSafeInteger(count) || count < 1 || count > WINDOW) return false;
     const res = await callLs('GetCascadeTrajectorySteps', { cascadeId: cid, stepOffset: 0 }, opts);
     const steps = res?.data?.steps;
-    if (!res?.ok || !Array.isArray(steps) || !steps.length || steps.length > WINDOW) return false;
+    if (!res?.ok || !Array.isArray(steps) || steps.length !== count) return false;
+    if (steps.some(step => step?.status === 'CORTEX_STEP_STATUS_RUNNING')) return false;
     if (!matchesPrompt(steps, intent)) {
       discard(intent.file);
       return false;
     }
+    const recheck = await callLs('GetAllCascadeTrajectories', {}, opts);
+    const after = recheck?.ok ? findSummaryById(recheck.data?.trajectorySummaries, cid) : null;
+    if (!after || Number(after.stepCount) !== count ||
+        (info.trajectoryId && after.trajectoryId !== info.trajectoryId) ||
+        isActiveSummaryStatus(after.status) || !isTerminalSummaryStatus(after.status)) return false;
     if ((await callConv('DeleteConversation', body, opts))?.ok) return true;
   }
   return false;
@@ -150,12 +193,38 @@ async function cleanupTemp(intent, cid, { env, callConv, callLs }, attempts = 2)
 
 async function recoverOne(intent, cid, options) {
   if (!intent.promptHash || !core.validId(cid) || cid.toLowerCase() === intent.sourceId) return;
+  const baseIntentFile = intent.cid && intent.file.endsWith('-' + intent.cid)
+    ? intent.file.slice(0, -(intent.cid.length + 1))
+    : intent.file;
+  let handoffFile = intent.cid ? intent.file : null;
+  if (!intent.cid && fs.existsSync(intent.file)) {
+    handoffFile = intent.file + '-' + cid;
+    try {
+      const payload = { tag: intent.tag, sourceId: intent.sourceId, createdAt: intent.createdAt, promptHash: intent.promptHash };
+      fs.writeFileSync(handoffFile, JSON.stringify(payload), { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+  }
   const release = claim(workDir(options.dataDir), intent.key);
   if (!release) return; // The original job is still responsible for this conversation.
   try {
-    if (fs.existsSync(intent.file) && await cleanupTemp(intent, cid, options, 1)) {
+    const hasHandoff = Boolean(handoffFile && fs.existsSync(handoffFile));
+    const targetFile = hasHandoff ? handoffFile : fs.existsSync(intent.file) ? intent.file : null;
+    if (!targetFile) return;
+    const targetIntent = targetFile === intent.file && intent.cid ? intent : { ...intent, cid, file: targetFile };
+    if (await cleanupTemp(targetIntent, cid, options, 1)) {
       fs.writeFileSync(core.internalIdentityFile(options.dataDir, cid), '', { mode: 0o600 });
       discard(intent.file);
+      if (handoffFile) discard(handoffFile);
+      discard(baseIntentFile);
+    } else if (!fs.existsSync(targetFile)) {
+      discard(intent.file);
+      if (handoffFile) discard(handoffFile);
+      discard(baseIntentFile);
+    } else if (hasHandoff && baseIntentFile !== handoffFile) {
+      fs.writeFileSync(core.internalIdentityFile(options.dataDir, cid), '', { mode: 0o600 });
+      discard(baseIntentFile);
     }
   } finally { release(); }
 }
@@ -165,7 +234,10 @@ export async function recoverSmartRenameTemps({
 } = {}) {
   pruneRenameFiles(dataDir);
   if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN) return;
-  const pending = pendingCreates(dataDir).filter(item => item.promptHash).slice(0, 8);
+  const myPrefix = hostKey(env) + '-';
+  const allPending = pendingCreates(dataDir).filter(item => item.promptHash);
+  allPending.sort((a, b) => Number(b.key.startsWith(myPrefix)) - Number(a.key.startsWith(myPrefix)));
+  const pending = allPending.slice(0, 8);
   if (!pending.length) return;
   const candidates = [];
   if (pending.some(item => !item.cid)) {
@@ -236,6 +308,18 @@ function successful(summary) {
   return summary?.status === 'CASCADE_RUN_STATUS_IDLE' && core.normalEnd(summary.latestExecutorTerminationReason);
 }
 
+function isIndexedSideQuestion(parent, id) {
+  const ids = parent?.annotations?.sideQuestionCascadeIds;
+  const titles = parent?.annotations?.sideQuestionTitles;
+  if (Array.isArray(ids) && ids.some(entry => sameId(entry, id))) return true;
+  if (titles && typeof titles === 'object') {
+    for (const key of Object.keys(titles)) {
+      if (sameId(key, id)) return true;
+    }
+  }
+  return false;
+}
+
 export async function renameConversation({ conversationId: cid }, {
   env = process.env, dataDir = core.resolveDataDir(env), autoMode = null, stopTime = null,
   callConv = callConversationService, callLs = callLanguageServer, waitMs = JOB_MS, pollMs = 250,
@@ -246,7 +330,7 @@ export async function renameConversation({ conversationId: cid }, {
   if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN) return { ok: false, reason: 'no_ls_env' };
   const end = Date.now() + waitMs;
   const dir = workDir(dataDir);
-  let release, ownedId, intent, cleanupFailed = false, result;
+  let release, ownedId, intent, pending, cleanupFailed = false, result;
   const remaining = () => Math.max(0, end - Date.now());
   function checkSettings() {
     if (!enabled() || (autoMode ? core.readConfig(dataDir).autoMode !== autoMode : !menuEnabled())) fail('disabled');
@@ -275,11 +359,18 @@ export async function renameConversation({ conversationId: cid }, {
   async function summary(id) {
     const data = await rpc(callLs, 'GetAllCascadeTrajectories', {});
     const summaries = data?.trajectorySummaries || {};
-    const info = summaries[id];
-    if (autoMode && id === cid && Object.values(summaries).some(parent =>
-      parent?.annotations?.sideQuestionCascadeIds?.includes?.(id) ||
-      Object.hasOwn(parent?.annotations?.sideQuestionTitles || {}, id))) {
-      fail('subagent');
+    const info = findSummaryById(summaries, id);
+    if (autoMode && id === cid) {
+      for (const [otherId, other] of Object.entries(summaries)) {
+        if (!other || typeof other !== 'object') continue;
+        if (isIndexedSideQuestion(other, id)) fail('subagent');
+        if (sameId(other.trajectoryMetadata?.parentConversationId, id) &&
+            !other.isSideQuestion && !isIndexedSideQuestion(info, otherId) &&
+            (isActiveSummaryStatus(other.status) ||
+              (other.status != null && other.status !== '' && !isTerminalSummaryStatus(other.status)))) {
+          fail('subagent');
+        }
+      }
     }
     return info;
   }
@@ -327,7 +418,7 @@ export async function renameConversation({ conversationId: cid }, {
     const tag = core.TEMP_TAG + '-' + randomUUID();
     fs.mkdirSync(intentDir(dataDir), { recursive: true, mode: 0o700 });
     pruneRenameFiles(dataDir);
-    const pending = path.join(intentDir(dataDir), 'creating-' + hostKey(env) + '-' + cid.toLowerCase() + '-' + tag);
+    pending = path.join(intentDir(dataDir), 'creating-' + hostKey(env) + '-' + cid.toLowerCase() + '-' + tag);
     const prompt = core.promptFor(digest, core.readConfig(dataDir));
     intent = { tag, sourceId: cid.toLowerCase(), createdAt: Date.now(), promptHash: hash(prompt) };
     fs.writeFileSync(pending, JSON.stringify(intent), { flag: 'wx', mode: 0o600 });
@@ -404,13 +495,34 @@ export async function renameConversation({ conversationId: cid }, {
   try { result = await execute(); }
   catch (err) { result = { ok: false, reason: err.code ? 'storage_unavailable' : err.message }; }
   finally {
+    let handoffHandled = false;
     try {
       if (ownedId) {
         cleanupFailed = !await cleanupTemp(intent, ownedId, { env, callConv, callLs });
-        if (!cleanupFailed) discard(intent.file);
+        if (!cleanupFailed || !fs.existsSync(intent.file)) {
+          discard(intent.file);
+          discard(pending);
+        }
+      } else if (intent && !intent.cid) {
+        const handoff = pendingCreates(dataDir).find(item => item.tag === intent.tag && item.cid);
+        if (handoff) {
+          handoffHandled = true;
+          cleanupFailed = !await cleanupTemp(handoff, handoff.cid, { env, callConv, callLs });
+          if (!cleanupFailed || fs.existsSync(handoff.file)) {
+            fs.writeFileSync(core.internalIdentityFile(dataDir, handoff.cid), '', { mode: 0o600 });
+          }
+          if (!cleanupFailed || !fs.existsSync(handoff.file)) discard(handoff.file);
+          discard(pending);
+        }
       }
     } catch { cleanupFailed = true; }
     finally { release?.(); }
+    if (!ownedId && intent && !intent.cid && !handoffHandled) {
+      try {
+        const late = pendingCreates(dataDir).find(item => item.tag === intent.tag && item.cid);
+        if (late) await recoverOne(late, late.cid, { env, dataDir, callConv, callLs }).catch(() => {});
+      } catch {}
+    }
   }
   return cleanupFailed ? { ...result, cleanupFailed: true } : result;
 }
