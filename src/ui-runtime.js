@@ -1419,6 +1419,7 @@
   ];
 
   let pollTimer = null;
+  let activePollMs = 0;
   let coreTornDown = false;
   function teardownCore() {
     if (coreTornDown) return;
@@ -1441,6 +1442,7 @@
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    activePollMs = 0;
     if (runtime.titleBarResizeTimer) {
       clearTimeout(runtime.titleBarResizeTimer);
       runtime.titleBarResizeTimer = null;
@@ -1594,6 +1596,39 @@
     }, 50);
   }
 
+  function syncPollTimer() {
+    if (runtime.destroyed || !lifecycleStarted) return;
+    const nextMs = Math.max(1000, Number(cfg.pollIntervalMs) || 2500);
+    if (pollTimer !== null && activePollMs === nextMs) return;
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    activePollMs = nextMs;
+    pollTimer = setInterval(() => {
+      if (runtime.destroyed) return;
+      runtime.pollUnreadStore();
+      if (document.hidden) return;
+      syncConversationStyles(); // Recheck CSSOM-only edits, which do not generate DOM records.
+      applyRootAttrs();
+      const home = findHomeRoot();
+      if (home && cfg.homeLayout === 'studio') {
+        refreshUsageRollup(false);
+      }
+      if (home || document.querySelector('[data-testid="conversation-view"], [data-testid="agent-input-box"]')) {
+        scheduleSync();
+      } else {
+        if (cfg.sidebarPolish || cfg.sidebarEmptyCollapse || cfg.sidebarExtensionsSection) syncLeftSidebar();
+        if (
+          (runtime.toolbarPinGroupEl && runtime.toolbarPinGroupEl.isConnected) ||
+          (getPinnedToolbarPlugins().length > 0 && findActiveTitlebarToolbar())
+        ) {
+          syncToolbarPinnedPlugins();
+        }
+      }
+    }, nextMs);
+  }
+
   let lifecycleStarted = false;
   function startLifecycle() {
     if (runtime.destroyed || lifecycleStarted || !document.documentElement) return;
@@ -1620,28 +1655,7 @@
       document.addEventListener('visibilitychange', syncCrabVisibility);
     }
 
-    pollTimer = setInterval(() => {
-      if (runtime.destroyed) return;
-      runtime.pollUnreadStore();
-      if (document.hidden) return;
-      syncConversationStyles(); // Recheck CSSOM-only edits, which do not generate DOM records.
-      applyRootAttrs();
-      const home = findHomeRoot();
-      if (home && cfg.homeLayout === 'studio') {
-        refreshUsageRollup(false);
-      }
-      if (home || document.querySelector('[data-testid="conversation-view"], [data-testid="agent-input-box"]')) {
-        scheduleSync();
-      } else {
-        if (cfg.sidebarPolish || cfg.sidebarEmptyCollapse || cfg.sidebarExtensionsSection) syncLeftSidebar();
-        if (
-          (runtime.toolbarPinGroupEl && runtime.toolbarPinGroupEl.isConnected) ||
-          (getPinnedToolbarPlugins().length > 0 && findActiveTitlebarToolbar())
-        ) {
-          syncToolbarPinnedPlugins();
-        }
-      }
-    }, Math.max(1000, Number(cfg.pollIntervalMs) || 2500));
+    syncPollTimer();
 
     runtime.syncWindowUnreadConfig?.();
     ensureHooks(true);
@@ -1789,6 +1803,7 @@
     refreshFileMenus(previous);
     hydrateToolbarPluginIcons(cfg.pinnedPluginIcons);
     if (!lifecycleStarted) return;
+    if (typeof syncPollTimer === 'function') syncPollTimer();
     runtime.syncWindowUnreadConfig?.();
     applyRootAttrs();
     if (typeof invalidateEffortCutCache === 'function') invalidateEffortCutCache();

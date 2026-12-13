@@ -1694,7 +1694,7 @@ function readPinnedPluginIcons(pinnedSidecarIds, opts = {}) {
   return out;
 }
 
-const FRAME_EARLY_SKIP_GUARD_JS = `const _agSkip=(()=>{const g=globalThis,l=g.location,p=l?.protocol;if(!p)return 0;if(/^(about|blob|data|chrome(-extension)?|devtools|vscode-webview|agy-favicon):$/i.test(p))return 1;let u,f=0,r=l.href||'';if(r)try{u=new URL(r)}catch{}const n=l.pathname||u?.pathname||'';try{const w=g.window;f=!!w?.top&&w.top!=w}catch{f=1}if(/^plugin:$/i.test(p))return!/^swarm--/i.test(l.hostname||l.host||u?.hostname||'')&&!/^plugin:\\/\\/swarm--/i.test(r);if(/^(vscode-)?file:$/i.test(p))return f||/\\.pdf$/i.test(n);return/^https?:$/i.test(p)&&f&&(!/^(127\\.0\\.0\\.1|localhost|::1|\\[::1\\])$/i.test(l.hostname||u?.hostname||'')||!(/(^\\?|&)extension(View|Variant)(=|&|$)/i.test(u?.search||l.search||'')||/\\/c\\/[\\da-f]{8}(-[\\da-f]{4}){3}-[\\da-f]{12}(\\/|$)/i.test(n)))})();`;
+const FRAME_EARLY_SKIP_GUARD_JS = `const _agSkip=(()=>{const g=globalThis,l=g.location,p=l?.protocol;if(!p)return;if(/^(about|blob|data|chrome(-extension)?|devtools|vscode-webview|agy-favicon):$/i.test(p))return 1;let u,f=0,r=l.href||'';if(r)try{u=new URL(r)}catch{}const n=l.pathname||u?.pathname||'',s=l.hostname||u?.hostname||'';try{const w=g.window;f=!!w?.top&&w.top!=w}catch{f=1}if(/^plugin:$/i.test(p))return!/^swarm--/i.test(l.hostname||l.host||s)&&!/^plugin:\\/\\/swarm--/i.test(r);if(/^(vscode-)?file:$/i.test(p))return f||/\\.pdf$/i.test(n);return/^https?:$/i.test(p)&&f&&(!/^(127\\.0\\.0\\.1|localhost|::1|\\[::1\\])$/i.test(s)||!(/(^\\?|&)extension(View|Variant)(=|&|$)/i.test(u?.search||l.search||'')||/\\/c\\/[\\da-f]{8}(-[\\da-f]{4}){3}-[\\da-f]{12}(\\/|$)/i.test(n)))})();`;
 
 // Only renderer switches and precomputed display overrides may cross the CDP boundary.
 // In particular, never serialize credentials, endpoints, or prompts from ai-translate.json.
@@ -1873,7 +1873,6 @@ function buildConfigScriptExpression(customConfig, expectedCodeHash) {
   delete payload.autoRelaunchWithCdp;
   delete payload.exitOnHostClose;
   delete payload.receivePrerelease;
-  if (payload.pollIntervalMs === DEFAULT_CONFIG.pollIntervalMs) delete payload.pollIntervalMs;
   if (payload.compactPreset !== 'custom') delete payload.compactCustomText;
   payload.i18nOptOutSelectors = Array.isArray(extraOptOut) ? extraOptOut : [];
   payload.periodicOverride = periodicOverride || null;
@@ -1887,7 +1886,7 @@ function buildConfigScriptExpression(customConfig, expectedCodeHash) {
     payload.i18nPackOverride = null;
     payload.i18nPackHash = '';
   }
-  const encode = (details = '') => `(()=>{${FRAME_EARLY_SKIP_GUARD_JS}if(_agSkip)return null;const c=${JSON.stringify(payload)},h=c.codeHash,a=window.__agClaudeStudio;globalThis.__agCsOverrideConfig=c;if(a?.refreshConfig&&(!h||a.codeHash===h)){a.refreshConfig(c);return{status: 'refreshed'${details}}}})()`;
+  const encode = (details = '') => `(()=>{${FRAME_EARLY_SKIP_GUARD_JS}if(_agSkip)return null;const c=${JSON.stringify(payload)},h=c.codeHash,a=window.__agClaudeStudio;globalThis.__agCsOverrideConfig=c;if(a?.refreshConfig&&(!h||a.codeHash===h))return a.refreshConfig(c),{status: 'refreshed'${details}}})()`;
   let script = encode(`,version:${JSON.stringify(PLUGIN_VERSION)},state:a.getState?.()||null`);
   if (script.length >= 3072) {
     delete payload.pinnedPluginIcons;

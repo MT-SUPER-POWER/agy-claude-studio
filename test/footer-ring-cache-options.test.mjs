@@ -203,7 +203,56 @@ test('config validators, defaults, and compact refresh payload stay well under 3
     { ...cdp.DEFAULT_CONFIG, pinnedToolbarPlugins: [] },
     hash,
   );
-  assert.ok(Buffer.byteLength(script) < 3072, `Expected <3072 bytes, got ${Buffer.byteLength(script)}`);
+  assert.ok(script.length > 0 && Buffer.byteLength(script) < 3072, `Expected 0 < bytes < 3072, got ${Buffer.byteLength(script)}`);
+  for (const key of ['pollIntervalMs', 'footerLayout', 'cacheTtlHint', 'quotaCycleMode', 'quotaRingStyle', 'ringOrder']) {
+    assert.ok(script.includes(`"${key}":`), `config script must explicitly serialize ${key}`);
+  }
+  const defaultScript = cdp.buildConfigScriptExpression(cdp.DEFAULT_CONFIG, hash);
+  assert.ok(defaultScript.length > 0 && Buffer.byteLength(defaultScript) < 3072);
+  assert.ok(defaultScript.includes('"pollIntervalMs":2500'));
+
+  const longCustom = 'Preserve architectural decisions and open blockers. '.repeat(11).slice(0, 560);
+  const customScript = cdp.buildConfigScriptExpression(
+    { ...cdp.DEFAULT_CONFIG, compactPreset: 'custom', compactCustomText: longCustom, pinnedToolbarPlugins: [] },
+    hash,
+  );
+  assert.ok(customScript.length > 0 && Buffer.byteLength(customScript) < 3072, `560-char custom refresh must stay <3072 bytes, got ${Buffer.byteLength(customScript)}`);
+  assert.ok(customScript.includes('"pollIntervalMs":2500'));
+});
+
+test('pollIntervalMs round-trips through buildConfigScriptExpression (60000 -> 2500 -> 3200 -> 2500) and rebuilds pollTimer without leaking', () => {
+  const hash = cdp.computeHash(cdp.readRuntimeBundle());
+  const env = createPassiveQuotaSandbox({});
+  const ctx = vm.createContext(env.sandbox);
+  const baseCfg = {
+    ...cdp.DEFAULT_CONFIG,
+    mascot: 'off',
+    homeLayout: 'off',
+    usageStatsEnabled: true,
+    inlineStats: true,
+    pinnedToolbarPlugins: [],
+  };
+
+  vm.runInContext(cdp.buildInjectExpression({ ...baseCfg, pollIntervalMs: 60000 }), ctx);
+  const readActivePollMs = () => {
+    const entries = [...env.getIntervals().values()];
+    return { count: entries.length, msList: entries.map((e) => e.ms) };
+  };
+  assert.equal(env.sandbox.window.__agClaudeStudio.getState().cfg.pollIntervalMs, 60000);
+  assert.deepEqual(readActivePollMs(), { count: 1, msList: [60000] });
+
+  for (const nextMs of [2500, 3200, 2500]) {
+    const refreshExpr = cdp.buildConfigScriptExpression({ ...baseCfg, pollIntervalMs: nextMs }, hash);
+    assert.ok(refreshExpr.length > 0 && Buffer.byteLength(refreshExpr) < 3072);
+    assert.ok(refreshExpr.includes(`"pollIntervalMs":${nextMs}`));
+    vm.runInContext(refreshExpr, ctx);
+    assert.equal(env.sandbox.window.__agClaudeStudio.getState().cfg.pollIntervalMs, nextMs);
+    assert.deepEqual(readActivePollMs(), { count: 1, msList: [nextMs] });
+  }
+
+  env.sandbox.window.__agClaudeStudio.destroy();
+  assert.equal(env.getIntervals().size, 0);
+  env.cleanup();
 });
 
 test('resolveQuotaCycle strictly requires dualQuota.isDual === true (single-window neutrality matrix)', () => {
@@ -247,6 +296,9 @@ test('resolveQuotaCycle strictly requires dualQuota.isDual === true (single-wind
     ['disabled weekly bucket', { effectiveRemainingPct: 40, isPerModelFallback: false, b5h: shared5h, bWeek: { window: 'weekly', remainingPct: 82, disabled: true } }],
     ['invalid 5h pct (NaN)', { effectiveRemainingPct: 82, isPerModelFallback: false, b5h: { window: '5h', remainingPct: Number.NaN, disabled: false }, bWeek: sharedWeek }],
     ['invalid weekly pct (null)', { effectiveRemainingPct: 55, isPerModelFallback: false, b5h: shared5h, bWeek: { window: 'weekly', remainingPct: null, disabled: false } }],
+    ['out-of-range 5h pct (-1)', { effectiveRemainingPct: 68, isPerModelFallback: false, b5h: { window: '5h', remainingPct: -1, disabled: false }, bWeek: sharedWeek }],
+    ['out-of-range weekly pct (120)', { effectiveRemainingPct: 55, isPerModelFallback: false, b5h: shared5h, bWeek: { window: 'weekly', remainingPct: 120, disabled: false } }],
+    ['out-of-range 5h pct (Infinity)', { effectiveRemainingPct: 68, isPerModelFallback: false, b5h: { window: '5h', remainingPct: Infinity, disabled: false }, bWeek: sharedWeek }],
     ['unknown window on bWeek', { effectiveRemainingPct: 55, isPerModelFallback: false, b5h: shared5h, bWeek: { window: 'unknown', remainingPct: 82, disabled: false } }],
     ['unknown window on b5h', { effectiveRemainingPct: 68, isPerModelFallback: false, b5h: { window: 'daily', remainingPct: 40, disabled: false }, bWeek: sharedWeek }],
     ['isPerModelFallback === true', { effectiveRemainingPct: 70, isPerModelFallback: true, b5h: { window: '5h', remainingPct: 40, disabled: false }, bWeek: { window: 'weekly', remainingPct: 82, disabled: false } }],
@@ -260,6 +312,28 @@ test('resolveQuotaCycle strictly requires dualQuota.isDual === true (single-wind
       assert.equal(tel.quotaCycleApplied, null, `telemetry ${label} in mode=${mode} must stay neutral`);
       assert.equal(tel.footerQuotaCycle, null, `telemetry ${label} in mode=${mode} must not produce footerQuotaCycle`);
     }
+  }
+
+  // getActiveQuotaInfo ignores out-of-range (-1, 120, Infinity, NaN) buckets so valid sibling bucket stays intact
+  for (const badPct of [-1, 120, Infinity, Number.NaN]) {
+    const active = usageCore.getActiveQuotaInfo(
+      {
+        groups: [
+          {
+            name: 'Gemini',
+            buckets: [
+              { id: 'b5h', window: '5h', disabled: false, remainingPct: badPct, resetSeconds: 100 },
+              { id: 'bwk', window: 'weekly', disabled: false, remainingPct: 64, resetSeconds: 200 },
+            ],
+          },
+        ],
+        modelConfigs: [],
+      },
+      'Gemini 4 Neon',
+    );
+    assert.equal(active.effectiveRemainingPct, 64, `badPct=${badPct} must not corrupt valid sibling effectiveRemainingPct`);
+    assert.equal(usageCore.computeDualQuotaRings(active).isDual, false, `badPct=${badPct} must not produce dual rings`);
+    assert.equal(usageCore.resolveQuotaCycle(active, 'weekly').cycleApplied, null, `badPct=${badPct} must keep cycle neutral`);
   }
 });
 
@@ -399,6 +473,37 @@ test('cacheTtlHint end-to-end uses real analyzeActiveConversation timestamps acr
   const analyzedGm = usageCore.analyzeActiveConversation(gmTraj);
   assert.equal(analyzedGm.lastCall.createdAtSec, baseSec - 100);
   assert.equal(analyzedGm.lastCall.finishedAtSec, baseSec - 90);
+
+  // 1b. Truthy placeholder finishedGeneratingAt ({ seconds: 0 } or 'invalid') must fall through to valid completedAt
+  for (const placeholder of [{ seconds: 0 }, 'invalid']) {
+    const placeholderTraj = {
+      trajectory: {
+        steps: [
+          { status: 3, metadata: { createdAt: { seconds: baseSec - 120 } }, step: { case: 'userInput', value: { query: 'hi' } } },
+          { status: 3, metadata: { createdAt: { seconds: baseSec - 100 } }, step: { case: 'plannerResponse', value: { response: 'ok' } } },
+        ],
+        generatorMetadata: [
+          {
+            stepIndices: [1],
+            metadata: {
+              value: {
+                modelDisplayName: 'Gemini 4 Neon',
+                usage: { inputTokens: '4000', cacheReadTokens: '20000', outputTokens: '500' },
+                finishedGeneratingAt: placeholder,
+                completedAt: { seconds: baseSec - 85 },
+              },
+            },
+          },
+        ],
+      },
+    };
+    const analyzedPlaceholder = usageCore.analyzeActiveConversation(placeholderTraj);
+    assert.equal(
+      analyzedPlaceholder.lastCall.finishedAtSec,
+      baseSec - 85,
+      `placeholder finishedGeneratingAt=${JSON.stringify(placeholder)} must fall back to completedAt`,
+    );
+  }
 
   // 2. analyzeActiveConversation via steps[].metadata.modelUsage fallback (explicit finishedGeneratingAt)
   const stepTraj = {

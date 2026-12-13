@@ -1167,24 +1167,26 @@
       const firstStepObj = firstArrIdx >= 0 ? steps[firstArrIdx] : null;
       const lastStepObj = arrIndices.length > 0 ? steps[arrIndices[arrIndices.length - 1]] : firstStepObj;
       const callCreatedAtSec =
-        tsSec(val.createdAt || val.timestamp || val.startTime || gmList[i]?.createdAt) ||
+        tsSec(val.createdAt) ||
+        tsSec(val.timestamp) ||
+        tsSec(val.startTime) ||
+        tsSec(gmList[i]?.createdAt) ||
         tsSec(firstStepObj?.metadata?.createdAt) ||
         0;
       const callExplicitFinishedAtSec =
-        tsSec(
-          val.finishedGeneratingAt ||
-            val.completedAt ||
-            val.endTime ||
-            gmList[i]?.finishedGeneratingAt ||
-            gmList[i]?.completedAt ||
-            gmList[i]?.endTime ||
-            lastStepObj?.metadata?.finishedGeneratingAt ||
-            lastStepObj?.metadata?.completedAt ||
-            lastStepObj?.metadata?.endTime ||
-            firstStepObj?.metadata?.finishedGeneratingAt ||
-            firstStepObj?.metadata?.completedAt ||
-            firstStepObj?.metadata?.endTime
-        ) || 0;
+        tsSec(val.finishedGeneratingAt) ||
+        tsSec(val.completedAt) ||
+        tsSec(val.endTime) ||
+        tsSec(gmList[i]?.finishedGeneratingAt) ||
+        tsSec(gmList[i]?.completedAt) ||
+        tsSec(gmList[i]?.endTime) ||
+        tsSec(lastStepObj?.metadata?.finishedGeneratingAt) ||
+        tsSec(lastStepObj?.metadata?.completedAt) ||
+        tsSec(lastStepObj?.metadata?.endTime) ||
+        tsSec(firstStepObj?.metadata?.finishedGeneratingAt) ||
+        tsSec(firstStepObj?.metadata?.completedAt) ||
+        tsSec(firstStepObj?.metadata?.endTime) ||
+        0;
       const callDurationSec =
         (Number.isFinite(ttft) && ttft > 0 ? ttft : 0) +
         (Number.isFinite(stream) && stream > 0 ? stream : 0);
@@ -2665,14 +2667,16 @@
     }
 
     if (preferred && preferred.buckets.length > 0) {
+      const isValidQuotaPct = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100;
       const b5h = preferred.buckets.find((b) => b.window === '5h') || null;
       const bWeek = preferred.buckets.find((b) => b.window === 'weekly') || preferred.buckets[0] || null;
-      const numeric = preferred.buckets.filter((b) => typeof b.remainingPct === 'number');
+      const numeric = preferred.buckets.filter((b) => isValidQuotaPct(b.remainingPct));
       const enabled = numeric.filter((b) => !b.disabled);
       const candidates = enabled.length ? enabled : numeric;
+      const matchedPct = isValidQuotaPct(matchedModel?.remainingPct) ? matchedModel.remainingPct : null;
       const effectiveRemainingPct = candidates.length
         ? Math.min(...candidates.map((b) => b.remainingPct))
-        : matchedModel?.remainingPct ?? null;
+        : matchedPct;
       let effectiveResetSeconds = 0;
       if (Number.isFinite(effectiveRemainingPct)) {
         if (preferred.isPerModelFallback) {
@@ -2725,8 +2729,16 @@
   function computeDualQuotaRings(quotaInfo, display = 'remaining') {
     const { b5h, bWeek, isPerModelFallback } = quotaInfo || {};
     function readBucket(bucket, window, healthyColor) {
-      if (!bucket || bucket.disabled || bucket.window !== window || !Number.isFinite(bucket.remainingPct)) return null;
-      const remainingPct = Math.max(0, Math.min(100, bucket.remainingPct));
+      if (
+        !bucket ||
+        bucket.disabled ||
+        bucket.window !== window ||
+        typeof bucket.remainingPct !== 'number' ||
+        !Number.isFinite(bucket.remainingPct) ||
+        bucket.remainingPct < 0 ||
+        bucket.remainingPct > 100
+      ) return null;
+      const remainingPct = bucket.remainingPct;
       const usedPct = 100 - remainingPct;
       const pct = display === 'used' ? usedPct : remainingPct;
       const level = remainingPct <= 10 ? 'danger' : remainingPct <= 30 ? 'warn' : 'ok';
@@ -2756,8 +2768,11 @@
       }
     }
     const fallbackPct =
-      typeof quotaInfo.effectiveRemainingPct === 'number' && Number.isFinite(quotaInfo.effectiveRemainingPct)
-        ? Math.max(0, Math.min(100, quotaInfo.effectiveRemainingPct))
+      typeof quotaInfo.effectiveRemainingPct === 'number' &&
+      Number.isFinite(quotaInfo.effectiveRemainingPct) &&
+      quotaInfo.effectiveRemainingPct >= 0 &&
+      quotaInfo.effectiveRemainingPct <= 100
+        ? quotaInfo.effectiveRemainingPct
         : null;
     return { pct: fallbackPct, bucket: null, mode: 'auto', cycleApplied: null };
   }
@@ -2803,8 +2818,11 @@
       maxTokens > 0 ? Math.max(0, Math.min(100, (remainingTokens / maxTokens) * 100)) : 100;
 
     const quotaRemainingPct =
-      typeof quotaInfo?.effectiveRemainingPct === 'number' && Number.isFinite(quotaInfo.effectiveRemainingPct)
-        ? Math.max(0, Math.min(100, quotaInfo.effectiveRemainingPct))
+      typeof quotaInfo?.effectiveRemainingPct === 'number' &&
+      Number.isFinite(quotaInfo.effectiveRemainingPct) &&
+      quotaInfo.effectiveRemainingPct >= 0 &&
+      quotaInfo.effectiveRemainingPct <= 100
+        ? quotaInfo.effectiveRemainingPct
         : null;
     const quotaUsedPct =
       quotaRemainingPct !== null ? Math.max(0, Math.min(100, 100 - quotaRemainingPct)) : null;
