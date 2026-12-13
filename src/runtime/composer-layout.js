@@ -814,61 +814,79 @@
 
   // 5-minute Prompt Cache TTL freshness decoration for .ag-cs-stat-cache (opt-in via cacheTtlHint)
   // Adapted from WhiteBr1ck/agy-powertools (Copyright (c) 2026 WhiteBr1ck and contributors, MIT License).
-  function resolveCacheLastStepEpochMs(data) {
-    if (!data) return 0;
-    const direct = Number(data.lastStepEpochMs || data._capsuleBridge?.lastStepEpochMs || 0);
-    if (Number.isFinite(direct) && direct > 0) return direct;
-    const lc = data.lastCall;
-    if (lc) {
-      const raw = lc.completedAt || lc.endTime || lc.createdAt || lc.timestamp || lc.ts || 0;
-      if (typeof usageCore?.tsSec === 'function') {
-        const sec = usageCore.tsSec(raw);
-        if (sec > 0) return Math.round(sec * 1000);
-      } else if (typeof raw === 'number' && raw > 0) {
-        return raw > 1e11 ? raw : Math.round(raw * 1000);
-      }
+  function toEpochMs(raw) {
+    if (raw === null || raw === undefined || raw === 0 || raw === '') return 0;
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw) || raw <= 0) return 0;
+      return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+    }
+    if (typeof usageCore?.tsSec === 'function') {
+      const sec = usageCore.tsSec(raw);
+      if (Number.isFinite(sec) && sec > 0) return Math.round(sec * 1000);
     }
     return 0;
   }
 
+  function resolveCacheLastStepEpochMs(data) {
+    if (!data) return 0;
+    const lc = data.lastCall;
+    if (lc && typeof lc === 'object') {
+      for (const candidate of [
+        lc.finishedAtSec,
+        lc.completedAtSec,
+        lc.createdAtSec,
+        lc.finishedGeneratingAt,
+        lc.completedAt,
+        lc.endTime,
+        lc.createdAt,
+        lc.timestamp,
+        lc.ts,
+      ]) {
+        const ms = toEpochMs(candidate);
+        if (ms > 0) return ms;
+      }
+    }
+    return toEpochMs(data.lastStepEpochMs);
+  }
+
   function formatCacheTtlTooltip(ttl, lang) {
-    if (!ttl || ttl.level === 'none' || ttl.elapsedMs <= 0) return '';
+    if (!ttl || ttl.level === 'none' || !Number.isFinite(ttl.elapsedMs) || ttl.elapsedMs < 0) return '';
     const min = Math.floor(ttl.elapsedMs / 60000);
     const sec = Math.floor((ttl.elapsedMs % 60000) / 1000);
     const tStr = min > 0 ? `${min}m${sec}s` : `${sec}s`;
     if (lang === 'zh-CN') {
       return ttl.level === 'cold'
-        ? `5 分钟缓存窗口预计已冷却（${tStr} ≥ ${ttl.coldMin}m）`
+        ? `距上次模型调用 ${tStr}（≥${ttl.coldMin}m），5 分钟缓存窗口预计已过期`
         : ttl.level === 'warn'
-        ? `5 分钟缓存窗口即将过期（${tStr} ≥ ${ttl.warnMin}m）`
-        : `5 分钟缓存窗口活跃（${tStr}）`;
+        ? `距上次模型调用 ${tStr}（${ttl.warnMin}–${ttl.coldMin}m），临近 5 分钟缓存窗口预计过期`
+        : `距上次模型调用 ${tStr}（<${ttl.warnMin}m），5 分钟缓存窗口预计仍活跃`;
     }
     if (lang === 'zh-TW') {
       return ttl.level === 'cold'
-        ? `5 分鐘快取視窗預計已冷卻（${tStr} ≥ ${ttl.coldMin}m）`
+        ? `距上次模型呼叫 ${tStr}（≥${ttl.coldMin}m），5 分鐘快取視窗預計已過期`
         : ttl.level === 'warn'
-        ? `5 分鐘快取視窗即將過期（${tStr} ≥ ${ttl.warnMin}m）`
-        : `5 分鐘快取視窗活躍（${tStr}）`;
+        ? `距上次模型呼叫 ${tStr}（${ttl.warnMin}–${ttl.coldMin}m），臨近 5 分鐘快取視窗預計過期`
+        : `距上次模型呼叫 ${tStr}（<${ttl.warnMin}m），5 分鐘快取視窗預計仍活躍`;
     }
     if (lang === 'yue') {
       return ttl.level === 'cold'
-        ? `5 分鐘快取預計已冷卻（${tStr} ≥ ${ttl.coldMin}m）`
+        ? `距上次模型呼叫 ${tStr}（≥${ttl.coldMin}m），5 分鐘快取視窗預計已過期`
         : ttl.level === 'warn'
-        ? `5 分鐘快取就嚟過期（${tStr} ≥ ${ttl.warnMin}m）`
-        : `5 分鐘快取活躍（${tStr}）`;
+        ? `距上次模型呼叫 ${tStr}（${ttl.warnMin}–${ttl.coldMin}m），臨近 5 分鐘快取視窗預計過期`
+        : `距上次模型呼叫 ${tStr}（<${ttl.warnMin}m），5 分鐘快取視窗預計仍活躍`;
     }
     if (lang === 'ja') {
       return ttl.level === 'cold'
-        ? `5分キャッシュ期限切れ見込み（${tStr} ≥ ${ttl.coldMin}m）`
+        ? `前回モデル呼出から ${tStr}（≥${ttl.coldMin}m）・5分キャッシュは期限切れ見込み`
         : ttl.level === 'warn'
-        ? `5分キャッシュ間もなく期限（${tStr} ≥ ${ttl.warnMin}m）`
-        : `5分キャッシュ有効（${tStr}）`;
+        ? `前回モデル呼出から ${tStr}（${ttl.warnMin}–${ttl.coldMin}m）・5分キャッシュ期限間近`
+        : `前回モデル呼出から ${tStr}（<${ttl.warnMin}m）・5分キャッシュ有効見込み`;
     }
     return ttl.level === 'cold'
-      ? `5-min prompt cache likely cold (${tStr} >= ${ttl.coldMin}m)`
+      ? `${tStr} since last model call (>=${ttl.coldMin}m) — 5m prompt cache likely expired`
       : ttl.level === 'warn'
-      ? `5-min prompt cache expiring soon (${tStr} >= ${ttl.warnMin}m)`
-      : `5-min prompt cache warm (${tStr})`;
+      ? `${tStr} since last model call (${ttl.warnMin}–${ttl.coldMin}m) — approaching estimated 5m cache expiry`
+      : `${tStr} since last model call (<${ttl.warnMin}m) — estimated fresh within 5m cache window`;
   }
 
   function syncInlineCacheTtl(statsBtn, data, lang) {
@@ -881,7 +899,7 @@
     }
     const lastMs = resolveCacheLastStepEpochMs(data);
     const ttl = usageCore.computeCacheTtlInfo(lastMs, null, Date.now());
-    if (ttl.level === 'none') {
+    if (ttl.level === 'none' || ((data?.isRunning || data?.isThinking) && ttl.level !== 'hot')) {
       removeAttrIfPresent(cacheEl, 'data-ag-cs-cache-ttl');
       removeAttrIfPresent(cacheEl, 'title');
       return;
@@ -965,7 +983,6 @@
       return;
     }
 
-    const pct = Math.max(0, Math.min(100, ring.pct));
     const ringDisplay = ring.display === 'used' ? 'used' : 'remaining';
     const ringStyle =
       runtime.cfg?.quotaRingStyle === 'apple'
@@ -973,26 +990,30 @@
         : runtime.cfg?.quotaRingStyle === 'single'
         ? 'single'
         : 'claude';
-    const dual = ring.mode === 'quota' && ring.dualQuota?.isDual ? ring.dualQuota : null;
+    // Apply quotaCycleMode strictly to the composer footer ring in quota mode, never to shared HUDs.
+    const footerCycle = ring.mode === 'quota' && ring.footerQuotaCycle ? ring.footerQuotaCycle : null;
+    const pct = Math.max(0, Math.min(100, footerCycle ? footerCycle.pct : ring.pct));
+    const dual = !footerCycle && ring.mode === 'quota' && ring.dualQuota?.isDual ? ring.dualQuota : null;
     const renderDual = Boolean(dual && ringStyle !== 'single');
-    const color = ring.color;
+    const color = footerCycle ? footerCycle.color : ring.color;
     const strokeColor = color === '#fbb315' ? 'var(--ag-cs-warn-fg, #b45309)' : color;
-    const pctRound = ring.pctRound;
+    const pctRound = footerCycle ? footerCycle.pctRound : ring.pctRound;
+    const tooltipQuotaPct = footerCycle ? footerCycle.remainingPct : ring.quotaRemainingPct;
     const remStr = formatCompactK(ring.remainingTokens);
     const maxStr = formatCompactK(ring.maxTokens);
     const usedStr = formatCompactK(ring.usedTokens);
     const baseRingTitle =
       typeof ui.ringTooltip === 'function'
-        ? ui.ringTooltip(remStr, maxStr, ring.contextRemainingPct.toFixed(1), usedStr, ring.contextUsedPct.toFixed(1), ring.quotaRemainingPct, ringDisplay, dual)
+        ? ui.ringTooltip(remStr, maxStr, ring.contextRemainingPct.toFixed(1), usedStr, ring.contextUsedPct.toFixed(1), tooltipQuotaPct, ringDisplay, dual)
         : ringDisplay === 'used'
         ? `Used ${usedStr} / ${maxStr} (${ring.contextUsedPct.toFixed(1)}%) · Remaining ${remStr} (${ring.contextRemainingPct.toFixed(1)}%)`
         : `Remaining ${remStr} / ${maxStr} (${ring.contextRemainingPct.toFixed(1)}%) · Used ${usedStr} (${ring.contextUsedPct.toFixed(1)}%)`;
-    // Only annotate single-cycle filter when resolveQuotaCycle actually matched a distinct real window bucket.
-    const appliedCycle = ring.mode === 'quota' ? ring.quotaCycleApplied : null;
+    // Only annotate single-cycle filter when resolveQuotaCycle actually matched a verified dual-window bucket.
+    const appliedCycle = footerCycle ? footerCycle.applied : null;
     const cycleSuffix = appliedCycle === '5h'
-      ? (lang === 'zh-CN' || lang === 'zh-TW' || lang === 'yue' ? ' · 仅 5h' : lang === 'ja' ? ' · 5hのみ' : ' · 5h only')
+      ? (lang === 'zh-CN' ? ' · 仅 5h' : lang === 'zh-TW' ? ' · 僅 5h' : lang === 'yue' ? ' · 淨 5h' : lang === 'ja' ? ' · 5hのみ' : ' · 5h only')
       : appliedCycle === 'weekly'
-      ? (lang === 'zh-CN' ? ' · 仅周' : lang === 'zh-TW' || lang === 'yue' ? ' · 僅週' : lang === 'ja' ? ' · 週間のみ' : ' · Weekly only')
+      ? (lang === 'zh-CN' ? ' · 仅周' : lang === 'zh-TW' ? ' · 僅週' : lang === 'yue' ? ' · 淨週' : lang === 'ja' ? ' · 週間のみ' : ' · Weekly only')
       : '';
     const ringTitle = cycleSuffix ? `${baseRingTitle}${cycleSuffix}` : baseRingTitle;
     const lowCtxRingAttr =

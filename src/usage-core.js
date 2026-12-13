@@ -1165,15 +1165,41 @@
       }
 
       const firstStepObj = firstArrIdx >= 0 ? steps[firstArrIdx] : null;
+      const lastStepObj = arrIndices.length > 0 ? steps[arrIndices[arrIndices.length - 1]] : firstStepObj;
       const callCreatedAtSec =
         tsSec(val.createdAt || val.timestamp || val.startTime || gmList[i]?.createdAt) ||
         tsSec(firstStepObj?.metadata?.createdAt) ||
         0;
+      const callExplicitFinishedAtSec =
+        tsSec(
+          val.finishedGeneratingAt ||
+            val.completedAt ||
+            val.endTime ||
+            gmList[i]?.finishedGeneratingAt ||
+            gmList[i]?.completedAt ||
+            gmList[i]?.endTime ||
+            lastStepObj?.metadata?.finishedGeneratingAt ||
+            lastStepObj?.metadata?.completedAt ||
+            lastStepObj?.metadata?.endTime ||
+            firstStepObj?.metadata?.finishedGeneratingAt ||
+            firstStepObj?.metadata?.completedAt ||
+            firstStepObj?.metadata?.endTime
+        ) || 0;
+      const callDurationSec =
+        (Number.isFinite(ttft) && ttft > 0 ? ttft : 0) +
+        (Number.isFinite(stream) && stream > 0 ? stream : 0);
+      const callFinishedAtSec =
+        callExplicitFinishedAtSec > 0
+          ? callExplicitFinishedAtSec
+          : callCreatedAtSec > 0
+          ? callCreatedAtSec + callDurationSec
+          : 0;
 
       const callObj = {
         callNumber: callList.length + 1,
         stepIndices,
         createdAtSec: callCreatedAtSec,
+        finishedAtSec: callFinishedAtSec,
         stepRange: stepIndices.length
           ? stepIndices.length === 1
             ? `#${stepIndices[0]}`
@@ -1264,7 +1290,7 @@
 
         const createdSec = tsSec(md.createdAt);
         const viewableSec = tsSec(md.viewableAt);
-        const finSec = tsSec(md.finishedGeneratingAt) || tsSec(md.completedAt);
+        const finSec = tsSec(md.finishedGeneratingAt) || tsSec(md.completedAt) || tsSec(md.endTime);
         const ttft =
           createdSec > 0 && viewableSec > createdSec && viewableSec - createdSec < 600
             ? viewableSec - createdSec
@@ -1297,10 +1323,20 @@
 
         const realIdx = stepRealIndices[idx];
         const gmEntry = gmByStepIdx.get(realIdx);
+        const stepDurationSec =
+          (Number.isFinite(ttft) && ttft > 0 ? ttft : 0) +
+          (Number.isFinite(stream) && stream > 0 ? stream : 0);
+        const callFinishedAtSec =
+          finSec > 0
+            ? finSec
+            : createdSec > 0
+            ? createdSec + stepDurationSec
+            : 0;
         const callObj = {
           callNumber: callList.length + 1,
           stepIndices: [realIdx],
           createdAtSec: createdSec,
+          finishedAtSec: callFinishedAtSec,
           stepRange: `#${realIdx}`,
           modelDisplayName: cleanModelName(mu, md, gmEntry),
           responseModel: md.modelInfo?.modelName || '',
@@ -2705,35 +2741,33 @@
   }
 
   // Resolve active quota percentage for explicit single-cycle selection ('5h' / 'weekly') or 'auto'.
-  // Reuses computeDualQuotaRings guards so single-window, unknown, or per-model fallback pools stay neutral.
-  function resolveQuotaCycle(quotaInfo, cycleMode = 'auto') {
+  // Strictly requires computeDualQuotaRings(quotaInfo).isDual === true so single-window, aliased,
+  // disabled, unknown-window, or per-model fallback pools always stay neutral (Issue #17).
+  function resolveQuotaCycle(quotaInfo, cycleMode = 'auto', display = 'remaining') {
     if (!quotaInfo) return { pct: null, bucket: null, mode: 'auto', cycleApplied: null };
     const mode = cycleMode === '5h' || cycleMode === 'weekly' ? cycleMode : 'auto';
-    const isFallback = Boolean(quotaInfo.isPerModelFallback);
-    const raw5h = !isFallback && quotaInfo.b5h && !quotaInfo.b5h.disabled &&
-      quotaInfo.b5h.window === '5h' && Number.isFinite(quotaInfo.b5h.remainingPct)
-      ? quotaInfo.b5h
-      : null;
-    const rawWeek = !isFallback && quotaInfo.bWeek && quotaInfo.bWeek !== quotaInfo.b5h && !quotaInfo.bWeek.disabled &&
-      quotaInfo.bWeek.window === 'weekly' && Number.isFinite(quotaInfo.bWeek.remainingPct)
-      ? quotaInfo.bWeek
-      : null;
-    if (mode === '5h' && raw5h) {
-      return { pct: raw5h.remainingPct, bucket: raw5h, mode, cycleApplied: '5h' };
+    const dual = computeDualQuotaRings(quotaInfo, display);
+    if (dual.isDual) {
+      if (mode === '5h') {
+        return { pct: dual.inner.remainingPct, bucket: dual.inner, mode, cycleApplied: '5h' };
+      }
+      if (mode === 'weekly') {
+        return { pct: dual.outer.remainingPct, bucket: dual.outer, mode, cycleApplied: 'weekly' };
+      }
     }
-    if (mode === 'weekly' && rawWeek) {
-      return { pct: rawWeek.remainingPct, bucket: rawWeek, mode, cycleApplied: 'weekly' };
-    }
-    const fallbackPct = typeof quotaInfo.effectiveRemainingPct === 'number' ? quotaInfo.effectiveRemainingPct : null;
+    const fallbackPct =
+      typeof quotaInfo.effectiveRemainingPct === 'number' && Number.isFinite(quotaInfo.effectiveRemainingPct)
+        ? Math.max(0, Math.min(100, quotaInfo.effectiveRemainingPct))
+        : null;
     return { pct: fallbackPct, bucket: null, mode: 'auto', cycleApplied: null };
   }
 
-  // 3-tier prompt cache TTL freshness hint for 5-minute Prompt Cache windows (<3m hot, 3-4m warn, >=4m cold).
+  // 3-tier estimated Prompt Cache freshness hint for ~5-minute windows (<3m hot, 3-5m warn, >=5m cold).
   // Adapted from WhiteBr1ck/agy-powertools (Copyright (c) 2026 WhiteBr1ck and contributors, MIT License).
   function computeCacheTtlInfo(lastStepEpochMs, prefs = null, nowMs = Date.now()) {
     const ts = Number(lastStepEpochMs);
     const warnMin = Number(prefs?.cacheWarnMin) > 0 ? Number(prefs.cacheWarnMin) : 3;
-    const coldMin = Math.max(warnMin + 1, Number(prefs?.cacheColdMin) > 0 ? Number(prefs.cacheColdMin) : 4);
+    const coldMin = Math.max(warnMin + 1, Number(prefs?.cacheColdMin) > 0 ? Number(prefs.cacheColdMin) : 5);
     if (!Number.isFinite(ts) || ts <= 0) {
       return { level: 'none', elapsedMs: 0, warnMin, coldMin };
     }
@@ -2744,8 +2778,10 @@
     return { level: 'hot', elapsedMs, warnMin, coldMin };
   }
 
-  // Compute capacity telemetry for the bottom-right circular ring (.ag-cs-context-ring).
+  // Compute capacity telemetry for the bottom-right circular ring (.ag-cs-context-ring) and shared HUDs.
   // Supports 4 ringMode values: 'context' (remaining), 'context-used', 'quota' (remaining), 'quota-used'.
+  // Shared telemetry (dualQuota, quotaRemainingPct, pct, color) is never mutated by quotaCycleMode;
+  // footer-only single-cycle overrides are exposed separately via footerQuotaCycle.
   function computeRingTelemetry({
     activeInfo = null,
     quotaInfo = null,
@@ -2766,10 +2802,9 @@
     const contextRemainingPct =
       maxTokens > 0 ? Math.max(0, Math.min(100, (remainingTokens / maxTokens) * 100)) : 100;
 
-    const cycle = resolveQuotaCycle(quotaInfo, quotaCycleMode);
     const quotaRemainingPct =
-      typeof cycle.pct === 'number' && Number.isFinite(cycle.pct)
-        ? Math.max(0, Math.min(100, cycle.pct))
+      typeof quotaInfo?.effectiveRemainingPct === 'number' && Number.isFinite(quotaInfo.effectiveRemainingPct)
+        ? Math.max(0, Math.min(100, quotaInfo.effectiveRemainingPct))
         : null;
     const quotaUsedPct =
       quotaRemainingPct !== null ? Math.max(0, Math.min(100, 100 - quotaRemainingPct)) : null;
@@ -2786,9 +2821,28 @@
 
     const pctRound = Math.round(pct);
     const color = level === 'danger' ? '#dc3c3d' : level === 'warn' ? '#fbb315' : '#257de0';
-    const dualQuota = cycle.cycleApplied
-      ? { isDual: false, outer: null, inner: null }
-      : computeDualQuotaRings(quotaInfo, display);
+    const dualQuota = computeDualQuotaRings(quotaInfo, display);
+
+    const cycle = mode === 'quota'
+      ? resolveQuotaCycle(quotaInfo, quotaCycleMode, display)
+      : { pct: null, bucket: null, mode: 'auto', cycleApplied: null };
+    const cycleBucket = cycle.cycleApplied === '5h'
+      ? dualQuota.inner
+      : cycle.cycleApplied === 'weekly'
+      ? dualQuota.outer
+      : null;
+    const footerQuotaCycle = cycle.cycleApplied && cycleBucket
+      ? {
+          applied: cycle.cycleApplied,
+          bucket: cycleBucket,
+          remainingPct: cycleBucket.remainingPct,
+          usedPct: cycleBucket.usedPct,
+          pct: cycleBucket.pct,
+          pctRound: cycleBucket.pctRound,
+          level: cycleBucket.level,
+          color: cycleBucket.level === 'danger' ? '#dc3c3d' : cycleBucket.level === 'warn' ? '#fbb315' : '#257de0',
+        }
+      : null;
 
     return {
       mode,
@@ -2807,7 +2861,8 @@
       contextRemainingPct,
       quotaRemainingPct,
       quotaUsedPct,
-      quotaCycleApplied: mode === 'quota' ? cycle.cycleApplied : null,
+      quotaCycleApplied: footerQuotaCycle ? footerQuotaCycle.applied : null,
+      footerQuotaCycle,
       dualQuota,
     };
   }

@@ -78,7 +78,8 @@
       if (key === 'effortAccent' && cfg.effortSliderStyle !== 'claude') return true;
       if (key === 'compactPreset' && cfg.compactEnhance === false) return true;
       if (HUD_CHILD_KEYS.has(key) && !isUsageStatsOn(cfg)) return true;
-      if ((key === 'footerLayout' || key === 'cacheTtlHint' || key === 'ringMode') && cfg.inlineStats === false) return true;
+      if (key === 'footerLayout' && (cfg.inlineStats === false || cfg.composerRestyle === false)) return true;
+      if ((key === 'cacheTtlHint' || key === 'ringMode') && cfg.inlineStats === false) return true;
       if (
         key === 'quotaCycleMode' &&
         (cfg.inlineStats === false ||
@@ -98,6 +99,7 @@
       if (
         key === 'ringOrder' &&
         (cfg.inlineStats === false ||
+          cfg.composerRestyle === false ||
           cfg.ringMode === 'off' ||
           cfg.nativeContextRing === 'hide' ||
           cfg.nativeContextRing === false)

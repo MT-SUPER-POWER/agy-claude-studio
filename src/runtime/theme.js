@@ -754,18 +754,19 @@
     const showNativeCtxRing =
       !studioRingActive ||
       (runtime.cfg.nativeContextRing !== 'hide' && runtime.cfg.nativeContextRing !== false);
-    const inlineStatsActive = runtime.cfg.usageStatsEnabled !== false && runtime.cfg.inlineStats !== false;
+    const composerRestyleActive = runtime.cfg.composerRestyle !== false;
+    const inlineStatsActive = isUsageStatsEnabled() && runtime.cfg.inlineStats !== false;
     setHtmlAttr('data-ag-cs-native-ctx-ring', showNativeCtxRing ? 'show' : 'hide');
     setHtmlAttr(
       'data-ag-cs-quota-ring-style',
       runtime.cfg.quotaRingStyle === 'apple' ? 'apple' : runtime.cfg.quotaRingStyle === 'single' ? 'single' : 'claude'
     );
-    if (inlineStatsActive && runtime.cfg.footerLayout === 'centered') {
+    if (composerRestyleActive && inlineStatsActive && runtime.cfg.footerLayout === 'centered') {
       setHtmlAttr('data-ag-cs-footer-layout', 'centered');
     } else {
       removeHtmlAttr('data-ag-cs-footer-layout');
     }
-    if (inlineStatsActive && studioRingActive && showNativeCtxRing && runtime.cfg.ringOrder === 'studio-left') {
+    if (composerRestyleActive && inlineStatsActive && studioRingActive && showNativeCtxRing && runtime.cfg.ringOrder === 'studio-left') {
       setHtmlAttr('data-ag-cs-ring-order', 'studio-left');
     } else {
       removeHtmlAttr('data-ag-cs-ring-order');

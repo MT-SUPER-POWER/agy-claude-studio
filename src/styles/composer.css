@@ -837,59 +837,7 @@ html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="cente
    Adapted from 0DNANCY/agy-claude-style (Copyright (c) 2026 0DNANCY, MIT License). */
 html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"] .agy-composer-footer .ag-cs-context-ring {
   order: 10 !important;
-  height: 24px;
-  padding: 0 5px;
-  gap: 4px;
-  font-size: 11.5px;
 }
 html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"] .agy-composer-footer [data-testid="context-usage-indicator"] {
   order: 11 !important;
-  width: auto !important;
-  min-width: 24px !important;
-  height: 24px !important;
-  padding: 0 5px !important;
-  gap: 4px !important;
-  font-size: 11.5px !important;
-  font-weight: 500 !important;
-  font-variant-numeric: tabular-nums !important;
-  white-space: nowrap !important;
-  transition: background-color 120ms ease, color 120ms ease !important;
-}
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"][data-ag-cs-native-ctx-ring="show"] .agy-composer-footer [data-testid="context-usage-indicator"][data-ag-cs-native-ctx-pct] svg {
-  width: 14px !important;
-  height: 14px !important;
-  flex-shrink: 0 !important;
-}
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"][data-ag-cs-native-ctx-ring="show"] .agy-composer-footer [data-testid="context-usage-indicator"][data-ag-cs-native-ctx-pct] svg circle:first-child {
-  stroke: var(--ag-cs-heat-empty) !important;
-  opacity: 1 !important;
-  stroke-width: 2.2 !important;
-}
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"][data-ag-cs-native-ctx-ring="show"] .agy-composer-footer [data-testid="context-usage-indicator"][data-ag-cs-native-ctx-pct] svg circle:last-child {
-  stroke: var(--ag-cs-native-ctx-stroke, #0d9488) !important;
-  stroke-width: 2.2 !important;
-  stroke-linecap: round !important;
-}
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"][data-ag-cs-native-ctx-ring="show"][data-ag-cs-palette="host"][data-ag-cs-host-theme="dark"] .agy-composer-footer [data-testid="context-usage-indicator"][data-ag-cs-native-ctx-pct],
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"][data-ag-cs-native-ctx-ring="show"][data-ag-cs-palette$="-dark"] .agy-composer-footer [data-testid="context-usage-indicator"][data-ag-cs-native-ctx-pct] {
-  --ag-cs-native-ctx-stroke: #34d399;
-}
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"][data-ag-cs-native-ctx-ring="show"] .agy-composer-footer [data-testid="context-usage-indicator"][data-ag-cs-native-ctx-level="warn"] {
-  --ag-cs-native-ctx-stroke: var(--ag-cs-warn-fg, #b45309);
-}
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"][data-ag-cs-native-ctx-ring="show"][data-ag-cs-palette="host"][data-ag-cs-host-theme="dark"] .agy-composer-footer [data-testid="context-usage-indicator"][data-ag-cs-native-ctx-level="warn"],
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"][data-ag-cs-native-ctx-ring="show"][data-ag-cs-palette$="-dark"] .agy-composer-footer [data-testid="context-usage-indicator"][data-ag-cs-native-ctx-level="warn"] {
-  --ag-cs-native-ctx-stroke: #fbb315;
-  color: #fbb315 !important;
-}
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"][data-ag-cs-native-ctx-ring="show"] .agy-composer-footer [data-testid="context-usage-indicator"][data-ag-cs-native-ctx-level="danger"] {
-  --ag-cs-native-ctx-stroke: #dc3c3d;
-  color: #dc3c3d !important;
-  background: rgba(220, 60, 61, 0.14) !important;
-  box-shadow: 0 0 0 1px rgba(220, 60, 61, 0.35) !important;
-}
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"][data-ag-cs-native-ctx-ring="show"][data-ag-cs-palette="host"][data-ag-cs-host-theme="dark"] .agy-composer-footer [data-testid="context-usage-indicator"][data-ag-cs-native-ctx-level="danger"],
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"][data-ag-cs-native-ctx-ring="show"][data-ag-cs-palette$="-dark"] .agy-composer-footer [data-testid="context-usage-indicator"][data-ag-cs-native-ctx-level="danger"] {
-  color: #f87171 !important;
-  background: rgba(220, 60, 61, 0.16) !important;
 }
