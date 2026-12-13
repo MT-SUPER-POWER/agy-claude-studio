@@ -26,6 +26,7 @@ const BATCH_MAX_LINES = 24;
 const CHANGELOG_FETCH_TIMEOUT_MS = 10000;
 const TRANSLATE_REQUEST_TIMEOUT_MS = 6000;
 const TRANSLATE_TOTAL_BUDGET_MS = 18000;
+const TRANSLATE_MIN_USEFUL_BUDGET_MS = 100;
 const PROVIDER_NET_ERROR_TRIP_THRESHOLD = 2;
 
 const CATEGORY_LABELS = {
@@ -394,8 +395,25 @@ function isProviderOutageError(err) {
   return isTransientNetworkError(err);
 }
 
-function isBudgetExceeded(providerState, nowFn = Date.now) {
-  return typeof providerState?.deadlineMs === 'number' && Number.isFinite(providerState.deadlineMs) && nowFn() >= providerState.deadlineMs;
+function getRemainingBudgetMs(providerState, nowFn = Date.now) {
+  if (typeof providerState?.deadlineMs !== 'number' || !Number.isFinite(providerState.deadlineMs)) {
+    return Infinity;
+  }
+  return providerState.deadlineMs - nowFn();
+}
+
+function isBudgetExceeded(providerState, nowFn = Date.now, minUsefulMs = 0) {
+  const remainingMs = getRemainingBudgetMs(providerState, nowFn);
+  if (remainingMs <= 0) return true;
+  return minUsefulMs > 0 && remainingMs < minUsefulMs;
+}
+
+function clampTimeoutToBudget(timeoutMs, providerState, nowFn = Date.now, minUsefulMs = TRANSLATE_MIN_USEFUL_BUDGET_MS) {
+  const remainingMs = getRemainingBudgetMs(providerState, nowFn);
+  if (remainingMs <= 0) return 0;
+  if (Number.isFinite(remainingMs) && remainingMs < minUsefulMs) return 0;
+  const clamped = Number.isFinite(remainingMs) ? Math.min(timeoutMs, Math.floor(remainingMs)) : timeoutMs;
+  return Math.max(1, Math.floor(clamped));
 }
 
 function recordProviderSuccess(providerState, provider) {
@@ -461,6 +479,7 @@ async function fetchChangelogHtml(
 async function translateViaGoogle(text, targetLang, fetchFn = fetch, { timeoutMs = TRANSLATE_REQUEST_TIMEOUT_MS } = {}) {
   const url = `${GOOGLE_TRANSLATE_URL}?client=gtx&sl=en&tl=${encodeURIComponent(targetLang)}&dt=t`;
   const body = new URLSearchParams({ q: String(text || '') }).toString();
+  const effectiveTimeoutMs = Math.max(1, Math.floor(Number(timeoutMs) || TRANSLATE_REQUEST_TIMEOUT_MS));
   const res = await fetchFn(url, {
     method: 'POST',
     credentials: 'omit',
@@ -469,7 +488,7 @@ async function translateViaGoogle(text, targetLang, fetchFn = fetch, { timeoutMs
       'User-Agent': 'Mozilla/5.0',
     },
     body,
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.timeout(effectiveTimeoutMs),
   });
   if (!res.ok) throw new Error(`google_http_${res.status}`);
   const data = await res.json();
@@ -484,10 +503,11 @@ async function translateViaMyMemory(text, targetLang, fetchFn = fetch, { timeout
   // Don't cache the translation of a truncated prefix as if it covered the whole line.
   if (text.length > 460) throw new Error('mymemory_input_too_long');
   const url = `${MYMEMORY_TRANSLATE_URL}?q=${encodeURIComponent(text)}&langpair=en|${encodeURIComponent(mmLang)}`;
+  const effectiveTimeoutMs = Math.max(1, Math.floor(Number(timeoutMs) || TRANSLATE_REQUEST_TIMEOUT_MS));
   const res = await fetchFn(url, {
     credentials: 'omit',
     headers: { 'User-Agent': 'Mozilla/5.0' },
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.timeout(effectiveTimeoutMs),
   });
   if (!res.ok) throw new Error(`mymemory_http_${res.status}`);
   const data = await res.json();
@@ -502,17 +522,25 @@ async function translateViaMyMemory(text, targetLang, fetchFn = fetch, { timeout
 async function translateLineDetailed(
   line,
   targetLang,
-  { fetchFn = fetch, providerState = null, nowFn = Date.now, timeoutMs = TRANSLATE_REQUEST_TIMEOUT_MS } = {}
+  {
+    fetchFn = fetch,
+    providerState = null,
+    nowFn = Date.now,
+    timeoutMs = TRANSLATE_REQUEST_TIMEOUT_MS,
+    minUsefulMs = TRANSLATE_MIN_USEFUL_BUDGET_MS,
+  } = {}
 ) {
   if (!line || !/[A-Za-z]{2,}/.test(line)) return { text: line, failed: false };
   const { prefix, rawBody } = splitLinePrefix(line);
   if (!rawBody) return { text: line, failed: false };
-  if (isBudgetExceeded(providerState, nowFn)) return { text: line, failed: true };
+  if (isBudgetExceeded(providerState, nowFn, minUsefulMs)) return { text: line, failed: true };
   const body = preprocessTranslationText(rawBody);
 
-  if (!providerState?.googleTripped && !isBudgetExceeded(providerState, nowFn)) {
+  if (!providerState?.googleTripped) {
+    const reqTimeoutMs = clampTimeoutToBudget(timeoutMs, providerState, nowFn, minUsefulMs);
+    if (reqTimeoutMs <= 0) return { text: line, failed: true };
     try {
-      const translated = await translateViaGoogle(body, targetLang, fetchFn, { timeoutMs });
+      const translated = await translateViaGoogle(body, targetLang, fetchFn, { timeoutMs: reqTimeoutMs });
       recordProviderSuccess(providerState, 'google');
       return { text: prefix + postprocessTranslationText(translated, rawBody, targetLang), failed: false };
     } catch (err) {
@@ -520,9 +548,11 @@ async function translateLineDetailed(
     }
   }
 
-  if (!providerState?.myMemoryTripped && !isBudgetExceeded(providerState, nowFn)) {
+  if (!providerState?.myMemoryTripped) {
+    const reqTimeoutMs = clampTimeoutToBudget(timeoutMs, providerState, nowFn, minUsefulMs);
+    if (reqTimeoutMs <= 0) return { text: line, failed: true };
     try {
-      const translated = await translateViaMyMemory(body, targetLang, fetchFn, { timeoutMs });
+      const translated = await translateViaMyMemory(body, targetLang, fetchFn, { timeoutMs: reqTimeoutMs });
       recordProviderSuccess(providerState, 'myMemory');
       return { text: prefix + postprocessTranslationText(translated, rawBody, targetLang), failed: false };
     } catch (err) {
@@ -542,6 +572,8 @@ async function translateLinesBatched(
     nowFn = Date.now,
     retryDelayMs = 350,
     timeoutMs = TRANSLATE_REQUEST_TIMEOUT_MS,
+    minUsefulMs = TRANSLATE_MIN_USEFUL_BUDGET_MS,
+    sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   } = {}
 ) {
   const results = lines.map((line) => ({ text: line, failed: false }));
@@ -578,7 +610,7 @@ async function translateLinesBatched(
   if (curChunk.length > 0) chunks.push(curChunk);
 
   for (const chunk of chunks) {
-    if (isBudgetExceeded(providerState, nowFn)) {
+    if (isBudgetExceeded(providerState, nowFn, minUsefulMs)) {
       for (const it of chunk) {
         results[it.index] = { text: it.line, failed: true };
       }
@@ -588,12 +620,14 @@ async function translateLinesBatched(
       let chunkDone = false;
       for (
         let attempt = 0;
-        attempt < 2 && !chunkDone && !providerState?.googleTripped && !isBudgetExceeded(providerState, nowFn);
+        attempt < 2 && !chunkDone && !providerState?.googleTripped && !isBudgetExceeded(providerState, nowFn, minUsefulMs);
         attempt += 1
       ) {
+        const reqTimeoutMs = clampTimeoutToBudget(timeoutMs, providerState, nowFn, minUsefulMs);
+        if (reqTimeoutMs <= 0) break;
         try {
           const joined = chunk.map((it) => it.body).join('\n');
-          const translatedBlock = await translateViaGoogle(joined, targetLang, fetchFn, { timeoutMs });
+          const translatedBlock = await translateViaGoogle(joined, targetLang, fetchFn, { timeoutMs: reqTimeoutMs });
           recordProviderSuccess(providerState, 'google');
           const parts = translatedBlock
             .split(/\r?\n/)
@@ -613,11 +647,21 @@ async function translateLinesBatched(
           break;
         } catch (err) {
           recordProviderFailure(providerState, 'google', err);
-          if (providerState?.googleTripped || isBudgetExceeded(providerState, nowFn)) {
+          if (providerState?.googleTripped || isBudgetExceeded(providerState, nowFn, minUsefulMs)) {
             break;
           }
           if (attempt === 0 && retryDelayMs > 0) {
-            await new Promise((r) => setTimeout(r, retryDelayMs));
+            const remainingBeforeRetry = getRemainingBudgetMs(providerState, nowFn);
+            if (remainingBeforeRetry <= 0 || (Number.isFinite(remainingBeforeRetry) && remainingBeforeRetry <= minUsefulMs)) {
+              break;
+            }
+            const maxSleepMs = Number.isFinite(remainingBeforeRetry)
+              ? Math.min(retryDelayMs, Math.max(0, Math.floor(remainingBeforeRetry - minUsefulMs)))
+              : retryDelayMs;
+            if (maxSleepMs <= 0) {
+              break;
+            }
+            await sleepFn(maxSleepMs);
           }
         }
       }
@@ -631,6 +675,7 @@ async function translateLinesBatched(
         providerState,
         nowFn,
         timeoutMs,
+        minUsefulMs,
       });
     }
   }
@@ -666,6 +711,9 @@ async function translateReleasesWithCache(
     translationBudgetMs = TRANSLATE_TOTAL_BUDGET_MS,
     nowFn = Date.now,
     retryDelayMs = 350,
+    timeoutMs = TRANSLATE_REQUEST_TIMEOUT_MS,
+    minUsefulMs = TRANSLATE_MIN_USEFUL_BUDGET_MS,
+    sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   } = {}
 ) {
   const prevCacheVersion = state.translatedCacheVersion;
@@ -763,7 +811,15 @@ async function translateReleasesWithCache(
       myMemoryNetErrors: 0,
       deadlineMs: Number.isFinite(translationBudgetMs) ? nowFn() + translationBudgetMs : Infinity,
     };
-    results = await translateLinesBatched(lines, targetLang, { fetchFn, providerState, nowFn, retryDelayMs });
+    results = await translateLinesBatched(lines, targetLang, {
+      fetchFn,
+      providerState,
+      nowFn,
+      retryDelayMs,
+      timeoutMs,
+      minUsefulMs,
+      sleepFn,
+    });
   } else {
     results = [];
     for (const line of lines) {
@@ -1023,6 +1079,7 @@ export {
   CHANGELOG_FETCH_TIMEOUT_MS,
   TRANSLATE_REQUEST_TIMEOUT_MS,
   TRANSLATE_TOTAL_BUDGET_MS,
+  TRANSLATE_MIN_USEFUL_BUDGET_MS,
   PROVIDER_NET_ERROR_TRIP_THRESHOLD,
   parseCliArgs,
   stripHtml,

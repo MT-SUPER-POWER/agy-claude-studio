@@ -381,6 +381,9 @@ test('Windows C# sources define native plugin installer contract and stay strict
   assert.equal(csSetup.includes('-EncodedCommand'), false);
   assert.ok(csSetup.includes('new ProcessStartInfo("cmd.exe"'));
   assert.ok(csSetup.includes('SetHostPluginEnabled'));
+  assert.ok(csSetup.includes('ValidateStudioInstallTarget'));
+  assert.ok(csSetup.includes('ValidateStudioUninstallTarget'));
+  assert.ok(csSetup.includes('GetFinalPathNameByHandleW'));
 
   const csFiles = listCsFiles(path.join(ROOT_DIR, 'installer'));
   csFiles.push(path.join(ROOT_DIR, 'scripts', 'WindowsFileAction.cs'));
@@ -795,6 +798,320 @@ class RevealProbe {
       execFileSync(exe, [], { timeout: 15000, windowsHide: true });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+);
+
+test(
+  'Windows installer enforces Studio ownership, blocks junction traversal, and reports partial failures honestly',
+  { skip: process.platform !== 'win32' ? 'Windows-only installer safety regression test' : false },
+  async () => {
+    const workDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-safety-e2e-')));
+    const testSysRoot = path.join(workDir, 'sysroot');
+    const installerExe = path.join(workDir, 'installer.exe');
+
+    const userProfile = path.join(testSysRoot, 'UserProfile');
+    const pluginDataDir = path.join(userProfile, '.gemini', 'antigravity', 'plugin_data', 'agy-claude-studio');
+    const upstreamStylePluginDir = path.join(userProfile, '.gemini', 'config', 'plugins', 'agy-claude-style');
+    const hostConfigPath = path.join(userProfile, '.gemini', 'config', 'config.json');
+
+    const testEnv = {
+      AGY_CS_TEST_SYSTEM_ROOT: testSysRoot,
+      AGY_CLAUDE_STUDIO_ANTIGRAVITY_CONFIG: hostConfigPath,
+    };
+
+    const cleanupJunctions = [];
+    let lockHolder = null;
+
+    try {
+      fs.mkdirSync(pluginDataDir, { recursive: true });
+      fs.mkdirSync(upstreamStylePluginDir, { recursive: true });
+      fs.mkdirSync(path.dirname(hostConfigPath), { recursive: true });
+
+      const notifySentinel = path.join(pluginDataDir, 'notify.json');
+      fs.writeFileSync(notifySentinel, JSON.stringify({ keep: 'plugin-data-secret' }), 'utf8');
+      fs.writeFileSync(
+        path.join(upstreamStylePluginDir, 'plugin.json'),
+        JSON.stringify({ name: 'agy-claude-style', version: '5.0.1' }),
+        'utf8'
+      );
+      fs.writeFileSync(
+        hostConfigPath,
+        JSON.stringify({ plugins: { 'agy-claude-style': { enabled: true } } }, null, 2),
+        'utf8'
+      );
+
+      buildInstaller({ outputPath: installerExe, version: '8.7.6-safety.1' });
+
+      // 1) P1-01: Installing into or uninstalling an existing non-empty non-Studio directory must be rejected BEFORE any write or deletion
+      const unrelatedDir = path.join(workDir, 'unrelated-workspace');
+      const unrelatedSentinel = path.join(unrelatedDir, 'important.txt');
+      fs.mkdirSync(unrelatedDir, { recursive: true });
+      fs.writeFileSync(unrelatedSentinel, 'do-not-delete-me', 'utf8');
+      const outUnrelatedInstall = path.join(workDir, 'out-unrelated-install.json');
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--silent', '--no-autostart', '--install-dir', unrelatedDir, '--cdp-port', '1', '--out', outUnrelatedInstall],
+          15000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      const resUnrelatedInstall = JSON.parse(fs.readFileSync(outUnrelatedInstall, 'utf8'));
+      assert.equal(resUnrelatedInstall.ok, false);
+      assert.ok(resUnrelatedInstall.error && resUnrelatedInstall.error.includes('Claude Studio'));
+      assert.equal(fs.existsSync(path.join(unrelatedDir, 'plugin.json')), false, 'Refused install must not write plugin.json into non-empty unrelated dir');
+      assert.equal(fs.readFileSync(unrelatedSentinel, 'utf8'), 'do-not-delete-me');
+
+      const outUnrelatedUninstall = path.join(workDir, 'out-unrelated-uninstall.json');
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--uninstall', '--silent', '--no-autostart', '--install-dir', unrelatedDir, '--cdp-port', '1', '--out', outUnrelatedUninstall],
+          15000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      const resUnrelated = JSON.parse(fs.readFileSync(outUnrelatedUninstall, 'utf8'));
+      assert.equal(resUnrelated.ok, false);
+      assert.ok(resUnrelated.error && resUnrelated.error.includes('Claude Studio'));
+      assert.equal(fs.readFileSync(unrelatedSentinel, 'utf8'), 'do-not-delete-me');
+
+      // Foreign plugin.json directory must be rejected on both install and uninstall
+      const foreignPluginDir = path.join(workDir, 'foreign-plugin');
+      const foreignSentinel = path.join(foreignPluginDir, 'keep.txt');
+      fs.mkdirSync(foreignPluginDir, { recursive: true });
+      fs.writeFileSync(path.join(foreignPluginDir, 'plugin.json'), JSON.stringify({ name: 'some-other-plugin' }), 'utf8');
+      fs.writeFileSync(foreignSentinel, 'foreign-plugin-file', 'utf8');
+      const outForeignInstall = path.join(workDir, 'out-foreign-install.json');
+      const outForeignUninstall = path.join(workDir, 'out-foreign-uninstall.json');
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--silent', '--no-autostart', '--install-dir', foreignPluginDir, '--cdp-port', '1', '--out', outForeignInstall],
+          15000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      assert.equal(JSON.parse(fs.readFileSync(outForeignInstall, 'utf8')).ok, false);
+      assert.equal(fs.readFileSync(foreignSentinel, 'utf8'), 'foreign-plugin-file');
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--uninstall', '--silent', '--no-autostart', '--install-dir', foreignPluginDir, '--cdp-port', '1', '--out', outForeignUninstall],
+          15000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      assert.equal(JSON.parse(fs.readFileSync(outForeignUninstall, 'utf8')).ok, false);
+      assert.equal(fs.readFileSync(foreignSentinel, 'utf8'), 'foreign-plugin-file');
+
+      // 2) P1-01: Uninstalling or installing into plugin_data must be rejected
+      const outPluginDataUninstall = path.join(workDir, 'out-plugindata-uninstall.json');
+      const outPluginDataInstall = path.join(workDir, 'out-plugindata-install.json');
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--uninstall', '--silent', '--no-autostart', '--install-dir', pluginDataDir, '--cdp-port', '1', '--out', outPluginDataUninstall],
+          15000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      assert.equal(JSON.parse(fs.readFileSync(outPluginDataUninstall, 'utf8')).ok, false);
+      assert.equal(JSON.parse(fs.readFileSync(notifySentinel, 'utf8')).keep, 'plugin-data-secret');
+
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--silent', '--no-autostart', '--install-dir', pluginDataDir, '--cdp-port', '1', '--out', outPluginDataInstall],
+          15000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      assert.equal(JSON.parse(fs.readFileSync(outPluginDataInstall, 'utf8')).ok, false);
+      assert.equal(JSON.parse(fs.readFileSync(notifySentinel, 'utf8')).keep, 'plugin-data-secret');
+
+      // Non-existent safe installDir is allowed during uninstall (e.g. user already deleted folder)
+      const missingStudioDir = path.join(workDir, 'already-deleted-studio');
+      const outMissingUninstall = path.join(workDir, 'out-missing-uninstall.json');
+      await runExe(
+        installerExe,
+        ['--uninstall', '--silent', '--no-autostart', '--install-dir', missingStudioDir, '--cdp-port', '1', '--out', outMissingUninstall],
+        15000,
+        testEnv
+      );
+      assert.equal(JSON.parse(fs.readFileSync(outMissingUninstall, 'utf8')).ok, true);
+
+      // 3) P1-02: Internal directory junction inside installDir must be rejected BEFORE any write
+      const externalTargetDir = path.join(workDir, 'external-target');
+      const externalSentinel = path.join(externalTargetDir, 'cdp.js');
+      fs.mkdirSync(externalTargetDir, { recursive: true });
+      fs.writeFileSync(externalSentinel, 'external-sentinel-untouched', 'utf8');
+
+      const junctionHostDir = path.join(workDir, 'studio-with-internal-junction');
+      fs.mkdirSync(junctionHostDir, { recursive: true });
+      const internalSrcJunction = path.join(junctionHostDir, 'src');
+      fs.symlinkSync(externalTargetDir, internalSrcJunction, 'junction');
+      cleanupJunctions.push(internalSrcJunction);
+
+      const outInternalJunction = path.join(workDir, 'out-internal-junction.json');
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--silent', '--no-autostart', '--install-dir', junctionHostDir, '--cdp-port', '1', '--out', outInternalJunction],
+          15000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      assert.equal(JSON.parse(fs.readFileSync(outInternalJunction, 'utf8')).ok, false);
+      assert.equal(fs.readFileSync(externalSentinel, 'utf8'), 'external-sentinel-untouched', 'External file behind junction must remain untouched');
+      assert.equal(fs.existsSync(path.join(junctionHostDir, 'plugin.json')), false, 'Pre-validation must abort before writing any payload file');
+
+      // Root directory junction must be rejected on both install and uninstall
+      const rootJunction = path.join(workDir, 'studio-root-junction');
+      fs.symlinkSync(externalTargetDir, rootJunction, 'junction');
+      cleanupJunctions.push(rootJunction);
+      const outRootJunctionInstall = path.join(workDir, 'out-root-junction-install.json');
+      const outRootJunctionUninstall = path.join(workDir, 'out-root-junction-uninstall.json');
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--silent', '--no-autostart', '--install-dir', rootJunction, '--cdp-port', '1', '--out', outRootJunctionInstall],
+          15000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      assert.equal(JSON.parse(fs.readFileSync(outRootJunctionInstall, 'utf8')).ok, false);
+      assert.equal(fs.readFileSync(externalSentinel, 'utf8'), 'external-sentinel-untouched');
+
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--uninstall', '--silent', '--no-autostart', '--install-dir', rootJunction, '--cdp-port', '1', '--out', outRootJunctionUninstall],
+          15000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      assert.equal(JSON.parse(fs.readFileSync(outRootJunctionUninstall, 'utf8')).ok, false);
+      assert.equal(fs.readFileSync(externalSentinel, 'utf8'), 'external-sentinel-untouched');
+
+      // Ancestor junction aliasing upstream agy-claude-style must be caught via canonical path resolution
+      const upstreamAliasJunction = path.join(workDir, 'upstream-alias');
+      fs.symlinkSync(upstreamStylePluginDir, upstreamAliasJunction, 'junction');
+      cleanupJunctions.push(upstreamAliasJunction);
+      const outAncestorAlias = path.join(workDir, 'out-ancestor-alias.json');
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--silent', '--no-autostart', '--install-dir', path.join(upstreamAliasJunction, 'sub'), '--cdp-port', '1', '--out', outAncestorAlias],
+          15000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      assert.equal(JSON.parse(fs.readFileSync(outAncestorAlias, 'utf8')).ok, false);
+      assert.equal(fs.existsSync(path.join(upstreamStylePluginDir, 'sub')), false);
+
+      // 4) P2-06: Host config update failure on install & uninstall reports ok:false honestly
+      const customStudioDir = path.join(workDir, 'custom-studio-install');
+      fs.writeFileSync(hostConfigPath, '{corrupted-host-config', 'utf8');
+      const outCorruptInstall = path.join(workDir, 'out-corrupt-install.json');
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--silent', '--no-autostart', '--install-dir', customStudioDir, '--cdp-port', '1', '--out', outCorruptInstall],
+          20000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      const resCorruptInstall = JSON.parse(fs.readFileSync(outCorruptInstall, 'utf8'));
+      assert.equal(resCorruptInstall.ok, false);
+      assert.equal(resCorruptInstall.hostPluginEnabled, false);
+      assert.ok(resCorruptInstall.error && resCorruptInstall.error.includes('config.json'));
+      assert.equal(fs.readFileSync(hostConfigPath, 'utf8'), '{corrupted-host-config', 'Corrupt host config preserved untouched');
+
+      // Restore valid host config and confirm clean install succeeds
+      fs.writeFileSync(hostConfigPath, JSON.stringify({ plugins: {} }, null, 2), 'utf8');
+      const outCleanInstall = path.join(workDir, 'out-clean-install.json');
+      await runExe(
+        installerExe,
+        ['--silent', '--no-autostart', '--install-dir', customStudioDir, '--cdp-port', '1', '--out', outCleanInstall],
+        20000,
+        testEnv
+      );
+      const resCleanInstall = JSON.parse(fs.readFileSync(outCleanInstall, 'utf8'));
+      assert.equal(resCleanInstall.ok, true);
+      assert.equal(resCleanInstall.hostPluginEnabled, true);
+
+      // Uninstall with a directory lock (child process cwd inside customStudioDir) must report ok:false
+      // instead of swallowing Directory.Delete failure
+      lockHolder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+        cwd: customStudioDir,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      await new Promise((r) => setTimeout(r, 250));
+      const outLockedUninstall = path.join(workDir, 'out-locked-uninstall.json');
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--uninstall', '--silent', '--no-autostart', '--install-dir', customStudioDir, '--cdp-port', '1', '--out', outLockedUninstall],
+          20000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      const resLockedUninstall = JSON.parse(fs.readFileSync(outLockedUninstall, 'utf8'));
+      assert.equal(resLockedUninstall.ok, false);
+      assert.ok(resLockedUninstall.error && resLockedUninstall.error.includes('插件目录'));
+      assert.equal(fs.existsSync(customStudioDir), true);
+
+      try { lockHolder.kill(); } catch {}
+      await new Promise((resolve) => {
+        lockHolder.once('exit', resolve);
+        setTimeout(resolve, 2000);
+      });
+      lockHolder = null;
+
+      // Re-install so plugin.json exists cleanly, then verify uninstall with corrupted host config reports ok:false
+      await runExe(
+        installerExe,
+        ['--silent', '--no-autostart', '--install-dir', customStudioDir, '--cdp-port', '1', '--out', outCleanInstall],
+        20000,
+        testEnv
+      );
+      fs.writeFileSync(hostConfigPath, '{corrupted-again', 'utf8');
+      const outCorruptUninstall = path.join(workDir, 'out-corrupt-uninstall.json');
+      await assert.rejects(
+        () => runExe(
+          installerExe,
+          ['--uninstall', '--silent', '--no-autostart', '--install-dir', customStudioDir, '--cdp-port', '1', '--out', outCorruptUninstall],
+          20000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      const resCorruptUninstall = JSON.parse(fs.readFileSync(outCorruptUninstall, 'utf8'));
+      assert.equal(resCorruptUninstall.ok, false);
+      assert.ok(resCorruptUninstall.error && resCorruptUninstall.error.includes('config.json'));
+    } finally {
+      if (lockHolder) {
+        try { lockHolder.kill(); } catch {}
+      }
+      for (const j of cleanupJunctions) {
+        try { fs.unlinkSync(j); } catch {}
+      }
+      try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
     }
   }
 );

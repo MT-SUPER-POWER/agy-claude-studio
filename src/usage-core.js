@@ -287,6 +287,53 @@
     return Boolean(meta.parentConversationId) || Number(meta.nestingDepth || 0) > 0;
   }
 
+  function hasHistoricalUsageRecord(rec) {
+    if (!rec || typeof rec !== 'object') return false;
+    if (Number(rec.calls || 0) > 0) return true;
+    return Boolean(rec.days && typeof rec.days === 'object' && Object.keys(rec.days).length > 0);
+  }
+
+  function isCloudUsageRecord(rec) {
+    return Boolean(rec && (rec.cloud === true || (typeof rec.homeVersion === 'string' && rec.homeVersion.endsWith('|true'))));
+  }
+
+  function usageRecordTotalTokens(rec) {
+    if (!rec || !rec.days || typeof rec.days !== 'object') return 0;
+    let total = 0;
+    const vals = Object.values(rec.days);
+    for (let i = 0; i < vals.length; i += 1) {
+      const day = vals[i];
+      if (day && typeof day === 'object') total += Number(day.total || 0);
+    }
+    return total;
+  }
+
+  function compareUsageRecordFreshness(incoming, existing) {
+    if (!incoming || typeof incoming !== 'object') return existing ? -1 : 0;
+    if (!existing || typeof existing !== 'object') return 1;
+    const inHas = hasHistoricalUsageRecord(incoming);
+    const exHas = hasHistoricalUsageRecord(existing);
+    if (inHas !== exHas) return inHas ? 1 : -1;
+    const inMod = Number(incoming.lastModifiedSec || 0);
+    const exMod = Number(existing.lastModifiedSec || 0);
+    if (inMod !== exMod) return inMod > exMod ? 1 : -1;
+    const inCalls = Number(incoming.calls || 0);
+    const exCalls = Number(existing.calls || 0);
+    if (inCalls !== exCalls) return inCalls > exCalls ? 1 : -1;
+    const inTokens = usageRecordTotalTokens(incoming);
+    const exTokens = usageRecordTotalTokens(existing);
+    if (inTokens !== exTokens) return inTokens > exTokens ? 1 : -1;
+    const inDays = incoming.days && typeof incoming.days === 'object' ? Object.keys(incoming.days).length : 0;
+    const exDays = existing.days && typeof existing.days === 'object' ? Object.keys(existing.days).length : 0;
+    if (inDays !== exDays) return inDays > exDays ? 1 : -1;
+    return 0;
+  }
+
+  function isUsageRecordFresher(existing, incoming, opts = {}) {
+    const cmp = compareUsageRecordFreshness(incoming, existing);
+    return opts && opts.allowEqual ? cmp >= 0 : cmp > 0;
+  }
+
   // Extract a compact, JSON-serializable per-conversation usage record for caching.
   function analyzeTrajectoryForUsage(trajObj, summaryObj, cascadeId) {
     const t = unwrapTrajectoryInput(trajObj);
@@ -2811,6 +2858,10 @@
     homeShortDateFormat,
     homeShortDate,
     isSubagentSummary,
+    hasHistoricalUsageRecord,
+    isCloudUsageRecord,
+    compareUsageRecordFreshness,
+    isUsageRecordFresher,
     normalizeAgentStateToTrajectory,
     analyzeTrajectoryForUsage,
     homeHeatGrid,
