@@ -26,6 +26,7 @@ function createPolishHarness({
   noEffortSpan = false,
   labelPrefix = null,
   lastStepEpochMs = 0,
+  manualRaf = false,
 } = {}) {
   const timers = new Set();
   const makeEl = (tag, opts = {}) => {
@@ -362,6 +363,8 @@ function createPolishHarness({
 
   const scheduledTimeoutDelays = [];
   const winListeners = new Map();
+  let nextManualRafId = 1;
+  const pendingManualRafs = new Map();
   const sandbox = {
     window: null,
     document: doc,
@@ -373,8 +376,24 @@ function createPolishHarness({
     MutationObserver: class { observe() {} disconnect() {} },
     IntersectionObserver: class { observe() {} disconnect() {} },
     ResizeObserver: class { observe() {} disconnect() {} },
-    requestAnimationFrame: (fn) => { const id = setTimeout(() => { timers.delete(id); fn(Date.now()); }, 5); timers.add(id); return id; },
-    cancelAnimationFrame: (id) => { clearTimeout(id); timers.delete(id); },
+    requestAnimationFrame: (fn) => {
+      if (manualRaf) {
+        const id = nextManualRafId++;
+        pendingManualRafs.set(id, fn);
+        return id;
+      }
+      const id = setTimeout(() => { timers.delete(id); fn(Date.now()); }, 5);
+      timers.add(id);
+      return id;
+    },
+    cancelAnimationFrame: (id) => {
+      if (manualRaf) {
+        pendingManualRafs.delete(id);
+        return;
+      }
+      clearTimeout(id);
+      timers.delete(id);
+    },
     setTimeout: (fn, ms) => { scheduledTimeoutDelays.push(ms); const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; },
     clearTimeout: (id) => { clearTimeout(id); timers.delete(id); },
     setInterval: () => 1,
@@ -415,6 +434,12 @@ function createPolishHarness({
     setModelCalls,
     selectPlannerCalls,
     scheduledTimeoutDelays,
+    pendingManualRafs,
+    flushRafs() {
+      const entries = [...pendingManualRafs.entries()];
+      pendingManualRafs.clear();
+      for (const [, fn] of entries) fn(Date.now());
+    },
     dispatchDoc(type, ev = {}) {
       const eventObj = { type, stopPropagation() {}, stopImmediatePropagation() {}, preventDefault() {}, ...ev };
       for (const fn of [...(docListeners.get(type) || [])]) fn(eventObj);
@@ -1267,4 +1292,163 @@ test('P2-07: yue Minimal tier uses localized short label (not English) and LICEN
   assert.match(licenseText, /Lucide Icons[\s\S]*ISC License[\s\S]*Cole Bemis/);
   const ctxInspectorSrc = fs.readFileSync(path.join(ROOT, 'src', 'runtime', 'context-inspector.js'), 'utf8');
   assert.match(ctxInspectorSrc, /Icons adapted from Lucide \(https:\/\/lucide\.dev\), ISC License/);
+});
+
+test('P1-01 dual Fiber branches: flipping HostRoot.stateNode.current to alternate branch rejects stale submission for ChatGPT, Claude, and Orchestrator', () => {
+  const carbonOpts = [
+    { label: 'Gemini 4 Carbon (Low)', model: 'MODEL_CARBON_LOW', value: 'c1' },
+    { label: 'Gemini 4 Carbon (High)', model: 'MODEL_CARBON_HIGH', value: 'c2' },
+  ];
+
+  const cases = [
+    { style: 'chatgpt', orchestratorSelected: false },
+    { style: 'claude', orchestratorSelected: false },
+    { style: 'chatgpt', orchestratorSelected: true },
+    { style: 'claude', orchestratorSelected: true },
+  ];
+
+  for (const { style, orchestratorSelected } of cases) {
+    const h = createPolishHarness({ realV240Dom: !orchestratorSelected, orchestratorSelected });
+    try {
+      const oldProps = h.modelBtn.__reactFiber$test.memoizedProps;
+      const newSetterCalls = [];
+      let newSelected = carbonOpts[1];
+      const newProps = {
+        modelOptions: carbonOpts,
+        get selectedModel() { return newSelected; },
+        setSelectedModel(opt) { newSelected = opt; newSetterCalls.push(opt); },
+      };
+
+      const rootContainer = { current: null };
+      const hostRootA = { tag: 3, stateNode: rootContainer, return: null, child: null };
+      const parentA = { tag: 0, memoizedProps: oldProps, return: hostRootA, child: null };
+      const fiberA = { tag: 5, stateNode: h.modelBtn, memoizedProps: {}, return: parentA, alternate: null };
+      hostRootA.child = parentA;
+      parentA.child = fiberA;
+
+      const hostRootB = { tag: 3, stateNode: rootContainer, return: null, child: null };
+      const parentB = { tag: 0, memoizedProps: newProps, return: hostRootB, child: null };
+      const fiberB = { tag: 5, stateNode: h.modelBtn, memoizedProps: {}, return: parentB, alternate: fiberA };
+      hostRootB.child = parentB;
+      parentB.child = fiberB;
+      fiberA.alternate = fiberB;
+
+      rootContainer.current = hostRootA;
+      // Keep modelBtn.__reactFiber$test pointing at fiberA throughout!
+      h.modelBtn.__reactFiber$test = fiberA;
+
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill, `pill mounts on initial branch (${style}, orch=${orchestratorSelected})`);
+      pill.dispatch('click');
+      const track = h.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+      assert.ok(track);
+
+      // Flip React committed HostRoot.current to HostRoot B while DOM __reactFiber$ still points at fiberA!
+      rootContainer.current = hostRootB;
+      track.dispatch('keydown', { key: 'Home' });
+
+      assert.equal(h.setModelCalls.length, 0, `${style} (orch=${orchestratorSelected}) must NOT call stale setSelectedModel`);
+      assert.equal(h.selectPlannerCalls.length, 0, `${style} (orch=${orchestratorSelected}) must NOT call stale orchestratorPick.select`);
+      assert.equal(newSetterCalls.length, 0, `${style} (orch=${orchestratorSelected}) must NOT commit to new branch either`);
+      assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, `${style} (orch=${orchestratorSelected}) must close drifted popover`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('P2-01 controlled RAF: stale post-commit RAF does not overwrite a newer same-family tier (Low -> Medium stays Medium)', () => {
+  for (const style of ['chatgpt', 'claude']) {
+    const h = createPolishHarness({ realV240Dom: true, manualRaf: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill);
+      pill.dispatch('click');
+      const track = h.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+      assert.ok(track);
+
+      // 1. Submit Low via Home (queues post-commit RAF, NOT yet flushed)
+      track.dispatch('keydown', { key: 'Home' });
+      assert.equal(h.setModelCalls.length, 1);
+      assert.equal(h.setModelCalls[0].value, 'm1');
+      assert.ok(h.pendingManualRafs.size > 0, 'post-commit RAF is queued');
+      const staleRafSnapshot = [...h.pendingManualRafs.entries()];
+
+      // 2. Host moves same family to Medium and syncs
+      const medOpt = h.modelBtn.__reactFiber$test.memoizedProps.modelOptions[1];
+      h.setModelState({ selected: medOpt });
+      h.effortSpan.textContent = ' Medium';
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(pill.getAttribute('data-ag-cs-effort-tier'), 'medium', `${style} pill synced to Medium`);
+      assert.equal(pill.querySelector('.ag-cs-effort-switch-val')?.textContent, '中');
+
+      // 3. Flush the old Low post-commit RAF — must NOT revert pill back to Low!
+      h.pendingManualRafs.clear();
+      for (const [, fn] of staleRafSnapshot) fn(Date.now());
+
+      assert.equal(pill.getAttribute('data-ag-cs-effort-tier'), 'medium', `${style} stale RAF must NOT revert pill back to Low`);
+      assert.equal(pill.querySelector('.ag-cs-effort-switch-val')?.textContent, '中', `${style} pill text stays 中`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('P2-02 drag preservation: refreshConfig preserves slider DOM node identity and _isEffortDragging across non-structural refreshes', () => {
+  for (const style of ['chatgpt', 'claude']) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill);
+      pill.dispatch('click');
+      const pop = h.body.querySelector('.ag-cs-effort-popover');
+      assert.ok(pop);
+      const sliderBefore = pop.querySelector('[role="slider"]');
+      assert.ok(sliderBefore);
+
+      // Verify idle non-structural refreshConfig updates in-place without replacing slider DOM node
+      const lowOpt = h.modelBtn.__reactFiber$test.memoizedProps.modelOptions[0];
+      h.setModelState({ selected: lowOpt });
+      h.effortSpan.textContent = ' Low';
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(pop.querySelector('[role="slider"]'), sliderBefore, `${style} idle refreshConfig preserves slider DOM node`);
+      assert.equal(sliderBefore.getAttribute('aria-valuenow'), '0', `${style} idle refreshConfig syncs tier in-place`);
+
+      // Enter drag state on slider
+      sliderBefore.dispatch('pointerdown', { button: 0, clientX: 120, pointerId: 1 });
+      sliderBefore.dispatch('pointermove', { clientX: 165, pointerId: 1 });
+      assert.equal(pop._isEffortDragging(), true, `${style} entered drag state`);
+
+      // Non-structural refreshConfig mid-drag must NOT rebuild slider DOM or cancel drag
+      const highOpt = h.modelBtn.__reactFiber$test.memoizedProps.modelOptions[2];
+      h.setModelState({ selected: highOpt });
+      h.effortSpan.textContent = ' High';
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(pop.querySelector('[role="slider"]'), sliderBefore, `${style} mid-drag refreshConfig preserves exact slider DOM node`);
+      assert.equal(pop._isEffortDragging(), true, `${style} mid-drag refreshConfig keeps _isEffortDragging() === true`);
+    } finally {
+      h.cleanup();
+    }
+  }
 });

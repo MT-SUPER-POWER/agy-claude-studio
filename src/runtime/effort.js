@@ -163,6 +163,14 @@
     }
   }
 
+  function computeEffortRenderSig() {
+    const styleMode = effortCore.normalizeEffortStyle(runtime.cfg.effortSliderStyle);
+    const lang = getLang();
+    const dark = isDarkTheme() ? 'dark' : 'light';
+    const accent = styleMode === 'claude' && runtime.cfg.effortAccent === false ? 'off' : 'on';
+    return `${styleMode}|${lang}|${dark}|${accent}`;
+  }
+
   function refreshOpenEffortPopover() {
     if (!openEffortPop || !openEffortPop.isConnected) return;
     if (
@@ -183,17 +191,73 @@
       closeEffortPopover();
       return;
     }
+    const nextSig = computeEffortRenderSig();
+    if (openEffortPop._isEffortDragging?.()) {
+      if (openEffortPop._agCsRenderSig !== nextSig) {
+        openEffortPop._agCsPendingRefresh = true;
+      }
+      return;
+    }
+    if (openEffortPop._agCsRenderSig === nextSig && typeof openEffortPop._syncEffortValue === 'function') {
+      openEffortPop._syncEffortValue(nextCtx);
+      if (positionEffortPopover(openEffortPop, openEffortAnchor || openEffortModelBtn) && openEffortPop && typeof openEffortPop._syncEffortKnob === 'function') {
+        openEffortPop._syncEffortKnob(true);
+      }
+      return;
+    }
+    openEffortPop._agCsPendingRefresh = false;
     renderEffortPopoverContent(openEffortPop, openEffortModelBtn, openEffortBadgeEl);
     if (positionEffortPopover(openEffortPop, openEffortAnchor || openEffortModelBtn) && openEffortPop && typeof openEffortPop._syncEffortKnob === 'function') {
       openEffortPop._syncEffortKnob(true);
     }
   }
 
-  function getModelFiberProps(modelBtn) {
+  const FIBER_ROOT_CAP = 1024;
+  function ownData(obj, key) {
+    return obj && Object.getOwnPropertyDescriptor(obj, key)?.value;
+  }
+
+  function resolveCommittedModelFiber(modelBtn) {
     if (!modelBtn) return null;
     const fk = Object.keys(modelBtn).find((k) => k.startsWith('__reactFiber$'));
-    for (let cur = fk && modelBtn[fk], d = 0; cur && d < 35; cur = cur.return, d++) {
-      const mp = cur.memoizedProps;
+    const fiber = fk && ownData(modelBtn, fk);
+    if (!fiber) return null;
+    const isCommittedBranch = (start, requireRoot) => {
+      const sn = ownData(start, 'stateNode');
+      if (sn !== undefined && sn !== modelBtn) return false;
+      for (let f = start, d = 0; f && d < FIBER_ROOT_CAP; d++) {
+        if (ownData(f, 'tag') === 3) {
+          return ownData(ownData(f, 'stateNode'), 'current') === f;
+        }
+        const parent = ownData(f, 'return');
+        if (!parent) return !requireRoot;
+        const firstChild = ownData(parent, 'child');
+        if (firstChild !== undefined) {
+          let linked = false;
+          for (let s = firstChild, h = 0; s && h < 4096; s = ownData(s, 'sibling'), h++) {
+            if (s === f) {
+              linked = true;
+              break;
+            }
+          }
+          if (!linked) return false;
+        }
+        f = parent;
+      }
+      return false;
+    };
+    const alt = ownData(fiber, 'alternate');
+    if (!alt) return isCommittedBranch(fiber, false) ? fiber : null;
+    const first = isCommittedBranch(fiber, true);
+    const second = isCommittedBranch(alt, true);
+    if (first === second) return null;
+    return second ? alt : fiber;
+  }
+
+  function getModelFiberProps(modelBtn) {
+    const startFiber = resolveCommittedModelFiber(modelBtn);
+    for (let cur = startFiber, d = 0; cur && d < 35; cur = ownData(cur, 'return'), d++) {
+      const mp = ownData(cur, 'memoizedProps');
       if (mp && Array.isArray(mp.modelOptions) && typeof mp.setSelectedModel === 'function') {
         return mp;
       }
@@ -414,11 +478,15 @@
 
       const commitGen = runtime.effortConfigGeneration;
       const commitToken = boundToken || openEffortSessionToken;
-      const syncBadgeDom = () => {
+      const syncBadgeDom = (fromRaf = false) => {
         if (runtime.destroyed || !isEffortSliderEnabled() || commitGen !== runtime.effortConfigGeneration) return;
         if (!modelBtn.isConnected) return;
         const postCtx = resolveModelEffortContext(modelBtn, null);
         if (expectedKey && postCtx.contextKey !== expectedKey) return;
+        const activeStep = postCtx.hasRealVariants ? postCtx.steps?.[postCtx.selectedIdx] || null : null;
+        const targetId = fromRaf && activeStep ? activeStep.id : effortId;
+        const targetDisplay = fromRaf && activeStep ? activeStep.display : effortDisplay;
+        const tierChangedSinceCommit = Boolean(fromRaf && activeStep && activeStep.id !== effortId);
         const sameOpenPopover = Boolean(
           openEffortPop &&
             openEffortPop.isConnected &&
@@ -431,9 +499,9 @@
           : null;
         if (dockedSwitch) {
           if (hasRealModelSetter) {
-            if (dockedSwitch.getAttribute('data-ag-cs-effort-tier') !== effortId) dockedSwitch.setAttribute('data-ag-cs-effort-tier', effortId);
+            if (dockedSwitch.getAttribute('data-ag-cs-effort-tier') !== targetId) dockedSwitch.setAttribute('data-ag-cs-effort-tier', targetId);
             const valEl = dockedSwitch.querySelector('.ag-cs-effort-switch-val');
-            const shortTxt = effortShortLabel(effortId, getLang(), effortDisplay);
+            const shortTxt = effortShortLabel(targetId, getLang(), targetDisplay);
             if (valEl && valEl.textContent !== shortTxt) valEl.textContent = shortTxt;
             if (sameOpenPopover) {
               openEffortAnchor = dockedSwitch;
@@ -446,9 +514,9 @@
         if (!targetBadge && modelBtn) {
           targetBadge = findModelEffortBadgeSpan(modelBtn, { preferTagged: true });
         }
-        let resolvedDisplay = effortDisplay;
+        let resolvedDisplay = targetDisplay;
         if (targetBadge && hasRealModelSetter) {
-          if (effortId === 'xhigh') {
+          if (targetId === 'xhigh') {
             const hostTxt = stripEffortBadgeSuffix(targetBadge.textContent);
             if (/\bextra\s+high\b/i.test(hostTxt)) {
               resolvedDisplay = 'Extra High';
@@ -456,7 +524,7 @@
               resolvedDisplay = 'Extra';
             }
           }
-          const badgeLevel = String(resolvedDisplay || '').trim().toLowerCase() === 'extra' ? 'extra' : effortId;
+          const badgeLevel = String(resolvedDisplay || '').trim().toLowerCase() === 'extra' ? 'extra' : targetId;
           if (targetBadge.getAttribute('data-ag-cs-effort') !== badgeLevel) {
             targetBadge.setAttribute('data-ag-cs-effort', badgeLevel);
           }
@@ -469,18 +537,18 @@
             openEffortBadgeEl = targetBadge;
           }
         }
-        if (resolvedDisplay !== effortDisplay && sameOpenPopover && typeof onHostResolved === 'function') {
+        if (!tierChangedSinceCommit && resolvedDisplay !== targetDisplay && sameOpenPopover && typeof onHostResolved === 'function') {
           onHostResolved(resolvedDisplay);
         }
       };
-      syncBadgeDom();
+      syncBadgeDom(false);
       cancelPendingEffortBadgeRaf();
       if (typeof requestAnimationFrame === 'function') {
         runtime.pendingEffortBadgeRaf = requestAnimationFrame(() => {
           runtime.pendingEffortBadgeRaf = 0;
           if (runtime.destroyed || !isEffortSliderEnabled() || commitGen !== runtime.effortConfigGeneration) return;
           if (boundPop && (openEffortPop !== boundPop || openEffortSessionToken !== commitToken)) return;
-          syncBadgeDom();
+          syncBadgeDom(true);
           scheduleSync();
         });
       }
@@ -907,6 +975,10 @@
         const idx = effortCore.codexIndexFromPct(pct, count);
         dragMetrics = null;
         setTarget(effortCore.codexPctFromIndex(idx, count), idx, true);
+        if (pop._agCsPendingRefresh && openEffortPop === pop && pop.isConnected) {
+          pop._agCsPendingRefresh = false;
+          refreshOpenEffortPopover();
+        }
       };
 
       track.addEventListener('pointerup', finishPointer);
@@ -943,6 +1015,8 @@
     });
     pop.setAttribute('data-effort-style', styleMode);
     pop.setAttribute('data-effort-theme', dark ? 'dark' : 'light');
+    pop._agCsRenderSig = computeEffortRenderSig();
+    pop._agCsPendingRefresh = false;
     pop._syncEffortKnob = null;
     pop._isEffortDragging = null;
     pop._syncEffortValue = null;
@@ -1227,6 +1301,10 @@
           const finalIdx = wasDragging && !hadPendingMove ? lastIdx : nearest;
           lastPointerCommitAt = performance.now();
           updateVisual(finalIdx / maxIdx, finalIdx, true);
+          if (pop._agCsPendingRefresh && openEffortPop === pop && pop.isConnected) {
+            pop._agCsPendingRefresh = false;
+            refreshOpenEffortPopover();
+          }
         };
         track.addEventListener('pointerup', finishDrag);
         track.addEventListener('pointercancel', finishDrag);
