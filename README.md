@@ -113,9 +113,16 @@ Once enabled, ask Gemini *"Walk me through 30s Claude Studio setup"*, *"Help me 
 
 Download and run `Claude-Studio-v<version>-Windows-x64.exe` from [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases). It installs and enables the native plugin, cleans up legacy watchers, creates shortcuts with `--remote-debugging-port=0`, and integrates cleanly with Windows Settings → Installed Apps.
 
-### macOS 1-Click Installer (Universal `.dmg`)
+### macOS 1-Click Installer (Universal `.dmg` / Homebrew)
 
-Download and mount `Claude-Studio-v<version>-macOS-Universal.dmg` (Apple Silicon + Intel) from [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) and open `Claude Studio Installer.app`. It installs and enables the native plugin, cleans up legacy LaunchAgents, preserves `plugin_data`, and creates an `Antigravity (Claude Studio).app` launcher with `--remote-debugging-port=0`.
+- **Homebrew Cask (recommended — skips the Gatekeeper quarantine prompt)**:
+  ```bash
+  brew install --cask --no-quarantine mt-super-power/tap/claude-studio
+  ```
+- **Direct `.dmg` download**: Download `Claude-Studio-v<version>-macOS-Universal.dmg` (Apple Silicon + Intel) from [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases), drag `Claude Studio Installer.app` into `/Applications`, and open it.
+  > **First launch note**: Open-source builds are ad-hoc signed (not Apple-notarized). If macOS Gatekeeper warns on first launch, click **Done** -> **System Settings -> Privacy & Security -> Open Anyway**, or run `xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"`.
+
+The installer deploys and enables the native plugin, cleans up legacy LaunchAgents, preserves `plugin_data`, and creates an `Antigravity (Claude Studio).app` launcher with `--remote-debugging-port=0`.
 
 ### macOS / Linux One-Line Script (CLI)
 

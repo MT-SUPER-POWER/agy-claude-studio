@@ -238,6 +238,7 @@ jobs:
             fi
           fi
 
+          REPO_OWNER_LOWER="$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
           if [ "${IS_PRERELEASE:-false}" = "true" ]; then
             INSTALL_SH_CMD="curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash -s -- --version ${TAG}"
             GEMINI_RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${TAG}"
@@ -256,7 +257,12 @@ jobs:
             cat >> release-notes.md <<EOF
           - **已安装原生插件的用户**：直接在 Antigravity 右侧 **Claude Studio** 面板顶栏点击「升级」即可原地无损更新（完整保留个人配置、推送凭据与自定义脚本）。
           - **Windows 一键安装器（推荐）**：下载 \`${WIN_FILE}\` 双击运行，自动部署并启用原生插件、清理旧版遗留守护进程（保留全部个人数据），并创建带定制图标的桌面与开始菜单启动入口。
-          - **macOS 一键安装器（推荐 Apple Silicon & Intel）**：下载 \`${MAC_FILE}\` 挂载后打开 \`Claude Studio Installer.app\`，自动部署并启用原生插件、清理旧版 LaunchAgent（保留全部个人数据），并在「应用程序」与桌面生成携带调试参数的启动入口。
+          - **macOS 一键安装器（Apple Silicon & Intel）**：下载 \`${MAC_FILE}\` 挂载后将 \`Claude Studio Installer.app\` 拖入「应用程序」运行。
+            > 首次打开若提示「Apple 无法验证 / 未能检查恶意软件」：在弹窗点 **Done（完成）** → 打开 **系统设置 → 隐私与安全性** 点击 **仍要打开（Open Anyway）**；或执行 \`xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"\` 后打开。
+          - **macOS Homebrew 安装（免隔离弹窗，推荐）**：
+            \`\`\`bash
+            brew install --cask --no-quarantine ${REPO_OWNER_LOWER}/tap/claude-studio
+            \`\`\`
           EOF
           else
             cat >> release-notes.md <<EOF
@@ -280,7 +286,11 @@ jobs:
             cat >> release-notes.md <<EOF
           - **Existing Native Plugin Users**: Click **Upgrade** in the Claude Studio sidecar header to update cleanly in place while preserving all personal settings, credentials, and custom scripts.
           - **Windows 1-Click Installer (Recommended)**: Download and run \`${WIN_FILE}\` (standalone, no Node.js required).
-          - **macOS 1-Click Installer (Recommended, Universal arm64 + x86_64)**: Download and mount \`${MAC_FILE}\`, then open \`Claude Studio Installer.app\`.
+          - **macOS 1-Click Installer (Universal arm64 + x86_64)**: Download \`${MAC_FILE}\`, drag \`Claude Studio Installer.app\` to Applications, and open it. If Gatekeeper blocks first launch, click **Done** -> **System Settings -> Privacy & Security -> Open Anyway**, or run \`xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"\`.
+          - **macOS Homebrew Cask (skips Gatekeeper prompt)**:
+            \`\`\`bash
+            brew install --cask --no-quarantine ${REPO_OWNER_LOWER}/tap/claude-studio
+            \`\`\`
           EOF
           else
             cat >> release-notes.md <<EOF
@@ -338,3 +348,68 @@ jobs:
             fi
             gh release create "$TAG" release-assets/* "${CREATE_ARGS[@]}"
           fi
+
+      - name: Update Homebrew Tap (optional)
+        if: ${{ needs.prepare.outputs.include_installers == 'true' && needs.prepare.outputs.draft != 'true' }}
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MAC_FILE: ${{ needs.build-and-test.outputs.macos_file }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping Homebrew Tap sync."
+            exit 0
+          fi
+          DMG_SHA="$(awk -v file="$MAC_FILE" '$2 == file { print $1 }' release-assets/SHA256SUMS.txt | head -n 1)"
+          if [ -z "$DMG_SHA" ]; then
+            echo "::warning::Could not find SHA256 for $MAC_FILE; skipping Homebrew Tap sync."
+            exit 0
+          fi
+          TAP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TAP_DIR"' EXIT
+          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${OWNER}/homebrew-tap.git" "$TAP_DIR"
+          mkdir -p "$TAP_DIR/Casks"
+          DMG_SHA="$DMG_SHA" node --input-type=module - "$TAP_DIR/Casks/claude-studio.rb" "$VERSION" "$REPO" "$MAC_FILE" <<'NODE'
+          import fs from 'node:fs';
+          const [, , outFile, ver, repo, macFile] = process.argv;
+          const sha = process.env.DMG_SHA;
+          const urlExpr = macFile.replace(ver, '#{version}');
+          const rb = `cask "claude-studio" do
+            version "${ver}"
+            sha256 "${sha}"
+
+            url "https://github.com/${repo}/releases/download/v#{version}/${urlExpr}"
+            name "Claude Studio Installer"
+            desc "Native UI aesthetics and productivity plugin installer for Google Antigravity"
+            homepage "https://github.com/${repo}"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            app "Claude Studio Installer.app"
+
+            caveats <<~EOS
+              Claude Studio Installer is ad-hoc signed (not notarized with a paid Apple Developer ID).
+              If macOS Gatekeeper blocks the first launch:
+                1. Click "Done" on the warning dialog, open System Settings -> Privacy & Security, and click "Open Anyway", OR
+                2. Run: xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"
+            EOS
+          end
+          `.replace(/^          /gm, '');
+          fs.writeFileSync(outFile, rb, 'utf8');
+          NODE
+          cd "$TAP_DIR"
+          if git diff --quiet && [ -z "$(git status --porcelain)" ]; then
+            echo "Homebrew Tap cask is already up to date for v${VERSION}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/claude-studio.rb
+          git commit -m "chore: bump claude-studio to v${VERSION}"
+          git push origin HEAD
