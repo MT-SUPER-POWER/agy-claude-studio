@@ -38,7 +38,7 @@ Mocked-DOM unit tests alone are not sufficient for runtime JS, CSS, CDP, or Side
 - **Never** open, read, write, or lock host SQLite files (`state.vscdb`, `conversations/*.db`, `-wal`, `-shm`); read conversation data only via host runtime APIs (directory-level `readdir`/`stat` metadata checks only).
 - **Never** break the file-menu / `isOwnPluginNode` boundary in `src/runtime/chat-actions.js` and `src/ui-runtime.js` (`test/file-link-action.test.mjs`), or call `window.electronNative.revealInFilePicker` (no-op).
 - **Never** omit `fs.realpathSync.native(...)` when comparing temp paths in Windows tests (`RUNNER~1` 8.3 short paths).
-- **Never** let `buildConfigScriptExpression` / refresh expressions in `src/cdp.js` exceed the 3072-char budget (`test/cdp-watcher.test.mjs`, `test/dual-ring-quota-hud.test.mjs`; keep host-only keys out of renderer refresh payloads).
+- **Never** let `buildConfigScriptExpression` / refresh expressions in `src/cdp.js` exceed the 3072 UTF-8 byte budget (`test/cdp-watcher.test.mjs`, `test/dual-ring-quota-hud.test.mjs`, `test/renderer-config-delta.test.mjs`; keep host-only keys out of renderer refresh payloads).
 
 ### C# Installer, UI Copy & Docs
 - **Never** use C# 6+ syntax in `installer/**/*.cs` or `scripts/WindowsFileAction.cs` (no `$""`, `?.`, `??=`, `=>` members, target-typed `new()`, or pattern matching).

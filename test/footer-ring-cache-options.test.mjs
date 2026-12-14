@@ -199,25 +199,56 @@ test('config validators, defaults, and compact refresh payload stay well under 3
   assert.equal(sanitized.quotaRingStyle, 'single');
   assert.equal(sanitized.ringOrder, 'studio-left');
 
+  const parseDelta = (expr) => {
+    const m = expr.match(/const c=(\{[\s\S]*?\}),h=c\.codeHash/);
+    assert.ok(m, 'config script must serialize delta payload');
+    return JSON.parse(m[1]);
+  };
+
   const script = cdp.buildConfigScriptExpression(
     { ...cdp.DEFAULT_CONFIG, pinnedToolbarPlugins: [] },
     hash,
   );
-  assert.ok(script.length > 0 && Buffer.byteLength(script) < 3072, `Expected 0 < bytes < 3072, got ${Buffer.byteLength(script)}`);
+  assert.ok(script.length > 0 && Buffer.byteLength(script, 'utf8') < 3072, `Expected 0 < bytes < 3072, got ${Buffer.byteLength(script, 'utf8')}`);
+  const defaultEmptyPinsPayload = parseDelta(script);
+  assert.equal(defaultEmptyPinsPayload._d, 1);
   for (const key of ['pollIntervalMs', 'footerLayout', 'cacheTtlHint', 'quotaCycleMode', 'quotaRingStyle', 'ringOrder']) {
-    assert.ok(script.includes(`"${key}":`), `config script must explicitly serialize ${key}`);
+    assert.equal(Object.hasOwn(defaultEmptyPinsPayload, key), false, `default ${key} must be omitted from delta`);
   }
+
+  const nonDefaultScript = cdp.buildConfigScriptExpression(
+    {
+      ...cdp.DEFAULT_CONFIG,
+      pollIntervalMs: 3200,
+      footerLayout: 'centered',
+      cacheTtlHint: true,
+      quotaCycleMode: 'weekly',
+      quotaRingStyle: 'single',
+      ringOrder: 'studio-left',
+      pinnedToolbarPlugins: [],
+    },
+    hash,
+  );
+  assert.ok(nonDefaultScript.length > 0 && Buffer.byteLength(nonDefaultScript, 'utf8') < 3072);
+  const nonDefaultPayload = parseDelta(nonDefaultScript);
+  assert.equal(nonDefaultPayload.pollIntervalMs, 3200);
+  assert.equal(nonDefaultPayload.footerLayout, 'centered');
+  assert.equal(nonDefaultPayload.cacheTtlHint, true);
+  assert.equal(nonDefaultPayload.quotaCycleMode, 'weekly');
+  assert.equal(nonDefaultPayload.quotaRingStyle, 'single');
+  assert.equal(nonDefaultPayload.ringOrder, 'studio-left');
+
   const defaultScript = cdp.buildConfigScriptExpression(cdp.DEFAULT_CONFIG, hash);
-  assert.ok(defaultScript.length > 0 && Buffer.byteLength(defaultScript) < 3072);
-  assert.ok(defaultScript.includes('"pollIntervalMs":2500'));
+  assert.ok(defaultScript.length > 0 && Buffer.byteLength(defaultScript, 'utf8') < 3072);
+  assert.equal(Object.hasOwn(parseDelta(defaultScript), 'pollIntervalMs'), false);
 
   const longCustom = 'Preserve architectural decisions and open blockers. '.repeat(11).slice(0, 560);
   const customScript = cdp.buildConfigScriptExpression(
     { ...cdp.DEFAULT_CONFIG, compactPreset: 'custom', compactCustomText: longCustom, pinnedToolbarPlugins: [] },
     hash,
   );
-  assert.ok(customScript.length > 0 && Buffer.byteLength(customScript) < 3072, `560-char custom refresh must stay <3072 bytes, got ${Buffer.byteLength(customScript)}`);
-  assert.ok(customScript.includes('"pollIntervalMs":2500'));
+  assert.ok(customScript.length > 0 && Buffer.byteLength(customScript, 'utf8') < 3072, `560-char custom refresh must stay <3072 bytes, got ${Buffer.byteLength(customScript, 'utf8')}`);
+  assert.equal(Object.hasOwn(parseDelta(customScript), 'pollIntervalMs'), false);
 });
 
 test('pollIntervalMs round-trips through buildConfigScriptExpression (60000 -> 2500 -> 3200 -> 2500) and rebuilds pollTimer without leaking', () => {
@@ -243,8 +274,15 @@ test('pollIntervalMs round-trips through buildConfigScriptExpression (60000 -> 2
 
   for (const nextMs of [2500, 3200, 2500]) {
     const refreshExpr = cdp.buildConfigScriptExpression({ ...baseCfg, pollIntervalMs: nextMs }, hash);
-    assert.ok(refreshExpr.length > 0 && Buffer.byteLength(refreshExpr) < 3072);
-    assert.ok(refreshExpr.includes(`"pollIntervalMs":${nextMs}`));
+    assert.ok(refreshExpr.length > 0 && Buffer.byteLength(refreshExpr, 'utf8') < 3072);
+    const m = refreshExpr.match(/const c=(\{[\s\S]*?\}),h=c\.codeHash/);
+    assert.ok(m);
+    const payload = JSON.parse(m[1]);
+    if (nextMs === cdp.DEFAULT_CONFIG.pollIntervalMs) {
+      assert.equal(Object.hasOwn(payload, 'pollIntervalMs'), false);
+    } else {
+      assert.equal(payload.pollIntervalMs, nextMs);
+    }
     vm.runInContext(refreshExpr, ctx);
     assert.equal(env.sandbox.window.__agClaudeStudio.getState().cfg.pollIntervalMs, nextMs);
     assert.deepEqual(readActivePollMs(), { count: 1, msList: [nextMs] });

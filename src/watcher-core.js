@@ -170,7 +170,20 @@ async function startWatchController(options = {}) {
   }
 
   async function apply(entry, { refreshOnly = false } = {}) {
-    return await applyPageScripts(entry, { expr, configExpr, refreshOnly, enabled: () => !stopped && enabled() });
+    const res = await applyPageScripts(entry, {
+      expr,
+      configExpr,
+      refreshOnly,
+      enabled: () => !stopped && enabled(),
+      buildFreshExpr: () => {
+        expr = require('./cdp').buildInjectExpression(currentConfig);
+        return expr;
+      },
+    });
+    if (res && typeof res.status === 'string' && res.status.startsWith('error')) {
+      throw new Error(res.error || res.status);
+    }
+    return res;
   }
 
   async function attach(page) {
@@ -512,7 +525,9 @@ async function startWatchController(options = {}) {
         try {
           await apply(entry, { refreshOnly });
           n++;
-        } catch {}
+        } catch (err) {
+          logger.log(`[!] 热更新窗口失败: ${err?.message || err}`);
+        }
       }
       if (!stopped) {
         logger.log(`[↻] ${filename} 已变更，已${refreshOnly ? '轻量刷新' : '热更新'} ${n} 个窗口`);
