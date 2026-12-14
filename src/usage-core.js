@@ -957,7 +957,8 @@
       const parsed = Date.parse(s);
       return Number.isFinite(parsed) && parsed > 0 ? parsed / 1000 : 0;
     }
-    return Number(ts.seconds || 0) + Number(ts.nanos || 0) / 1e9;
+    const sec = Number(ts.seconds || 0) + Number(ts.nanos || 0) / 1e9;
+    return Number.isFinite(sec) && sec > 0 ? sec : 0;
   }
 
   function fmtK(n) {
@@ -1384,15 +1385,43 @@
       }
 
       const firstStepObj = firstArrIdx >= 0 ? steps[firstArrIdx] : null;
+      const lastStepObj = arrIndices.length > 0 ? steps[arrIndices[arrIndices.length - 1]] : firstStepObj;
       const callCreatedAtSec =
-        tsSec(val.createdAt || val.timestamp || val.startTime || gmList[i]?.createdAt) ||
+        tsSec(val.createdAt) ||
+        tsSec(val.timestamp) ||
+        tsSec(val.startTime) ||
+        tsSec(gmList[i]?.createdAt) ||
         tsSec(firstStepObj?.metadata?.createdAt) ||
         0;
+      const callExplicitFinishedAtSec =
+        tsSec(val.finishedGeneratingAt) ||
+        tsSec(val.completedAt) ||
+        tsSec(val.endTime) ||
+        tsSec(gmList[i]?.finishedGeneratingAt) ||
+        tsSec(gmList[i]?.completedAt) ||
+        tsSec(gmList[i]?.endTime) ||
+        tsSec(lastStepObj?.metadata?.finishedGeneratingAt) ||
+        tsSec(lastStepObj?.metadata?.completedAt) ||
+        tsSec(lastStepObj?.metadata?.endTime) ||
+        tsSec(firstStepObj?.metadata?.finishedGeneratingAt) ||
+        tsSec(firstStepObj?.metadata?.completedAt) ||
+        tsSec(firstStepObj?.metadata?.endTime) ||
+        0;
+      const callDurationSec =
+        (Number.isFinite(ttft) && ttft > 0 ? ttft : 0) +
+        (Number.isFinite(stream) && stream > 0 ? stream : 0);
+      const callFinishedAtSec =
+        callExplicitFinishedAtSec > 0
+          ? callExplicitFinishedAtSec
+          : callCreatedAtSec > 0
+          ? callCreatedAtSec + callDurationSec
+          : 0;
 
       const callObj = {
         callNumber: callList.length + 1,
         stepIndices,
         createdAtSec: callCreatedAtSec,
+        finishedAtSec: callFinishedAtSec,
         stepRange: stepIndices.length
           ? stepIndices.length === 1
             ? `#${stepIndices[0]}`
@@ -1483,7 +1512,7 @@
 
         const createdSec = tsSec(md.createdAt);
         const viewableSec = tsSec(md.viewableAt);
-        const finSec = tsSec(md.finishedGeneratingAt) || tsSec(md.completedAt);
+        const finSec = tsSec(md.finishedGeneratingAt) || tsSec(md.completedAt) || tsSec(md.endTime);
         const ttft =
           createdSec > 0 && viewableSec > createdSec && viewableSec - createdSec < 600
             ? viewableSec - createdSec
@@ -1516,10 +1545,20 @@
 
         const realIdx = stepRealIndices[idx];
         const gmEntry = gmByStepIdx.get(realIdx);
+        const stepDurationSec =
+          (Number.isFinite(ttft) && ttft > 0 ? ttft : 0) +
+          (Number.isFinite(stream) && stream > 0 ? stream : 0);
+        const callFinishedAtSec =
+          finSec > 0
+            ? finSec
+            : createdSec > 0
+            ? createdSec + stepDurationSec
+            : 0;
         const callObj = {
           callNumber: callList.length + 1,
           stepIndices: [realIdx],
           createdAtSec: createdSec,
+          finishedAtSec: callFinishedAtSec,
           stepRange: `#${realIdx}`,
           modelDisplayName: cleanModelName(mu, md, gmEntry),
           responseModel: md.modelInfo?.modelName || '',
@@ -2848,14 +2887,16 @@
     }
 
     if (preferred && preferred.buckets.length > 0) {
+      const isValidQuotaPct = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100;
       const b5h = preferred.buckets.find((b) => b.window === '5h') || null;
       const bWeek = preferred.buckets.find((b) => b.window === 'weekly') || preferred.buckets[0] || null;
-      const numeric = preferred.buckets.filter((b) => typeof b.remainingPct === 'number');
+      const numeric = preferred.buckets.filter((b) => isValidQuotaPct(b.remainingPct));
       const enabled = numeric.filter((b) => !b.disabled);
       const candidates = enabled.length ? enabled : numeric;
+      const matchedPct = isValidQuotaPct(matchedModel?.remainingPct) ? matchedModel.remainingPct : null;
       const effectiveRemainingPct = candidates.length
         ? Math.min(...candidates.map((b) => b.remainingPct))
-        : matchedModel?.remainingPct ?? null;
+        : matchedPct;
       let effectiveResetSeconds = 0;
       if (Number.isFinite(effectiveRemainingPct)) {
         if (preferred.isPerModelFallback) {
@@ -2908,8 +2949,16 @@
   function computeDualQuotaRings(quotaInfo, display = 'remaining') {
     const { b5h, bWeek, isPerModelFallback } = quotaInfo || {};
     function readBucket(bucket, window, healthyColor) {
-      if (!bucket || bucket.disabled || bucket.window !== window || !Number.isFinite(bucket.remainingPct)) return null;
-      const remainingPct = Math.max(0, Math.min(100, bucket.remainingPct));
+      if (
+        !bucket ||
+        bucket.disabled ||
+        bucket.window !== window ||
+        typeof bucket.remainingPct !== 'number' ||
+        !Number.isFinite(bucket.remainingPct) ||
+        bucket.remainingPct < 0 ||
+        bucket.remainingPct > 100
+      ) return null;
+      const remainingPct = bucket.remainingPct;
       const usedPct = 100 - remainingPct;
       const pct = display === 'used' ? usedPct : remainingPct;
       const level = remainingPct <= 10 ? 'danger' : remainingPct <= 30 ? 'warn' : 'ok';
@@ -2923,13 +2972,57 @@
     return { isDual: Boolean(outer && inner), outer, inner };
   }
 
-  // Compute capacity telemetry for the bottom-right circular ring (.ag-cs-context-ring).
+  // Resolve active quota percentage for explicit single-cycle selection ('5h' / 'weekly') or 'auto'.
+  // Strictly requires computeDualQuotaRings(quotaInfo).isDual === true so single-window, aliased,
+  // disabled, unknown-window, or per-model fallback pools always stay neutral (Issue #17).
+  function resolveQuotaCycle(quotaInfo, cycleMode = 'auto', display = 'remaining') {
+    if (!quotaInfo) return { pct: null, bucket: null, mode: 'auto', cycleApplied: null };
+    const mode = cycleMode === '5h' || cycleMode === 'weekly' ? cycleMode : 'auto';
+    const dual = computeDualQuotaRings(quotaInfo, display);
+    if (dual.isDual) {
+      if (mode === '5h') {
+        return { pct: dual.inner.remainingPct, bucket: dual.inner, mode, cycleApplied: '5h' };
+      }
+      if (mode === 'weekly') {
+        return { pct: dual.outer.remainingPct, bucket: dual.outer, mode, cycleApplied: 'weekly' };
+      }
+    }
+    const fallbackPct =
+      typeof quotaInfo.effectiveRemainingPct === 'number' &&
+      Number.isFinite(quotaInfo.effectiveRemainingPct) &&
+      quotaInfo.effectiveRemainingPct >= 0 &&
+      quotaInfo.effectiveRemainingPct <= 100
+        ? quotaInfo.effectiveRemainingPct
+        : null;
+    return { pct: fallbackPct, bucket: null, mode: 'auto', cycleApplied: null };
+  }
+
+  // 3-tier estimated Prompt Cache freshness hint for ~5-minute windows (<3m hot, 3-5m warn, >=5m cold).
+  // Adapted from WhiteBr1ck/agy-powertools (Copyright (c) 2026 WhiteBr1ck and contributors, MIT License).
+  function computeCacheTtlInfo(lastStepEpochMs, prefs = null, nowMs = Date.now()) {
+    const ts = Number(lastStepEpochMs);
+    const warnMin = Number(prefs?.cacheWarnMin) > 0 ? Number(prefs.cacheWarnMin) : 3;
+    const coldMin = Math.max(warnMin + 1, Number(prefs?.cacheColdMin) > 0 ? Number(prefs.cacheColdMin) : 5);
+    if (!Number.isFinite(ts) || ts <= 0) {
+      return { level: 'none', elapsedMs: 0, warnMin, coldMin };
+    }
+    const now = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now();
+    const elapsedMs = Math.max(0, now - ts);
+    if (elapsedMs >= coldMin * 60000) return { level: 'cold', elapsedMs, warnMin, coldMin };
+    if (elapsedMs >= warnMin * 60000) return { level: 'warn', elapsedMs, warnMin, coldMin };
+    return { level: 'hot', elapsedMs, warnMin, coldMin };
+  }
+
+  // Compute capacity telemetry for the bottom-right circular ring (.ag-cs-context-ring) and shared HUDs.
   // Supports 4 ringMode values: 'context' (remaining), 'context-used', 'quota' (remaining), 'quota-used'.
+  // Shared telemetry (dualQuota, quotaRemainingPct, pct, color) is never mutated by quotaCycleMode;
+  // footer-only single-cycle overrides are exposed separately via footerQuotaCycle.
   function computeRingTelemetry({
     activeInfo = null,
     quotaInfo = null,
     draftTokens = 0,
     ringMode = 'context',
+    quotaCycleMode = 'auto',
     knownLimits = null,
   } = {}) {
     const maxTokens =
@@ -2945,8 +3038,11 @@
       maxTokens > 0 ? Math.max(0, Math.min(100, (remainingTokens / maxTokens) * 100)) : 100;
 
     const quotaRemainingPct =
-      quotaInfo && typeof quotaInfo.effectiveRemainingPct === 'number'
-        ? Math.max(0, Math.min(100, quotaInfo.effectiveRemainingPct))
+      typeof quotaInfo?.effectiveRemainingPct === 'number' &&
+      Number.isFinite(quotaInfo.effectiveRemainingPct) &&
+      quotaInfo.effectiveRemainingPct >= 0 &&
+      quotaInfo.effectiveRemainingPct <= 100
+        ? quotaInfo.effectiveRemainingPct
         : null;
     const quotaUsedPct =
       quotaRemainingPct !== null ? Math.max(0, Math.min(100, 100 - quotaRemainingPct)) : null;
@@ -2963,6 +3059,28 @@
 
     const pctRound = Math.round(pct);
     const color = level === 'danger' ? '#dc3c3d' : level === 'warn' ? '#fbb315' : '#257de0';
+    const dualQuota = computeDualQuotaRings(quotaInfo, display);
+
+    const cycle = mode === 'quota'
+      ? resolveQuotaCycle(quotaInfo, quotaCycleMode, display)
+      : { pct: null, bucket: null, mode: 'auto', cycleApplied: null };
+    const cycleBucket = cycle.cycleApplied === '5h'
+      ? dualQuota.inner
+      : cycle.cycleApplied === 'weekly'
+      ? dualQuota.outer
+      : null;
+    const footerQuotaCycle = cycle.cycleApplied && cycleBucket
+      ? {
+          applied: cycle.cycleApplied,
+          bucket: cycleBucket,
+          remainingPct: cycleBucket.remainingPct,
+          usedPct: cycleBucket.usedPct,
+          pct: cycleBucket.pct,
+          pctRound: cycleBucket.pctRound,
+          level: cycleBucket.level,
+          color: cycleBucket.level === 'danger' ? '#dc3c3d' : cycleBucket.level === 'warn' ? '#fbb315' : '#257de0',
+        }
+      : null;
 
     return {
       mode,
@@ -2981,7 +3099,9 @@
       contextRemainingPct,
       quotaRemainingPct,
       quotaUsedPct,
-      dualQuota: computeDualQuotaRings(quotaInfo, display),
+      quotaCycleApplied: footerQuotaCycle ? footerQuotaCycle.applied : null,
+      footerQuotaCycle,
+      dualQuota,
     };
   }
 
@@ -3110,6 +3230,8 @@
     normalizeQuotaData,
     getActiveQuotaInfo,
     computeDualQuotaRings,
+    resolveQuotaCycle,
+    computeCacheTtlInfo,
     computeRingTelemetry,
     buildTelemetryReport,
   };

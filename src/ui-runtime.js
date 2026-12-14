@@ -90,6 +90,7 @@
       data-ag-cs-caret-visible data-ag-cs-cjk data-ag-cs-composer data-ag-cs-convo-crab data-ag-cs-crab-anchor
       data-ag-cs-crab-lifted data-ag-cs-crab-tucked data-ag-cs-chat-mode data-ag-cs-dock-aux-max data-ag-cs-dock-chat-mode data-ag-cs-dock-dragging
       data-ag-cs-dock-hidden data-ag-cs-dock-inset data-ag-cs-dock-open data-ag-cs-dock-solo
+      data-ag-cs-cache-ttl data-ag-cs-footer-layout data-ag-cs-ring-order
       data-ag-cs-docked-slot data-ag-cs-effort data-ag-cs-effort-accent data-ag-cs-effort-slider
       data-ag-cs-fork data-ag-cs-fork-tip-owned data-ag-cs-forked data-ag-cs-forked-title
       data-ag-cs-fx-glass data-ag-cs-fx-glow data-ag-cs-fx-media data-ag-cs-fx-scrollbar data-ag-cs-fx-terminal
@@ -1418,6 +1419,7 @@
   ];
 
   let pollTimer = null;
+  let activePollMs = 0;
   let coreTornDown = false;
   function teardownCore() {
     if (coreTornDown) return;
@@ -1440,6 +1442,7 @@
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    activePollMs = 0;
     if (runtime.titleBarResizeTimer) {
       clearTimeout(runtime.titleBarResizeTimer);
       runtime.titleBarResizeTimer = null;
@@ -1593,6 +1596,39 @@
     }, 50);
   }
 
+  function syncPollTimer() {
+    if (runtime.destroyed || !lifecycleStarted) return;
+    const nextMs = Math.max(1000, Number(cfg.pollIntervalMs) || 2500);
+    if (pollTimer !== null && activePollMs === nextMs) return;
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    activePollMs = nextMs;
+    pollTimer = setInterval(() => {
+      if (runtime.destroyed) return;
+      runtime.pollUnreadStore();
+      if (document.hidden) return;
+      syncConversationStyles(); // Recheck CSSOM-only edits, which do not generate DOM records.
+      applyRootAttrs();
+      const home = findHomeRoot();
+      if (home && cfg.homeLayout === 'studio') {
+        refreshUsageRollup(false);
+      }
+      if (home || document.querySelector('[data-testid="conversation-view"], [data-testid="agent-input-box"]')) {
+        scheduleSync();
+      } else {
+        if (cfg.sidebarPolish || cfg.sidebarEmptyCollapse || cfg.sidebarExtensionsSection) syncLeftSidebar();
+        if (
+          (runtime.toolbarPinGroupEl && runtime.toolbarPinGroupEl.isConnected) ||
+          (getPinnedToolbarPlugins().length > 0 && findActiveTitlebarToolbar())
+        ) {
+          syncToolbarPinnedPlugins();
+        }
+      }
+    }, nextMs);
+  }
+
   let lifecycleStarted = false;
   function startLifecycle() {
     if (runtime.destroyed || lifecycleStarted || !document.documentElement) return;
@@ -1619,28 +1655,7 @@
       document.addEventListener('visibilitychange', syncCrabVisibility);
     }
 
-    pollTimer = setInterval(() => {
-      if (runtime.destroyed) return;
-      runtime.pollUnreadStore();
-      if (document.hidden) return;
-      syncConversationStyles(); // Recheck CSSOM-only edits, which do not generate DOM records.
-      applyRootAttrs();
-      const home = findHomeRoot();
-      if (home && cfg.homeLayout === 'studio') {
-        refreshUsageRollup(false);
-      }
-      if (home || document.querySelector('[data-testid="conversation-view"], [data-testid="agent-input-box"]')) {
-        scheduleSync();
-      } else {
-        if (cfg.sidebarPolish || cfg.sidebarEmptyCollapse || cfg.sidebarExtensionsSection) syncLeftSidebar();
-        if (
-          (runtime.toolbarPinGroupEl && runtime.toolbarPinGroupEl.isConnected) ||
-          (getPinnedToolbarPlugins().length > 0 && findActiveTitlebarToolbar())
-        ) {
-          syncToolbarPinnedPlugins();
-        }
-      }
-    }, Math.max(1000, Number(cfg.pollIntervalMs) || 2500));
+    syncPollTimer();
 
     runtime.syncWindowUnreadConfig?.();
     ensureHooks(true);
@@ -1788,6 +1803,7 @@
     refreshFileMenus(previous);
     hydrateToolbarPluginIcons(cfg.pinnedPluginIcons);
     if (!lifecycleStarted) return;
+    if (typeof syncPollTimer === 'function') syncPollTimer();
     runtime.syncWindowUnreadConfig?.();
     applyRootAttrs();
     if (typeof invalidateEffortCutCache === 'function') invalidateEffortCutCache();

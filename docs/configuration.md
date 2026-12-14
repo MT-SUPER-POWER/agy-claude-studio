@@ -107,9 +107,13 @@ Each run sends a short conversation digest and title instructions to Hydrogen (`
 | `pinnedToolbarPlugins` | `string[]` | `['agy-claude-studio/studio', 'swarm/swarm_board']` | *(由 `⋮ → 插件` `📌` 管理)* 钉选在顶栏 `⋮` 左侧的插件 ID（最多 12 项） / Pinned titlebar plugin IDs |
 | `usageStatsEnabled` | `boolean` | `true` | 内置用量统计总开关（关闭时不覆盖子项偏好） / Master toggle for built-in usage HUD |
 | `inlineStats` | `boolean` | `true` | *(需开启总开关)* 底栏精简统计 / Inline composer usage stats |
+| `footerLayout` | `'compact'` \| `'centered'` | `'compact'` | *(需开启 Claude 风格输入框与底栏精简统计)* 对话底栏排布：`compact`（默认紧凑）或 `centered`（左权限与环境、中间留白居中放统计、右编排与模型/圆环） / Conversation footer layout (requires Claude Composer Style & Inline Stats): `compact` or `centered` (stats centered between left & right controls) |
+| `cacheTtlHint` | `boolean` | `false` | *(需开启底栏精简统计)* 针对约 5 分钟 Prompt Cache 窗口，按距上次模型调用时长为底栏缓存命中率三色提示（`<3m` 绿 / `3–5m` 琥珀 / `≥5m` 红） / 3-color estimated cache freshness hint for ~5-minute Prompt Cache windows (`<3m` green / `3–5m` amber / `>=5m` red, opt-in) |
 | `ringMode` | `'quota'` \| `'quota-used'` \| `'context'` \| `'context-used'` \| `'off'` | `'quota'` | *(需开启总开关)* 右下角圆环指标（支持 5h/7d 双窗口配额或上下文） / Studio ring metric |
-| `quotaRingStyle` | `'claude'` \| `'apple'` | `'claude'` | 双环配额样式：`claude`（18px 暖调精修）或 `apple`（22px 经典活力青蓝） / Dual quota ring style (`claude` 18px warm or `apple` 22px vivid) |
+| `quotaCycleMode` | `'auto'` \| `'5h'` \| `'weekly'` | `'auto'` | *(配额圆环模式)* 底栏配额圆环显示周期：`auto`（自动双环/单环）、`5h`（仅 5 小时）或 `weekly`（仅周额度）；仅作用于底栏圆环，单窗或兜底模型保持中性展示 / Footer quota ring cycle (`auto`, `5h`, or `weekly`; footer-only, neutral on single-window/fallback pools) |
+| `quotaRingStyle` | `'claude'` \| `'apple'` \| `'single'` | `'claude'` | 配额圆环样式：`claude`（18px 暖调双环）、`apple`（22px 经典青蓝双环）或 `single`（14px 极简单圆环，悬停仍显示 5h/周详情） / Quota ring style (`claude` 18px dual, `apple` 22px dual, or `single` 14px ring) |
 | `nativeContextRing` | `'auto'` \| `'hide'` | `'auto'` | Studio 圆环启用时是否并排显示宿主原生圆环 / Show the native context ring alongside the Studio quota or context ring |
+| `ringOrder` | `'native-left'` \| `'studio-left'` | `'native-left'` | *(需开启 Claude 风格输入框且双环并排显示时)* 右下角两枚圆环位置：`native-left`（原生上下文左、配额右）或 `studio-left`（配额左、原生上下文右） / Dual-ring order (requires Claude Composer Style & both rings visible) |
 | `turnBadges` | `boolean` | `true` | *(需开启总开关)* 对话轮次 `#T` 徽章 / Conversation turn badges |
 | `hudTopBar` | `boolean` | `true` | *(需开启总开关)* 顶部精简上下文/配额状态条 / Top HUD bar |
 | `hudTopBarMode` | `'remaining'` \| `'used'` | `'remaining'` | 顶部 HUD 百分比展示口径（剩余 / 已用） / Top HUD percentage mode |

@@ -443,6 +443,35 @@ html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-tool
   font-weight: 500;
   color: var(--secondary-foreground);
 }
+/* Optional 3-tier 5-minute Prompt Cache TTL freshness color (cacheTtlHint: true)
+   Adapted from WhiteBr1ck/agy-powertools (Copyright (c) 2026 WhiteBr1ck and contributors, MIT License). */
+.ag-cs-inline-stats .ag-cs-stat-cache {
+  transition: color 180ms ease;
+}
+.ag-cs-inline-stats .ag-cs-stat-cache[data-ag-cs-cache-ttl="hot"] {
+  color: #16a34a !important;
+  font-weight: 500;
+}
+.ag-cs-inline-stats .ag-cs-stat-cache[data-ag-cs-cache-ttl="warn"] {
+  color: var(--ag-cs-warn-fg, #b45309) !important;
+  font-weight: 600;
+}
+.ag-cs-inline-stats .ag-cs-stat-cache[data-ag-cs-cache-ttl="cold"] {
+  color: #dc3c3d !important;
+  font-weight: 600;
+}
+html[data-ag-cs-style][data-ag-cs-palette="host"][data-ag-cs-host-theme="dark"] .ag-cs-inline-stats .ag-cs-stat-cache[data-ag-cs-cache-ttl="hot"],
+html[data-ag-cs-style][data-ag-cs-palette$="-dark"] .ag-cs-inline-stats .ag-cs-stat-cache[data-ag-cs-cache-ttl="hot"] {
+  color: #34d399 !important;
+}
+html[data-ag-cs-style][data-ag-cs-palette="host"][data-ag-cs-host-theme="dark"] .ag-cs-inline-stats .ag-cs-stat-cache[data-ag-cs-cache-ttl="warn"],
+html[data-ag-cs-style][data-ag-cs-palette$="-dark"] .ag-cs-inline-stats .ag-cs-stat-cache[data-ag-cs-cache-ttl="warn"] {
+  color: #fbb315 !important;
+}
+html[data-ag-cs-style][data-ag-cs-palette="host"][data-ag-cs-host-theme="dark"] .ag-cs-inline-stats .ag-cs-stat-cache[data-ag-cs-cache-ttl="cold"],
+html[data-ag-cs-style][data-ag-cs-palette$="-dark"] .ag-cs-inline-stats .ag-cs-stat-cache[data-ag-cs-cache-ttl="cold"] {
+  color: #f87171 !important;
+}
 
 /* Orchestrator quick toggle chip — pinned between model selector and right context ring (0px jump!) */
 .ag-cs-orch-switch {
@@ -759,4 +788,56 @@ html[data-ag-cs-composer="off"] .agy-composer-footer[data-ag-cs-has-hud-widgets=
 @container input-footer (max-width: 340px) {
   .ag-cs-context-ring > span,
   .ag-cs-um-ctx-proxy > span { display: none; }
+  html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-testid="context-usage-indicator"]::after { display: none; }
+}
+
+/* Optional centered footer layout (footerLayout: centered)
+   Adapted from 0DNANCY/agy-claude-style (Copyright (c) 2026 0DNANCY, MIT License). */
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="centered"] .agy-composer-footer {
+  padding: 0 4px !important;
+  gap: 2px !important;
+  justify-content: flex-start !important;
+}
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="centered"] .agy-composer-footer::before {
+  content: "";
+  order: 3;
+  flex: 1 1 0;
+  min-width: 0;
+  pointer-events: none;
+}
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="centered"] .agy-composer-footer::after {
+  content: "";
+  order: 5;
+  flex: 1 1 0;
+  min-width: 0;
+  pointer-events: none;
+}
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="centered"] .agy-composer-footer .ag-cs-inline-stats {
+  margin-left: 0;
+}
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="centered"] .agy-composer-footer [data-testid="permissions-selector-trigger"] {
+  order: 1 !important;
+  gap: 4px !important;
+  font-size: 12px !important;
+}
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="centered"] .agy-composer-footer > div:nth-child(1) > div.flex > button,
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="centered"] .agy-composer-footer > div:nth-child(1) > div.flex > div:not(.flex) {
+  order: 2 !important;
+}
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="centered"] .agy-composer-footer .ag-cs-orch-switch {
+  order: 6 !important;
+  margin-left: 0;
+  padding: 0 7px;
+}
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="centered"] .agy-composer-footer > div:nth-child(1) > div.flex > div.flex > div.no-focus-agent-input {
+  margin-left: 0 !important;
+}
+
+/* Optional swapped dual-ring order: Studio ring left (order 10), Native context ring right (order 11)
+   Adapted from 0DNANCY/agy-claude-style (Copyright (c) 2026 0DNANCY, MIT License). */
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"] .agy-composer-footer .ag-cs-context-ring {
+  order: 10 !important;
+}
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-ring-order="studio-left"] .agy-composer-footer [data-testid="context-usage-indicator"] {
+  order: 11 !important;
 }
