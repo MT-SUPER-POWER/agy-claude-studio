@@ -241,7 +241,7 @@
       white-space: nowrap;
     }
 
-    /* Compact 2-Option Segmented Pill inside Cluster */
+    /* Compact 2- or 3-Option Segmented Pill inside Cluster */
     .sub-seg-control {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -251,6 +251,18 @@
       border: 1px solid transparent;
       background: var(--control-bg);
       width: 100%;
+    }
+    .sub-seg-control.is-3col {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .sub-seg-control.is-3col button.sub-seg-btn {
+      padding: 2px 3px;
+      font-size: 10.5px;
+    }
+    .row.is-dimmed .sub-seg-btn,
+    button.sub-seg-btn:disabled {
+      cursor: not-allowed;
+      pointer-events: none;
     }
     button.sub-seg-btn {
       width: 100%;

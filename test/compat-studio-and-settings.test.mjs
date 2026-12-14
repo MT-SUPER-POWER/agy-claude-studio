@@ -928,7 +928,7 @@ test('Studio Settings groups and single-open accordion keep exactly one section 
   assert.deepEqual(Array.from(byId.translation), ['language', 'translationDepth', 'pluginPageTranslate']);
   assert.deepEqual(Array.from(byId.thought), ['thoughtTranslate', 'thoughtAutoTranslate', 'thoughtAutoExpand']);
   assert.deepEqual(Array.from(byId.labs), ['sidebarExtensionsSection']);
-  assert.deepEqual(Array.from(byId.basics), ['pinRightPane', 'palette', 'homeLayout', 'sidebarCompact']);
+  assert.deepEqual(Array.from(byId.basics), ['pinRightPane', 'palette', 'homeLayout', 'sidebarCompact', 'workingDots']);
   assert.equal(byId.basics[0], 'pinRightPane', 'pinRightPane must be the first item in basics');
   assert.ok(!byId.telemetry.includes('pinRightPane'), 'pinRightPane must no longer be in telemetry');
   assert.ok(byId.appearance.includes('composerRestyle'), 'composerRestyle must be in appearance');

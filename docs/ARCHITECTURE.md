@@ -94,7 +94,15 @@ flowchart TD
 
 提交时重读目标和相关设置，再用宿主 `UpdateConversationAnnotations` 的合并模式单独更新标题。采纳与删除前复核唯一标签和单轮提示词。创建前在私有 `smart-rename/creating/` 目录写入源 CID、标签、时间及提示词哈希。迟到 Stop 或 Sidecar 启动时（每次最多 8 条）在原锁下复核并尝试补偿删除。清理意图保留 24 小时，Stop 中转文件保留 1 小时，内部 CID 和自动去重标记保留 30 天，分批过期。活跃任务每轮只读取一次标记目录，在会话列表、轨迹摘要与 CDP 回退间共享内部 CID 集合。
 
-设置面板在进入或重新聚焦时重读私有配置，保留未保存的文案。在线升级期间，旧脚本清单或缺失的后端路由只影响智能重命名设置。配置迁移复用渲染层的全关判断，避免新菜单唤醒原本休眠的窗口。工具栏图标由完整注入和 Dock 缓存提供。轻量刷新脚本达到 3072 字符时，两种 watcher 都改用最新配置完整注入，避免截断用户设置。
+设置面板在进入或重新聚焦时重读私有配置，保留未保存的文案。在线升级期间，旧脚本清单或缺失的后端路由只影响智能重命名设置。配置迁移复用渲染层的全关判断，避免新菜单唤醒原本休眠的窗口。工具栏图标由完整注入和 Dock 缓存提供。轻量刷新脚本达到 3072 UTF-8 字节时，两种 watcher 都改用最新配置完整注入，避免截断用户设置。
+
+### 渲染层配置差量刷新协议 (`RendererConfigDeltaV1`)
+
+- **同代默认基线**：`src/cdp.js` 从 `DEFAULT_CONFIG` 剔除 4 个宿主专用键（`configSchemaVersion`、`autoRelaunchWithCdp`、`exitOnHostClose`、`receivePrerelease`）生成冻结的 `RENDERER_DEFAULTS`。`readRuntimeBundle()` 在拼接 `src/ui-runtime.js` 时将唯一替换点 `/*__AG_CS_RENDERER_DEFAULTS__*/ null` 替换为 `JSON.stringify(RENDERER_DEFAULTS)`（缺失或重复时抛错），使 `computeHash(readRuntimeBundle())` 自动覆盖默认基线变更。
+- **独立快照差量与 UTF-8 预算**：`buildRendererConfigDelta()` 生成带 `_d: 1` 与 `codeHash` 的自包含差量，仅携带与基线不同的渲染键（`compactCustomText` 仅在 `compactPreset === 'custom'` 且非空时发送），并保留 C3 显式清空字段（`i18nOptOutSelectors`、`periodicOverride`、`i18nPackOverride`、`i18nPackHash`）；仅当有效钉选列表为空时发送 `pinnedPluginIcons: {}`（精简档亦不剥离）。`buildConfigScriptExpression()` 对详细档与精简档统一按 `< 3072` UTF-8 字节校验，超限返回 `''` 触发完整重注入并清理旧 `__agCsOverrideConfig`，绝不截断用户数据。
+- **字段所有权与三层清理**：`src/ui-runtime.js` 的 `decodeRendererDelta()` 同时服务 bootstrap 首挂载、主窗口 `refreshDelta()` 与 `src/sidecar-core.js` 的 Swarm Sidecar 刷新（普通 `refreshConfig()` 保留向后兼容，但遇到含 `_d` 的对象时强制转交 `refreshDelta()`）。解码按默认基线重建全量配置、保留可信 `binding` 与 `codeHash`、`i18nPackOverride` 为空时强制清零 `i18nPackHash`，且绝不泄漏 `_d`、未知键或凭据。`loadSettings()` 与无参 `refreshConfig()` 从文件对比和本地设置中双向过滤 `NON_LOCAL_SETTINGS`（`_d`、`binding`、`codeHash`、`pollIntervalMs`、`pinnedPluginIcons` 及 C3 覆盖字段）。`src/runtime/dock.js` 通过 `reconcileToolbarPluginIcons()` 同步清理配置层、内存 `Map` 与 `localStorage` 三层图标缓存；主窗口全关闭休眠态同样在钉选为空时清除持久缓存，Sidecar 不触碰主窗口缓存。
+- **新文档注册启动顺序**：`src/inject.js` 的 `writePageScripts()` 为所有注册到 `Page.addScriptToEvaluateOnNewDocument` 的 bootstrap（含超限回退期）统一注入词法标志 `__agCsWaitForConfig`，在 DOM 已就绪的新文档上将首次 `mount()` 延迟到下一任务（登记到 `__agCsPendingReady`，可被重注入与 `REMOVE_EXPRESSION` 取消），待紧随执行的配置脚本写入 `__agCsOverrideConfig` 后再读取最新配置；当前页面主动 `evaluate(expr)` 仍同步执行并返回 `{ status: 'ok', ... }`。配置脚本执行异常时清除旧 `__agCsOverrideConfig` 并以最新完整配置回退（或明确报错，不返回假 `ok`）；一次性注入 `injectOnce` 同样在执行前清除遗留 override。
+- **跨代与 C# 安装器边界**：Windows C# 注入器（`installer/common/CdpClient.cs`）第一阶段维持完整普通配置 `refreshConfig()` 协议；因 Node 端在 `readRuntimeBundle()` 注入默认基线，两者 bundle hash 有意分离，跨代或交接时安全回退到完整重注入。
 
 ### 离线图形安装器（Windows & macOS）与发布版本
 
@@ -126,7 +134,7 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 | 输入框布局 / 用量 HUD / 上下文检查 | `runtime/composer-layout.js`, `runtime/composer-hud.js`, `runtime/context-inspector.js`, `usage-core.js` | `styles/composer.css`, `styles/token-hud.css` | `workspace-inspector.mjs`, `workspace-git.mjs` | `ui/styles/inspector.css`, `ui/scripts/inspector.js` |
 | 思考强度滑块 / 打字光标 / 底栏 | `runtime/effort.js`, `runtime/caret-and-footer.js`, `effort-core.js` | `styles/effort-and-caret.css` | — | — |
 | 元素周期表模型选择器 | `runtime/periodic-selector.js`, `periodic-core.js`, `periodic-sync.js` | `styles/periodic-selector.css` | `sync-apis.mjs` | `ui/scripts/settings-options.js` |
-| 像素小螃蟹 Clawd / 徽章 / 对话美化 | `runtime/mascot-and-badges.js`, `mascot-core.js`, `crab-assets.js` | `styles/mascot-and-conversation.css` | — | — |
+| 像素小螃蟹 Clawd / 语义圆点 / 徽章 / 对话美化 | `runtime/mascot-and-badges.js`, `mascot-core.js`, `crab-assets.js`, `corner-dots-core.js` | `styles/mascot-and-conversation.css` | — | — |
 | 5 语种全局汉化 / 翻译保护 | `runtime/page-translation.js`, `i18n-core.js`, `i18n-locales.js`, `i18n-sync.js` | — | `sync-apis.mjs` | `ui/scripts/localization.js` |
 | 思考链 AI 翻译 | `runtime/thought-translation.js`, `ai-translate-core.js` | `styles/thought-translation.css` | `integrations.mjs` | `ui/styles/translation.css`, `ui/scripts/translation.js` |
 | 额度感知与自动重试 / 流式步骤 / 对话分叉 | `runtime/quota-retry.js`, `quota-retry-core.js`, `runtime/stream-steps.js`, `stream-steps-core.js`, `fork-core.js` | `styles/quota.css`, `styles/stream-steps-and-fork.css` | `live-tasks.mjs` | `ui/styles/activity.css`, `ui/scripts/live-tasks.js` |
@@ -157,6 +165,7 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 - `src/ripple-core.js` — 首页字符波纹海网格与动画计算。
 - `src/mascot-core.js` — 像素小螃蟹 Clawd 情绪与交互状态机。
 - `src/crab-assets.js` — Clawd 像素帧与内嵌 SVG 资源。
+- `src/corner-dots-core.js` — Claude 六态语义圆点纯数学模型、seam→hub 状态机与 Antigravity 运行步骤映射（改编自 sentacraft/corner-dots，MIT 协议）。
 - `src/effort-core.js` — 思考强度档位解析与滑块映射。
 - `src/periodic-core.js` — Gemini 4 元素周期表模型元数据、分组与同步提示词。
 - `src/periodic-sync.js` — 元素周期表模型清单远程拉取与合并。
@@ -176,12 +185,12 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 - `src/runtime/composer-hud.js` — 输入区上下文用量双环 HUD 与快捷操作胶囊。仅显式刷新时点击当前输入框的宿主指示器；宿主挂载面板并更新 Redux，Studio 被动重绘并限时保留有效双窗，不主动调用配额 RPC。
 - `src/runtime/context-inspector.js` — 对话上下文检查器浮层与 `/compact` / `/btw` 交互协同。
 - `src/runtime/mascot-and-badges.js` — 像素小螃蟹 Clawd 渲染、协作模式徽章与对话装饰。
-- `src/runtime/effort.js` — 思考强度滑块与宿主原生选项同步。
-- `src/runtime/periodic-selector.js` — 元素周期表模型选择器弹窗与快捷键交互。
+- `src/runtime/effort.js` — 思考强度滑块与宿主原生选项同步；通过 `resolveModelEffortContext()` 导出真实多档位/可提交判定与稳定 `contextKey`，供行内徽章与停靠胶囊共享并维护弹窗生命周期。
+- `src/runtime/periodic-selector.js` — 元素周期表模型选择器弹窗、编排模式快捷开关/紧凑轨道图标（`syncOrchCompact`），以及停靠推理胶囊（`syncEffortSwitch`，按 `hasRealVariants && canCommitSelection` 守卫并同步隐藏原生档位后缀）。
 - `src/runtime/caret-and-footer.js` — 丝滑打字光标、输入框底部信息栏与快捷预设。
 - `src/runtime/dock.js` — 独立三栏常驻 Claude Studio 侧栏与防遮挡布局；向左侧扩展区提供已发现的面板入口与仅打开式后备。
 - `src/runtime/left-sidebar.js` — 独立项目导引线、空占位折叠，以及实验室 `Chat` 入口（调用宿主内置浏览器面板打开 Gemini 网页版）；仅对识别的原生结构写入私有标记，不搬动宿主 React 节点。
-- `src/runtime/composer-layout.js` — 输入框布局、主卡片/会话的小螃蟹同步、悬浮胶囊与窄宽适配。原生环读数只写属性；仅对归属明确的手动面板挂载 /compact。程序刷新短暂隐藏自己打开的面板，释放后恢复宿主控制。
+- `src/runtime/composer-layout.js` — 输入框布局、主卡片/会话的小螃蟹同步、悬浮胶囊、窄宽适配与底栏统计（含可选 `hudPolish` 与 `cacheTtlHint` 协同）；按 `composer-layout → periodic-selector.syncEffortSwitch → effort.resolveModelEffortContext / openEffortPopover` 顺序在单轮同步内协调停靠胶囊与行内徽章。原生环读数只写属性；仅对归属明确的手动面板挂载 /compact。程序刷新短暂隐藏自己打开的面板，释放后恢复宿主控制。
 - `src/runtime/page-translation.js` — DOM 增量全局汉化与第三方区域保护跳过。
 - `src/runtime/thought-translation.js` — 通过 `runtime/stream-steps.js` 的共用面板识别定位思考正文；翻译框与原文节点配对，宿主复用节点时恢复原文。
 - `src/runtime/quota-retry.js` — 被动额度展示卡片与限流自动重试交互。

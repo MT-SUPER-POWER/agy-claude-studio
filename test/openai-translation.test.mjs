@@ -198,7 +198,9 @@ test('cache separates providers, bearer credentials and destinations; CDP payloa
   assert.equal(calls.length, 4);
 
   const cfg = { ...cdp.DEFAULT_CONFIG, ...custom, openaiApiKey: dummy, apiKey: env.GEMINI_API_KEY };
-  for (const payload of [JSON.stringify(cdp.sanitizeConfig(cfg)), cdp.buildInjectExpression(cfg), cdp.buildConfigScriptExpression(cfg)]) {
+  const configScript = cdp.buildConfigScriptExpression(cfg);
+  assert.ok(configScript.length > 0 && Buffer.byteLength(configScript, 'utf8') < 3072, 'config script must be non-empty and within UTF-8 budget');
+  for (const payload of [JSON.stringify(cdp.sanitizeConfig(cfg)), cdp.buildInjectExpression(cfg), configScript]) {
     assert.ok(!payload.includes(dummy) && !payload.includes(env.GEMINI_API_KEY));
     assert.ok(!payload.includes(custom.openaiBaseUrl));
   }

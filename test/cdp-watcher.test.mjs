@@ -253,13 +253,14 @@ test('host plugin decision is strict and survives an incomplete config write', (
 
 test('disable drains an in-flight registration and cancels queued reload before removing the UI', async () => {
   const calls = [];
+  const wrappedBoot = '(()=>{const __agCsWaitForConfig=true;return boot})()';
   let started, resume;
   const first = new Promise(r => { started = r; });
   const hold = new Promise(r => { resume = r; });
   const entry = { session: {
     async send(op, params) {
       if (params.source) {
-        if (params.source === 'boot') { started(); await hold; }
+        if (params.source === wrappedBoot) { started(); await hold; }
         calls.push('add ' + params.source);
         return { identifier: params.source };
       }
@@ -275,7 +276,7 @@ test('disable drains an in-flight registration and cancels queued reload before 
   resume();
   await Promise.all([initial, retiring]);
   assert.equal((await reload).status, 'paused');
-  assert.deepEqual(calls, ['add boot', 'add config', 'config', 'boot', 'remove config', 'remove boot', 'unmount']);
+  assert.deepEqual(calls, ['add ' + wrappedBoot, 'add config', 'config', 'boot', 'remove config', 'remove ' + wrappedBoot, 'unmount']);
 });
 
 for (const mode of ['cli', 'controller']) {
@@ -843,32 +844,109 @@ test('buildRefreshExpression produces lightweight config refresh payload matchin
   const full = cdp.buildInjectExpression(cdp.DEFAULT_CONFIG);
   const hash = cdp.computeHash(cdp.readRuntimeBundle());
   const refresh = cdp.buildRefreshExpression({ ...cdp.DEFAULT_CONFIG, palette: 'claude', pinnedToolbarPlugins: [] }, hash);
-  assert.ok(refresh.length < 3072, `Expected compact refresh expression, got ${refresh.length} chars`);
-  assert.ok(refresh.includes('"palette":"claude"'));
-  assert.ok(refresh.includes(hash));
+  const bytes = Buffer.byteLength(refresh, 'utf8');
+  assert.ok(bytes > 0 && bytes < 3072, `Expected compact refresh expression, got ${bytes} bytes`);
+  const m = refresh.match(/const c=(\{[\s\S]*?\}),h=c\.codeHash/);
+  assert.ok(m, 'refresh expression must serialize config delta payload');
+  const payload = JSON.parse(m[1]);
+  assert.equal(payload._d, 1);
+  assert.equal(payload.codeHash, hash);
+  assert.equal(Object.hasOwn(payload, 'palette'), false, 'default palette must be omitted from delta');
+  assert.deepEqual(payload.pinnedToolbarPlugins, []);
   assert.ok(full.includes(hash));
+
+  // Verify obsidian -> claude default recovery in a real VM runtime
+  const htmlEl = {
+    attributes: new Map(),
+    setAttribute(k, v) { this.attributes.set(k, String(v)); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+    hasAttribute(k) { return this.attributes.has(k); },
+    removeAttribute(k) { this.attributes.delete(k); },
+    appendChild() {},
+    querySelectorAll: () => [],
+  };
+  const ls = new Map();
+  const sb = {
+    window: null, globalThis: null,
+    document: {
+      documentElement: htmlEl,
+      head: { appendChild() {}, lastElementChild: null },
+      body: { appendChild() {}, querySelectorAll: () => [] },
+      readyState: 'complete', hidden: false,
+      getElementById: () => null,
+      createElement: () => ({
+        tagName: 'DIV', id: '', textContent: '', style: {},
+        classList: { add() {}, remove() {}, contains: () => false },
+        setAttribute() {}, getAttribute: () => null, removeAttribute() {},
+        appendChild() {}, addEventListener() {}, removeEventListener() {},
+        querySelectorAll: () => [], querySelector: () => null, remove() {},
+      }),
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {},
+    },
+    navigator: { language: 'en-US' }, location: { pathname: '/' },
+    localStorage: {
+      getItem: (k) => (ls.has(k) ? ls.get(k) : null),
+      setItem: (k, v) => ls.set(k, String(v)),
+      removeItem: (k) => ls.delete(k),
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    performance: { now: () => Date.now() },
+    Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl,
+  };
+  sb.window = sb;
+  sb.globalThis = sb;
+  vm.runInNewContext(cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian', pinnedToolbarPlugins: [] }), sb);
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.palette, 'obsidian');
+  const res = vm.runInNewContext(refresh, sb);
+  assert.equal(res.status, 'refreshed');
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.palette, 'claude');
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, sb);
 });
 
-test('rename toggle stays within the refresh budget with pins, and oversized settings use the new bootstrap', async () => {
+test('rename toggle and moderate custom settings stay within delta budget, and oversized settings use the new bootstrap', async () => {
   const hash = cdp.computeHash(cdp.readRuntimeBundle());
   const cfg = { ...cdp.DEFAULT_CONFIG, smartRenameMenu: false };
   const script = cdp.buildRefreshExpression(cfg, hash);
-  assert.ok(script.length < 3072);
+  assert.ok(script.length > 0 && Buffer.byteLength(script, 'utf8') < 3072);
   assert.match(script, /"smartRenameMenu":false/);
   assert.doesNotMatch(script, /data:image/);
-  const large = { ...cfg, compactPreset: 'custom', compactCustomText: 'x'.repeat(600),
-    i18nIgnoreSelectors: Array.from({ length: 40 }, (_, i) => '.custom-' + i) };
-  const configExpr = cdp.buildConfigScriptExpression(large, hash);
+
+  // Previously oversized moderate payload now fits comfortably in the delta budget
+  const moderate = {
+    ...cfg,
+    compactPreset: 'custom',
+    compactCustomText: 'x'.repeat(600),
+    i18nIgnoreSelectors: Array.from({ length: 40 }, (_, i) => '.custom-' + i),
+  };
+  const moderateExpr = cdp.buildConfigScriptExpression(moderate, hash);
+  assert.ok(moderateExpr.length > 0 && Buffer.byteLength(moderateExpr, 'utf8') < 3072,
+    `Expected moderate custom payload to fit < 3072 UTF-8 bytes, got ${Buffer.byteLength(moderateExpr, 'utf8')}`);
+
+  // Valid but genuinely oversized payload (600 CJK chars + 40 long valid selectors) triggers full bootstrap fallback
+  const oversized = {
+    ...cfg,
+    compactPreset: 'custom',
+    compactCustomText: '中'.repeat(600),
+    i18nIgnoreSelectors: Array.from({ length: 40 }, (_, i) => `.custom-${i}-${'x'.repeat(64)}`),
+  };
+  const configExpr = cdp.buildConfigScriptExpression(oversized, hash);
   assert.equal(configExpr, '');
-  const expr = cdp.buildInjectExpression(large);
+  const expr = cdp.buildInjectExpression(oversized);
   const calls = [];
   const entry = { bootstrapScriptId: 'old', configScriptId: 'stale', session: {
     async send(method, args) { calls.push(args.identifier || args.source); return { identifier: 'new' }; },
     async evaluate(source) { calls.push(source); },
   } };
   await injectMod.applyPageScripts(entry, { expr, configExpr, refreshOnly: true });
-  assert.deepEqual(calls, ['stale', 'old', expr, 'delete globalThis.__agCsOverrideConfig', expr]);
-  assert.ok(expr.includes(large.compactCustomText));
+  const wrappedOversizedBoot = `(()=>{const __agCsWaitForConfig=true;return ${expr}})()`;
+  assert.deepEqual(calls, ['stale', 'old', wrappedOversizedBoot, 'delete globalThis.__agCsOverrideConfig', expr]);
+  assert.ok(expr.includes(oversized.compactCustomText));
 });
 
 test('P2-07: buildConfigScriptExpression trims unused compactCustomText when compactPreset !== custom and preserves it for custom', () => {
@@ -885,7 +963,8 @@ test('P2-07: buildConfigScriptExpression trims unused compactCustomText when com
     const expr = cdp.buildRefreshExpression(inputCfg, hash);
     const payload = parsePayload(expr);
     assert.equal(Object.hasOwn(payload, 'compactCustomText'), false, `compactCustomText must be omitted for compactPreset=${preset}`);
-    assert.ok(Buffer.byteLength(expr) < 3072, `refresh payload for ${preset} with 560-char saved custom prompt must stay < 3072 bytes (got ${Buffer.byteLength(expr)})`);
+    const bytes = Buffer.byteLength(expr, 'utf8');
+    assert.ok(bytes > 0 && bytes < 3072, `refresh payload for ${preset} with 560-char saved custom prompt must stay < 3072 bytes (got ${bytes})`);
     assert.equal(inputCfg.compactCustomText, longCustom, 'caller config object must not be mutated');
   }
 
@@ -893,9 +972,79 @@ test('P2-07: buildConfigScriptExpression trims unused compactCustomText when com
     { ...cdp.DEFAULT_CONFIG, compactPreset: 'custom', compactCustomText: longCustom, pinnedToolbarPlugins: [] },
     hash
   );
+  const customBytes = Buffer.byteLength(customExpr, 'utf8');
+  assert.ok(customBytes > 0 && customBytes < 3072, `560-char custom refresh must stay < 3072 bytes (got ${customBytes})`);
   const customPayload = parsePayload(customExpr);
   assert.equal(customPayload.compactPreset, 'custom');
   assert.equal(customPayload.compactCustomText, longCustom, 'compactCustomText must be preserved when compactPreset=custom');
+
+  // Runtime transitions: custom (non-empty) -> clean -> custom (re-read) -> custom (empty)
+  const htmlEl = {
+    attributes: new Map(),
+    setAttribute(k, v) { this.attributes.set(k, String(v)); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+    hasAttribute(k) { return this.attributes.has(k); },
+    removeAttribute(k) { this.attributes.delete(k); },
+    appendChild() {},
+    querySelectorAll: () => [],
+  };
+  const ls = new Map();
+  const sb = {
+    window: null, globalThis: null,
+    document: {
+      documentElement: htmlEl,
+      head: { appendChild() {}, lastElementChild: null },
+      body: { appendChild() {}, querySelectorAll: () => [] },
+      readyState: 'complete', hidden: false,
+      getElementById: () => null,
+      createElement: () => ({
+        tagName: 'DIV', id: '', textContent: '', style: {},
+        classList: { add() {}, remove() {}, contains: () => false },
+        setAttribute() {}, getAttribute: () => null, removeAttribute() {},
+        appendChild() {}, addEventListener() {}, removeEventListener() {},
+        querySelectorAll: () => [], querySelector: () => null, remove() {},
+      }),
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {},
+    },
+    navigator: { language: 'en-US' }, location: { pathname: '/' },
+    localStorage: {
+      getItem: (k) => (ls.has(k) ? ls.get(k) : null),
+      setItem: (k, v) => ls.set(k, String(v)),
+      removeItem: (k) => ls.delete(k),
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    performance: { now: () => Date.now() },
+    Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl,
+  };
+  sb.window = sb;
+  sb.globalThis = sb;
+  const savedCfg = { ...cdp.DEFAULT_CONFIG, compactPreset: 'custom', compactCustomText: longCustom, pinnedToolbarPlugins: [] };
+  vm.runInNewContext(cdp.buildInjectExpression(savedCfg), sb);
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactCustomText, longCustom);
+
+  // custom -> clean clears active runtime compactCustomText while savedCfg keeps dormant text
+  const cleanCfg = { ...savedCfg, compactPreset: 'clean' };
+  vm.runInNewContext(cdp.buildConfigScriptExpression(cleanCfg, hash), sb);
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactPreset, 'clean');
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactCustomText, '');
+  assert.equal(cleanCfg.compactCustomText, longCustom);
+
+  // clean -> custom restores saved prompt
+  vm.runInNewContext(cdp.buildConfigScriptExpression({ ...cleanCfg, compactPreset: 'custom' }, hash), sb);
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactPreset, 'custom');
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactCustomText, longCustom);
+
+  // custom non-empty -> custom empty clears active runtime compactCustomText
+  vm.runInNewContext(cdp.buildConfigScriptExpression({ ...cleanCfg, compactPreset: 'custom', compactCustomText: '' }, hash), sb);
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactPreset, 'custom');
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactCustomText, '');
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, sb);
 });
 
 test('writeFileAtomic and updateConfigSetting persist valid updates and preserve file atomically if rename fails', () => {
@@ -1180,7 +1329,7 @@ test('applyPageScripts separates immutable bootstrap from short config script an
   const cdpCalls = [];
   const fakeSession = {
     async send(method, params) {
-      cdpCalls.push({ method, sourceLen: params?.source?.length || 0, params });
+      cdpCalls.push({ method, sourceLen: params?.source ? Buffer.byteLength(params.source, 'utf8') : 0, params });
       if (method === 'Page.addScriptToEvaluateOnNewDocument') {
         const id = 'doc-script-' + nextId++;
         activeScripts.set(id, params.source);
@@ -1193,7 +1342,7 @@ test('applyPageScripts separates immutable bootstrap from short config script an
       return {};
     },
     async evaluate(source) {
-      cdpCalls.push({ method: 'Runtime.evaluate', sourceLen: source.length, source });
+      cdpCalls.push({ method: 'Runtime.evaluate', sourceLen: Buffer.byteLength(source, 'utf8'), source });
       if (source.includes("status: 'refreshed'")) {
         return { version: cdp.PLUGIN_VERSION, status: 'refreshed', state: { cfg: { palette: 'obsidian' } } };
       }
@@ -1399,6 +1548,55 @@ test('applyPageScripts separates immutable bootstrap from short config script an
   assert.equal(fbRes.status, 'ok');
   assert.equal(sbFallback.window.__agClaudeStudio.getState().cfg.palette, 'obsidian', 'Full fallback after fast-refresh miss must end up with obsidian');
   vm.runInNewContext(cdp.REMOVE_EXPRESSION, sbFallback);
+
+  // Case (c): Reverse direction — stale non-default bootstrap + latest delta restoring defaults (omitted keys)
+  const nonDefaultBoot = cdp.buildInjectExpression({
+    ...cdp.DEFAULT_CONFIG,
+    palette: 'obsidian',
+    pollIntervalMs: 60000,
+    language: 'ja',
+    translationDepth: 'keep-terms',
+    pinnedToolbarPlugins: ['agy-claude-studio/studio'],
+    compactPreset: 'custom',
+    compactCustomText: 'stale prompt',
+  });
+  const restoreDefaultDelta = cdp.buildConfigScriptExpression(
+    {
+      ...cdp.DEFAULT_CONFIG,
+      palette: 'claude',
+      pollIntervalMs: 2500,
+      language: 'zh-CN',
+      translationDepth: 'full',
+      pinnedToolbarPlugins: [],
+      compactPreset: 'clean',
+      compactCustomText: '',
+    },
+    hash
+  );
+  const sbReverse = mkLiveSandbox();
+  const entryReverse = {
+    bootstrapScriptId: null,
+    configScriptId: null,
+    session: {
+      async send(method) {
+        if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's-rev-' + Math.random() };
+        return {};
+      },
+      async evaluate(source) {
+        return vm.runInNewContext(source, sbReverse);
+      },
+    },
+  };
+  await injectMod.applyPageScripts(entryReverse, { expr: nonDefaultBoot, configExpr: restoreDefaultDelta, refreshOnly: false });
+  const revCfg = sbReverse.window.__agClaudeStudio.getState().cfg;
+  assert.equal(revCfg.palette, 'claude');
+  assert.equal(revCfg.pollIntervalMs, 2500);
+  assert.equal(revCfg.language, 'zh-CN');
+  assert.equal(revCfg.translationDepth, 'full');
+  assert.deepEqual([...revCfg.pinnedToolbarPlugins], []);
+  assert.equal(revCfg.compactPreset, 'clean');
+  assert.equal(revCfg.compactCustomText, '');
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, sbReverse);
 });
 
 test('evaluateWatcherOwnership classifies --managed node watcher and native --launch watcher as owned while one-shot --launch stays foreign', () => {
@@ -1941,6 +2139,7 @@ test('cdp.isAllFeaturesDisabled has exact parity with ui-runtime.js isAllFeature
     toolbarPluginPin: false,
     quotaAutoRetry: false,
     geminiLoader: false,
+    workingDots: false,
   };
 
   assert.equal(cdp.isAllFeaturesDisabled(allOff), true);

@@ -1736,16 +1736,67 @@
     }
   }
 
+  function clearToolbarPluginIconsCache() {
+    try {
+      if (localStorage.getItem(TOOLBAR_PLUGIN_ICONS_KEY) === null) return;
+      if (typeof localStorage.removeItem === 'function') {
+        localStorage.removeItem(TOOLBAR_PLUGIN_ICONS_KEY);
+      } else {
+        localStorage.setItem(TOOLBAR_PLUGIN_ICONS_KEY, '{}');
+      }
+    } catch {}
+  }
+
   function persistToolbarPluginIconsCache() {
     try {
       const pinned = new Set(getPinnedToolbarPlugins());
+      if (pinned.size === 0) {
+        clearToolbarPluginIconsCache();
+        return;
+      }
       const out = {};
       for (const id of pinned) {
         const src = toolbarPluginIcons.get(id);
         if (src && isSafePluginIconSrc(src)) out[id] = src;
       }
-      localStorage.setItem(TOOLBAR_PLUGIN_ICONS_KEY, JSON.stringify(out));
+      const nextJson = JSON.stringify(out);
+      if (localStorage.getItem(TOOLBAR_PLUGIN_ICONS_KEY) !== nextJson) {
+        localStorage.setItem(TOOLBAR_PLUGIN_ICONS_KEY, nextJson);
+      }
     } catch {}
+  }
+
+  function reconcileToolbarPluginIcons(iconMapObj) {
+    const pins = getPinnedToolbarPlugins();
+    if (!pins.length) {
+      toolbarPluginIcons.clear();
+      clearToolbarPluginIconsCache();
+      if (runtime.cfg && typeof runtime.cfg === 'object') runtime.cfg.pinnedPluginIcons = {};
+      runtime.pruneBasePinnedIcons?.([]);
+      return;
+    }
+    hydrateToolbarPluginIcons(iconMapObj);
+    const allowed = new Set(pins);
+    for (const id of Array.from(toolbarPluginIcons.keys())) {
+      if (!allowed.has(id)) {
+        toolbarPluginIcons.delete(id);
+      }
+    }
+    if (runtime.cfg && typeof runtime.cfg === 'object') {
+      const nextCfgIcons = {};
+      const curIcons = runtime.cfg.pinnedPluginIcons;
+      if (curIcons && typeof curIcons === 'object') {
+        for (const id of pins) {
+          const src = curIcons[id];
+          if (typeof src === 'string' && isSafePluginIconSrc(src)) {
+            nextCfgIcons[id] = src.trim();
+          }
+        }
+      }
+      runtime.cfg.pinnedPluginIcons = nextCfgIcons;
+    }
+    runtime.pruneBasePinnedIcons?.(pins);
+    persistToolbarPluginIconsCache();
   }
 
   function rememberToolbarPluginIcon(sidecarId, src) {
@@ -1759,7 +1810,7 @@
     }
   }
 
-  hydrateToolbarPluginIcons(runtime.initialConfig?.pinnedPluginIcons);
+  reconcileToolbarPluginIcons(runtime.cfg?.pinnedPluginIcons ?? runtime.initialConfig?.pinnedPluginIcons);
 
   function parseHostSidecarMeta(id, scCfg, fallbackTitle, extra = null) {
     const cfgObj = scCfg && typeof scCfg === 'object' ? scCfg : {};
@@ -2193,7 +2244,7 @@
       nextPinned = true;
     }
     saveSetting('pinnedToolbarPlugins', nextList);
-    persistToolbarPluginIconsCache();
+    reconcileToolbarPluginIcons();
     if (id === RIGHT_PANE_TARGETS.studio.sidecarId && pinnedDock.el && pinnedDock.splitEl) {
       applyPinnedDockStateToDom();
     }
@@ -3017,7 +3068,7 @@
     syncAllStudioIframesHostTheme, syncAllStudioIframesHostFocus, notifyStudioIframesActivityHint, syncStudioActivityDomHint, ensureHostThemeBodyObserved, ensureHostThemeObserver,
     teardownHostThemeObserver, onWindowHostThemeMessage, invalidateHostSidecarPluginsCache,
     discoverHostSidecarPlugins, isSidecarCurrentlyActive, openSidebarSidecar,
-    getPinnedToolbarPlugins, hydrateToolbarPluginIcons, togglePinnedSidecarPlugin,
+    getPinnedToolbarPlugins, hydrateToolbarPluginIcons, reconcileToolbarPluginIcons, togglePinnedSidecarPlugin,
     toggleToolbarPluginPin, syncPluginsSubmenuPinButtons, findActiveTitlebarToolbar,
     teardownToolbarPinnedPlugins, syncToolbarPinnedPlugins, setPinnedDockCollapsed,
     syncPinnedStudioDock,

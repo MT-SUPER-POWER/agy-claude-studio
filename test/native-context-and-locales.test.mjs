@@ -1528,3 +1528,77 @@ test('locales/manifest.json matches generated locale packs (zh-CN, zh-TW, yue, j
     assert.equal(meta.sentenceCount, (pack.sentences || []).length, `${lang} sentenceCount mismatch`);
   }
 });
+
+test('seasonal ResizeObserver prunes and unobserves disconnected composer targets on conversation switch', () => {
+  const dom = createMiniDom();
+  const observed = new Set();
+  const unobserved = [];
+  const makeRealStyle = () => {
+    const vals = new Map();
+    const prios = new Map();
+    return {
+      setProperty(k, v, p = '') { vals.set(k, String(v)); if (p) prios.set(k, p); else prios.delete(k); },
+      removeProperty(k) { vals.delete(k); prios.delete(k); },
+      getPropertyValue(k) { return vals.get(k) || ''; },
+      getPropertyPriority(k) { return prios.get(k) || ''; },
+    };
+  };
+  dom.sandbox.ResizeObserver = class MockResizeObserver {
+    observe(el) { observed.add(el); }
+    unobserve(el) { unobserved.push(el); observed.delete(el); }
+    disconnect() { observed.clear(); }
+  };
+
+  try {
+    const makeComposerSet = () => {
+      const inputBox = dom.makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+      const composer = dom.makeEl('div', { className: 'surface-composer' });
+      const snow = dom.makeEl('div', { attrs: { 'data-testid': 'holiday-snow-overlay' } });
+      snow.style = makeRealStyle();
+      const card = dom.makeEl('div', { className: 'surface-composer-card' });
+      card.style = makeRealStyle();
+      const tier1 = dom.makeEl('div', { className: 'relative w-full' });
+      card.appendChild(tier1);
+      composer.appendChild(snow);
+      composer.appendChild(card);
+      inputBox.appendChild(composer);
+      return { inputBox, composer, card, tier1 };
+    };
+
+    const first = makeComposerSet();
+    dom.body.appendChild(first.inputBox);
+
+    vm.runInNewContext(
+      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, composerRestyle: true, mascot: 'off', homeLayout: 'off' }),
+      dom.sandbox,
+    );
+
+    assert.equal(observed.has(first.composer), true);
+    assert.equal(observed.has(first.card), true);
+    assert.equal(observed.has(first.tier1), true);
+    assert.equal(observed.size, 3);
+
+    // Detach first composer (e.g. conversation switch; createMiniDom hardcodes isConnected: true)
+    dom.body.removeChild(first.inputBox);
+    first.composer.isConnected = false;
+    first.card.isConnected = false;
+    first.tier1.isConnected = false;
+    const second = makeComposerSet();
+    dom.body.appendChild(second.inputBox);
+
+    dom.sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, composerRestyle: true, mascot: 'off', homeLayout: 'off' });
+
+    assert.equal(unobserved.includes(first.composer), true, 'detached composer must be unobserved');
+    assert.equal(unobserved.includes(first.card), true, 'detached card must be unobserved');
+    assert.equal(unobserved.includes(first.tier1), true, 'detached tier1 must be unobserved');
+    assert.equal(observed.has(first.composer), false);
+    assert.equal(observed.has(first.card), false);
+    assert.equal(observed.has(first.tier1), false);
+    assert.equal(observed.has(second.composer), true);
+    assert.equal(observed.has(second.card), true);
+    assert.equal(observed.has(second.tier1), true);
+    assert.equal(observed.size, 3);
+  } finally {
+    dom.cleanup();
+  }
+});
