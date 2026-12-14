@@ -115,9 +115,9 @@ Download and run `Claude-Studio-v<version>-Windows-x64.exe` from [GitHub Release
 
 ### macOS 1-Click Installer (Universal `.dmg` / Homebrew)
 
-- **Homebrew Cask (recommended — skips the Gatekeeper quarantine prompt)**:
+- **Homebrew Cask (installs directly into `/Applications`)**:
   ```bash
-  brew install --cask --no-quarantine mt-super-power/tap/claude-studio
+  brew install --cask mt-super-power/tap/claude-studio
   ```
 - **Direct `.dmg` download**: Download `Claude-Studio-v<version>-macOS-Universal.dmg` (Apple Silicon + Intel) from [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases), drag `Claude Studio Installer.app` into `/Applications`, and open it.
   > **First launch note**: Open-source builds are ad-hoc signed (not Apple-notarized). If macOS Gatekeeper warns on first launch, click **Done** -> **System Settings -> Privacy & Security -> Open Anyway**, or run `xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"`.

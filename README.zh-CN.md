@@ -116,9 +116,9 @@ flowchart LR
 
 ### macOS 一键安装器（Universal `.dmg` / Homebrew）
 
-- **Homebrew Cask（推荐，自动跳过首次隔离弹窗）**：
+- **Homebrew Cask（一行命令部署至「应用程序」）**：
   ```bash
-  brew install --cask --no-quarantine mt-super-power/tap/claude-studio
+  brew install --cask mt-super-power/tap/claude-studio
   ```
 - **下载 `.dmg` 手动打开**：在 [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) 下载 `Claude-Studio-v<version>-macOS-Universal.dmg`（支持 Apple Silicon 与 Intel），挂载后将 `Claude Studio Installer.app` 拖入「应用程序」运行。
   > **首次打开说明**：开源构建仅附带 ad-hoc 签名（未向 Apple 付费公证）。若浏览器下载后弹出 Gatekeeper 提示，请点 **Done（完成）** → **系统设置 → 隐私与安全性** 点击 **仍要打开（Open Anyway）**，或执行 `xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"`。

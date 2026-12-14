@@ -259,9 +259,9 @@ jobs:
           - **Windows 一键安装器（推荐）**：下载 \`${WIN_FILE}\` 双击运行，自动部署并启用原生插件、清理旧版遗留守护进程（保留全部个人数据），并创建带定制图标的桌面与开始菜单启动入口。
           - **macOS 一键安装器（Apple Silicon & Intel）**：下载 \`${MAC_FILE}\` 挂载后将 \`Claude Studio Installer.app\` 拖入「应用程序」运行。
             > 首次打开若提示「Apple 无法验证 / 未能检查恶意软件」：在弹窗点 **Done（完成）** → 打开 **系统设置 → 隐私与安全性** 点击 **仍要打开（Open Anyway）**；或执行 \`xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"\` 后打开。
-          - **macOS Homebrew 安装（免隔离弹窗，推荐）**：
+          - **macOS Homebrew 安装（一行命令安装到「应用程序」）**：
             \`\`\`bash
-            brew install --cask --no-quarantine ${REPO_OWNER_LOWER}/tap/claude-studio
+            brew install --cask ${REPO_OWNER_LOWER}/tap/claude-studio
             \`\`\`
           EOF
           else
@@ -287,9 +287,9 @@ jobs:
           - **Existing Native Plugin Users**: Click **Upgrade** in the Claude Studio sidecar header to update cleanly in place while preserving all personal settings, credentials, and custom scripts.
           - **Windows 1-Click Installer (Recommended)**: Download and run \`${WIN_FILE}\` (standalone, no Node.js required).
           - **macOS 1-Click Installer (Universal arm64 + x86_64)**: Download \`${MAC_FILE}\`, drag \`Claude Studio Installer.app\` to Applications, and open it. If Gatekeeper blocks first launch, click **Done** -> **System Settings -> Privacy & Security -> Open Anyway**, or run \`xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"\`.
-          - **macOS Homebrew Cask (skips Gatekeeper prompt)**:
+          - **macOS Homebrew Cask (installs to Applications in one command)**:
             \`\`\`bash
-            brew install --cask --no-quarantine ${REPO_OWNER_LOWER}/tap/claude-studio
+            brew install --cask ${REPO_OWNER_LOWER}/tap/claude-studio
             \`\`\`
           EOF
           else
