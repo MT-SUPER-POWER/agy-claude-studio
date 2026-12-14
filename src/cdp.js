@@ -1063,12 +1063,11 @@ function nonNegNum(val) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-function sanitizeUsageCacheRecord(raw, fallbackId = '') {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (!raw.days || typeof raw.days !== 'object' || Array.isArray(raw.days)) return null;
+function sanitizeUsageDays(rawDays) {
   const days = Object.create(null);
+  if (!rawDays || typeof rawDays !== 'object' || Array.isArray(rawDays)) return days;
   let dayCount = 0;
-  for (const [dk, dayRaw] of Object.entries(raw.days)) {
+  for (const [dk, dayRaw] of Object.entries(rawDays)) {
     if (dayCount >= 2000) break;
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dk) || !dayRaw || typeof dayRaw !== 'object' || Array.isArray(dayRaw)) continue;
     const hours = new Array(24).fill(0);
@@ -1104,6 +1103,13 @@ function sanitizeUsageCacheRecord(raw, fallbackId = '') {
     };
     dayCount += 1;
   }
+  return days;
+}
+
+function sanitizeUsageCacheRecord(raw, fallbackId = '') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!raw.days || typeof raw.days !== 'object' || Array.isArray(raw.days)) return null;
+  const days = sanitizeUsageDays(raw.days);
   const cascadeId = typeof raw.cascadeId === 'string' && raw.cascadeId.length <= 128 ? raw.cascadeId : fallbackId;
   const out = {
     cascadeId,
@@ -1124,6 +1130,14 @@ function sanitizeUsageCacheRecord(raw, fallbackId = '') {
     if (typeof out.homeVersion === 'string' && out.homeVersion.endsWith('|false')) {
       out.homeVersion = out.homeVersion.slice(0, -6) + '|true';
     }
+  }
+  const forkParentRaw = typeof raw.forkParentId === 'string' ? raw.forkParentId.trim() : '';
+  if (forkParentRaw && isSafeCacheKey(forkParentRaw, 128) && forkParentRaw !== cascadeId) {
+    out.forkParentId = forkParentRaw;
+  }
+  if (out.forkParentId && raw.ownDays && typeof raw.ownDays === 'object' && !Array.isArray(raw.ownDays)) {
+    out.ownDays = sanitizeUsageDays(raw.ownDays);
+    out.ownCalls = Math.floor(nonNegNum(raw.ownCalls));
   }
   return out;
 }

@@ -169,25 +169,83 @@
     return format.format(new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
   }
 
-  function tsToMs(ts) {
-    if (!ts) return 0;
+  function normalizeSecNanos(sec, nanos) {
+    let s = Math.trunc(sec);
+    let n = Math.trunc(nanos);
+    if (!Number.isFinite(s) || !Number.isFinite(n)) return null;
+    if (n >= 1e9 || n < 0) {
+      const carry = Math.floor(n / 1e9);
+      s += carry;
+      n -= carry * 1e9;
+    }
+    if (s <= 0) return null;
+    return { sec: s, nanos: n, ms: s * 1000 + Math.floor(n / 1e6) };
+  }
+
+  function tsToSecNanos(ts) {
+    if (!ts) return null;
     if (typeof ts === 'bigint') {
       const n = Number(ts);
-      return Number.isFinite(n) && n > 0 ? (n > 1e11 ? n : n * 1000) : 0;
+      if (!Number.isFinite(n) || n <= 0) return null;
+      if (n > 1e11) {
+        const sec = Math.floor(n / 1000);
+        return normalizeSecNanos(sec, Math.round((n - sec * 1000) * 1e6));
+      }
+      const sec = Math.floor(n);
+      return normalizeSecNanos(sec, Math.round((n - sec) * 1e9));
     }
-    if (typeof ts === 'number') return Number.isFinite(ts) && ts > 0 ? (ts > 1e11 ? ts : ts * 1000) : 0;
-    if (ts instanceof Date) return Number.isFinite(ts.getTime()) && ts.getTime() > 0 ? ts.getTime() : 0;
+    if (typeof ts === 'number') {
+      if (!Number.isFinite(ts) || ts <= 0) return null;
+      if (ts > 1e11) {
+        const sec = Math.floor(ts / 1000);
+        return normalizeSecNanos(sec, Math.round((ts - sec * 1000) * 1e6));
+      }
+      const sec = Math.floor(ts);
+      return normalizeSecNanos(sec, Math.round((ts - sec) * 1e9));
+    }
+    if (ts instanceof Date) {
+      const ms = ts.getTime();
+      if (!Number.isFinite(ms) || ms <= 0) return null;
+      const sec = Math.floor(ms / 1000);
+      return normalizeSecNanos(sec, (ms - sec * 1000) * 1e6);
+    }
     if (typeof ts === 'string') {
       const s = ts.trim();
-      if (!s) return 0;
+      if (!s) return null;
       const asNum = Number(s);
-      if (Number.isFinite(asNum) && asNum > 0) return asNum > 1e11 ? asNum : asNum * 1000;
-      const parsed = Date.parse(s);
-      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+      if (Number.isFinite(asNum) && asNum > 0) return tsToSecNanos(asNum);
+      const parsedMs = Date.parse(s);
+      if (!Number.isFinite(parsedMs) || parsedMs <= 0) return null;
+      const sec = Math.floor(parsedMs / 1000);
+      const fracMatch = /:\d{2}\.(\d+)(?:[zZ]|[+-]\d{2}:?\d{2})?$/.exec(s);
+      if (fracMatch) {
+        const nanos = Number(fracMatch[1].slice(0, 9).padEnd(9, '0'));
+        if (Number.isFinite(nanos)) return normalizeSecNanos(sec, nanos);
+      }
+      return normalizeSecNanos(sec, (parsedMs - sec * 1000) * 1e6);
     }
-    const sec = Number(ts.seconds || 0);
-    const nanos = Number(ts.nanos || 0);
-    return sec > 0 ? sec * 1000 + Math.floor(nanos / 1e6) : 0;
+    if (typeof ts === 'object') {
+      const rawSec = Number(ts.seconds || 0);
+      const rawNanos = Number(ts.nanos || 0);
+      if (!Number.isFinite(rawSec) || rawSec <= 0) return null;
+      const sec = Math.trunc(rawSec);
+      const fracSecNanos = Math.round((rawSec - sec) * 1e9);
+      const nanos = (Number.isFinite(rawNanos) ? Math.trunc(rawNanos) : 0) + fracSecNanos;
+      return normalizeSecNanos(sec, nanos);
+    }
+    return null;
+  }
+
+  function compareSecNanos(a, b) {
+    if (!a || !b) return 0;
+    if (a.sec !== b.sec) return a.sec > b.sec ? 1 : -1;
+    if (a.nanos !== b.nanos) return a.nanos > b.nanos ? 1 : -1;
+    return 0;
+  }
+
+  function tsToMs(ts) {
+    const parsed = tsToSecNanos(ts);
+    return parsed ? parsed.ms : 0;
   }
 
   function getStepRealIndex(step, arrIdx, stepOffset = 0) {
@@ -297,6 +355,17 @@
     return Boolean(rec && (rec.cloud === true || (typeof rec.homeVersion === 'string' && rec.homeVersion.endsWith('|true'))));
   }
 
+  function hasForkOwnSplitRecord(rec) {
+    return Boolean(
+      rec &&
+      typeof rec.forkParentId === 'string' &&
+      rec.forkParentId.trim() &&
+      rec.ownDays &&
+      typeof rec.ownDays === 'object' &&
+      !Array.isArray(rec.ownDays)
+    );
+  }
+
   function usageRecordTotalTokens(rec) {
     if (!rec || !rec.days || typeof rec.days !== 'object') return 0;
     let total = 0;
@@ -323,6 +392,9 @@
     const inTokens = usageRecordTotalTokens(incoming);
     const exTokens = usageRecordTotalTokens(existing);
     if (inTokens !== exTokens) return inTokens > exTokens ? 1 : -1;
+    const inForkSplit = hasForkOwnSplitRecord(incoming);
+    const exForkSplit = hasForkOwnSplitRecord(existing);
+    if (inForkSplit !== exForkSplit) return inForkSplit ? 1 : -1;
     const inDays = incoming.days && typeof incoming.days === 'object' ? Object.keys(incoming.days).length : 0;
     const exDays = existing.days && typeof existing.days === 'object' ? Object.keys(existing.days).length : 0;
     if (inDays !== exDays) return inDays > exDays ? 1 : -1;
@@ -334,9 +406,26 @@
     return opts && opts.allowEqual ? cmp >= 0 : cmp > 0;
   }
 
+  function getForkParentId(summary, cascadeId = '') {
+    if (!summary || typeof summary !== 'object') return '';
+    const meta = summary.trajectoryMetadata || {};
+    if (meta.isBattleModeFork === true) return '';
+    const raw =
+      typeof summary.forkParentConversationId === 'string' && summary.forkParentConversationId.trim()
+        ? summary.forkParentConversationId.trim()
+        : typeof meta.forkParentConversationId === 'string' && meta.forkParentConversationId.trim()
+        ? meta.forkParentConversationId.trim()
+        : '';
+    if (!raw) return '';
+    const selfId = String(cascadeId || '').trim();
+    return selfId && raw === selfId ? '' : raw;
+  }
+
   // Extract a compact, JSON-serializable per-conversation usage record for caching.
   function analyzeTrajectoryForUsage(trajObj, summaryObj, cascadeId) {
     const t = unwrapTrajectoryInput(trajObj);
+    const effectiveCascadeId = String(cascadeId || t.cascadeId || '');
+    const forkParentId = getForkParentId(summaryObj, effectiveCascadeId);
     const steps = Array.isArray(t.steps) ? t.steps : [];
     const gmList = Array.isArray(t.generatorMetadata) ? t.generatorMetadata : [];
     const stepOffset = Number.isInteger(t.stepOffset) && t.stepOffset > 0 ? t.stepOffset : 0;
@@ -344,10 +433,10 @@
     const stepTime = new Map();
     const stepTimeByRealIdx = new Map();
     for (let i = 0; i < steps.length; i++) {
-      const ms = tsToMs(steps[i]?.metadata?.createdAt);
-      if (ms > 0) {
-        stepTime.set(i, ms);
-        stepTimeByRealIdx.set(getStepRealIndex(steps[i], i, stepOffset), ms);
+      const tsObj = tsToSecNanos(steps[i]?.metadata?.createdAt);
+      if (tsObj) {
+        stepTime.set(i, tsObj);
+        stepTimeByRealIdx.set(getStepRealIndex(steps[i], i, stepOffset), tsObj);
       }
     }
     const gmByStepIdx = new Map();
@@ -357,10 +446,12 @@
         if (!gmByStepIdx.has(sIndices[k])) gmByStepIdx.set(sIndices[k], gmList[i]);
       }
     }
-    const createdMs = tsToMs(summaryObj?.createdTime) || tsToMs(t?.metadata?.createdAt) || 0;
+    const createdTs = tsToSecNanos(summaryObj?.createdTime) || tsToSecNanos(t?.metadata?.createdAt);
+    const createdMs = createdTs ? createdTs.ms : 0;
     const lastMs = tsToMs(summaryObj?.lastModifiedTime) || 0;
     const fallbackMs = lastMs || createdMs || 0;
     const canInterpolateGm =
+      !forkParentId &&
       steps.length === 0 &&
       gmList.length > 1 &&
       createdMs > 0 &&
@@ -368,26 +459,20 @@
       lastMs - createdMs <= 365 * 86400000;
 
     const days = {}; // YYYY-MM-DD -> { calls, input, output, cacheRead, cacheWrite, total, hours: number[24], models: { [id]: { input, output, cacheRead, cacheWrite, total, calls } } }
+    const ownDays = {};
     let calls = 0;
+    let ownCalls = 0;
+    let timedUsageCalls = 0;
+    let excludedInheritedCalls = 0;
     const coveredStepIndices = new Set();
 
-    function addUsageSample(u, ts, modelId) {
-      if (!u) return;
-      const input = Number(u.inputTokens || 0);
-      const cacheRead = Number(u.cacheReadTokens || 0);
-      const cacheWrite = Number(u.cacheWriteTokens || 0);
-      const output = Number(u.outputTokens || 0);
-      const total = input + cacheRead + cacheWrite + output;
-      if (total <= 0 && input === 0 && output === 0) return;
-
-      calls += 1;
+    function addBucketSample(targetDays, input, output, cacheRead, cacheWrite, total, ts, modelId) {
       if (!ts) return;
-
       const d = new Date(ts);
       const dayKey = homeDayKey(d);
       const hour = d.getHours();
 
-      let day = days[dayKey];
+      let day = targetDays[dayKey];
       if (!day) {
         day = {
           calls: 0,
@@ -399,7 +484,7 @@
           hours: new Array(24).fill(0),
           models: {},
         };
-        days[dayKey] = day;
+        targetDays[dayKey] = day;
       }
       day.calls += 1;
       day.input += input;
@@ -423,6 +508,28 @@
       mod.calls += 1;
     }
 
+    function addUsageSample(u, tsMs, modelId, callTs = null) {
+      if (!u) return;
+      const input = Number(u.inputTokens || 0);
+      const cacheRead = Number(u.cacheReadTokens || 0);
+      const cacheWrite = Number(u.cacheWriteTokens || 0);
+      const output = Number(u.outputTokens || 0);
+      const total = input + cacheRead + cacheWrite + output;
+      if (total <= 0 && input === 0 && output === 0) return;
+
+      calls += 1;
+      addBucketSample(days, input, output, cacheRead, cacheWrite, total, tsMs, modelId);
+      if (callTs) timedUsageCalls += 1;
+      if (forkParentId && createdTs) {
+        if (callTs && compareSecNanos(callTs, createdTs) < 0) {
+          excludedInheritedCalls += 1;
+        } else {
+          ownCalls += 1;
+          addBucketSample(ownDays, input, output, cacheRead, cacheWrite, total, callTs ? callTs.ms : tsMs, modelId);
+        }
+      }
+    }
+
     let gmWithUsageCount = 0;
     let gmWithoutStepIndicesCount = 0;
     for (let i = 0; i < gmList.length; i++) {
@@ -439,20 +546,27 @@
           gmWithoutStepIndicesCount += 1;
         }
       }
-      let ts = 0;
+      let callTs = null;
       for (let k = 0; k < sIndices.length; k++) {
         const hit = stepTimeByRealIdx.get(sIndices[k]) || stepTime.get(sIndices[k]);
         if (hit) {
-          ts = hit;
+          callTs = hit;
           break;
         }
       }
-      if (!ts) {
-        ts = canInterpolateGm
-          ? Math.round(createdMs + ((lastMs - createdMs) * i) / (gmList.length - 1))
-          : fallbackMs;
+      if (!callTs) {
+        callTs =
+          tsToSecNanos(val.createdAt) ||
+          tsToSecNanos(val.timestamp) ||
+          tsToSecNanos(val.startTime) ||
+          tsToSecNanos(gmList[i]?.createdAt);
       }
-      addUsageSample(u, ts, cleanModelName(val, null, gmList[i]));
+      const tsMs = callTs
+        ? callTs.ms
+        : (canInterpolateGm
+          ? Math.round(createdMs + ((lastMs - createdMs) * i) / (gmList.length - 1))
+          : fallbackMs);
+      addUsageSample(u, tsMs, cleanModelName(val, null, gmList[i]), callTs);
     }
 
     if (gmWithUsageCount === 0 || gmWithoutStepIndicesCount === 0) {
@@ -468,14 +582,20 @@
           Number(mu.inputTokens || 0) + Number(mu.cacheReadTokens || 0) + Number(mu.cacheWriteTokens || 0) > 0;
         const isCompletedStep = st.status !== 1 && st.status !== 2;
         if (!hasPrompt && !isCompletedStep) continue;
-        const ts = stepTime.get(i) || fallbackMs;
-        addUsageSample(mu, ts, cleanModelName(mu, md, gmByStepIdx.get(realIdx)));
+        const callTs = stepTime.get(i) || tsToSecNanos(md.createdAt) || null;
+        const tsMs = callTs ? callTs.ms : fallbackMs;
+        addUsageSample(mu, tsMs, cleanModelName(mu, md, gmByStepIdx.get(realIdx)), callTs);
       }
     }
 
     const summaryStepCount = summaryObj?.stepCount !== undefined ? Number(summaryObj.stepCount || 0) : totalStepsLength;
-    return {
-      cascadeId: String(cascadeId || t.cascadeId || ''),
+    const hasForkOwnSplit = Boolean(
+      forkParentId &&
+      createdTs &&
+      (calls === 0 ? stepTime.size > 0 : (timedUsageCalls === calls || excludedInheritedCalls > 0))
+    );
+    const record = {
+      cascadeId: effectiveCascadeId,
       stepCount: summaryStepCount > 0 ? summaryStepCount : totalStepsLength,
       summaryStepCount,
       lastModifiedSec: Math.floor(tsSec(summaryObj?.lastModifiedTime)),
@@ -483,6 +603,14 @@
       calls,
       days,
     };
+    if (forkParentId) {
+      record.forkParentId = forkParentId;
+      if (hasForkOwnSplit) {
+        record.ownCalls = ownCalls;
+        record.ownDays = ownDays;
+      }
+    }
+    return record;
   }
 
   function homeHeatGrid(dayTotalsMap, nowDate) {
@@ -521,14 +649,105 @@
     const allDayTotals = {}; // full calendar day -> tokens (heat grid shows 26 weeks always)
     const allDayModels = {}; // full calendar day -> { modelId: tokens } (chart shows 30d/7d)
 
+    // Deduplicate inherited parent calls on forked conversations when the parent (or a
+    // deterministically selected sibling fork) is already present in the rollup.
+    const presentIds = new Set();
     for (let i = 0; i < list.length; i++) {
       const rec = list[i];
       if (!rec || !rec.days) continue;
+      const id = typeof rec.cascadeId === 'string' ? rec.cascadeId.trim() : '';
+      if (id && (Number(rec.calls || 0) > 0 || Object.keys(rec.days).length > 0)) {
+        presentIds.add(id);
+      }
+    }
+
+    const usageDaysCalls = (daysObj) => {
+      if (!daysObj || typeof daysObj !== 'object' || Array.isArray(daysObj)) return 0;
+      let total = 0;
+      const vals = Object.values(daysObj);
+      for (let j = 0; j < vals.length; j += 1) {
+        const day = vals[j];
+        if (day && typeof day === 'object') {
+          const c = Number(day.calls || 0);
+          if (Number.isFinite(c) && c > 0) total += c;
+        }
+      }
+      return total;
+    };
+    const usageDaysTokens = (daysObj) => {
+      if (!daysObj || typeof daysObj !== 'object' || Array.isArray(daysObj)) return 0;
+      let total = 0;
+      const vals = Object.values(daysObj);
+      for (let j = 0; j < vals.length; j += 1) {
+        const day = vals[j];
+        if (day && typeof day === 'object') {
+          const t = Number(day.total || 0);
+          if (Number.isFinite(t) && t > 0) total += t;
+        }
+      }
+      return total;
+    };
+
+    // For missing parents, deterministically pick ONE sibling representative per forkParentId
+    // to contribute full `days` (independent of input array order).
+    // Rank primarily by covered inherited history (`inheritedCalls` desc -> `inheritedTokens` desc),
+    // skipping zero-usage records. Prefer an unsplit sibling only on an exact inherited tie so an
+    // unsplit sibling covering the same parent history prevents double-counting without ever
+    // letting a zero-call or shorter unsplit sibling drop a longer split sibling's history.
+    const missingParentBest = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const rec = list[i];
+      if (!rec || !rec.days) continue;
+      const forkParentId = typeof rec.forkParentId === 'string' ? rec.forkParentId.trim() : '';
+      if (!forkParentId || presentIds.has(forkParentId)) continue;
+      const hasOwn = Boolean(rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays));
+      const isUnsplit = !hasOwn;
+      const rawCalls = Number(rec.calls);
+      const totalCalls = Number.isFinite(rawCalls) && rawCalls > 0 ? rawCalls : usageDaysCalls(rec.days);
+      const totalTokensRec = usageDaysTokens(rec.days);
+      if (totalCalls <= 0 && totalTokensRec <= 0) continue;
+      const rawOwnCalls = Number(rec.ownCalls);
+      const ownCalls = hasOwn
+        ? (rec.ownCalls !== undefined && Number.isFinite(rawOwnCalls) && rawOwnCalls >= 0 ? rawOwnCalls : usageDaysCalls(rec.ownDays))
+        : 0;
+      const inheritedCalls = hasOwn ? Math.max(0, totalCalls - ownCalls) : totalCalls;
+      const ownTokensRec = hasOwn ? usageDaysTokens(rec.ownDays) : 0;
+      const inheritedTokens = hasOwn ? Math.max(0, totalTokensRec - ownTokensRec) : totalTokensRec;
+      const id = typeof rec.cascadeId === 'string' ? rec.cascadeId.trim() : '';
+      const cand = { idx: i, isUnsplit, inheritedCalls, inheritedTokens, totalCalls, id };
+      const prev = missingParentBest.get(forkParentId);
+      const better =
+        !prev ||
+        cand.inheritedCalls > prev.inheritedCalls ||
+        (cand.inheritedCalls === prev.inheritedCalls && (
+          cand.inheritedTokens > prev.inheritedTokens ||
+          (cand.inheritedTokens === prev.inheritedTokens && (
+            (cand.isUnsplit !== prev.isUnsplit && cand.isUnsplit) ||
+            (cand.isUnsplit === prev.isUnsplit && (
+              cand.totalCalls > prev.totalCalls ||
+              (cand.totalCalls === prev.totalCalls && cand.id < prev.id)
+            ))
+          ))
+        ));
+      if (better) missingParentBest.set(forkParentId, cand);
+    }
+
+    for (let i = 0; i < list.length; i++) {
+      const rec = list[i];
+      if (!rec || !rec.days) continue;
+      let recDays = rec.days;
+      const forkParentId = typeof rec.forkParentId === 'string' ? rec.forkParentId.trim() : '';
+      if (forkParentId && rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays)) {
+        const rep = missingParentBest.get(forkParentId);
+        if (presentIds.has(forkParentId) || (rep && rep.idx !== i)) {
+          recDays = rec.ownDays;
+        }
+      }
       let countedSessionInRange = false;
-      const dayKeys = Object.keys(rec.days);
+      const dayKeys = Object.keys(recDays);
       for (let d = 0; d < dayKeys.length; d++) {
         const dk = dayKeys[d];
-        const day = rec.days[dk];
+        const day = recDays[dk];
         if (!day) continue;
         const dTotal = Number(day.total || 0);
         allDayTotals[dk] = (allDayTotals[dk] || 0) + dTotal;
@@ -2862,6 +3081,7 @@
     isCloudUsageRecord,
     compareUsageRecordFreshness,
     isUsageRecordFresher,
+    getForkParentId,
     normalizeAgentStateToTrajectory,
     analyzeTrajectoryForUsage,
     homeHeatGrid,

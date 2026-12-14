@@ -935,6 +935,8 @@
   const repairedCloudIds = new Set();
   const deferredUsage = new Map(); // id -> { version, retryAt }; never a synthetic zero record
   const manualFailedUsage = new Map(); // id -> { version, retryAt }; suppresses ghost/unreadable manual failures during cooldown
+  const UNSPLIT_FORK_MAX_RETRIES = 2;
+  const unsplitForkRetries = new Map(); // cascadeId -> { lastModifiedSec, attempts }; bounded by active summaries/records
   let homeVisitUsed = 0;
   let homeVisitScanned = 0;
   let homeVisitEpoch = 0;
@@ -1008,6 +1010,7 @@
       deletedFlagMutations.clear();
       removedUsageIds.clear();
       repairedCloudIds.clear();
+      unsplitForkRetries.clear();
       usageCacheDirty = false;
     }
   }
@@ -1102,17 +1105,30 @@
     return changed;
   }
 
+  function compareUsageFreshness(incoming, existing) {
+    if (typeof usageCore.compareUsageRecordFreshness === 'function') {
+      return usageCore.compareUsageRecordFreshness(incoming, existing);
+    }
+    const inHas = hasHistoricalUsage(incoming);
+    const exHas = hasHistoricalUsage(existing);
+    if (inHas !== exHas) return inHas ? 1 : -1;
+    const inMod = Number(incoming.lastModifiedSec || 0);
+    const exMod = Number(existing.lastModifiedSec || 0);
+    if (inMod !== exMod) return inMod > exMod ? 1 : -1;
+    const inCalls = Number(incoming.calls || 0);
+    const exCalls = Number(existing.calls || 0);
+    if (inCalls !== exCalls) return inCalls > exCalls ? 1 : -1;
+    const inSplit = Boolean(incoming.forkParentId && hasForkOwnDays(incoming));
+    const exSplit = Boolean(existing.forkParentId && hasForkOwnDays(existing));
+    if (inSplit !== exSplit) return inSplit ? 1 : -1;
+    return 0;
+  }
+
   function isDiskUsageRecordBetter(existing, incoming) {
     if (typeof usageCore.isUsageRecordFresher === 'function') {
       return usageCore.isUsageRecordFresher(existing, incoming, { allowEqual: false });
     }
-    const inHas = hasHistoricalUsage(incoming);
-    const exHas = hasHistoricalUsage(existing);
-    if (inHas !== exHas) return inHas;
-    const inMod = Number(incoming.lastModifiedSec || 0);
-    const exMod = Number(existing.lastModifiedSec || 0);
-    if (inMod !== exMod) return inMod > exMod;
-    return Number(incoming.calls || 0) > Number(existing.calls || 0);
+    return compareUsageFreshness(incoming, existing) > 0;
   }
 
   function ensurePersistentUsageCacheLoaded() {
@@ -1193,6 +1209,7 @@
           if (Number(existing.lastModifiedSec || 0) <= tombMod) {
             usageRecords.delete(id);
             deletedFlagMutations.delete(id);
+            unsplitForkRetries.delete(id);
             tombstoneEvictedIds.add(id);
             imported = true;
           }
@@ -1404,7 +1421,18 @@
         if (removedUsageIds.has(id)) continue;
         const rec = usageRecords.get(id);
         if (rec) {
-          if (isCloudUsage(id, rec)) enforceCloudRecordInvariant(id, rec, true);
+          const lsExisting = Object.hasOwn(merged, id) ? merged[id] : null;
+          if (lsExisting && compareUsageFreshness(rec, lsExisting) < 0) {
+            const lsUpdated = Boolean(isCloudUsage(id, rec) && enforceCloudRecordInvariant(id, lsExisting, true));
+            usageRecords.set(id, lsExisting);
+            importedFromDisk = true;
+            if (lsUpdated) persistUpsert.set(id, lsExisting);
+            else persistUpsert.delete(id);
+            continue;
+          }
+          if (isCloudUsage(id, lsExisting) || isCloudUsage(id, rec)) {
+            enforceCloudRecordInvariant(id, rec, true);
+          }
           merged[id] = rec;
         }
       }
@@ -1450,9 +1478,56 @@
     return base.join('|');
   }
 
+  function summaryForkParentId(sum, id) {
+    if (typeof usageCore?.getForkParentId === 'function') return usageCore.getForkParentId(sum, id);
+    if (!sum || typeof sum !== 'object' || sum.trajectoryMetadata?.isBattleModeFork === true) return '';
+    const raw = String(sum.forkParentConversationId || sum.trajectoryMetadata?.forkParentConversationId || '').trim();
+    const selfId = String(id || '').trim();
+    return raw && raw !== selfId ? raw : '';
+  }
+
+  function hasForkOwnDays(rec) {
+    return Boolean(rec && rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays));
+  }
+
+  function unsplitForkModSec(sum, rec = null) {
+    return Math.floor(timeSec(sum?.lastModifiedTime) || Number(rec?.lastModifiedSec || 0));
+  }
+
+  function getUnsplitForkAttempts(id, sum, rec = null) {
+    const entry = unsplitForkRetries.get(id);
+    if (!entry) return 0;
+    const modSec = unsplitForkModSec(sum, rec);
+    if (entry.lastModifiedSec !== modSec) {
+      unsplitForkRetries.delete(id);
+      return 0;
+    }
+    return entry.attempts;
+  }
+
+  function noteUnsplitForkAttempt(id, sum, rec) {
+    if (!rec || !summaryForkParentId(sum, id)) return;
+    if (hasForkOwnDays(rec)) {
+      if (unsplitForkRetries.delete(id)) manualFailedRevision++;
+      return;
+    }
+    const modSec = unsplitForkModSec(sum, rec);
+    const prev = unsplitForkRetries.get(id);
+    const nextAttempts = prev && prev.lastModifiedSec === modSec ? prev.attempts + 1 : 1;
+    unsplitForkRetries.set(id, { lastModifiedSec: modSec, attempts: nextAttempts });
+    if (nextAttempts >= UNSPLIT_FORK_MAX_RETRIES) manualFailedRevision++;
+  }
+
   function isCurrentUsage(id, sum) {
     const rec = usageRecords.get(id);
     if (!rec) return false;
+    const forkParentId = summaryForkParentId(sum, id);
+    if (forkParentId) {
+      if (rec.forkParentId !== forkParentId) return false;
+      if (!hasForkOwnDays(rec) && getUnsplitForkAttempts(id, sum, rec) < UNSPLIT_FORK_MAX_RETRIES) {
+        return false;
+      }
+    }
     if (rec.homeVersion != null) return rec.homeVersion === homeUsageVersion(id, sum);
     return rec.lastModifiedSec === Math.floor(timeSec(sum.lastModifiedTime)) &&
       (isCloudUsage(id, sum) || (rec.summaryStepCount ?? rec.stepCount) === Number(sum.stepCount || 0));
@@ -1461,13 +1536,25 @@
   function recordUsage(id, rec, sum) {
     const previous = usageRecords.get(id);
     if (!rec || (!hasHistoricalUsage(rec) && hasHistoricalUsage(previous))) return false;
-    if (isCloudUsage(id, previous) || isCloudUsage(id, sum) || isCloudUsage(id, rec)) {
+    const shouldBeCloud = isCloudUsage(id, previous) || isCloudUsage(id, sum) || isCloudUsage(id, rec);
+    if (previous && compareUsageFreshness(rec, previous) < 0) {
+      if (!shouldBeCloud || !enforceCloudRecordInvariant(id, previous, true)) return false;
+      dirtyUsageIds.add(id);
+      deletedFlagMutations.delete(id);
+      removedUsageIds.delete(id);
+      usageCacheDirty = true;
+      usageHasData = true;
+      usageRevision++;
+      return true;
+    }
+    if (shouldBeCloud) {
       enforceCloudRecordInvariant(id, rec, true);
     }
     if (sum) rec.homeVersion = homeUsageVersion(id, sum);
     if (sum?.orphanLocal) rec.orphanLocal = true;
     deferredUsage.delete(id);
     if (manualFailedUsage.delete(id)) manualFailedRevision++;
+    if (hasForkOwnDays(rec) && unsplitForkRetries.delete(id)) manualFailedRevision++;
     if (rec.homeVersion !== previous?.homeVersion || rec.calls !== previous?.calls ||
         JSON.stringify(rec) !== JSON.stringify(previous)) {
       usageRecords.set(id, rec);
@@ -1548,6 +1635,7 @@
       usageRecords.delete(id);
       dirtyUsageIds.delete(id);
       deletedFlagMutations.delete(id);
+      unsplitForkRetries.delete(id);
       removedUsageIds.set(id, { lastModifiedSec, calls });
     }
   }
@@ -1669,27 +1757,30 @@
     if (complete) return { complete };
     const hasLightRpc = canCallGeneratorMetadataLight(h);
     const localFile = localConversationFiles.get(id);
+    const isFork = Boolean(summaryForkParentId(sum, id));
     // Giant local conversations (1000+ steps or >=8MB .db) and orphan files without Redux
     // summaries stall full getCascadeTrajectory IPC; read compact generator metadata directly.
+    // Forked conversations still need step timestamps to separate inherited parent calls from new calls.
     const preferLightOnly = Boolean(
       manual &&
       hasLightRpc &&
+      !isFork &&
       (sum?.orphanLocal ||
         Number(sum?.stepCount || 0) > LARGE_LOCAL_CONVO_STEPS ||
         Number(localFile?.size || 0) >= LARGE_LOCAL_CONVO_BYTES)
     );
-    if (preferLightOnly) return { light: true, lightOnly: true, manual: true, steps: null };
+    if (preferLightOnly) return { light: true, lightOnly: true, manual: true, steps: null, isFork };
     // Metadata alone has no step timestamps. Use it only with complete step dates
     // or when the summary dates place all usage within one hour.
     const meta = sum.trajectoryMetadata;
-    const sameHour = !sum.forkParentConversationId && !meta?.forkParentConversationId && !meta?.parentConversationId &&
+    const sameHour = !isFork && !sum.forkParentConversationId && !meta?.forkParentConversationId && !meta?.parentConversationId &&
       !meta?.rootConversationId && sameUsageHour(sum.createdTime, sum.lastModifiedTime);
     const light = hasLightRpc && (steps || sameHour);
-    return light || manual || mayReadFullOnHome(sum) ? { light, manual, steps } : null;
+    return light || manual || mayReadFullOnHome(sum) ? { light, manual, steps, isFork } : null;
   }
 
   async function readHomeUsage(id, sum, h, plan, shouldContinue) {
-    const { cloud, complete, light, lightOnly, manual, steps } = plan;
+    const { cloud, complete, light, lightOnly, manual, steps, isFork } = plan;
     const effectiveSum = enrichSummaryWithLocalFile(id, sum);
     if (complete) return usageCore.analyzeTrajectoryForUsage(complete, effectiveSum, id);
     let lightTriedApprox = false;
@@ -1733,7 +1824,7 @@
       return null;
     }
     // Fall back to lightweight generator metadata (approximate dates allowed) when full trajectory read failed or timed out.
-    if (manual && !cloud && !lightTriedApprox && canCallGeneratorMetadataLight(h)) {
+    if (manual && !cloud && !isFork && !lightTriedApprox && canCallGeneratorMetadataLight(h)) {
       return await tryLightMetadata(false);
     }
     return null;
@@ -1794,6 +1885,9 @@
         manualFailedUsage.delete(id);
         manualFailedRevision++;
       }
+    }
+    for (const id of unsplitForkRetries.keys()) {
+      if (!presentIds.has(id)) unsplitForkRetries.delete(id);
     }
     const hasCompleteLocalInventory = !hasUsageBridge() || Boolean(
       localFilesLoaded &&
@@ -1952,7 +2046,11 @@
     };
     try {
       const rec = await readHomeUsage(id, sum, h, plan, isCurrent);
-      if (!isCurrent() || recordUsage(id, rec, sum)) return;
+      if (!isCurrent()) return;
+      if (recordUsage(id, rec, sum)) {
+        noteUnsplitForkAttempt(id, sum, rec);
+        return;
+      }
     } catch {
       if (!isCurrent()) return;
     }
