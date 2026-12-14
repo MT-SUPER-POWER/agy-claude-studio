@@ -8,9 +8,9 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFile, spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
 
-const { normalizeCliPluginDataDir } = require('./cdp.js');
+const { ensureLoopbackNoProxy, normalizeCliPluginDataDir } = require('./cdp.js');
 
 const MAX_SCRIPTS = 32;
 const MAX_OUTPUT_BYTES = 16 * 1024;
@@ -290,11 +290,266 @@ function isLocalScriptPath(value) {
   ));
 }
 
-function scriptChildEnv(dataDir) {
-  const env = { ...process.env };
+const WINDOWS_INET_SETTINGS_REG_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+
+function getEnvCaseInsensitive(env, canonicalKey) {
+  if (!env || typeof env !== 'object') return '';
+  if (typeof env[canonicalKey] === 'string' && env[canonicalKey].trim()) {
+    return env[canonicalKey].trim();
+  }
+  const target = canonicalKey.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return '';
+}
+
+function normalizeHttpProxyUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || /[\x00-\x20\x7f]/.test(trimmed)) return '';
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  if (hasScheme && !/^https?:\/\//i.test(trimmed)) return '';
+  const candidate = hasScheme ? trimmed : `http://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname) return '';
+    if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+function setEnvCanonical(env, canonicalKey, value) {
+  const target = canonicalKey.toLowerCase();
+  for (const existingKey of Object.keys(env)) {
+    if (existingKey !== canonicalKey && existingKey.toLowerCase() === target) {
+      delete env[existingKey];
+    }
+  }
+  env[canonicalKey] = value;
+}
+
+function isValidIpv4Octets(octets) {
+  return octets.length > 0 && octets.every((part) => /^\d{1,3}$/.test(part) && Number(part) >= 0 && Number(part) <= 255);
+}
+
+function normalizeProxyOverrideEntry(rawToken) {
+  let token = String(rawToken || '').trim();
+  if (!token || /[\x00-\x20\x7f,;<>'"\\]/.test(token)) return '';
+  if (token === '*') return '*';
+
+  if (token.startsWith('*.')) {
+    token = token.slice(1);
+  }
+
+  // Convert Windows IPv4 trailing wildcard (e.g. 10.*, 192.168.*, 10.1.2.*) to standard CIDR
+  const v4Glob = token.match(/^(\d{1,3}(?:\.\d{1,3}){0,2})\.\*$/);
+  if (v4Glob) {
+    const octets = v4Glob[1].split('.');
+    if (!isValidIpv4Octets(octets)) return '';
+    const padded = octets.concat(Array(4 - octets.length).fill('0'));
+    return `${padded.join('.')}/${octets.length * 8}`;
+  }
+
+  if (token.includes('*')) return '';
+
+  const v4Cidr = token.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\/(\d{1,2})$/);
+  if (v4Cidr) {
+    const octets = v4Cidr[1].split('.');
+    const prefix = Number(v4Cidr[2]);
+    if (!isValidIpv4Octets(octets) || prefix < 0 || prefix > 32) return '';
+    return `${v4Cidr[1]}/${prefix}`;
+  }
+
+  const v6Cidr = token.match(/^([0-9a-fA-F:]+)\/(\d{1,3})$/);
+  if (v6Cidr && v6Cidr[1].includes(':')) {
+    const prefix = Number(v6Cidr[2]);
+    if (prefix < 0 || prefix > 128) return '';
+    return `${v6Cidr[1].toLowerCase()}/${prefix}`;
+  }
+
+  if (token.includes('/')) return '';
+
+  const bracketedV6 = token.match(/^\[([0-9a-fA-F:]+)\](?::(\d{1,5}))?$/);
+  if (bracketedV6 && bracketedV6[1].includes(':')) {
+    if (bracketedV6[2] !== undefined) {
+      const port = Number(bracketedV6[2]);
+      if (port < 1 || port > 65535) return '';
+      return `[${bracketedV6[1].toLowerCase()}]:${port}`;
+    }
+    return `[${bracketedV6[1].toLowerCase()}]`;
+  }
+
+  if (/^[0-9a-fA-F:]+$/.test(token) && token.includes(':')) {
+    return token.toLowerCase();
+  }
+
+  const hostPort = token.match(
+    /^(\.?[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*)(?::(\d{1,5}))?$/
+  );
+  if (!hostPort) return '';
+  const host = hostPort[1];
+  if (hostPort[2] !== undefined) {
+    const port = Number(hostPort[2]);
+    if (port < 1 || port > 65535) return '';
+    return `${host.toLowerCase()}:${port}`;
+  }
+  return host.toLowerCase();
+}
+
+function parseWindowsProxyOverride(rawOverride) {
+  const text = String(rawOverride || '').trim();
+  if (!text) return [];
+  const entries = new Map();
+  for (const rawPart of text.split(/[;,\s]+/)) {
+    const normalized = normalizeProxyOverrideEntry(rawPart);
+    if (!normalized) continue;
+    const key = normalized.toLowerCase();
+    if (!entries.has(key)) entries.set(key, normalized);
+  }
+  return [...entries.values()];
+}
+
+function mergeNoProxyEntries(env, extraEntries) {
+  const existing = [];
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === 'no_proxy') {
+      const val = String(env[key] || '').trim();
+      if (val) existing.push(val);
+      if (key !== 'NO_PROXY' && key !== 'no_proxy') delete env[key];
+    }
+  }
+  const normalizedExtra = Array.isArray(extraEntries)
+    ? extraEntries
+    : typeof extraEntries === 'string'
+    ? parseWindowsProxyOverride(extraEntries)
+    : [];
+  const hasStar =
+    existing.some((v) => v === '*') ||
+    normalizedExtra.some((v) => String(v || '').trim() === '*');
+  if (hasStar) {
+    env.NO_PROXY = env.no_proxy = '*';
+    return env;
+  }
+  const entries = new Map();
+  for (const raw of [...existing, ...normalizedExtra]) {
+    for (const token of String(raw || '').split(/[,\s]+/)) {
+      const clean = token.trim();
+      if (clean && !entries.has(clean.toLowerCase())) {
+        entries.set(clean.toLowerCase(), clean);
+      }
+    }
+  }
+  const merged = [...entries.values()].join(',');
+  if (merged) {
+    env.NO_PROXY = env.no_proxy = merged;
+  }
+  return env;
+}
+
+function parseWindowsProxyServer(rawProxyServer) {
+  const trimmed = String(rawProxyServer || '').trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('=')) {
+    const map = Object.create(null);
+    for (const part of trimmed.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const proto = part.slice(0, idx).trim().toLowerCase();
+      if (proto !== 'http' && proto !== 'https') continue;
+      const val = part.slice(idx + 1).trim();
+      if (!val) continue;
+      const normalized = normalizeHttpProxyUrl(val);
+      if (normalized) map[proto] = normalized;
+    }
+    const httpProxy = map.http || '';
+    const httpsProxy = map.https || '';
+    if (!httpProxy && !httpsProxy) return null;
+    return { httpProxy, httpsProxy };
+  }
+  const single = normalizeHttpProxyUrl(trimmed);
+  if (!single) return null;
+  return { httpProxy: single, httpsProxy: single };
+}
+
+function parseWindowsRegProxyOutput(regOutput) {
+  const text = String(regOutput || '');
+  if (!text.trim()) return null;
+  const enableMatch = text.match(/^\s*ProxyEnable\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)\s*$/im);
+  if (!enableMatch) return null;
+  const enabled = Number.parseInt(enableMatch[1], 0);
+  if (!Number.isFinite(enabled) || enabled <= 0) return null;
+  const serverMatch = text.match(/^\s*ProxyServer\s+REG_(?:SZ|EXPAND_SZ)\s+(.+?)\s*$/im);
+  if (!serverMatch) return null;
+  const parsed = parseWindowsProxyServer(serverMatch[1]);
+  if (!parsed) return null;
+  const overrideMatch = text.match(/^\s*ProxyOverride\s+REG_(?:SZ|EXPAND_SZ)\s+(.+?)\s*$/im);
+  const noProxy = overrideMatch ? parseWindowsProxyOverride(overrideMatch[1]) : [];
+  return noProxy.length > 0 ? { ...parsed, noProxy } : parsed;
+}
+
+function readWindowsSystemProxy({ platform = process.platform, execFileSyncFn = execFileSync } = {}) {
+  if (platform !== 'win32') return null;
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const regExe = path.join(systemRoot, 'System32', 'reg.exe');
+  try {
+    const out = execFileSyncFn(regExe, ['query', WINDOWS_INET_SETTINGS_REG_KEY], {
+      encoding: 'utf8',
+      timeout: 1500,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return parseWindowsRegProxyOutput(out);
+  } catch {
+    return null;
+  }
+}
+
+function applyScriptProxyEnv(
+  env,
+  { platform = process.platform, readSystemProxy = readWindowsSystemProxy } = {}
+) {
+  const rawUseEnvProxy = getEnvCaseInsensitive(env, 'NODE_USE_ENV_PROXY').toLowerCase();
+  if (rawUseEnvProxy === '0' || rawUseEnvProxy === 'false') {
+    return env;
+  }
+  const hasHttp = Boolean(getEnvCaseInsensitive(env, 'HTTP_PROXY'));
+  const hasHttps = Boolean(getEnvCaseInsensitive(env, 'HTTPS_PROXY'));
+  const hasAll = Boolean(getEnvCaseInsensitive(env, 'ALL_PROXY'));
+
+  if (hasHttp || hasHttps || hasAll) {
+    if ((hasHttp || hasHttps) && !rawUseEnvProxy) {
+      setEnvCanonical(env, 'NODE_USE_ENV_PROXY', '1');
+    }
+    ensureLoopbackNoProxy(env);
+    return env;
+  }
+
+  if (platform === 'win32') {
+    const sysProxy = readSystemProxy({ platform });
+    if (sysProxy && (sysProxy.httpProxy || sysProxy.httpsProxy)) {
+      if (sysProxy.httpProxy) setEnvCanonical(env, 'HTTP_PROXY', sysProxy.httpProxy);
+      if (sysProxy.httpsProxy) setEnvCanonical(env, 'HTTPS_PROXY', sysProxy.httpsProxy);
+      if (!rawUseEnvProxy) setEnvCanonical(env, 'NODE_USE_ENV_PROXY', '1');
+      if (sysProxy.noProxy && sysProxy.noProxy.length > 0) {
+        mergeNoProxyEntries(env, sysProxy.noProxy);
+      }
+      ensureLoopbackNoProxy(env);
+    }
+  }
+  return env;
+}
+
+function scriptChildEnv(dataDir, { baseEnv = process.env, platform = process.platform, readSystemProxy = readWindowsSystemProxy } = {}) {
+  const env = { ...baseEnv };
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith('ANTIGRAVITY_SIDECAR_')) delete env[key];
   }
+  applyScriptProxyEnv(env, { platform, readSystemProxy });
   return { ...env, PLUGIN_DATA: dataDir, AGY_CLAUDE_STUDIO_DATA_DIR: dataDir };
 }
 
@@ -472,5 +727,12 @@ module.exports = {
   upsertCustomScript,
   deleteCustomScript,
   resolveInvocation,
+  normalizeHttpProxyUrl,
+  parseWindowsProxyOverride,
+  parseWindowsProxyServer,
+  parseWindowsRegProxyOutput,
+  readWindowsSystemProxy,
+  applyScriptProxyEnv,
+  scriptChildEnv,
   runCustomScript,
 };

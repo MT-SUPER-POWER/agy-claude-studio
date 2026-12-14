@@ -21,6 +21,8 @@ function element(tag, attrs = {}) {
     setAttribute(key, value) { this.attrs[key] = String(value); },
     getAttribute(key) { return this.attrs[key] ?? null; },
     hasAttribute(key) { return Object.hasOwn(this.attrs, key); },
+    removeAttribute(key) { delete this.attrs[key]; },
+    matches(sel) { return matchesSelector(this, sel); },
     appendChild(child) { this.children.push(child); child.parentElement = this; return child; },
     contains(child) { return this === child || this.children.some(c => c.contains(child)); },
     closest(sel) { for (let el = this; el; el = el.parentElement) if (matchesSelector(el, sel)) return el; return null; },
@@ -1125,4 +1127,113 @@ test('uploaded data: images resolve committed Fiber mediaItem.uri into file pill
   pick(openMenu(f, extImg), 'Quote to Input');
   assert.equal(model.nodes.length, 2);
   assert.ok(model.draft.includes('[Image '));
+});
+
+test('conversation rename joins native keyboard order, closes the menu and ignores stale or file items', () => {
+  const body = element('body'), messages = [], handlers = {};
+  let active = crypto.randomUUID();
+  const context = vm.createContext({
+    document: { body, createElement: element, createElementNS: (_, tag) => element(tag), querySelectorAll: sel => body.querySelectorAll(sel),
+      getElementById: id => body.querySelectorAll('[role="menu"]').find(menu => menu.id === id) },
+    window: { addEventListener(type, fn) { handlers[type] = fn; }, removeEventListener(type) { delete handlers[type]; } },
+    location: { href: 'https://localhost/' }, crypto,
+    KeyboardEvent: class { constructor(type, options) { Object.assign(this, options, { type }); } },
+    __agCsSidecarCore: require('../src/sidecar-core.js'),
+  });
+  const factory = require('../src/runtime/chat-actions.js');
+  const cfg = { smartRenameMenu: true };
+  const api = vm.runInContext('(' + factory.toString() + ')', context)({
+    cfg, getStudioCommandFrame: () => ({ frame, slot, win: frame.contentWindow, src: frame.getAttribute('src'),
+      origin: 'plugin://agy-claude-studio--studio' }),
+    resolveActiveConversationIdForHost: () => active,
+    getLang: () => 'en', uiText: () => ({ smartRenameMenuLabel: 'AI Rename', smartRenameRunning: 'Working',
+      smartRenameFailed: 'Failed', smartRenameOpen: 'Open Studio' }),
+    setTimeout: () => 1, clearTimeout() {},
+  });
+  const slot = fixtureEl(body, 'div', { 'data-testid': 'sidecar-iframe-slot', 'data-sidecar-id': 'agy-claude-studio/studio',
+    'data-sidecar-url': 'plugin://agy-claude-studio--studio/' });
+  const frame = fixtureEl(slot, 'iframe', { src: 'plugin://agy-claude-studio--studio/' });
+  frame.contentWindow = { postMessage: msg => messages.push(msg) };
+  frame.removeEventListener = () => {};
+  const menu = fixtureEl(body, 'div', { role: 'menu' });
+  menu.id = 'popup';
+  menu.removeEventListener = (type, listener) => {
+    if (menu.handlers[type] === listener) delete menu.handlers[type];
+  };
+  const native = fixtureEl(menu, 'button', { role: 'menuitem' });
+  native.className = 'agy-overlay-item focus:bg-secondary';
+  native.textContent = '会話名を変更';
+  native.after = node => {
+    menu.children.splice(menu.children.indexOf(native) + 1, 0, node);
+    node.parentElement = menu;
+  };
+  const next = fixtureEl(menu, 'div', { role: 'menuitem' });
+  const closed = [];
+  menu.dispatchEvent = ev => closed.push(ev.key);
+  function trigger() {
+    const row = fixtureEl(body, 'div', { 'data-testid': 'conversation-row-sidebar', 'data-cascade-id': crypto.randomUUID() });
+    const btn = fixtureEl(row, 'button', { 'data-testid': 'conversation-kebab', 'aria-haspopup': 'menu',
+      'aria-controls': 'popup', 'aria-expanded': 'true' });
+    btn.id = crypto.randomUUID();
+    btn.matches = sel => matchesSelector(btn, sel);
+    return btn;
+  }
+  const a = trigger(), b = trigger();
+  const item = () => menu.children.find(el => String(el.className || '').includes('ag-cs-smart-rename-item'));
+  menu.setAttribute('aria-labelledby', a.id);
+  api.syncSmartRenameMenu();
+  const old = item();
+  assert.ok(old);
+  native.setAttribute('data-highlighted', '');
+  const key = (target, key) => menu.handlers.keydown({ ...eventFor(target), key });
+  key(native, 'ArrowDown');
+  assert.equal(old.focused, true);
+  old.handlers.focus();
+  assert.equal(old.hasAttribute('data-ag-cs-smart-rename-active'), true);
+  assert.equal(menu.hasAttribute('data-ag-cs-smart-rename-current'), true);
+  assert.equal(old.hasAttribute('data-highlighted'), false);
+  assert.equal(native.hasAttribute('data-highlighted'), true);
+  key(old, 'ArrowDown');
+  assert.equal(next.focused, true);
+  key(old, 'Home');
+  assert.equal(native.focused, true);
+  key(old, 'End');
+  assert.equal(next.focused, true);
+  a.setAttribute('aria-expanded', 'false');
+  menu.setAttribute('aria-labelledby', b.id);
+  native.setAttribute('data-testid', 'conversation-rename-menu-item');
+  native.textContent = '宿主更换了文案';
+  old.handlers.click(eventFor(old));
+  assert.equal(messages.length, 0, 'old item must already be inert before the observer runs');
+  api.syncSmartRenameMenu();
+  assert.notEqual(item(), old);
+  key(item(), ' ');
+  assert.equal(messages[0].conversationId, b.parentElement.getAttribute('data-cascade-id'));
+  assert.deepEqual(closed, ['Escape']);
+  assert.equal(b.focused, true);
+  const reply = result => handlers.message({ source: frame.contentWindow, origin: 'plugin://agy-claude-studio--studio',
+    data: { ...messages.at(-1), type: 'ag-cs:rename-result', result } });
+  const toast = () => body.children.find(el => el.className?.includes('ag-cs-smart-rename-toast'));
+  reply({ ready: true });
+  assert.equal(toast().textContent, 'Working');
+  active = crypto.randomUUID();
+  reply({ confirm: 'confirm-' + crypto.randomUUID() });
+  assert.equal(messages.length, 2, 'switching prevents a write acknowledgement');
+  assert.equal(toast(), undefined);
+  key(item(), ' ');
+  reply({ ready: true });
+  reply({ ok: false, reason: 'canceled' });
+  assert.equal(toast(), undefined);
+  key(item(), ' ');
+  handlers.pagehide();
+  assert.equal(toast(), undefined);
+  assert.equal(handlers.message, undefined);
+  menu.setAttribute('aria-labelledby', 'file-menu-trigger');
+  native.textContent = 'Rename';
+  api.syncSmartRenameMenu();
+  assert.equal(item(), undefined);
+  assert.equal(menu.handlers.keydown, undefined);
+  assert.equal(menu.hasAttribute('data-ag-cs-smart-rename-current'), false);
+  cfg.smartRenameMenu = false;
+  api.teardownSmartRename();
 });

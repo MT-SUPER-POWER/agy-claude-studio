@@ -68,7 +68,7 @@ test('MCP lifecycle host exposes zero tools and Studio UI exposes pure palettes,
   const css = cdp.readCss();
   assert.match(css, /\.agy-composer-footer\s*\{[\s\S]*?position:\s*relative\s*!important/, 'Composer footer establishes positioning context so Tier-1 controls stay immune to bottom HUD bar');
   assert.match(css, /permissions-selector-trigger[\s\S]*?order:\s*9\s*!important/, 'Permissions selector sits on the right side of the Claude-style footer');
-  assert.match(css, /button\[aria-haspopup="menu"\][\s\S]*?left:\s*8px\s*!important[\s\S]*?bottom:\s*calc\(100%\s*\+\s*18px\)\s*!important/, 'Add (+) button is pinned inside Tier-1 left edge');
+  assert.match(css, /button\[aria-haspopup="menu"\][\s\S]*?left:\s*10px\s*!important[\s\S]*?bottom:\s*calc\(100%\s*\+\s*18px\)\s*!important/, 'Add (+) button is pinned inside Tier-1 left edge');
   assert.match(css, /div:nth-child\(2\)\s*>\s*div\.flex[\s\S]*?bottom:\s*calc\(100%\s*\+\s*18px\)\s*!important/, 'Voice/Mic & Send cluster is pinned inside Tier-1 right edge');
 
   const studioMod = await import('../sidecars/studio/main.mjs');
@@ -1079,11 +1079,16 @@ test('configSchemaVersion v2->v3 enables pinRightPane once on v1 upgrade while r
       ['compactPresetDev', 'dev'],
       ['compactPresetContinue', 'continue'],
       ['compactPresetHandoff', 'handoff'],
+      ['compactPresetAi', 'ai'],
     ]) {
       const text = ui[uiKey];
       assert.ok(text && text.length <= 600, `${lang}.${uiKey} must fit <= 600 chars (got ${text?.length})`);
       assert.equal(studioCopy[lang][htmlKey], text, `Studio COMPACT_PRESET_COPY.${lang}.${htmlKey} must match i18n-locales`);
     }
+    assert.ok(
+      typeof studioCopy[lang].aiNotice === 'string' && studioCopy[lang].aiNotice.trim().length > 0,
+      `Studio COMPACT_PRESET_COPY.${lang}.aiNotice must explain extra token usage`
+    );
   }
 });
 
@@ -1498,7 +1503,7 @@ test('Studio settings context menu renders 1 master switch + collapsible 2x2 pil
   assert.ok(postActionIdx > 0);
   vm.runInContext(
     [
-      ...['localization.js', 'settings-state.js', 'theme.js', 'settings-options.js', 'settings-form.js'].map(readSettingsScript),
+      ...['localization.js', 'settings-state.js', 'theme.js', 'smart-rename.js', 'settings-options.js', 'settings-form.js'].map(readSettingsScript),
       actionsSrc.slice(0, postActionIdx),
       'function getT() { return TEXTS[currentConfig?.language] || TEXTS["zh-CN"]; }',
     ].join('\n'),

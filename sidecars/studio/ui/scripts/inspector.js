@@ -21,6 +21,9 @@
     let isConversationUnbound = false;
     let chatSelectionVersion = 0;
     let chatPollTimer = null;
+    let chatPollTargetAt = 0;
+    let chatPollFresh = false;
+    let chatPollPinned = false;
     let inspectorPollTimer = null;
     let pendingWakeConfirm = false;
     // A newly mounted dock may not own the keyboard (the host editor does).
@@ -41,6 +44,7 @@
       if (msg.type === 'ag-cs:host-focus' && typeof msg.focused === 'boolean') {
         if (msg.focused === chatFrameFocused) return;
         chatFrameFocused = msg.focused;
+        if (chatFrameFocused && activeTab === 'settings') refreshRenameSettings();
         if (chatFrameFocused) refreshChatData({ fresh: true });
         else scheduleChatPoll({ rescheduleInspector: true });
         return;
@@ -1027,6 +1031,13 @@
     void refreshStatus();
     void checkUpdateSilently();
     void loadNotifyConfig();
+    function refreshRenameSettings() {
+      if (typeof smartRenameState !== 'undefined' && typeof updateSmartRenameConfig === 'function') {
+        void updateSmartRenameConfig();
+      }
+    }
+    refreshRenameSettings();
+    if (typeof installSmartRenameReceiver === 'function') installSmartRenameReceiver(window, document);
     void loadAiTranslateConfig({ silent: true });
     void loadScripts();
     function isStudioFrameVisible() {
@@ -1068,10 +1079,17 @@
       }, delay);
     }
 
-    function scheduleChatPoll(opts) {
+    function clearChatPollTimer() {
       clearTimeout(chatPollTimer);
       chatPollTimer = null;
+      chatPollTargetAt = 0;
+      chatPollFresh = false;
+      chatPollPinned = false;
+    }
+
+    function scheduleChatPoll(opts) {
       if (!isChatVisible()) {
+        clearChatPollTimer();
         clearTimeout(inspectorPollTimer);
         inspectorPollTimer = null;
         return;
@@ -1080,7 +1098,8 @@
       const running = runningList.length > 0;
       const waitingTtft = isWaitingFirstToken(runningList);
       const overrideDelay = Number(opts?.liveDelayMs || 0);
-      const delay = overrideDelay > 0
+      const isUrgentOverride = overrideDelay > 0;
+      const delay = isUrgentOverride
         ? overrideDelay
         : waitingTtft
         ? (chatFrameFocused ? 1500 : 4000)
@@ -1088,19 +1107,50 @@
         ? (chatFrameFocused ? 2500 : 8000)
         : (chatFrameFocused ? 20000 : 60000);
       const nextFresh = Boolean(opts?.liveFresh || waitingTtft);
+      const now = Date.now();
+      const nextTargetAt = now + delay;
+      const preserveUrgentPending = Boolean(
+        !opts?.force &&
+        !isUrgentOverride &&
+        !running &&
+        chatPollTimer &&
+        chatPollPinned &&
+        chatPollTargetAt > now &&
+        nextTargetAt >= chatPollTargetAt
+      );
+      if (preserveUrgentPending) {
+        if (!nextFresh || chatPollFresh) {
+          if (!inspectorPollTimer || opts?.rescheduleInspector) {
+            scheduleInspectorPoll();
+          }
+          return;
+        }
+      }
+      const effectiveDelay = preserveUrgentPending
+        ? Math.max(0, chatPollTargetAt - now)
+        : delay;
+      const effectiveTargetAt = now + effectiveDelay;
+      const effectiveFresh = Boolean(nextFresh || (preserveUrgentPending && chatPollFresh));
+      const effectivePinned = Boolean(isUrgentOverride || preserveUrgentPending);
+      clearChatPollTimer();
+      chatPollTargetAt = effectiveTargetAt;
+      chatPollFresh = effectiveFresh;
+      chatPollPinned = effectivePinned;
       chatPollTimer = setTimeout(() => {
         chatPollTimer = null;
+        chatPollTargetAt = 0;
+        chatPollFresh = false;
+        chatPollPinned = false;
         if (!isChatVisible()) return;
-        void loadLiveTasks(nextFresh ? { fresh: true } : undefined);
-      }, delay);
+        void loadLiveTasks(effectiveFresh ? { fresh: true } : undefined);
+      }, effectiveDelay);
       if (!inspectorPollTimer || opts?.rescheduleInspector) {
         scheduleInspectorPoll();
       }
     }
 
     function refreshChatData(opts) {
-      clearTimeout(chatPollTimer);
-      chatPollTimer = null;
+      clearChatPollTimer();
       clearTimeout(inspectorPollTimer);
       inspectorPollTimer = null;
       if (!isChatVisible()) return;
@@ -1130,6 +1180,7 @@
       });
     }
     window.addEventListener('focus', () => {
+      if (activeTab === 'settings') refreshRenameSettings();
       if (chatFrameFocused) return;
       chatFrameFocused = true;
       refreshChatData({ fresh: true });

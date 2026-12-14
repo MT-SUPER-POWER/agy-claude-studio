@@ -9,63 +9,56 @@ html[data-ag-cs-style] button[data-testid="project-header"][data-ag-cs-project-a
 html[data-ag-cs-style] [data-ag-cs-empty-placeholder="hidden"] {
   display: none !important;
 }
+
+/* Left sidebar Chat entry (Labs, opens native built-in browser) */
 html[data-ag-cs-style] .ag-cs-sidebar-extensions {
-  padding: 4px 6px;
+  padding: 4px 8px 0;
   color: var(--sidebar-foreground, inherit);
 }
-.ag-cs-sidebar-extensions button {
+.ag-cs-sidebar-extensions .ag-cs-chat-nav-btn {
   display: flex;
   align-items: center;
   width: 100%;
-  min-height: 26px;
-  padding: 2px 8px;
-  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  gap: 8px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 8px;
   background: transparent;
   color: inherit;
   text-align: start;
   cursor: pointer;
   font: inherit;
   font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  transition: background-color 120ms ease;
 }
-.ag-cs-sidebar-extensions button:hover,
-.ag-cs-sidebar-extensions .ag-cs-ext-item[aria-current="page"] {
+.ag-cs-sidebar-extensions .ag-cs-chat-nav-btn:hover,
+.ag-cs-sidebar-extensions .ag-cs-chat-nav-btn[aria-current="page"] {
   background: var(--ag-cs-hover-wash, color-mix(in srgb, currentColor 8%, transparent));
 }
-.ag-cs-sidebar-extensions button:focus-visible {
-  outline: 1px solid currentColor;
+.ag-cs-sidebar-extensions .ag-cs-chat-nav-btn:focus-visible {
+  outline: 1px solid var(--ag-cs-accent, currentColor);
   outline-offset: -1px;
 }
-.ag-cs-sidebar-extensions .ag-cs-ext-toggle {
-  color: var(--muted-foreground, inherit);
-  font-size: 12px;
-  font-weight: 550;
+.ag-cs-sidebar-extensions .ag-cs-chat-nav-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  opacity: 0.82;
 }
-.ag-cs-sidebar-extensions .ag-cs-ext-chevron {
-  width: 6px;
-  height: 6px;
-  border-inline-end: 1px solid;
-  border-block-end: 1px solid;
-  transform: rotate(-45deg);
+.ag-cs-sidebar-extensions .ag-cs-chat-nav-btn[aria-current="page"] .ag-cs-chat-nav-icon {
+  color: var(--ag-cs-accent, currentColor);
+  opacity: 1;
 }
-.ag-cs-sidebar-extensions [aria-expanded="true"] .ag-cs-ext-chevron {
-  transform: translateY(-1px) rotate(45deg);
-}
-.ag-cs-sidebar-extensions .ag-cs-ext-count {
-  margin-inline-start: auto;
-  border-radius: 8px;
-  padding: 0 5px;
-  background: color-mix(in srgb, currentColor 7%, transparent);
-  font-variant-numeric: tabular-nums;
-}
-.ag-cs-sidebar-extensions .ag-cs-ext-item {
-  display: block;
+.ag-cs-sidebar-extensions .ag-cs-chat-nav-label {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
-  padding-inline-start: 22px;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.ag-cs-sidebar-extensions .ag-cs-ext-list[hidden] {
-  display: none;
 }

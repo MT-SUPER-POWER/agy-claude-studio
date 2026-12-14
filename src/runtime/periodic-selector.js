@@ -247,18 +247,146 @@
     return btn;
   }
 
+  // Hide the redundant "Orchestrator" text prefix of the model label while the Orch switch sits beside it.
+  // Attribute-only: the React-managed label text is never touched, CSS does the hiding.
+  function clearOrchCompact(modelBtn) {
+    if (modelBtn && modelBtn.hasAttribute('data-ag-cs-orch-compact')) modelBtn.removeAttribute('data-ag-cs-orch-compact');
+  }
+
+  function syncOrchCompact(modelBtn, wanted) {
+    const labelSpan = modelBtn.querySelector('[data-testid="model-selector-trigger-label"]');
+    if (!wanted || !labelSpan || !labelSpan.querySelector('span')) {
+      const had = modelBtn.hasAttribute('data-ag-cs-orch-compact');
+      clearOrchCompact(modelBtn);
+      if (had) requestAnimationFrame(() => scheduleSync());
+      return;
+    }
+    if (modelBtn.getAttribute('data-ag-cs-orch-compact') !== '1') {
+      modelBtn.setAttribute('data-ag-cs-orch-compact', '1');
+      requestAnimationFrame(() => scheduleSync());
+    }
+  }
+
+  const EFFORT_SWITCH_ICON_SVG =
+    '<svg class="ag-cs-effort-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>' +
+    '</svg>';
+
+  function buildEffortSwitchButton() {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ag-cs-effort-switch';
+    btn.setAttribute('data-ag-no-i18n', '');
+    btn.innerHTML =
+      EFFORT_SWITCH_ICON_SVG +
+      '<span class="ag-cs-effort-switch-val"></span>';
+    btn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+    });
+    btn.addEventListener('mousedown', (ev) => {
+      ev.stopPropagation();
+    });
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const mBtn = btn._agCsModelBtn || btn.closest('.surface-composer-card')?.querySelector('[data-testid="model-selector-trigger"]') || null;
+      if (!mBtn || btn.getAttribute('aria-disabled') === 'true' || isModelButtonLocked(mBtn)) return;
+      if (typeof runtime.openEffortPopover === 'function') runtime.openEffortPopover(btn, mBtn);
+    });
+    return btn;
+  }
+
+  function removeEffortSwitch(card, modelBtn) {
+    const existing = card ? card.querySelector('.ag-cs-effort-switch') : null;
+    if (existing) {
+      if (runtime.openEffortAnchor === existing && typeof runtime.closeEffortPopover === 'function') runtime.closeEffortPopover();
+      existing.remove();
+    }
+    const hadDocked = Boolean(modelBtn && modelBtn.hasAttribute && modelBtn.getAttribute('data-ag-cs-effort-docked') === '1');
+    if (modelBtn && modelBtn.hasAttribute && modelBtn.hasAttribute('data-ag-cs-effort-docked')) {
+      modelBtn.removeAttribute('data-ag-cs-effort-docked');
+    }
+    if (hadDocked && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => scheduleSync());
+    }
+  }
+
+  // Dock the effort slider trigger right after the Orch switch; the model name itself stays a plain,
+  // untouched native model switcher trigger.
+  function syncEffortSwitch(card, footer, modelBtn) {
+    if (!card) return;
+    if (
+      !footer || !modelBtn || runtime.cfg.effortDockPill !== true || runtime.cfg.composerRestyle === false || !isEffortSliderEnabled() ||
+      typeof runtime.resolveModelEffortContext !== 'function'
+    ) {
+      removeEffortSwitch(card, modelBtn);
+      return;
+    }
+    const ctx = runtime.resolveModelEffortContext(modelBtn, null);
+    if (!ctx || !ctx.interactive || !Array.isArray(ctx.steps) || ctx.steps.length < 2) {
+      removeEffortSwitch(card, modelBtn);
+      return;
+    }
+    const step = ctx.steps[ctx.selectedIdx] || ctx.steps[0];
+    const lang = getLang();
+    const isZhLang = lang === 'zh-CN' || lang === 'zh-TW' || lang === 'yue';
+    const valText = typeof runtime.effortShortLabel === 'function'
+      ? runtime.effortShortLabel(step.id, lang, step.display)
+      : String(step.display || step.id || '');
+
+    const newlyDocked = modelBtn.getAttribute('data-ag-cs-effort-docked') !== '1';
+    if (newlyDocked) {
+      modelBtn.setAttribute('data-ag-cs-effort-docked', '1');
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scheduleSync());
+    }
+
+    const btn = card.querySelector('.ag-cs-effort-switch') || buildEffortSwitchButton();
+    btn._agCsModelBtn = modelBtn;
+    const isLocked = isModelButtonLocked(modelBtn);
+    if (btn.classList.contains('is-disabled') !== isLocked) btn.classList.toggle('is-disabled', isLocked);
+    if (isLocked) {
+      if (btn.getAttribute('aria-disabled') !== 'true') btn.setAttribute('aria-disabled', 'true');
+    } else if (btn.hasAttribute('aria-disabled')) {
+      btn.removeAttribute('aria-disabled');
+    }
+    if (btn.getAttribute('data-ag-cs-effort-tier') !== step.id) btn.setAttribute('data-ag-cs-effort-tier', step.id);
+    const staleLbl = btn.querySelector('.ag-cs-effort-switch-lbl');
+    if (staleLbl) staleLbl.remove();
+    const valEl = btn.querySelector('.ag-cs-effort-switch-val');
+    if (valEl && valEl.textContent !== valText) valEl.textContent = valText;
+    const isOpen = runtime.openEffortAnchor === btn;
+    if (btn.classList.contains('is-open') !== isOpen) btn.classList.toggle('is-open', isOpen);
+    const tip = isLocked
+      ? (isZhLang ? '智能体运行中无法调整推理强度' : lang === 'ja' ? 'エージェント実行中は推論レベルを変更できません' : 'Reasoning effort cannot be changed while the agent is running')
+      : (isZhLang ? `推理强度：${valText} — 点击调整` : lang === 'ja' ? `推論レベル：${valText} — クリックで調整` : `Reasoning effort: ${valText} — click to adjust`);
+    if (btn.getAttribute('title') !== tip) {
+      btn.setAttribute('title', tip);
+      btn.setAttribute('aria-label', tip);
+    }
+    const orchBtn = footer.querySelector('.ag-cs-orch-switch');
+    if (orchBtn) {
+      if (btn.parentElement !== footer || orchBtn.nextSibling !== btn) {
+        footer.insertBefore(btn, orchBtn.nextSibling);
+      }
+    } else if (btn.parentElement !== footer) {
+      footer.appendChild(btn);
+    }
+  }
+
   function syncOrchestratorSwitch(card, footer, modelBtn) {
     if (!card) return;
     const existing = card.querySelector('.ag-cs-orch-switch');
     if ((runtime.cfg.orchestratorSwitch === false && runtime.cfg.periodicSelector === false && !isEffortSliderEnabled()) ||
         !modelBtn || !periodicCore || typeof periodicCore.resolveOrchestratorState !== 'function') {
       if (existing) existing.remove();
+      if (modelBtn && modelBtn.hasAttribute && modelBtn.hasAttribute('data-ag-cs-orch-compact')) modelBtn.removeAttribute('data-ag-cs-orch-compact');
       return;
     }
 
     const fp = getModelFiberProps(modelBtn);
     if (!fp || !Array.isArray(fp.modelOptions) || !fp.modelOptions.length) {
       if (existing) existing.remove();
+      clearOrchCompact(modelBtn);
       return;
     }
     if (fp.selectedModel) rememberStandardModel(fp.selectedModel);
@@ -272,6 +400,7 @@
 
     if (runtime.cfg.orchestratorSwitch === false || !state.available) {
       if (existing) existing.remove();
+      clearOrchCompact(modelBtn);
       return;
     }
 
@@ -309,6 +438,10 @@
     const lblText = lang === 'zh-CN' ? '编排' : isTrad ? '編排' : lang === 'ja' ? '編成' : 'Orch';
     const lblEl = btn.querySelector('.ag-cs-orch-lbl');
     if (lblEl && lblEl.textContent !== lblText) lblEl.textContent = lblText;
+    syncOrchCompact(
+      modelBtn,
+      Boolean(isOrch && !inlineMode && runtime.cfg.composerRestyle !== false && runtime.cfg.orchestratorCompactIcon === true)
+    );
 
     let targetSym = isOrch
       ? state.activeSymbol || state.matchingOrchestratorSymbol || ''
@@ -1186,7 +1319,7 @@
 
   return {
     closePeriodicSelector, refreshOpenPeriodicSelector, isModelButtonLocked,
-    syncPeriodicTrigger, syncOrchestratorSwitch, openPeriodicSelector,
+    syncPeriodicTrigger, syncOrchestratorSwitch, syncEffortSwitch, openPeriodicSelector,
     get openPsDrawer() { return openPsDrawer; },
   };
 });

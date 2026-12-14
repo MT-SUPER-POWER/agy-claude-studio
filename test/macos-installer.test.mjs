@@ -1,0 +1,360 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { SWIFT_SOURCES, buildMacosInstaller } from '../scripts/build-macos-installer.mjs';
+import { getArtifactNames } from '../scripts/build-common.mjs';
+
+const require = createRequire(import.meta.url);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const cdp = require(path.join(ROOT_DIR, 'src', 'cdp.js'));
+
+function runBinary(binPath, args, timeoutMs = 25000, extraEnv = null) {
+  return new Promise((resolve, reject) => {
+    const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
+    const child = spawn(binPath, args, { stdio: ['ignore', 'pipe', 'pipe'], env });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      reject(new Error(`Timeout running ${path.basename(binPath)} ${args.join(' ')}`));
+    }, timeoutMs);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+function createMockCdpServer() {
+  const sockets = new Set();
+  let lastEvaluatedExpr = null;
+
+  function encodeWsTextFrame(str) {
+    const payload = Buffer.from(str, 'utf8');
+    const len = payload.length;
+    let header;
+    if (len < 126) {
+      header = Buffer.alloc(2);
+      header[0] = 0x81;
+      header[1] = len;
+    } else if (len < 65536) {
+      header = Buffer.alloc(4);
+      header[0] = 0x81;
+      header[1] = 126;
+      header.writeUInt16BE(len, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[0] = 0x81;
+      header[1] = 127;
+      header.writeBigUInt64BE(BigInt(len), 2);
+    }
+    return Buffer.concat([header, payload]);
+  }
+
+  function decodeClientTextFrames(buf) {
+    const messages = [];
+    let offset = 0;
+    while (offset + 2 <= buf.length) {
+      const b0 = buf[offset];
+      const b1 = buf[offset + 1];
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let len = b1 & 0x7f;
+      let cursor = offset + 2;
+      if (len === 126) {
+        if (cursor + 2 > buf.length) break;
+        len = buf.readUInt16BE(cursor);
+        cursor += 2;
+      } else if (len === 127) {
+        if (cursor + 8 > buf.length) break;
+        len = Number(buf.readBigUInt64BE(cursor));
+        cursor += 8;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (cursor + maskLen + len > buf.length) break;
+      let payload = Buffer.from(buf.subarray(cursor + maskLen, cursor + maskLen + len));
+      if (masked) {
+        const mask = buf.subarray(cursor, cursor + 4);
+        for (let i = 0; i < payload.length; i++) {
+          payload[i] ^= mask[i % 4];
+        }
+      }
+      if (opcode === 0x01) {
+        messages.push(payload.toString('utf8'));
+      }
+      offset = cursor + maskLen + len;
+    }
+    return messages;
+  }
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/json/list') {
+      const addr = server.address();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify([
+          {
+            id: 'PAGE_1',
+            type: 'page',
+            title: 'Antigravity',
+            url: 'https://127.0.0.1:9999/',
+            webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/PAGE_1`,
+          },
+          {
+            id: 'DEVTOOLS_1',
+            type: 'page',
+            title: 'DevTools',
+            url: 'devtools://devtools/bundled/inspector.html',
+            webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/DEVTOOLS_1`,
+          },
+        ])
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write([
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${accept}`,
+      '\r\n',
+    ].join('\r\n'));
+    sockets.add(socket);
+    let recv = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      recv = Buffer.concat([recv, chunk]);
+      for (const msgText of decodeClientTextFrames(recv)) {
+        try {
+          const msg = JSON.parse(msgText);
+          if (msg.method === 'Runtime.evaluate') {
+            lastEvaluatedExpr = msg.params.expression;
+            socket.write(encodeWsTextFrame(JSON.stringify({ id: msg.id, result: { result: { type: 'object', value: { removed: 1 } } } })));
+          }
+        } catch {}
+      }
+      recv = Buffer.alloc(0);
+    });
+    socket.on('close', () => sockets.delete(socket));
+  });
+
+  return {
+    server,
+    start: () => new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port))),
+    getLastEvaluatedExpr: () => lastEvaluatedExpr,
+    close: () => {
+      for (const s of sockets) {
+        try { s.destroy(); } catch {}
+      }
+      return new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test('macOS Swift installer sources exist and define expected CLI & safety contract', () => {
+  assert.equal(getArtifactNames('v2.5.2').macosInstaller, 'Claude-Studio-v2.5.2-macOS-Universal.dmg');
+  for (const rel of SWIFT_SOURCES) {
+    const abs = path.join(ROOT_DIR, rel);
+    assert.ok(fs.existsSync(abs), `Missing ${rel}`);
+  }
+  const coreSrc = fs.readFileSync(path.join(ROOT_DIR, 'installer/macos/InstallerCore.swift'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(ROOT_DIR, 'installer/macos/main.swift'), 'utf8');
+  assert.match(coreSrc, /AGY_CS_TEST_SYSTEM_ROOT/);
+  assert.match(coreSrc, /validateStudioInstallTarget/);
+  assert.match(coreSrc, /validateStudioUninstallTarget/);
+  assert.match(coreSrc, /preValidateArchiveEntries/);
+  assert.match(coreSrc, /createDirectAntigravityLauncher/);
+  assert.match(coreSrc, /--remote-debugging-port=0/);
+  assert.match(mainSrc, /--status/);
+  assert.match(mainSrc, /--silent/);
+  assert.match(mainSrc, /--uninstall/);
+});
+
+test(
+  'macOS native plugin installer builds Universal binary, migrates config, enables plugin, creates launcher, and cleanly uninstalls',
+  { skip: process.platform !== 'darwin' ? 'macOS-only native plugin installer E2E test' : false },
+  async () => {
+    const workDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-mac-e2e-')));
+    const dmgPath = path.join(workDir, 'Claude-Studio-Universal.dmg');
+    const appPath = path.join(workDir, 'Claude Studio Installer.app');
+    const cdpServer = createMockCdpServer();
+
+    try {
+      // 1) Verify Universal fat binary (.dmg) build compiles arm64 + x86_64 cleanly
+      const buildRes = buildMacosInstaller({
+        outputPath: dmgPath,
+        version: '8.7.6-beta.5',
+        arch: 'universal',
+      });
+      assert.ok(fs.existsSync(dmgPath), 'Expected Universal .dmg to exist');
+      assert.ok(buildRes.sizeBytes > 100_000, 'Expected non-trivial .dmg size');
+      assert.deepEqual(buildRes.arch, ['arm64', 'x86_64']);
+
+      // Build fast native .app bundle for sandbox CLI execution tests
+      const appBuild = buildMacosInstaller({
+        outputPath: appPath,
+        version: '8.7.6-beta.5',
+        arch: 'native',
+        appOnly: true,
+      });
+      const binPath = appBuild.binaryPath;
+      assert.ok(fs.existsSync(binPath), 'Expected installer executable inside .app');
+
+      // 2) Setup isolated test home with mock Antigravity.app, legacy plist, legacy plugin config, custom user script, and host config
+      const sandboxRoot = path.join(workDir, 'sandbox');
+      const homeDir = path.join(sandboxRoot, 'Home');
+      const mockAgApp = path.join(workDir, 'Antigravity.app');
+      fs.mkdirSync(path.join(mockAgApp, 'Contents'), { recursive: true });
+      fs.writeFileSync(
+        path.join(mockAgApp, 'Contents', 'Info.plist'),
+        `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleShortVersionString</key><string>2.40.0</string>
+<key>CFBundleIdentifier</key><string>com.google.antigravity</string>
+</dict></plist>`
+      );
+
+      const legacyLaDir = path.join(homeDir, 'Library/LaunchAgents');
+      fs.mkdirSync(legacyLaDir, { recursive: true });
+      const legacyPlist = path.join(legacyLaDir, 'com.agy.claude-style.plist');
+      fs.writeFileSync(legacyPlist, '<plist></plist>');
+
+      const legacyDataDir = path.join(homeDir, '.gemini/antigravity/plugin_data/agy-claude-style');
+      fs.mkdirSync(legacyDataDir, { recursive: true });
+      fs.writeFileSync(path.join(legacyDataDir, 'config.json'), JSON.stringify({ palette: 'obsidian-dark', language: 'en' }));
+
+      const hostCfgDir = path.join(homeDir, '.gemini/config');
+      const hostCfgPath = path.join(hostCfgDir, 'config.json');
+      fs.mkdirSync(hostCfgDir, { recursive: true });
+      fs.writeFileSync(
+        hostCfgPath,
+        JSON.stringify({
+          userSettings: { conversationWidth: 'CONVERSATION_WIDTH_DEFAULT' },
+          plugins: {
+            'other-plugin': { enabled: true },
+            'agy-claude-style': { enabled: true },
+          },
+        })
+      );
+
+      const installDir = path.join(homeDir, '.gemini/config/plugins/agy-claude-studio');
+      fs.mkdirSync(path.join(installDir, 'scripts/ops'), { recursive: true });
+      fs.writeFileSync(path.join(installDir, 'plugin.json'), JSON.stringify({ name: 'agy-claude-studio', version: '0.0.0' }));
+      fs.writeFileSync(path.join(installDir, 'scripts/ops/user-custom.mjs'), '// keep-me\n');
+
+      const env = { AGY_CS_TEST_SYSTEM_ROOT: sandboxRoot };
+
+      // 3) Check --status before install
+      const statusBefore = await runBinary(binPath, ['--status'], 15000, env);
+      assert.equal(statusBefore.code, 0, statusBefore.stderr);
+      const statusBeforeJson = JSON.parse(statusBefore.stdout);
+      assert.equal(statusBeforeJson.installerVersion, '8.7.6-beta.5');
+      assert.equal(statusBeforeJson.installed, false);
+
+      // 4) Run --silent install
+      const installRes = await runBinary(
+        binPath,
+        ['--silent', '--antigravity-app', mockAgApp],
+        25000,
+        env
+      );
+      assert.equal(installRes.code, 0, installRes.stderr || installRes.stdout);
+      const inst = JSON.parse(installRes.stdout);
+      assert.equal(inst.ok, true);
+      assert.equal(inst.installed, true);
+      assert.equal(inst.installedVersion, '8.7.6-beta.5');
+      assert.equal(inst.hostPluginEnabled, true);
+      assert.equal(fs.existsSync(legacyPlist), false, 'Legacy LaunchAgent plist must be removed');
+
+      // Custom user script preserved
+      assert.equal(fs.readFileSync(path.join(installDir, 'scripts/ops/user-custom.mjs'), 'utf8'), '// keep-me\n');
+
+      // Migrated config from legacy style
+      const activeCfgPath = path.join(homeDir, '.gemini/antigravity/plugin_data/agy-claude-studio/config.json');
+      assert.ok(fs.existsSync(activeCfgPath));
+      assert.equal(JSON.parse(fs.readFileSync(activeCfgPath, 'utf8')).palette, 'obsidian-dark');
+
+      // Host config preserved other keys and enabled studio / disabled legacy style
+      const hostCfgAfter = JSON.parse(fs.readFileSync(hostCfgPath, 'utf8'));
+      assert.equal(hostCfgAfter.userSettings.conversationWidth, 'CONVERSATION_WIDTH_DEFAULT');
+      assert.equal(hostCfgAfter.plugins['other-plugin'].enabled, true);
+      assert.equal(hostCfgAfter.plugins['agy-claude-studio'].enabled, true);
+      assert.equal(hostCfgAfter.plugins['agy-claude-style'].enabled, false);
+
+      // Launcher .app bundles created in Applications and Desktop
+      const appsLauncher = path.join(homeDir, 'Applications', 'Antigravity (Claude Studio).app');
+      const deskLauncher = path.join(homeDir, 'Desktop', 'Antigravity (Claude Studio).app');
+      assert.ok(fs.existsSync(path.join(appsLauncher, 'Contents/Info.plist')));
+      assert.ok(fs.existsSync(path.join(appsLauncher, 'Contents/Resources/AppIcon.icns')));
+      assert.ok(fs.existsSync(path.join(appsLauncher, 'Contents/MacOS/launch')));
+      assert.ok(fs.existsSync(path.join(deskLauncher, 'Contents/Info.plist')));
+      const launchScript = fs.readFileSync(path.join(appsLauncher, 'Contents/MacOS/launch'), 'utf8');
+      assert.match(launchScript, /--remote-debugging-port=0/);
+
+      // 5) Safety checks: refuse symlink target and refuse foreign plugin directory
+      const symTarget = path.join(workDir, 'symlink-target');
+      fs.symlinkSync(installDir, symTarget);
+      const symRes = await runBinary(binPath, ['--silent', '--install-dir', symTarget], 15000, env);
+      assert.equal(symRes.code, 1);
+      assert.match(symRes.stdout, /符号链接/);
+
+      const foreignDir = path.join(workDir, 'foreign-plugin');
+      fs.mkdirSync(foreignDir, { recursive: true });
+      fs.writeFileSync(path.join(foreignDir, 'plugin.json'), JSON.stringify({ name: 'other-vendor-plugin' }));
+      const foreignRes = await runBinary(binPath, ['--silent', '--install-dir', foreignDir], 15000, env);
+      assert.equal(foreignRes.code, 1);
+      assert.match(foreignRes.stdout, /非 Claude Studio/);
+
+      // 6) Mock CDP server + DevToolsActivePort -> --uninstall --silent executes REMOVE_EXPRESSION and preserves plugin_data
+      const port = await cdpServer.start();
+      const portDir = path.join(homeDir, 'Library/Application Support/Antigravity');
+      fs.mkdirSync(portDir, { recursive: true });
+      fs.writeFileSync(path.join(portDir, 'DevToolsActivePort'), `${port}\n/devtools/browser/1\n`);
+
+      const uninstRes = await runBinary(binPath, ['--uninstall', '--silent'], 20000, env);
+      assert.equal(uninstRes.code, 0, uninstRes.stderr || uninstRes.stdout);
+      const uninst = JSON.parse(uninstRes.stdout);
+      assert.equal(uninst.ok, true);
+      assert.equal(uninst.installed, false);
+      assert.equal(uninst.hostPluginEnabled, false);
+      assert.equal(uninst.preservedExistingConfig, true);
+      assert.deepEqual(uninst.cleanedPages, ['PAGE_1']);
+      assert.equal(cdpServer.getLastEvaluatedExpr(), cdp.REMOVE_EXPRESSION);
+      assert.equal(fs.existsSync(installDir), false);
+      assert.equal(fs.existsSync(appsLauncher), false);
+      assert.equal(fs.existsSync(deskLauncher), false);
+      assert.ok(fs.existsSync(activeCfgPath), 'plugin_data config must be preserved on uninstall');
+
+      const lipoOut = execFileSync('/usr/bin/lipo', ['-archs', binPath], { encoding: 'utf8' });
+      assert.ok(lipoOut.trim().length > 0);
+    } finally {
+      await cdpServer.close();
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+);

@@ -20,6 +20,11 @@ on:
         required: false
         type: boolean
         default: false
+      include_installers:
+        description: 'Also build Windows (.exe) and macOS (.dmg) installers for pre-releases'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -38,6 +43,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       draft: ${{ steps.meta.outputs.draft }}
+      include_installers: ${{ steps.meta.outputs.include_installers }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -53,6 +59,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_INCLUDE_INSTALLERS: ${{ inputs.include_installers }}
         run: |
           set -euo pipefail
           PKG_VER=$(node -p "require('./package.json').version")
@@ -101,11 +108,18 @@ jobs:
             DRAFT="false"
           fi
 
+          if [ "$PRERELEASE" != "true" ] || [ "$INPUT_INCLUDE_INSTALLERS" = "true" ]; then
+            INCLUDE_INSTALLERS="true"
+          else
+            INCLUDE_INSTALLERS="false"
+          fi
+
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
           echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
-          echo "Resolved release tag=$TAG version=$VERSION prerelease=$PRERELEASE draft=$DRAFT"
+          echo "include_installers=$INCLUDE_INSTALLERS" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=$TAG version=$VERSION prerelease=$PRERELEASE draft=$DRAFT include_installers=$INCLUDE_INSTALLERS"
 
   build-and-test:
     name: Test & Build Artifacts
@@ -114,7 +128,8 @@ jobs:
     with:
       version: ${{ needs.prepare.outputs.version }}
       artifact_retention_days: 14
-      build_windows: ${{ needs.prepare.outputs.prerelease != 'true' }}
+      build_windows: ${{ needs.prepare.outputs.include_installers == 'true' }}
+      build_macos: ${{ needs.prepare.outputs.include_installers == 'true' }}
 
   release:
     name: Publish GitHub Release
@@ -128,10 +143,18 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Download compiled release artifacts
-        if: ${{ needs.prepare.outputs.prerelease != 'true' }}
+        if: ${{ needs.prepare.outputs.include_installers == 'true' }}
         uses: actions/download-artifact@v4
         with:
           pattern: 'windows-x64'
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download macOS release artifact
+        if: ${{ needs.prepare.outputs.include_installers == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: 'macos-universal'
           path: release-assets
           merge-multiple: true
 
@@ -144,20 +167,22 @@ jobs:
 
       - name: Verify artifacts and generate SHA256 checksums
         env:
-          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          INCLUDE_INSTALLERS: ${{ needs.prepare.outputs.include_installers }}
           WIN_FILE: ${{ needs.build-and-test.outputs.windows_file }}
+          MAC_FILE: ${{ needs.build-and-test.outputs.macos_file }}
           PLUGIN_ZIP: ${{ needs.build-and-test.outputs.plugin_zip_file }}
         run: |
           set -euo pipefail
           cd release-assets
           test -f "$PLUGIN_ZIP" || { echo "::error::Missing Plugin ZIP artifact: $PLUGIN_ZIP"; exit 1; }
-          if [ "${IS_PRERELEASE:-false}" = "true" ]; then
+          if [ "${INCLUDE_INSTALLERS:-false}" = "true" ]; then
+            test -f "$WIN_FILE" || { echo "::error::Missing Windows artifact: $WIN_FILE"; exit 1; }
+            test -f "$MAC_FILE" || { echo "::error::Missing macOS artifact: $MAC_FILE"; exit 1; }
+            ls -lh "$WIN_FILE" "$MAC_FILE" "$PLUGIN_ZIP"
+            sha256sum "$WIN_FILE" "$MAC_FILE" "$PLUGIN_ZIP" > SHA256SUMS.txt
+          else
             ls -lh "$PLUGIN_ZIP"
             sha256sum "$PLUGIN_ZIP" > SHA256SUMS.txt
-          else
-            test -f "$WIN_FILE" || { echo "::error::Missing Windows artifact: $WIN_FILE"; exit 1; }
-            ls -lh "$WIN_FILE" "$PLUGIN_ZIP"
-            sha256sum "$WIN_FILE" "$PLUGIN_ZIP" > SHA256SUMS.txt
           fi
           cat SHA256SUMS.txt
 
@@ -165,7 +190,9 @@ jobs:
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          INCLUDE_INSTALLERS: ${{ needs.prepare.outputs.include_installers }}
           WIN_FILE: ${{ needs.build-and-test.outputs.windows_file }}
+          MAC_FILE: ${{ needs.build-and-test.outputs.macos_file }}
           PLUGIN_ZIP: ${{ needs.build-and-test.outputs.plugin_zip_file }}
         run: |
           set -euo pipefail
@@ -212,11 +239,11 @@ jobs:
           fi
 
           if [ "${IS_PRERELEASE:-false}" = "true" ]; then
-            INSTALL_SH_CMD="curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/install.sh | bash -s -- --version ${TAG}"
-            GEMINI_RELEASE_URL="https://github.com/eosglyph/agy-claude-studio/releases/tag/${TAG}"
+            INSTALL_SH_CMD="curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash -s -- --version ${TAG}"
+            GEMINI_RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${TAG}"
           else
-            INSTALL_SH_CMD="curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/install.sh | bash"
-            GEMINI_RELEASE_URL="https://github.com/eosglyph/agy-claude-studio/releases/latest"
+            INSTALL_SH_CMD="curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash"
+            GEMINI_RELEASE_URL="https://github.com/${{ github.repository }}/releases/latest"
           fi
 
           cat >> release-notes.md <<EOF
@@ -225,14 +252,15 @@ jobs:
           本版本采用 **Antigravity 原生插件架构**，安装后即可在右侧栏使用完整的三栏控制室（对话、工具、设置）、手机推送提醒、本地脚本工具箱、内置技能与顶栏一键更新。
 
           EOF
-          if [ "${IS_PRERELEASE:-false}" = "true" ]; then
-            cat >> release-notes.md <<EOF
-          - **已安装原生插件的用户（推荐）**：在右侧 **Claude Studio** 面板「设置 → 关于 / 更新」中开启「接受测试版本推送」，点击顶栏「升级」即可原地无损更新（完整保留个人配置、推送凭据与自定义脚本）。*注：测试版不单独提供 Windows \`.exe\` 安装器，全新安装请先安装最新正式版再切入测试通道，或使用下方通用插件包。*
-          EOF
-          else
+          if [ "${INCLUDE_INSTALLERS:-false}" = "true" ]; then
             cat >> release-notes.md <<EOF
           - **已安装原生插件的用户**：直接在 Antigravity 右侧 **Claude Studio** 面板顶栏点击「升级」即可原地无损更新（完整保留个人配置、推送凭据与自定义脚本）。
           - **Windows 一键安装器（推荐）**：下载 \`${WIN_FILE}\` 双击运行，自动部署并启用原生插件、清理旧版遗留守护进程（保留全部个人数据），并创建带定制图标的桌面与开始菜单启动入口。
+          - **macOS 一键安装器（推荐 Apple Silicon & Intel）**：下载 \`${MAC_FILE}\` 挂载后打开 \`Claude Studio Installer.app\`，自动部署并启用原生插件、清理旧版 LaunchAgent（保留全部个人数据），并在「应用程序」与桌面生成携带调试参数的启动入口。
+          EOF
+          else
+            cat >> release-notes.md <<EOF
+          - **已安装原生插件的用户（推荐）**：在右侧 **Claude Studio** 面板「设置 → 关于 / 更新」中开启「接受测试版本推送」，点击顶栏「升级」即可原地无损更新（完整保留个人配置、推送凭据与自定义脚本）。*注：本次预发布仅提供通用插件包 \`${PLUGIN_ZIP}\`。*
           EOF
           fi
           cat >> release-notes.md <<EOF
@@ -248,14 +276,15 @@ jobs:
 
           ### English Quick Install
           EOF
-          if [ "${IS_PRERELEASE:-false}" = "true" ]; then
-            cat >> release-notes.md <<EOF
-          - **Existing Native Plugin Users (Recommended)**: Enable **Receive beta updates** in Claude Studio Settings and click **Upgrade** in the header to update in place while preserving all personal settings, credentials, and custom scripts. *(Pre-releases ship as universal plugin ZIP only — no standalone Windows \`.exe\` installer.)*
-          EOF
-          else
+          if [ "${INCLUDE_INSTALLERS:-false}" = "true" ]; then
             cat >> release-notes.md <<EOF
           - **Existing Native Plugin Users**: Click **Upgrade** in the Claude Studio sidecar header to update cleanly in place while preserving all personal settings, credentials, and custom scripts.
           - **Windows 1-Click Installer (Recommended)**: Download and run \`${WIN_FILE}\` (standalone, no Node.js required).
+          - **macOS 1-Click Installer (Recommended, Universal arm64 + x86_64)**: Download and mount \`${MAC_FILE}\`, then open \`Claude Studio Installer.app\`.
+          EOF
+          else
+            cat >> release-notes.md <<EOF
+          - **Existing Native Plugin Users (Recommended)**: Enable **Receive beta updates** in Claude Studio Settings and click **Upgrade** in the header to update in place while preserving all personal settings, credentials, and custom scripts.
           EOF
           fi
           cat >> release-notes.md <<EOF

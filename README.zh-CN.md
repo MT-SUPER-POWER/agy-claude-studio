@@ -94,7 +94,7 @@ flowchart LR
 | 宿主文件安全 | 全程内存注入，不修改 Antigravity 安装目录；关闭所有开关或停用插件即刻无损恢复原生界面 |
 | 系统原生菜单 | 左侧会话列表右键菜单由操作系统原生 API 绘制，不在网页 DOM 树中，无法通过无损注入汉化 |
 | 隐私与联网 | 推送密钥与 API Key 仅存在本地 `plugin_data`，不注入页面；思考与市场翻译默认按需触发，无后台遥测 |
-| 跨平台支持 | Windows 提供一键图形安装器；macOS / Linux 提供一键脚本与通用插件包（维护者无 Mac 真机，以通用包为主） |
+| 跨平台支持 | Windows 提供 `.exe` 一键图形安装器；macOS 提供 Universal `.dmg` 原生图形安装器（Apple Silicon + Intel）与 `install.sh`；Linux 提供一键脚本与通用插件包 |
 
 ## 快速开始
 
@@ -114,7 +114,11 @@ flowchart LR
 
 在 [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) 下载 `Claude-Studio-v<version>-Windows-x64.exe` 双击运行：自动部署并启用原生插件、清理旧版遗留守护、生成带 `--remote-debugging-port=0` 的快捷方式，并支持在 Windows「设置 → 应用」干净卸载。
 
-### macOS / Linux 一键脚本
+### macOS 一键安装器（Universal `.dmg`）
+
+在 [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) 下载 `Claude-Studio-v<version>-macOS-Universal.dmg`（支持 Apple Silicon 与 Intel）挂载后运行 `Claude Studio Installer.app`：自动部署并启用原生插件、清理旧版 LaunchAgent、保留 `plugin_data` 个人配置，并在「应用程序」与桌面生成带 `--remote-debugging-port=0` 参数的启动入口。
+
+### macOS / Linux 一键脚本（CLI）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/install.sh | bash
@@ -148,7 +152,7 @@ curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/ins
 | `pinRightPane` | `'studio'` | 最右侧独立三栏常驻控制室开关（`'studio'` \| `'off'`） |
 | `stepTimelineStyle` | `'card'` | 消息流思考与工具步骤风格（`'card'` \| `'guide'` \| `'off'`） |
 | `effortSliderStyle` | `'chatgpt'` | 思考强度滑块风格（`'chatgpt'` \| `'claude'` \| `'off'`） |
-| `compactPreset` | `'clean'` | `/compact` 默认预设（`'empty'` \| `'clean'` \| `'dev'` \| `'continue'` \| `'handoff'` \| `'custom'`） |
+| `compactPreset` | `'clean'` | `/compact` 默认预设（`'empty'` \| `'clean'` \| `'dev'` \| `'continue'` \| `'handoff'` \| `'ai'` \| `'custom'`） |
 | `ringMode` / `nativeContextRing` | `'quota'` / `'auto'` | 右下角双窗口配额/上下文圆环与宿主原生圆环互补策略 |
 | `thoughtTranslate` | `true` | 可展开的思考摘要按需翻译，默认点击触发 |
 | `quotaAutoRetry` | `true` | 配额耗尽自动退避重试与统一限额卡片 |
@@ -165,7 +169,7 @@ curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/ins
 - [常见问题与代理排障](docs/troubleshooting.md)
 - [系统架构与模块路牌](docs/ARCHITECTURE.md)
 - [更新日志](CHANGELOG.md)
-- [贡献指南](CONTRIBUTING.md) · [AI 协作约定](AGENTS.md)
+- [贡献指南](CONTRIBUTING.md) · [设计原则与维护共识](docs/DESIGN_PRINCIPLES.md) · [AI 协作约定](AGENTS.md)
 - [安全政策](SECURITY.md)
 
 ## 开发与测试
@@ -173,8 +177,9 @@ curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/ins
 ```bash
 npm test                 # 运行全部单元测试与门禁（Node.js >= 22，零依赖）
 npm run test:gates       # 运行仓库卫生、链接与架构门禁
-npm run watch            # 本地热重载守护（修改代码/配置自动生效）
-npm run build:installer  # 构建 Windows 单文件安装器
+npm run watch                  # 本地热重载守护（修改代码/配置自动生效）
+npm run build:installer        # 构建 Windows 单文件安装器
+npm run build:installer:macos  # 构建 macOS Universal (.dmg) 图形安装器
 ```
 
 欢迎参与贡献！提交 PR 请基于并提向 `dev` 分支，规范见 [贡献指南](CONTRIBUTING.md) 与 [AGENTS.md](AGENTS.md)。
@@ -186,4 +191,8 @@ npm run build:installer  # 构建 Windows 单文件安装器
 - **上游原版仓库**：[0DNANCY/agy-claude-style](https://github.com/0DNANCY/agy-claude-style)（MIT）
 - **设计灵感与早期参考**：[Nwflower/dsh-claude-style](https://github.com/Nwflower/dsh-claude-style)、[SeredenFei/agy-claude-style](https://github.com/SeredenFei/agy-claude-style)、[Gruu6y/agy-claude-style](https://github.com/Gruu6y/agy-claude-style)、[MCRYII/antigravity-custom-themes](https://github.com/MCRYII/antigravity-custom-themes)、[Microqian2th/dsh-codex-effort-slider](https://github.com/Microqian2th/dsh-codex-effort-slider)
 - **推荐搭档插件**：[yuhuan-dev/antigravity-usage-monitor](https://github.com/yuhuan-dev/antigravity-usage-monitor)（GPLv3，独立解耦安装）
-- **社区贡献**：感谢 [@fexpopopoi](https://github.com/fexpopopoi) 贡献 Windows 进程级代理环境变量透传支持（PR #4）
+- **社区贡献**：
+  - [@fexpopopoi](https://github.com/fexpopopoi) — Windows 进程级代理环境变量透传支持（[#4](https://github.com/eosglyph/agy-claude-studio/pull/4)）
+  - [@M1nt-Ch0c0](https://github.com/M1nt-Ch0c0) — 配额冷启动同池合并展示与手动快照保护（[#18](https://github.com/eosglyph/agy-claude-studio/pull/18)）
+  - [@M47E1](https://github.com/M47E1) — 5h / 7d 双窗口同心圆环配额 HUD 与顶栏重置倒计时（[#25](https://github.com/eosglyph/agy-claude-studio/pull/25)、[#32](https://github.com/eosglyph/agy-claude-studio/pull/32)）
+  - [@Illusion53](https://github.com/Illusion53) — 长对话小螃蟹运行态兜底、首页用量持久化与手动增量同步历史（[#30](https://github.com/eosglyph/agy-claude-studio/pull/30)、[#31](https://github.com/eosglyph/agy-claude-studio/pull/31)）

@@ -13,11 +13,54 @@
   const EMPTY_HEADER = 'data-ag-cs-empty-project';
   const PLACEHOLDER = 'data-ag-cs-empty-placeholder';
   const SECTION_CLASS = 'ag-cs-sidebar-extensions';
+  const GEMINI_CHAT_URL = 'https://gemini.google.com/app';
+  const GEMINI_CHAT_HOST = 'gemini.google.com';
+  const MAXIMIZE_RETRY_DELAYS = [0, 50, 120, 240, 420];
+  const EXIT_AUX_RETRY_DELAYS = [80, 180, 320];
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  const CHAT_TIP = {
+    'zh-CN': '在内置浏览器中全宽打开 Gemini Chat',
+    'zh-TW': '在內建瀏覽器中全寬開啟 Gemini Chat',
+    yue: '喺內置瀏覽器全寬打開 Gemini Chat',
+    en: 'Open Gemini Chat full-width in built-in browser',
+    ja: '内蔵ブラウザで Gemini Chat を全幅で開く',
+  };
+
   let tagged = new Map();
   let emptyFolders = new Map();
   let section = null;
-  let collapsed = false;
-  let launchGeneration = 0;
+  let maximizeTimer = null;
+  let maximizeGen = 0;
+  let exitAuxTimer = null;
+  let exitAuxGen = 0;
+  let chatSessionActive = false;
+  let collapsedLeftOnEnter = false;
+  let maximizedOnEnter = false;
+  let openedAuxOnEnter = false;
+
+  function hasChatSessionState() {
+    return Boolean(
+      chatSessionActive ||
+      collapsedLeftOnEnter ||
+      maximizedOnEnter ||
+      openedAuxOnEnter ||
+      maximizeTimer !== null ||
+      exitAuxTimer !== null
+    );
+  }
+
+  function resetChatSessionState() {
+    chatSessionActive = false;
+    collapsedLeftOnEnter = false;
+    maximizedOnEnter = false;
+    openedAuxOnEnter = false;
+  }
+
+  function chatTipText() {
+    const lang = typeof runtime.getLang === 'function' ? runtime.getLang() : 'en';
+    return CHAT_TIP[lang] || CHAT_TIP.en;
+  }
 
   function pane() {
     const split = document.querySelector('[data-testid="sidebar-split"]');
@@ -63,6 +106,7 @@
       !header.hasAttribute('disabled') && header.getAttribute('aria-disabled') !== 'true' &&
       !header.hasAttribute('aria-haspopup');
   }
+
   function plainClick(ev) {
     return ev?.isTrusted === true && !ev.defaultPrevented && !ev.ctrlKey && !ev.altKey &&
       !ev.shiftKey && !ev.metaKey && (ev.button == null || ev.button === 0);
@@ -142,58 +186,58 @@
       if (sidebarPolish || sidebarEmptyCollapse) {
         for (const container of left.querySelectorAll('[data-testid="conversation-list-sidebar"]')) {
           for (const list of Array.from(container.children).filter(c => c.tagName === 'DIV')) {
-          const entries = sortedFlatEntries(list);
-          let currentHeader = null, currentHeaderDropId = '', currentRows = [], currentEmpty = null;
-          const flushProject = () => {
-            if (sidebarPolish && currentHeader && currentRows.length) {
-              for (const row of currentRows) next.set(row, [GUIDE, '1']);
-              if (currentRows.some(isRowSelected)) next.set(currentHeader, [ACTIVE, '1']);
-            }
-            if (sidebarEmptyCollapse && currentHeader && !currentRows.length && currentEmpty) {
-              const prev = emptyFolders.get(currentHeader);
-              const name = currentHeader.textContent;
-              const open = prev?.body === currentEmpty && prev.name === name && prev.open;
-              empties.set(currentHeader, { body: currentEmpty, name, open: !!open, flat: true });
-              next.set(currentHeader, [EMPTY_HEADER, open ? 'expanded' : 'collapsed']);
-              next.set(currentEmpty, [PLACEHOLDER, open ? 'shown' : 'hidden']);
-            }
-            currentHeader = null;
-            currentHeaderDropId = '';
-            currentRows = [];
-            currentEmpty = null;
-          };
-          for (const { el: item } of entries) {
-            if (item.matches?.(SECTION) || item.querySelector?.(SECTION)) {
-              flushProject();
-              continue;
-            }
-            const hdr = item.matches?.(HEADER) ? item : item.querySelector?.(HEADER);
-            if (hdr) {
-              flushProject();
-              if (!matchedHeaders.has(hdr) && openDisclosure(hdr)) {
-                currentHeader = hdr;
-                currentHeaderDropId = item.getAttribute?.('data-sidebar-section-drop-id') ||
-                  hdr.getAttribute?.('data-sidebar-section-drop-id') || '';
+            const entries = sortedFlatEntries(list);
+            let currentHeader = null, currentHeaderDropId = '', currentRows = [], currentEmpty = null;
+            const flushProject = () => {
+              if (sidebarPolish && currentHeader && currentRows.length) {
+                for (const row of currentRows) next.set(row, [GUIDE, '1']);
+                if (currentRows.some(isRowSelected)) next.set(currentHeader, [ACTIVE, '1']);
               }
-              continue;
-            }
-            const rowEl = item.matches?.(ROW) ? item : item.querySelector?.(ROW);
-            if (rowEl) {
-              if (currentHeader) {
-                currentRows.push(rowEl);
-                currentEmpty = null;
+              if (sidebarEmptyCollapse && currentHeader && !currentRows.length && currentEmpty) {
+                const prev = emptyFolders.get(currentHeader);
+                const name = currentHeader.textContent;
+                const open = prev?.body === currentEmpty && prev.name === name && prev.open;
+                empties.set(currentHeader, { body: currentEmpty, name, open: !!open, flat: true });
+                next.set(currentHeader, [EMPTY_HEADER, open ? 'expanded' : 'collapsed']);
+                next.set(currentEmpty, [PLACEHOLDER, open ? 'shown' : 'hidden']);
               }
-              continue;
-            }
-            const itemDropId = item.getAttribute?.('data-sidebar-section-drop-id') || '';
-            if (currentHeader && !currentRows.length && !currentEmpty && placeholder(item) &&
-                (!currentHeaderDropId || !itemDropId || currentHeaderDropId === itemDropId)) {
-              currentEmpty = item;
-              continue;
+              currentHeader = null;
+              currentHeaderDropId = '';
+              currentRows = [];
+              currentEmpty = null;
+            };
+            for (const { el: item } of entries) {
+              if (item.matches?.(SECTION) || item.querySelector?.(SECTION)) {
+                flushProject();
+                continue;
+              }
+              const hdr = item.matches?.(HEADER) ? item : item.querySelector?.(HEADER);
+              if (hdr) {
+                flushProject();
+                if (!matchedHeaders.has(hdr) && openDisclosure(hdr)) {
+                  currentHeader = hdr;
+                  currentHeaderDropId = item.getAttribute?.('data-sidebar-section-drop-id') ||
+                    hdr.getAttribute?.('data-sidebar-section-drop-id') || '';
+                }
+                continue;
+              }
+              const rowEl = item.matches?.(ROW) ? item : item.querySelector?.(ROW);
+              if (rowEl) {
+                if (currentHeader) {
+                  currentRows.push(rowEl);
+                  currentEmpty = null;
+                }
+                continue;
+              }
+              const itemDropId = item.getAttribute?.('data-sidebar-section-drop-id') || '';
+              if (currentHeader && !currentRows.length && !currentEmpty && placeholder(item) &&
+                  (!currentHeaderDropId || !itemDropId || currentHeaderDropId === itemDropId)) {
+                currentEmpty = item;
+                continue;
+              }
+              flushProject();
             }
             flushProject();
-          }
-          flushProject();
           }
         }
       }
@@ -229,6 +273,12 @@
     return true;
   }
 
+  function isHairlineDivider(el) {
+    if (!el || el.nodeType !== 1 || el.children?.length) return false;
+    if (String(el.textContent || '').trim()) return false;
+    return /\bh-px\b/.test(String(el.className || ''));
+  }
+
   function sectionSlot(left) {
     if (!left) return null;
     const headings = Array.from(left.querySelectorAll(SECTION)).filter(el =>
@@ -242,231 +292,582 @@
       if (before !== projects && before.querySelector(SECTION + ', ' + HEADER) !== projects) break;
       const kids = Array.from(parent.children), index = kids.indexOf(before);
       if (nav.length && nav.every(n => kids.slice(0, index).some(k => k === n || k.contains(n)))) {
+        const prev = index > 0 ? kids[index - 1] : null;
+        if (isHairlineDivider(prev)) {
+          return { parent, before: prev };
+        }
         return { parent, before };
       }
     }
     return null;
   }
 
-  function safeViewPath(viewPath) {
-    if (typeof viewPath !== 'string' || !viewPath) return '';
-    if (viewPath.length > 120 || /[\x00-\x1f\x7f\s\\?#%]|\/\//.test(viewPath) ||
-        viewPath.split('/').some(seg => seg === '.' || seg === '..')) return null;
-    return viewPath;
+  function clearMaximizeRetry() {
+    maximizeGen += 1;
+    if (maximizeTimer) {
+      clearTimeout(maximizeTimer);
+      maximizeTimer = null;
+    }
   }
 
-  function canvasRoute(routes, id, viewPath) {
-    // A function named "navigate" alone proves nothing. Only accept an advertised
-    // concrete path or unambiguous named parameters in this namespace. Never probe
-    // unknown routes by navigating, invent a wildcard meaning, or replace location.
-    const safePath = viewPath === undefined ? '' : safeViewPath(viewPath);
-    if (safePath === null || !routes || typeof routes !== 'object' || typeof id !== 'string' ||
-        !/^[\w.-]+(?:\/[\w.-]+)+$/.test(id) || id.length > 120 ||
-        id.split('/').some(part => part === '.' || part === '..')) return null;
-    const has = path => {
-      if (!Object.hasOwn(routes, path)) return false;
-      const record = routes[path];
-      return record && typeof record === 'object' && (!record.fullPath || record.fullPath === path);
-    };
-    const root = '/view/sidecar/', concrete = root + id;
-    if (has(concrete)) return { to: concrete };
-    if (has(root + '$sidecarId')) return { to: root + '$sidecarId', params: { sidecarId: id } };
-    const pieces = id.split('/');
-    if (pieces.length === 2 && has(root + '$pluginId/$panelId')) {
-      return { to: root + '$pluginId/$panelId', params: { pluginId: pieces[0], panelId: pieces[1] } };
+  function clearExitAuxRetry() {
+    exitAuxGen += 1;
+    if (exitAuxTimer) {
+      clearTimeout(exitAuxTimer);
+      exitAuxTimer = null;
     }
-    if (safePath && has('/view/$viewId')) {
-      return { to: '/view/$viewId', params: { viewId: 'sidecar/' + id + ':' + safePath } };
-    }
-    return null;
   }
 
-  function getRouter(left) {
-    const valid = r => r && typeof r.navigate === 'function' && r.routesByPath;
+  function isGeminiChatUrl(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    if (!s) return false;
+    if (typeof URL === 'function') {
+      try {
+        const parsed = new URL(s);
+        return (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+          parsed.hostname.toLowerCase() === GEMINI_CHAT_HOST;
+      } catch {
+        return false;
+      }
+    }
+    return /^https?:\/\/gemini\.google\.com(?:[/?#]|$)/i.test(s);
+  }
+
+  function readBrowserTabMeta(btn) {
+    if (!btn) return null;
+    let tabId = String(btn.getAttribute?.('data-tab-id') || '').trim();
+    const urls = [];
+    let isBrowser = tabId.startsWith('browser__') || tabId === 'browser';
     try {
-      if (valid(window.__TSR_ROUTER__)) return window.__TSR_ROUTER__;
-      // Read only the ancestry of a native sidebar node, never the entire React tree.
-      const node = left?.querySelector('[data-testid="new-conversation-button"]');
-      const key = node && Object.keys(node).find(k => k.startsWith('__reactFiber'));
-      for (let f = key && node[key], i = 0; f && i < 512; f = f.return, i++) {
-        const value = f.memoizedProps?.value;
-        if (valid(value)) return value;
-        if (valid(value?.router)) return value.router;
+      const fk = Object.keys(btn).find(k => k.startsWith('__reactFiber'));
+      let f = fk ? btn[fk] : null;
+      for (let i = 0; i < 6 && f; i += 1, f = f.return) {
+        const tab = f?.memoizedProps?.tab;
+        if (!tab || typeof tab !== 'object') continue;
+        if (!tabId && typeof tab.id === 'string') tabId = tab.id.trim();
+        if (tabId.startsWith('browser__') || tabId === 'browser') isBrowser = true;
+        const customView = tab.content?.customView;
+        if (customView && typeof customView === 'object') {
+          const rawInputs = customView.serializedInputs;
+          if (typeof rawInputs === 'string' && rawInputs.trim()) {
+            try {
+              const parsed = JSON.parse(rawInputs);
+              if (parsed?.entryUrl) urls.push(String(parsed.entryUrl));
+              if (parsed?.initialUrl) urls.push(String(parsed.initialUrl));
+              if (parsed?.url) urls.push(String(parsed.url));
+              if (parsed?.tabId && String(parsed.tabId).startsWith('browser__')) isBrowser = true;
+            } catch {}
+          } else if (rawInputs && typeof rawInputs === 'object') {
+            if (rawInputs.entryUrl) urls.push(String(rawInputs.entryUrl));
+            if (rawInputs.initialUrl) urls.push(String(rawInputs.initialUrl));
+            if (rawInputs.url) urls.push(String(rawInputs.url));
+          }
+        }
+        break;
       }
     } catch {}
-    return null;
+    if (!isBrowser && !urls.length) return null;
+    return { tabId, btn, isBrowser, urls };
   }
 
-  function currentPath(router) {
-    try { return router?.state?.location?.pathname || window.location?.pathname || ''; } catch { return ''; }
+  function findExistingGeminiBrowserTab() {
+    const strip = document.querySelector('[data-side-panel-strip]');
+    if (!strip) return null;
+    const activeTabId = String(strip.getAttribute?.('data-active-tab-id') || '').trim();
+    const urlInput = document.querySelector('[data-testid="browser-url-input"]');
+    const activeInputIsGemini = isGeminiChatUrl(urlInput?.value || urlInput?.getAttribute?.('value') || '');
+    let fallbackMatch = null;
+    for (const btn of Array.from(strip.querySelectorAll?.('button') || [])) {
+      const meta = readBrowserTabMeta(btn);
+      if (!meta || !meta.isBrowser) continue;
+      const isActive = Boolean(activeTabId && meta.tabId && meta.tabId === activeTabId) ||
+        btn.getAttribute?.('aria-selected') === 'true' ||
+        btn.getAttribute?.('data-active') === 'true';
+      const matchesGemini = meta.urls.some(isGeminiChatUrl) || (isActive && activeInputIsGemini);
+      if (!matchesGemini) continue;
+      const hit = { tabId: meta.tabId, btn, isActive };
+      if (isActive) return hit;
+      if (!fallbackMatch) fallbackMatch = hit;
+    }
+    return fallbackMatch;
   }
 
-  function decodePathSafe(p) {
-    try { return decodeURIComponent(p); } catch { return p; }
+  function isHostAuxMaximized() {
+    const split = document.querySelector('[data-testid="aux-pane-split"]');
+    if (!split) return false;
+    const trans = split.getAttribute?.('data-split-transition') || '';
+    if (trans === 'maximizing') return true;
+    if (trans === 'restoring') return false;
+    for (const ch of Array.from(split.children || [])) {
+      if (ch?.getAttribute?.('data-split-overlaid') === 'true') return true;
+    }
+    return false;
   }
 
-  function matchRouteBase(path, base) {
-    if (!path) return false;
-    if (path === base) return true;
-    return base.endsWith('/') ? path.startsWith(base) : path.startsWith(base + '/');
+  function isHostBrowserTabActive() {
+    const aux = document.querySelector('[data-aux-pane-open]');
+    if (!aux || aux.getAttribute('data-aux-pane-open') === 'false') return false;
+    const tabId = document.querySelector('[data-side-panel-strip]')?.getAttribute?.('data-active-tab-id') || '';
+    return tabId.startsWith('browser__') || tabId === 'browser';
   }
 
-  function activeCanvas(items, router) {
-    // Match only whole IDs (including the single-parameter encoding), never a prefix.
-    const matches = Array.isArray(router?.state?.matches) ? router.state.matches : [];
-    const raw = String(currentPath(router));
-    const trimmed = raw.replace(/\/$/, '');
-    const decoded = decodePathSafe(raw);
-    const decodedTrimmed = decoded.replace(/\/$/, '');
-    for (const item of items) {
-      const { sidecarId } = item;
-      const rawVP = item.hasDeclaredView === false ? '' : (item.rawViewPath || item.viewPath || '');
-      const p = safeViewPath(rawVP);
-      const viewId = p ? 'sidecar/' + sidecarId + ':' + p : '';
-      if (viewId && matches.some(m => typeof m?.params?.viewId === 'string' && m.params.viewId === viewId)) {
-        return sidecarId;
+  function isChatBrowserActive() {
+    if (!isHostBrowserTabActive()) return false;
+    const urlInput = document.querySelector('[data-testid="browser-url-input"]');
+    if (urlInput) {
+      const rawUrl = String(urlInput.value || urlInput.getAttribute?.('value') || '').trim();
+      if (rawUrl) return isGeminiChatUrl(rawUrl);
+    }
+    const existing = findExistingGeminiBrowserTab();
+    if (existing) return existing.isActive;
+    // Fallback for minimal/mock DOM without URL input or React fiber metadata.
+    const strip = document.querySelector('[data-side-panel-strip]');
+    const hasButtons = Boolean(strip?.querySelector?.('button'));
+    return !hasButtons;
+  }
+
+  function tryCloseAuxAfterExit(gen, attemptIndex) {
+    if (gen !== exitAuxGen || runtime.destroyed) return;
+    if (isHostAuxMaximized()) {
+      const nextIdx = attemptIndex + 1;
+      if (nextIdx < EXIT_AUX_RETRY_DELAYS.length) {
+        exitAuxTimer = setTimeout(() => {
+          exitAuxTimer = null;
+          tryCloseAuxAfterExit(gen, nextIdx);
+        }, EXIT_AUX_RETRY_DELAYS[nextIdx]);
       }
-      if (['/view/sidecar/' + sidecarId, '/view/sidecar/' + encodeURIComponent(sidecarId)].some(
-          legacy => trimmed === legacy || decodedTrimmed === legacy)) {
-        return sidecarId;
+      return;
+    }
+    const split = document.querySelector('[data-testid="aux-pane-split"]');
+    const trans = split?.getAttribute?.('data-split-transition') || '';
+    if (trans === 'restoring') {
+      const nextIdx = attemptIndex + 1;
+      if (nextIdx < EXIT_AUX_RETRY_DELAYS.length) {
+        exitAuxTimer = setTimeout(() => {
+          exitAuxTimer = null;
+          tryCloseAuxAfterExit(gen, nextIdx);
+        }, EXIT_AUX_RETRY_DELAYS[nextIdx]);
       }
-      if (viewId) {
-        const encodedBase = '/view/' + encodeURIComponent(viewId);
-        const decodedBase = '/view/' + viewId;
-        if (matchRouteBase(raw, encodedBase) || matchRouteBase(raw, decodedBase) ||
-            matchRouteBase(decoded, decodedBase)) {
-          return sidecarId;
+      return;
+    }
+    const aux = document.querySelector('[data-aux-pane-open]');
+    if (aux && aux.getAttribute('data-aux-pane-open') === 'true' && isChatBrowserActive()) {
+      const toggleBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
+      if (toggleBtn && typeof toggleBtn.click === 'function' && !toggleBtn.disabled) {
+        try { toggleBtn.click(); } catch {}
+        runtime.scheduleSync?.();
+      }
+    }
+  }
+
+  function findLeftSidebarToggle() {
+    const btn = document.querySelector('[data-testid="sidebar-toggle"]');
+    return btn && typeof btn.click === 'function' && !btn.disabled ? btn : null;
+  }
+
+  function isLeftSidebarOpen() {
+    const toggle = findLeftSidebarToggle();
+    const expanded = toggle?.getAttribute?.('aria-expanded');
+    if (expanded === 'true') return true;
+    if (expanded === 'false') return false;
+    const left = pane();
+    if (!left) return false;
+    const wStyle = String(left.style?.width || '').trim();
+    if (wStyle === '0px' || wStyle === '0') return false;
+    const rect = typeof left.getBoundingClientRect === 'function' ? left.getBoundingClientRect() : null;
+    if (rect && Number.isFinite(rect.width)) {
+      if (rect.width <= 4 || rect.right <= 4) return false;
+      return true;
+    }
+    return true;
+  }
+
+  function collapseLeftSidebarForChat() {
+    const toggle = findLeftSidebarToggle();
+    if (!toggle || !isLeftSidebarOpen()) return false;
+    try {
+      toggle.click();
+      collapsedLeftOnEnter = true;
+      return true;
+    } catch {}
+    return false;
+  }
+
+  function restoreLeftSidebarAfterChat() {
+    if (!collapsedLeftOnEnter) return false;
+    collapsedLeftOnEnter = false;
+    const toggle = findLeftSidebarToggle();
+    if (!toggle || isLeftSidebarOpen()) return false;
+    try {
+      toggle.click();
+      return true;
+    } catch {}
+    return false;
+  }
+
+  function exitChatMode() {
+    if (runtime.destroyed) return false;
+    clearMaximizeRetry();
+    clearExitAuxRetry();
+    let acted = false;
+    if (isHostAuxMaximized()) {
+      const maxBtn = document.querySelector('[data-testid="toggle-maximize-pane"]');
+      if (maxBtn && typeof maxBtn.click === 'function' && !maxBtn.disabled) {
+        try { maxBtn.click(); } catch {}
+        acted = true;
+      }
+    }
+    maximizedOnEnter = false;
+    if (acted) {
+      restoreLeftSidebarAfterChat();
+      resetChatSessionState();
+      const gen = exitAuxGen;
+      exitAuxTimer = setTimeout(() => {
+        exitAuxTimer = null;
+        tryCloseAuxAfterExit(gen, 0);
+      }, EXIT_AUX_RETRY_DELAYS[0]);
+      runtime.scheduleSync?.();
+      return true;
+    }
+    const aux = document.querySelector('[data-aux-pane-open]');
+    if (aux && aux.getAttribute('data-aux-pane-open') === 'true' && isChatBrowserActive()) {
+      const toggleBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
+      if (toggleBtn && typeof toggleBtn.click === 'function' && !toggleBtn.disabled) {
+        try { toggleBtn.click(); } catch {}
+        restoreLeftSidebarAfterChat();
+        resetChatSessionState();
+        runtime.scheduleSync?.();
+        return true;
+      }
+    }
+    if (collapsedLeftOnEnter) {
+      const restored = restoreLeftSidebarAfterChat();
+      resetChatSessionState();
+      if (restored) runtime.scheduleSync?.();
+      return restored;
+    }
+    resetChatSessionState();
+    return false;
+  }
+
+  function restoreChatSessionOnDisableOrTeardown({ isTeardown = false } = {}) {
+    clearMaximizeRetry();
+    const hadSession = chatSessionActive || collapsedLeftOnEnter || maximizedOnEnter || openedAuxOnEnter;
+    if (!hadSession) {
+      if (isTeardown) clearExitAuxRetry();
+      resetChatSessionState();
+      return false;
+    }
+    clearExitAuxRetry();
+    const shouldCloseAux = openedAuxOnEnter;
+    const shouldUnmaximize = (maximizedOnEnter || chatSessionActive) && isHostAuxMaximized() && isChatBrowserActive();
+    let unmaximized = false;
+    if (shouldUnmaximize) {
+      const maxBtn = document.querySelector('[data-testid="toggle-maximize-pane"]');
+      if (maxBtn && typeof maxBtn.click === 'function' && !maxBtn.disabled) {
+        try {
+          maxBtn.click();
+          unmaximized = true;
+        } catch {}
+      }
+    }
+    const restoredLeft = restoreLeftSidebarAfterChat();
+    let closedAux = false;
+    if (shouldCloseAux) {
+      const split = document.querySelector('[data-testid="aux-pane-split"]');
+      const trans = split?.getAttribute?.('data-split-transition') || '';
+      const aux = document.querySelector('[data-aux-pane-open]');
+      if (!isHostAuxMaximized() && (isTeardown || trans !== 'restoring')) {
+        if (aux && aux.getAttribute('data-aux-pane-open') === 'true' && isChatBrowserActive()) {
+          const toggleBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
+          if (toggleBtn && typeof toggleBtn.click === 'function' && !toggleBtn.disabled) {
+            try {
+              toggleBtn.click();
+              closedAux = true;
+            } catch {}
+          }
+        }
+      } else if (!isTeardown && !runtime.destroyed && (unmaximized || trans === 'restoring')) {
+        const gen = exitAuxGen;
+        exitAuxTimer = setTimeout(() => {
+          exitAuxTimer = null;
+          tryCloseAuxAfterExit(gen, 0);
+        }, EXIT_AUX_RETRY_DELAYS[0]);
+      }
+    }
+    resetChatSessionState();
+    const acted = unmaximized || restoredLeft || closedAux;
+    if (acted && !isTeardown && !runtime.destroyed) {
+      runtime.scheduleSync?.();
+    }
+    return acted;
+  }
+
+  function tryClickNativeMaximize(gen, attemptIndex) {
+    if (gen !== maximizeGen || runtime.destroyed || !runtime.cfg.sidebarExtensionsSection) return;
+    if (isHostAuxMaximized()) {
+      runtime.scheduleSync?.();
+      return;
+    }
+    const maxBtn = document.querySelector('[data-testid="toggle-maximize-pane"]');
+    if (maxBtn && typeof maxBtn.click === 'function' && !maxBtn.disabled) {
+      try {
+        maxBtn.click();
+        maximizedOnEnter = true;
+      } catch {}
+      runtime.scheduleSync?.();
+      return;
+    }
+    const nextIdx = attemptIndex + 1;
+    if (nextIdx < MAXIMIZE_RETRY_DELAYS.length) {
+      maximizeTimer = setTimeout(() => {
+        maximizeTimer = null;
+        tryClickNativeMaximize(gen, nextIdx);
+      }, MAXIMIZE_RETRY_DELAYS[nextIdx]);
+    }
+  }
+
+  function scheduleNativeMaximize() {
+    clearMaximizeRetry();
+    if (isHostAuxMaximized()) return;
+    const gen = maximizeGen;
+    maximizeTimer = setTimeout(() => {
+      maximizeTimer = null;
+      tryClickNativeMaximize(gen, 0);
+    }, MAXIMIZE_RETRY_DELAYS[0]);
+  }
+
+  function findBrowserPaneOpener() {
+    const activeCid = typeof runtime.foregroundConversationId === 'function' ? runtime.foregroundConversationId() : '';
+    const norm = typeof runtime.normalizeCascadeId === 'function' ? runtime.normalizeCascadeId : s => s || '';
+    let previewFallback = null;
+    const searchFiber = (start, limit) => {
+      if (!start) return null;
+      const queue = [start];
+      let visited = 0;
+      while (queue.length && visited < limit) {
+        const f = queue.shift();
+        visited += 1;
+        const v = f?.memoizedProps?.value;
+        if (v && typeof v === 'object') {
+          if (typeof v.openUrlInBrowserPane === 'function' && v.isBrowserPaneAvailable !== false) {
+            return v.openUrlInBrowserPane;
+          }
+          if (!previewFallback && typeof v.openUrlInPreview === 'function') {
+            previewFallback = v.openUrlInPreview;
+          }
+        }
+        if (f?.child) queue.push(f.child);
+        if (f?.sibling) queue.push(f.sibling);
+      }
+      return null;
+    };
+    try {
+      const convoViews = Array.from(document.querySelectorAll('[data-testid="conversation-view"]'));
+      const activeView =
+        convoViews.find(el => {
+          const cid = norm(el.getAttribute?.('data-cascade-id')) || String(el.getAttribute?.('data-cascade-id') || '').trim();
+          return activeCid && cid === activeCid;
+        }) ||
+        convoViews.find(el => {
+          const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+          return r && r.width > 0 && r.height > 0;
+        }) ||
+        null;
+      if (activeView) {
+        const cfk = Object.keys(activeView).find(k => k.startsWith('__reactFiber'));
+        if (cfk && activeView[cfk]) {
+          const hit = searchFiber(activeView[cfk], 4000);
+          if (hit) return hit;
         }
       }
-    }
-    return '';
-  }
-
-  async function launch(id, owner, btn) {
-    const gen = ++launchGeneration;
-    const current = () => gen === launchGeneration && !runtime.destroyed && runtime.cfg.sidebarExtensionsSection &&
-      section === owner && !collapsed && owner.rows.get(id) === btn && btn.isConnected &&
-      owner.list.contains(btn) && owner.node.isConnected && sectionSlot(pane())?.parent === owner.node.parentElement;
-    const readMeta = () => runtime.discoverHostSidecarPlugins(true).map.get(id);
-    const meta = readMeta();
-    if (!current() || !meta) return;
-    const viewPath = meta.hasDeclaredView === false ? '' : (meta.rawViewPath || meta.viewPath || '/');
-    const router = getRouter(pane());
-    const startPath = currentPath(router);
-    if (activeCanvas([meta], router)) return;
-    try {
-      const route = canvasRoute(router?.routesByPath, id, viewPath);
-      if (route) {
-        await router.navigate(route);
-        if (current()) runtime.scheduleSync();
-        return;
+      const rootEl = document.getElementById('root') || document.body?.firstElementChild;
+      if (rootEl) {
+        const fk = Object.keys(rootEl).find(k => k.startsWith('__reactContainer') || k.startsWith('__reactFiber'));
+        const start = fk ? rootEl[fk]?.current || rootEl[fk] : null;
+        const rootHit = searchFiber(start, 12000);
+        if (rootHit) return rootHit;
       }
-    } catch { /* Missing/rejected route: ask the existing host Sidecar adapter once. */ }
-    if (currentPath(router) === startPath && current() && readMeta()) {
-      runtime.openSidebarSidecar(id);
-      runtime.scheduleSync();
-    }
+    } catch {}
+    return previewFallback;
   }
 
-  function removeSection() {
+  function openExternalUrl(url) {
+    const target = url || GEMINI_CHAT_URL;
+    try {
+      const ext = typeof window !== 'undefined' && window.electronNative?.openExternal;
+      if (typeof ext === 'function') {
+        void Promise.resolve(ext(target)).catch(() => {});
+        return true;
+      }
+    } catch {}
+    try {
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(target, '_blank', 'noopener');
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function openNativeBrowserChat() {
+    if (runtime.destroyed || !runtime.cfg.sidebarExtensionsSection) return false;
+    clearExitAuxRetry();
+    // Clicking Chat again while already in maximized Gemini Chat toggles back cleanly.
+    if (isHostAuxMaximized() && isChatBrowserActive()) {
+      return exitChatMode();
+    }
+    const existing = findExistingGeminiBrowserTab();
+    if (existing && existing.btn && typeof existing.btn.click === 'function') {
+      const aux = document.querySelector('[data-aux-pane-open]');
+      const isAuxOpen = aux ? aux.getAttribute('data-aux-pane-open') === 'true' : true;
+      if (!isAuxOpen) {
+        const toggleBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
+        if (toggleBtn && typeof toggleBtn.click === 'function' && !toggleBtn.disabled) {
+          try {
+            toggleBtn.click();
+            openedAuxOnEnter = true;
+          } catch {}
+        }
+      }
+      if (!existing.isActive) {
+        try { existing.btn.click(); } catch {}
+      }
+      chatSessionActive = true;
+      collapseLeftSidebarForChat();
+      scheduleNativeMaximize();
+      runtime.scheduleSync?.();
+      return true;
+    }
+    const opener = findBrowserPaneOpener();
+    if (typeof opener === 'function') {
+      const auxBefore = document.querySelector('[data-aux-pane-open]');
+      const wasAuxClosed = Boolean(auxBefore && auxBefore.getAttribute('data-aux-pane-open') === 'false');
+      try {
+        const opened = opener(GEMINI_CHAT_URL);
+        if (opened !== false) {
+          chatSessionActive = true;
+          if (wasAuxClosed) openedAuxOnEnter = true;
+          collapseLeftSidebarForChat();
+          scheduleNativeMaximize();
+          runtime.scheduleSync?.();
+          return true;
+        }
+      } catch {}
+    }
+    return openExternalUrl(GEMINI_CHAT_URL);
+  }
+
+  function makeSvg(paths, size = 15) {
+    const create = typeof document.createElementNS === 'function'
+      ? tag => document.createElementNS(SVG_NS, tag)
+      : tag => document.createElement(tag);
+    const svg = create('svg');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.75');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const d of paths) {
+      const p = create('path');
+      p.setAttribute('d', d);
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  function removeSectionNode() {
     if (section) {
-      launchGeneration++;
-      section.node.remove(); // The only node we remove is our own section.
+      section.node.remove(); // The only sidebar node we remove is our own section.
       section = null;
     }
   }
 
   function createSection() {
-    const el = (tag, cls) => {
-      const n = document.createElement(tag);
-      n.className = cls;
-      return n;
-    };
-    const node = el('section', SECTION_CLASS);
+    const node = document.createElement('section');
+    node.className = SECTION_CLASS;
     node.setAttribute('data-ag-no-i18n', '1');
-    const toggle = el('button', 'ag-cs-ext-toggle');
-    toggle.type = 'button';
-    const chevron = el('span', 'ag-cs-ext-chevron');
-    chevron.setAttribute('aria-hidden', 'true');
-    const label = el('span', 'ag-cs-ext-label'), count = el('span', 'ag-cs-ext-count');
-    const list = el('div', 'ag-cs-ext-list');
-    toggle.append(chevron, label, count);
-    node.append(toggle, list);
-    const owner = { node, toggle, label, count, list, signature: '', rows: new Map() };
-    toggle.addEventListener('click', ev => {
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ag-cs-chat-nav-btn';
+    btn.setAttribute('data-testid', 'ag-cs-sidebar-chat-btn');
+
+    const icon = document.createElement('span');
+    icon.className = 'ag-cs-chat-nav-icon';
+    icon.appendChild(makeSvg([
+      'M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z',
+      'M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z',
+    ], 15));
+
+    const label = document.createElement('span');
+    label.className = 'ag-cs-chat-nav-label';
+    label.textContent = 'Chat';
+
+    btn.append(icon, label);
+    node.appendChild(btn);
+
+    const owner = { node, btn, icon, label };
+    btn.addEventListener('click', ev => {
       if (!plainClick(ev) || !node.isConnected || section !== owner || !runtime.cfg.sidebarExtensionsSection) return;
-      launchGeneration++;
-      collapsed = !collapsed;
-      syncDisclosure(owner);
+      openNativeBrowserChat();
     });
     return owner;
   }
 
-  function syncDisclosure(s) {
-    const expanded = String(!collapsed);
-    if (s.toggle.getAttribute('aria-expanded') !== expanded) s.toggle.setAttribute('aria-expanded', expanded);
-    s.list.hidden = collapsed;
-  }
-
   function syncSection(left) {
-    const slot = runtime.cfg.sidebarExtensionsSection && sectionSlot(left);
-    if (!slot) {
-      removeSection();
-      if (!runtime.cfg.sidebarExtensionsSection) collapsed = false;
+    if (!runtime.cfg.sidebarExtensionsSection) {
+      removeSectionNode();
+      restoreChatSessionOnDisableOrTeardown({ isTeardown: false });
       return;
     }
-    const items = Array.from(runtime.discoverHostSidecarPlugins().map.values());
-    // Never list guesses from the pin defaults; an unavailable registry means no entries.
+    const slot = sectionSlot(left);
+    if (!slot) {
+      // Left sidebar may be temporarily collapsed/unmounted by host React (e.g. right after
+      // collapseLeftSidebarForChat() or during SPA remount). Only remove our DOM node and
+      // preserve active Chat session restore tracking.
+      removeSectionNode();
+      return;
+    }
     const s = section ||= createSection();
     const kids = Array.from(slot.parent.children);
     if (s.node.parentElement !== slot.parent || kids[kids.indexOf(slot.before) - 1] !== s.node) {
       slot.parent.insertBefore(s.node, slot.before);
     }
-    const lang = runtime.getLang();
-    const title = ({ en: 'Extensions', ja: '拡張機能', 'zh-TW': '擴充功能', yue: '擴充功能' })[lang] || '扩展';
-    if (s.label.textContent !== title) s.label.textContent = title;
-    if (s.count.textContent !== String(items.length)) s.count.textContent = String(items.length);
-    syncDisclosure(s);
-    const sig = JSON.stringify(items.map(({ sidecarId, title }) => [sidecarId, title]));
-    if (s.signature !== sig) {
-      s.signature = sig;
-      s.list.textContent = '';
-      s.rows.clear();
-      for (const { sidecarId, title } of items) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'ag-cs-ext-item';
-        btn.textContent = title || sidecarId;
-        btn.addEventListener('click', ev => {
-          if (plainClick(ev)) void launch(sidecarId, s, btn).catch(() => {}); // Host adapters may vanish mid-click.
-        });
-        s.list.appendChild(btn);
-        s.rows.set(sidecarId, btn);
-      }
-    }
-    const aux = document.querySelector('[data-aux-pane-open]');
-    const tab = aux?.getAttribute('data-aux-pane-open') !== 'false' &&
-      document.querySelector('[data-side-panel-strip]')?.getAttribute('data-active-tab-id');
-    const active = activeCanvas(items, getRouter(left)) ||
-      (tab && items.find(i => tab.startsWith('sidecar__' + i.sidecarId + '__'))?.sidecarId) ||
-      items.find(i => runtime.isSidecarCurrentlyActive(i.sidecarId))?.sidecarId;
-    for (const [id, btn] of s.rows) {
-      if (id === active && !btn.hasAttribute('aria-current')) btn.setAttribute('aria-current', 'page');
-      if (id !== active && btn.hasAttribute('aria-current')) btn.removeAttribute('aria-current');
+    const tip = chatTipText();
+    if (s.btn.title !== tip) s.btn.title = tip;
+    const active = isHostAuxMaximized() && isChatBrowserActive();
+    if (active) {
+      if (s.btn.getAttribute('aria-current') !== 'page') s.btn.setAttribute('aria-current', 'page');
+    } else if (s.btn.hasAttribute('aria-current')) {
+      s.btn.removeAttribute('aria-current');
     }
   }
 
   function syncLeftSidebar() {
     const cfg = runtime.cfg;
-    if (!cfg.sidebarPolish && !cfg.sidebarEmptyCollapse && !cfg.sidebarExtensionsSection && !tagged.size && !section) return;
+    if (!cfg.sidebarPolish && !cfg.sidebarEmptyCollapse && !cfg.sidebarExtensionsSection && !tagged.size && !section && !hasChatSessionState()) return;
     const left = (cfg.sidebarPolish || cfg.sidebarEmptyCollapse || cfg.sidebarExtensionsSection) ? pane() : null;
     syncFolders(left);
     syncSection(left);
   }
+
   function teardownLeftSidebar() {
-    removeSection();
-    collapsed = false;
+    removeSectionNode();
+    restoreChatSessionOnDisableOrTeardown({ isTeardown: true });
     syncFolders(null);
   }
-  return { syncLeftSidebar, teardownLeftSidebar, onEmptyProjectClick, canvasRoute };
+
+  return {
+    syncLeftSidebar,
+    teardownLeftSidebar,
+    onEmptyProjectClick,
+    openNativeBrowserChat,
+    isChatBrowserActive,
+    exitChatMode,
+  };
 });

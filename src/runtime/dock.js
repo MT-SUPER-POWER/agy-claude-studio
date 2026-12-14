@@ -160,12 +160,6 @@
   function openStudioPane(opts = {}) {
     const found = getEffectivePinRightPane() === 'studio' && pinnedDock.el && pinnedDock.el.isConnected ? findLiveStudioSlot() : null;
     if (found) {
-      if (pinnedDock.auxMaximized) {
-        const maxBtn = document.querySelector('[data-testid="toggle-maximize-pane"]');
-        if (maxBtn && typeof maxBtn.click === 'function') {
-          try { maxBtn.click(); } catch {}
-        }
-      }
       if (pinnedDock.collapsed) {
         setPinnedDockCollapsed(false);
         return { ok: true, status: 'dock_expanded' };
@@ -217,6 +211,9 @@
     expandLabelEl: null,
     toolbarBtn: null,
     bodyEl: null,
+    footerEl: null,
+    chatExitBtn: null,
+    chatExitLabelEl: null,
     resizerEl: null,
     splitEl: null,
     slotEl: null,
@@ -235,6 +232,7 @@
     toolbarCollapsed: false,
     soloMode: false,
     auxMaximized: false,
+    chatModeActive: false,
     lastNonStudioTabId: '',
     prevActiveTabId: '',
     prevAuxOpen: false,
@@ -262,18 +260,18 @@
 
   function getDockCopy(lang) {
     if (lang === 'en') {
-      return { badge: 'Pinned', collapseTitle: 'Collapse pinned Claude Studio', expandTitle: 'Expand pinned Claude Studio', railLabel: 'Studio' };
+      return { badge: 'Pinned', collapseTitle: 'Collapse pinned Claude Studio', expandTitle: 'Expand pinned Claude Studio', railLabel: 'Studio', exitChatLabel: 'Exit Chat Mode', exitChatTitle: 'Exit full-width Chat mode and return to conversation' };
     }
     if (lang === 'ja') {
-      return { badge: '常駐', collapseTitle: '常駐 Claude Studio を折りたたむ', expandTitle: '常駐 Claude Studio を展開', railLabel: 'Studio' };
+      return { badge: '常駐', collapseTitle: '常駐 Claude Studio を折りたたむ', expandTitle: '常駐 Claude Studio を展開', railLabel: 'Studio', exitChatLabel: 'Chat モードを終了', exitChatTitle: '全幅 Chat モードを終了して会話に戻る' };
     }
     if (lang === 'zh-TW') {
-      return { badge: '常駐', collapseTitle: '收合常駐 Claude Studio', expandTitle: '展開常駐 Claude Studio', railLabel: 'Studio' };
+      return { badge: '常駐', collapseTitle: '收合常駐 Claude Studio', expandTitle: '展開常駐 Claude Studio', railLabel: 'Studio', exitChatLabel: '退出 Chat 模式', exitChatTitle: '退出全寬 Chat 模式並返回對話' };
     }
     if (lang === 'yue') {
-      return { badge: '長駐', collapseTitle: '收埋長駐 Claude Studio', expandTitle: '展開長駐 Claude Studio', railLabel: 'Studio' };
+      return { badge: '長駐', collapseTitle: '收埋長駐 Claude Studio', expandTitle: '展開長駐 Claude Studio', railLabel: 'Studio', exitChatLabel: '退出 Chat 模式', exitChatTitle: '退出全寬 Chat 模式並返回對話' };
     }
-    return { badge: '常驻', collapseTitle: '收起常驻 Claude Studio', expandTitle: '展开常驻 Claude Studio', railLabel: 'Studio' };
+    return { badge: '常驻', collapseTitle: '收起常驻 Claude Studio', expandTitle: '展开常驻 Claude Studio', railLabel: 'Studio', exitChatLabel: '退出 Chat 模式', exitChatTitle: '退出全宽 Chat 模式并返回对话' };
   }
 
   const widthCleanupKey = Symbol.for('ag-cs.dock-width-cleanup');
@@ -626,6 +624,7 @@
         pinnedDock.splitEl.removeAttribute('data-ag-cs-dock-open');
         pinnedDock.splitEl.removeAttribute('data-ag-cs-dock-solo');
         pinnedDock.splitEl.removeAttribute('data-ag-cs-dock-aux-max');
+        pinnedDock.splitEl.removeAttribute('data-ag-cs-dock-chat-mode');
         pinnedDock.splitEl.removeAttribute('data-ag-cs-dock-inset');
         pinnedDock.splitEl.style?.removeProperty?.('--ag-cs-dock-w');
         pinnedDock.splitEl.style?.removeProperty?.('--ag-cs-dock-solo-pr');
@@ -707,8 +706,7 @@
       !runtime.destroyed &&
         pinnedDock.splitEl &&
         pinnedDock.splitEl.getAttribute?.('data-ag-cs-dock-open') === '1' &&
-        !pinnedDock.soloMode &&
-        !pinnedDock.auxMaximized
+        !pinnedDock.soloMode
     );
     stopDockDrag();
     stopDockTracking();
@@ -717,6 +715,7 @@
     detachDockToggleListeners();
     pinnedDock.soloMode = false;
     pinnedDock.auxMaximized = false;
+    pinnedDock.chatModeActive = false;
     pinnedDock.toolbarCollapsed = false;
     pinnedDock.auxCloseAttempted = false;
     pinnedDock.userForcedAuxOpen = false;
@@ -728,6 +727,7 @@
     }
     if (pinnedDock.el) {
       try {
+        pinnedDock.el.removeAttribute('data-ag-cs-chat-mode');
         pinnedDock.el.remove();
       } catch {}
     }
@@ -764,8 +764,45 @@
     return '';
   }
 
+  function findAuxMaximizedConversationView() {
+    const views = Array.from(document.querySelectorAll('[data-testid="conversation-view"]')).filter(
+      (v) => !v.closest?.('[data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"]')
+    );
+    if (!views.length) return null;
+    const overlaidViews = views.filter((v) => {
+      if (
+        v.getAttribute?.('data-visible') === 'false' ||
+        v.getAttribute?.('aria-hidden') === 'true' ||
+        v.hidden === true
+      ) {
+        return false;
+      }
+      if (v.style?.display === 'none') return false;
+      if (typeof getComputedStyle === 'function') {
+        try {
+          if (getComputedStyle(v)?.display === 'none') return false;
+        } catch {}
+      }
+      const split = v.closest?.('[data-testid="aux-pane-split"]');
+      if (!split || !isAuxPaneMaximized(split)) return false;
+      const r = typeof split.getBoundingClientRect === 'function' ? split.getBoundingClientRect() : null;
+      return !r || (r.width > 0 && r.height > 0);
+    });
+    if (!overlaidViews.length) return null;
+    if (overlaidViews.length === 1) return overlaidViews[0];
+    const activeCid = foregroundConversationId();
+    if (activeCid) {
+      const hit = overlaidViews.find((v) => {
+        const cid = normalizeCascadeId(v.getAttribute?.('data-cascade-id')) || String(v.getAttribute?.('data-cascade-id') || '').trim();
+        return cid && sameCascadeId(cid, activeCid);
+      });
+      if (hit) return hit;
+    }
+    return overlaidViews[0];
+  }
+
   function getDockSurface() {
-    const view = findVisibleConversationView();
+    const view = findVisibleConversationView() || findAuxMaximizedConversationView();
     return { view, home: view ? null : runtime.findHomeRoot() };
   }
   function resolveStudioIframeTargetOrigin(iframe, slot) {
@@ -1349,6 +1386,16 @@
     return { ...chosen, activeCid, matched };
   }
 
+  function getStudioCommandFrame() {
+    const found = findLiveStudioSlot();
+    if (!found || (found.slotCid && !found.matched && !found.isVisible)) return null;
+    const { iframe: frame, slot } = found;
+    const src = frame.getAttribute('src');
+    const origin = dockWidthTargetOrigin(src, slot.getAttribute('data-sidecar-url'), slot.getAttribute('data-sidecar-id'));
+    if (!origin || !frame.isConnected || !frame.contentWindow) return null;
+    return { frame, slot, src, origin, win: frame.contentWindow };
+  }
+
   function isAuxPaneMaximized(split) {
     if (!split) return false;
     const trans = split.getAttribute?.('data-split-transition') || '';
@@ -1379,7 +1426,7 @@
       teardownPinnedStudioDock(); // A split can shrink without a window resize.
       return;
     }
-    if (pinnedDock.collapsed || pinnedDock.auxMaximized || isAuxPaneMaximized(pinnedDock.splitEl)) {
+    if (pinnedDock.collapsed) {
       hideStudioSlotWhileCollapsed(preFound);
       return;
     }
@@ -1463,7 +1510,7 @@
   function trackDockTransition(durationMs = 620) {
     if (runtime.destroyed || typeof requestAnimationFrame !== 'function') {
       syncPinnedStudioDockPosition();
-      if (!pinnedDock.soloMode && !pinnedDock.auxMaximized) notifyHostAuxReposition();
+      if (!pinnedDock.soloMode) notifyHostAuxReposition();
       return;
     }
     const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
@@ -1476,7 +1523,7 @@
       const t = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
       if (t < pinnedDock.trackUntil) {
         pinnedDock.trackRaf = requestAnimationFrame(tick);
-      } else if (!pinnedDock.soloMode && !pinnedDock.auxMaximized) {
+      } else if (!pinnedDock.soloMode) {
         // Dispatch a single resize notification after the split transition settles (never 60fps during PDF/aux rendering).
         notifyHostAuxReposition();
       }
@@ -1523,7 +1570,7 @@
     const studioPinnedInToolbar =
       isToolbarPluginPinned(RIGHT_PANE_TARGETS.studio.sidecarId) &&
       isToolbarPluginVisibleInHost(RIGHT_PANE_TARGETS.studio.sidecarId);
-    if (!split || !pinnedDock.collapsed) {
+    if (!split || !pinnedDock.collapsed || pinnedDock.auxMaximized) {
       if (pinnedDock.toolbarBtn && pinnedDock.toolbarBtn.parentElement) {
         try {
           pinnedDock.toolbarBtn.remove();
@@ -2021,7 +2068,7 @@
       pinnedDock.el &&
       pinnedDock.el.isConnected
     ) {
-      return !pinnedDock.collapsed && !pinnedDock.auxMaximized;
+      return !pinnedDock.collapsed;
     }
     const auxPane = document.querySelector('[data-aux-pane-open]');
     const strip = document.querySelector('[data-side-panel-strip]');
@@ -2060,7 +2107,7 @@
       getEffectivePinRightPane() === 'studio' &&
       ((pinnedDock.el && pinnedDock.el.isConnected) || findLiveStudioSlot())
     ) {
-      if (!pinnedDock.collapsed && !pinnedDock.auxMaximized) {
+      if (!pinnedDock.collapsed) {
         setPinnedDockCollapsed(true);
         syncToolbarPinnedPlugins();
         return { ok: true, status: 'dock_collapsed' };
@@ -2452,10 +2499,21 @@
     const wasOpen = pinnedDock.splitEl.getAttribute?.('data-ag-cs-dock-open') === '1';
     const wasSolo = pinnedDock.splitEl.getAttribute?.('data-ag-cs-dock-solo') === '1';
     const wasAuxMax = pinnedDock.splitEl.getAttribute?.('data-ag-cs-dock-aux-max') === '1';
+    const wasChatMode = pinnedDock.splitEl.getAttribute?.('data-ag-cs-dock-chat-mode') === '1';
     const wasCollapsed = Boolean(pinnedDock.el.classList?.contains?.('is-collapsed'));
     const wasToolbarCollapsed = Boolean(pinnedDock.el.classList?.contains?.('is-toolbar-collapsed'));
     const prevDockW = pinnedDock.splitEl.style?.getPropertyValue?.('--ag-cs-dock-w') || '';
     const nextDockW = `${activeWidth}px`;
+    const isRestoring = pinnedDock.splitEl.getAttribute?.('data-split-transition') === 'restoring';
+    const nextChatMode = Boolean(
+      runtime.cfg.sidebarExtensionsSection &&
+      pinnedDock.auxMaximized &&
+      !isRestoring &&
+      !pinnedDock.collapsed &&
+      typeof runtime.isChatBrowserActive === 'function' &&
+      runtime.isChatBrowserActive()
+    );
+    pinnedDock.chatModeActive = nextChatMode;
 
     if (wasCollapsed !== Boolean(pinnedDock.collapsed)) {
       pinnedDock.el.classList?.toggle?.('is-collapsed', pinnedDock.collapsed);
@@ -2467,10 +2525,20 @@
       pinnedDock.splitEl.setAttribute('data-ag-cs-dock-open', '1');
     }
     if (pinnedDock.auxMaximized) {
-      stopDockDrag();
       if (!wasAuxMax) pinnedDock.splitEl.setAttribute('data-ag-cs-dock-aux-max', '1');
     } else if (wasAuxMax) {
       pinnedDock.splitEl.removeAttribute('data-ag-cs-dock-aux-max');
+    }
+    if (nextChatMode) {
+      if (!wasChatMode) pinnedDock.splitEl.setAttribute('data-ag-cs-dock-chat-mode', '1');
+      if (pinnedDock.el.getAttribute?.('data-ag-cs-chat-mode') !== '1') {
+        pinnedDock.el.setAttribute('data-ag-cs-chat-mode', '1');
+      }
+    } else {
+      if (wasChatMode) pinnedDock.splitEl.removeAttribute('data-ag-cs-dock-chat-mode');
+      if (pinnedDock.el.hasAttribute?.('data-ag-cs-chat-mode')) {
+        pinnedDock.el.removeAttribute('data-ag-cs-chat-mode');
+      }
     }
     if (pinnedDock.soloMode) {
       if (!wasSolo) pinnedDock.splitEl.setAttribute('data-ag-cs-dock-solo', '1');
@@ -2483,6 +2551,7 @@
       !wasOpen ||
       wasSolo !== Boolean(pinnedDock.soloMode) ||
       wasAuxMax !== Boolean(pinnedDock.auxMaximized) ||
+      wasChatMode !== nextChatMode ||
       wasCollapsed !== Boolean(pinnedDock.collapsed) ||
       insetChanged ||
       widthChanged;
@@ -2511,18 +2580,23 @@
         pinnedDock.toolbarBtn.setAttribute('aria-label', copy.expandTitle);
       }
       if (pinnedDock.expandLabelEl) pinnedDock.expandLabelEl.textContent = copy.railLabel;
+      if (pinnedDock.chatExitBtn) {
+        pinnedDock.chatExitBtn.setAttribute('title', copy.exitChatTitle);
+        pinnedDock.chatExitBtn.setAttribute('aria-label', copy.exitChatLabel);
+      }
+      if (pinnedDock.chatExitLabelEl) pinnedDock.chatExitLabelEl.textContent = copy.exitChatLabel;
     }
 
-    if (pinnedDock.collapsed || pinnedDock.auxMaximized) {
+    if (pinnedDock.collapsed) {
       hideStudioSlotWhileCollapsed(opts.preFound || null);
-      if (stateChanged && !pinnedDock.soloMode && !pinnedDock.auxMaximized) {
+      if (stateChanged && !pinnedDock.soloMode) {
         notifyHostAuxReposition();
         trackDockTransition(240);
       }
     } else {
       syncPinnedStudioDockPosition(opts.preFound || null);
       if (stateChanged) {
-        if (!pinnedDock.soloMode && !pinnedDock.auxMaximized) notifyHostAuxReposition();
+        if (!pinnedDock.soloMode) notifyHostAuxReposition();
         trackDockTransition(240);
       }
     }
@@ -2575,7 +2649,7 @@
           if (moved) localStorage.setItem(DOCK_WIDTH_KEY, String(pinnedDock.width));
         } catch {}
         syncPinnedStudioDockPosition();
-        if (!pinnedDock.soloMode && !pinnedDock.auxMaximized) notifyHostAuxReposition();
+        if (!pinnedDock.soloMode) notifyHostAuxReposition();
       };
       window.addEventListener?.('pointermove', pinnedDock.dragMove, true);
       window.addEventListener?.('pointerup', pinnedDock.dragUp, true);
@@ -2626,7 +2700,29 @@
     const body = document.createElement('div');
     body.className = 'ag-cs-dock-body';
 
-    dock.append(resizer, head, expandBtn, body);
+    const footer = document.createElement('div');
+    footer.className = 'ag-cs-dock-footer';
+    footer.setAttribute('data-testid', 'ag-cs-dock-chat-footer');
+
+    const chatExitBtn = document.createElement('button');
+    chatExitBtn.type = 'button';
+    chatExitBtn.className = 'ag-cs-dock-chat-exit-btn';
+    chatExitBtn.setAttribute('data-testid', 'ag-cs-dock-chat-exit-btn');
+    chatExitBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>';
+    const chatExitLabel = document.createElement('span');
+    chatExitLabel.className = 'ag-cs-dock-chat-exit-label';
+    const initCopy = getDockCopy(getLang());
+    chatExitLabel.textContent = initCopy.exitChatLabel;
+    chatExitBtn.setAttribute('title', initCopy.exitChatTitle);
+    chatExitBtn.setAttribute('aria-label', initCopy.exitChatLabel);
+    chatExitBtn.appendChild(chatExitLabel);
+    chatExitBtn.addEventListener?.('click', (ev) => {
+      ev.stopPropagation?.();
+      runtime.exitChatMode?.();
+    });
+    footer.appendChild(chatExitBtn);
+
+    dock.append(resizer, head, expandBtn, body, footer);
 
     pinnedDock.el = dock;
     pinnedDock.headEl = head;
@@ -2635,6 +2731,9 @@
     pinnedDock.expandBtn = expandBtn;
     pinnedDock.expandLabelEl = expandLabel;
     pinnedDock.bodyEl = body;
+    pinnedDock.footerEl = footer;
+    pinnedDock.chatExitBtn = chatExitBtn;
+    pinnedDock.chatExitLabelEl = chatExitLabel;
     pinnedDock.resizerEl = resizer;
     return dock;
   }
@@ -2870,7 +2969,7 @@
       pinnedDock.splitTransitionEnd = (ev) => {
         if (isDirectSplitLayoutTransition(ev)) {
           scheduleDockPositionSync();
-          if (!pinnedDock.soloMode && !pinnedDock.auxMaximized) notifyHostAuxReposition();
+          if (!pinnedDock.soloMode) notifyHostAuxReposition();
         }
       };
       split.addEventListener?.('transitionstart', pinnedDock.splitTransitionStart, true);
@@ -2913,7 +3012,7 @@
   }
 
   return {
-    openRightSidecarPane, openStudioPane, syncPinRightPane, pinnedDock,
+    openRightSidecarPane, openStudioPane, getStudioCommandFrame, syncPinRightPane, pinnedDock,
     detachAllThemeSyncIframes, detachAllConvoSyncIframes, teardownPinnedStudioDock,
     syncAllStudioIframesHostTheme, syncAllStudioIframesHostFocus, notifyStudioIframesActivityHint, syncStudioActivityDomHint, ensureHostThemeBodyObserved, ensureHostThemeObserver,
     teardownHostThemeObserver, onWindowHostThemeMessage, invalidateHostSidecarPluginsCache,

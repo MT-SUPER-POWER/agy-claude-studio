@@ -33,10 +33,22 @@
     if (openEffortPop && openEffortPop.parentElement) {
       openEffortPop.parentElement.removeChild(openEffortPop);
     }
+    openEffortAnchor?.classList?.remove?.('is-open');
     openEffortPop = null;
     openEffortAnchor = null;
     openEffortModelBtn = null;
     openEffortBadgeEl = null;
+  }
+
+  // Short tier label for the docked Effort button next to the Orch switch.
+  function effortShortLabel(id, lang, fallback) {
+    const zh = lang === 'zh-CN' || lang === 'zh-TW' || lang === 'yue';
+    const map = zh
+      ? { low: '低', medium: '中', high: '高', xhigh: '超高', max: '极限', extra: '超高' }
+      : lang === 'ja'
+      ? { low: '低', medium: '中', high: '高', xhigh: '超高', max: '最大', extra: '超高' }
+      : { low: 'Low', medium: 'Med', high: 'High', xhigh: 'XHigh', max: 'Max', extra: 'Extra' };
+    return map[String(id || '').toLowerCase()] || String(fallback || id || '');
   }
 
   function refreshOpenEffortPopover() {
@@ -95,7 +107,7 @@
       const rawTxt = stripEffortBadgeSuffix(el.textContent).toLowerCase().replace(/\s+/g, ' ');
       const m = rawTxt.match(/\b(extra high|extra|xhigh|high|med(?:ium)?|low|max)\b/);
       if (m) return m[1].startsWith('med') ? 'medium' : m[1];
-      return (el.getAttribute('data-ag-cs-effort') || rawTxt).trim().toLowerCase();
+      return (el.getAttribute('data-ag-cs-effort') || el.getAttribute('data-ag-cs-effort-tier') || rawTxt).trim().toLowerCase();
     };
     let badgeEffort = readLiveBadgeEffort(badgeEl);
     if (!badgeEffort && modelBtn) {
@@ -156,6 +168,21 @@
       const commitGen = runtime.effortConfigGeneration;
       const syncBadgeDom = () => {
         if (runtime.destroyed || !isEffortSliderEnabled() || commitGen !== runtime.effortConfigGeneration) return;
+        // Docked mode: the plugin's Effort button owns the tier display; never re-tag the native label.
+        const dockedSwitch = modelBtn && modelBtn.getAttribute && modelBtn.getAttribute('data-ag-cs-effort-docked') === '1'
+          ? modelBtn.closest?.('.surface-composer-card')?.querySelector?.('.ag-cs-effort-switch') || null
+          : null;
+        if (dockedSwitch) {
+          if (hasRealModelSetter) {
+            if (dockedSwitch.getAttribute('data-ag-cs-effort-tier') !== effortId) dockedSwitch.setAttribute('data-ag-cs-effort-tier', effortId);
+            const valEl = dockedSwitch.querySelector('.ag-cs-effort-switch-val');
+            const shortTxt = effortShortLabel(effortId, getLang(), effortDisplay);
+            if (valEl && valEl.textContent !== shortTxt) valEl.textContent = shortTxt;
+            openEffortAnchor = dockedSwitch;
+            openEffortBadgeEl = dockedSwitch;
+          }
+          return;
+        }
         let targetBadge = badgeEl && badgeEl.isConnected ? badgeEl : null;
         if (!targetBadge && modelBtn) {
           targetBadge = findModelEffortBadgeSpan(modelBtn, { preferTagged: true });
@@ -969,6 +996,7 @@
     openEffortAnchor = anchor;
     openEffortModelBtn = resolvedModelBtn;
     openEffortBadgeEl = badgeEl || null;
+    if (anchor.classList && anchor.classList.contains('ag-cs-effort-switch')) anchor.classList.add('is-open');
     document.body.appendChild(pop);
     renderEffortPopoverContent(pop, openEffortModelBtn, openEffortBadgeEl);
     positionEffortPopover(pop, anchor);
@@ -980,6 +1008,7 @@
   return {
     closeEffortPopover, refreshOpenEffortPopover, getModelFiberProps, stripEffortBadgeSuffix,
     findModelEffortBadgeSpan, positionEffortPopover, openEffortPopover,
+    resolveModelEffortContext, effortShortLabel,
     get openEffortPop() { return openEffortPop; },
     get openEffortAnchor() { return openEffortAnchor; },
     get openEffortModelBtn() { return openEffortModelBtn; },

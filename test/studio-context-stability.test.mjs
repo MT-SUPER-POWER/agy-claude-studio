@@ -170,7 +170,7 @@ function uiFixture() {
     activeTab: 'tools', currentConfig: { language: 'en' }, liveTasksState: { running: [] },
     setInterval: noop, clearTimeout: noop, setTimeout: noop,
     renderStaticChrome: noop, renderNotifySection: noop, renderLiveTasksCard: noop,
-    renderScriptsCard: noop, refreshStatus: noop, checkUpdateSilently: noop, loadNotifyConfig: noop,
+    renderScriptsCard: noop, refreshStatus: noop, checkUpdateSilently: noop, loadNotifyConfig: noop, updateSmartRenameConfig: noop, installSmartRenameReceiver: noop,
     loadAiTranslateConfig: noop, loadScripts: noop, loadLiveTasks: () => { reads++; },
     apiFetch: (_path, { body }) => new Promise((resolve, reject) => calls.push({ id: JSON.parse(body).conversationId, resolve, reject })),
   });
@@ -288,7 +288,7 @@ test('ag-cs:activity-hint wakes idle Sidecar immediately, confirms once if LS la
     setTimeout(fn, delay) { const id = nextTimerId++; timers.set(id, { fn, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
     renderStaticChrome: noop, renderNotifySection: noop,
-    renderScriptsCard: noop, refreshStatus: noop, checkUpdateSilently: noop, loadNotifyConfig: noop,
+    renderScriptsCard: noop, refreshStatus: noop, checkUpdateSilently: noop, loadNotifyConfig: noop, updateSmartRenameConfig: noop, installSmartRenameReceiver: noop,
     loadAiTranslateConfig: noop, loadScripts: noop,
     apiFetch(path, { body }) {
       const parsed = JSON.parse(body || '{}');

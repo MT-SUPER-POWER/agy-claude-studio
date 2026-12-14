@@ -12,10 +12,337 @@
     openContextPopover, fetchActiveConvo, syncCrab, clearTurnBadges, syncTurnBadges,
     hasAnySurroundHudEnabled, syncSurroundHud, closeEffortPopover, getModelFiberProps,
     stripEffortBadgeSuffix, findModelEffortBadgeSpan, isModelButtonLocked, syncPeriodicTrigger,
-    syncOrchestratorSwitch, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
+    syncOrchestratorSwitch, syncEffortSwitch, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
     syncPinRightPane, setAttrIfChanged, removeAttrIfPresent,
     findHomeRoot, isHomeComposer, isHostViewHidden, pickPrimaryComposer,
+    requestAnimationFrame, cancelAnimationFrame,
   } = runtime;
+
+  const STAT_ICON_TURNS = '<svg class="ag-cs-stat-svg is-turns" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
+  const STAT_ICON_SPEED = '<svg class="ag-cs-stat-svg is-speed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>';
+  const STAT_ICON_TOTAL = '<svg class="ag-cs-stat-svg is-total" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2"/></svg>';
+  const STAT_ICON_CACHE = '<svg class="ag-cs-stat-svg is-cache" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>';
+  const STAT_SPECS = [
+    ['ag-cs-stat-turns', STAT_ICON_TURNS],
+    ['ag-cs-stat-speed', STAT_ICON_SPEED],
+    ['ag-cs-stat-total', STAT_ICON_TOTAL],
+    ['ag-cs-stat-cache', STAT_ICON_CACHE],
+  ];
+
+  const SEASONAL_SNOW_PROPS = ['--ag-cs-snow-top', '--ag-cs-snow-bottom'];
+  const SEASONAL_FROST_PROPS = ['--ag-cs-frost-top', '--ag-cs-frost-bottom'];
+  const frostWakeState = new WeakMap();
+  const activeFrostNudges = new Map();
+  let seasonalResizeObserver = null;
+  const observedSeasonalTargets = new Set();
+  let seasonalResizeRaf = 0;
+  const pendingSeasonalCards = new Set();
+
+  function setOrClearCssVar(el, prop, value) {
+    if (!el?.style) return;
+    const cur = el.style.getPropertyValue?.(prop) || '';
+    if (value) {
+      if (cur !== value) el.style.setProperty?.(prop, value);
+    } else if (cur) {
+      el.style.removeProperty?.(prop);
+    }
+  }
+
+  function findDirectChildByTestId(parent, testId) {
+    if (!parent?.children) return null;
+    for (const ch of parent.children) {
+      if (ch?.getAttribute?.('data-testid') === testId) return ch;
+    }
+    return null;
+  }
+
+  function findTier1Box(card) {
+    if (!card) return null;
+    if (card.children) {
+      for (const ch of card.children) {
+        if (ch?.tagName === 'DIV' && ch.classList?.contains('relative') && ch.classList?.contains('w-full')) {
+          return ch;
+        }
+      }
+    }
+    return card.querySelector?.(':scope > div.relative.w-full') || card.querySelector?.('div.relative.w-full') || null;
+  }
+
+  function isCollapsedComposerPill(card, compEl) {
+    if (compEl?.classList?.contains('agy-floating-composer-pill')) return true;
+    if (
+      compEl?.getAttribute?.('data-testid') === 'aux-pane-floating-composer' &&
+      compEl.getAttribute?.('data-mode') === 'collapsed'
+    ) {
+      return true;
+    }
+    return Boolean(
+      card?.closest?.('.agy-floating-composer-pill, [data-testid="aux-pane-floating-composer"][data-mode="collapsed"]')
+    );
+  }
+
+  function restoreFrostNudge(card) {
+    const entry = activeFrostNudges.get(card);
+    if (entry) entry.restore();
+  }
+
+  function clearSeasonalOverlayVars(compEl, card) {
+    const snowOverlay = findDirectChildByTestId(compEl, 'holiday-snow-overlay');
+    const frostOverlay = findDirectChildByTestId(card, 'holiday-frost-overlay');
+    if (snowOverlay) {
+      for (const prop of SEASONAL_SNOW_PROPS) setOrClearCssVar(snowOverlay, prop, '');
+    }
+    if (frostOverlay) {
+      for (const prop of SEASONAL_FROST_PROPS) setOrClearCssVar(frostOverlay, prop, '');
+    }
+  }
+
+  function ensureSeasonalResizeObserver() {
+    if (seasonalResizeObserver || typeof ResizeObserver !== 'function') return seasonalResizeObserver;
+    try {
+      seasonalResizeObserver = new ResizeObserver((entries) => {
+        if (runtime.destroyed || runtime.cfg.composerRestyle === false) return;
+        for (const entry of entries) {
+          const target = entry.target;
+          const card = target?.classList?.contains('surface-composer-card')
+            ? target
+            : target?.querySelector?.('.surface-composer-card') || target?.closest?.('.surface-composer-card');
+          if (card && card.isConnected && !activeFrostNudges.has(card)) {
+            pendingSeasonalCards.add(card);
+          }
+        }
+        if (pendingSeasonalCards.size && !seasonalResizeRaf && typeof requestAnimationFrame === 'function') {
+          seasonalResizeRaf = requestAnimationFrame(() => {
+            seasonalResizeRaf = 0;
+            if (runtime.destroyed || runtime.cfg.composerRestyle === false) {
+              pendingSeasonalCards.clear();
+              return;
+            }
+            const batch = Array.from(pendingSeasonalCards);
+            pendingSeasonalCards.clear();
+            for (const c of batch) {
+              if (c.isConnected) syncSeasonalOverlays(c);
+            }
+          });
+        }
+      });
+    } catch {
+      seasonalResizeObserver = null;
+    }
+    return seasonalResizeObserver;
+  }
+
+  function observeSeasonalTargets(compEl, card, tier1) {
+    const ro = ensureSeasonalResizeObserver();
+    if (!ro) return;
+    for (const el of [compEl, card, tier1]) {
+      if (el && !observedSeasonalTargets.has(el)) {
+        try {
+          ro.observe(el);
+          observedSeasonalTargets.add(el);
+        } catch {}
+      }
+    }
+  }
+
+  function teardownSeasonalOverlays() {
+    if (seasonalResizeRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(seasonalResizeRaf);
+    }
+    seasonalResizeRaf = 0;
+    pendingSeasonalCards.clear();
+    for (const entry of Array.from(activeFrostNudges.values())) {
+      try { entry.restore(); } catch {}
+    }
+    activeFrostNudges.clear();
+    if (seasonalResizeObserver) {
+      try { seasonalResizeObserver.disconnect(); } catch {}
+      seasonalResizeObserver = null;
+    }
+    observedSeasonalTargets.clear();
+    for (const el of document.querySelectorAll('[data-testid="holiday-snow-overlay"]')) {
+      for (const prop of SEASONAL_SNOW_PROPS) setOrClearCssVar(el, prop, '');
+    }
+    for (const el of document.querySelectorAll('[data-testid="holiday-frost-overlay"]')) {
+      for (const prop of SEASONAL_FROST_PROPS) setOrClearCssVar(el, prop, '');
+    }
+  }
+
+  function syncCrabSnowLift(card, compEl, snowOverlay, isCollapsed, snowTopRelToCard) {
+    if (!card?.style) return;
+    const crabOnCard =
+      runtime.cfg.mascot === 'crab' &&
+      !isCollapsed &&
+      (card === currentPrimaryCard || card.getAttribute?.('data-ag-cs-crab-anchor') === 'composer');
+    let visibleSnow = false;
+    if (crabOnCard && snowOverlay) {
+      const inlineDisp = snowOverlay.style?.display || snowOverlay.style?.getPropertyValue?.('display') || '';
+      const computedDisp = typeof getComputedStyle === 'function' ? getComputedStyle(snowOverlay)?.display || '' : '';
+      visibleSnow = inlineDisp !== 'none' && computedDisp !== 'none';
+    }
+    if (!visibleSnow) {
+      setOrClearCssVar(card, '--ag-cs-crab-lift', '');
+      return;
+    }
+    let relTop = snowTopRelToCard;
+    if (typeof relTop !== 'number' || !Number.isFinite(relTop)) {
+      const snowRect = snowOverlay.getBoundingClientRect?.();
+      const cardRect = card.getBoundingClientRect?.();
+      if (snowRect && snowRect.height > 0 && cardRect && cardRect.height > 0) {
+        relTop = Math.round(snowRect.top - cardRect.top);
+      } else {
+        const cardTop = typeof card.offsetTop === 'number' && card.offsetTop > 0 ? card.offsetTop : 0;
+        relTop = -cardTop;
+      }
+    }
+    if (Math.abs(relTop) <= 8) {
+      const ridgeRaw = parseFloat(snowOverlay.style?.getPropertyValue?.('--snow-ridge-top') || '');
+      const ridgePx = Number.isFinite(ridgeRaw) && ridgeRaw < 0 ? Math.min(16, Math.round(-ridgeRaw)) : 8;
+      // Lift Clawd onto the snow crest so its feet stand cleanly above the ridge
+      const liftPx = Math.max(0, ridgePx - 1);
+      setOrClearCssVar(card, '--ag-cs-crab-lift', liftPx > 0 ? `${liftPx}px` : '');
+    } else {
+      setOrClearCssVar(card, '--ag-cs-crab-lift', '');
+    }
+  }
+
+  // Align v2.38+ seasonal snow & frost overlays with Tier-1 input box across HUD/banner layouts
+  // (adapted from 0DNANCY/agy-claude-style, Copyright (c) 2026 0DNANCY, MIT License)
+  function syncSeasonalOverlays(card) {
+    if (!card) return;
+    const compEl = card.parentElement;
+    const snowOverlay = findDirectChildByTestId(compEl, 'holiday-snow-overlay');
+    const frostOverlay = findDirectChildByTestId(card, 'holiday-frost-overlay');
+    const isCollapsed = isCollapsedComposerPill(card, compEl);
+    if (!snowOverlay && !frostOverlay) {
+      restoreFrostNudge(card);
+      setOrClearCssVar(card, '--ag-cs-crab-lift', '');
+      return;
+    }
+    if (runtime.cfg.composerRestyle === false || isCollapsed) {
+      restoreFrostNudge(card);
+      clearSeasonalOverlayVars(compEl, card);
+      syncCrabSnowLift(card, compEl, snowOverlay, isCollapsed, null);
+      return;
+    }
+
+    const tier1 = findTier1Box(card);
+    const compRect = compEl?.getBoundingClientRect?.();
+    const cardRect = card.getBoundingClientRect?.();
+    const tier1Rect = tier1?.getBoundingClientRect?.();
+    const hasLiveRects = Boolean(
+      tier1Rect && tier1Rect.height > 0 && cardRect && cardRect.height > 0 && compRect && compRect.height > 0
+    );
+
+    let snowTopRelToCard = null;
+    if (snowOverlay) {
+      if (hasLiveRects) {
+        const compPadTop = compRect.top + (compEl.clientTop || 0);
+        const compPadBottom = compEl.clientHeight > 0 ? compPadTop + compEl.clientHeight : compRect.bottom;
+        const snowTopPx = Math.max(0, Math.round(tier1Rect.top - compPadTop));
+        const snowBottomPx = Math.max(0, Math.round(compPadBottom - tier1Rect.bottom));
+        setOrClearCssVar(snowOverlay, '--ag-cs-snow-top', snowTopPx > 0 ? `${snowTopPx}px` : '');
+        setOrClearCssVar(snowOverlay, '--ag-cs-snow-bottom', `${snowBottomPx}px`);
+        snowTopRelToCard = Math.round(tier1Rect.top - cardRect.top);
+      } else {
+        const cardTop = typeof card.offsetTop === 'number' && card.offsetTop > 0 ? card.offsetTop : 0;
+        const tier1Top = tier1 && typeof tier1.offsetTop === 'number' && tier1.offsetTop > 0 ? tier1.offsetTop : 0;
+        const snowTopPx = Math.round(cardTop + tier1Top);
+        setOrClearCssVar(snowOverlay, '--ag-cs-snow-top', snowTopPx > 0 ? `${snowTopPx}px` : '');
+        snowTopRelToCard = Math.round(tier1Top);
+        if (
+          compEl &&
+          typeof compEl.offsetHeight === 'number' &&
+          compEl.offsetHeight > 0 &&
+          tier1 &&
+          typeof tier1.offsetHeight === 'number' &&
+          tier1.offsetHeight > 0
+        ) {
+          const snowBottomPx = Math.max(0, Math.round(compEl.offsetHeight - (cardTop + tier1Top + tier1.offsetHeight)));
+          setOrClearCssVar(snowOverlay, '--ag-cs-snow-bottom', `${snowBottomPx}px`);
+        } else {
+          setOrClearCssVar(snowOverlay, '--ag-cs-snow-bottom', '');
+        }
+      }
+    }
+    syncCrabSnowLift(card, compEl, snowOverlay, false, snowTopRelToCard);
+
+    if (frostOverlay) {
+      if (hasLiveRects) {
+        const cardPadTop = cardRect.top + (card.clientTop || 0);
+        const cardPadBottom = card.clientHeight > 0 ? cardPadTop + card.clientHeight : cardRect.bottom;
+        const frostTopPx = Math.max(0, Math.round(tier1Rect.top - cardPadTop));
+        const frostBottomPx = Math.max(0, Math.round(cardPadBottom - tier1Rect.bottom));
+        setOrClearCssVar(frostOverlay, '--ag-cs-frost-top', frostTopPx > 0 ? `${frostTopPx}px` : '');
+        setOrClearCssVar(frostOverlay, '--ag-cs-frost-bottom', `${frostBottomPx}px`);
+      } else {
+        const tier1Top = tier1 && typeof tier1.offsetTop === 'number' && tier1.offsetTop > 0 ? Math.round(tier1.offsetTop) : 0;
+        setOrClearCssVar(frostOverlay, '--ag-cs-frost-top', tier1Top > 0 ? `${tier1Top}px` : '');
+        if (
+          typeof card.offsetHeight === 'number' &&
+          card.offsetHeight > 0 &&
+          tier1 &&
+          typeof tier1.offsetHeight === 'number' &&
+          tier1.offsetHeight > 0
+        ) {
+          const frostBottomPx = Math.max(0, Math.round(card.offsetHeight - (tier1Top + tier1.offsetHeight)));
+          setOrClearCssVar(frostOverlay, '--ag-cs-frost-bottom', `${frostBottomPx}px`);
+        } else {
+          setOrClearCssVar(frostOverlay, '--ag-cs-frost-bottom', '');
+        }
+      }
+    }
+
+    observeSeasonalTargets(compEl, card, tier1);
+
+    if (frostOverlay && !isHostViewHidden(card) && typeof requestAnimationFrame === 'function') {
+      const frostCanvas = frostOverlay.querySelector?.('canvas');
+      if (frostCanvas && frostCanvas.width === 300 && frostCanvas.height === 150 && card.style?.setProperty) {
+        const wake = frostWakeState.get(frostCanvas);
+        if ((!wake || (!wake.pending && !wake.done)) && !activeFrostNudges.has(card)) {
+          const state = { pending: true, done: false };
+          frostWakeState.set(frostCanvas, state);
+          const prevGapVal = card.style.getPropertyValue?.('gap') || '';
+          const prevGapPrio = card.style.getPropertyPriority?.('gap') || '';
+          const nudgeVal = 'calc(var(--ag-cs-composer-gap, 6px) + 1px)';
+          let raf1 = 0;
+          let raf2 = 0;
+          let restored = false;
+          const restore = () => {
+            if (restored) return;
+            restored = true;
+            if (raf1 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf1);
+            if (raf2 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf2);
+            raf1 = 0;
+            raf2 = 0;
+            activeFrostNudges.delete(card);
+            state.pending = false;
+            if ((card.style.getPropertyValue?.('gap') || '') === nudgeVal) {
+              if (prevGapVal) card.style.setProperty('gap', prevGapVal, prevGapPrio);
+              else card.style.removeProperty('gap');
+            }
+          };
+          activeFrostNudges.set(card, { restore });
+          card.style.setProperty('gap', nudgeVal, 'important');
+          raf1 = requestAnimationFrame(() => {
+            raf1 = 0;
+            if (restored || runtime.destroyed) {
+              restore();
+              return;
+            }
+            raf2 = requestAnimationFrame(() => {
+              raf2 = 0;
+              restore();
+              state.done = true;
+              if (!runtime.destroyed && card.isConnected && runtime.cfg.composerRestyle !== false) {
+                syncSeasonalOverlays(card);
+              }
+            });
+          });
+        }
+      }
+    }
+  }
 
   function commitComposerHud(card, footer, data, { isPrimary = false, turnBadgeData = undefined } = {}) {
     const d = data || createEmptyConvoData('', getKnownMaxContextForCard(card, data));
@@ -311,7 +638,7 @@
       // 2. Effort level accent badge inside [data-testid="model-selector-trigger"]
       const modelBtn = card.querySelector('[data-testid="model-selector-trigger"]');
       if (modelBtn) {
-        if (!isEffortSliderEnabled()) {
+        if (!isEffortSliderEnabled() || modelBtn.getAttribute('data-ag-cs-effort-docked') === '1') {
           effortCutCache.delete(modelBtn);
           if (
             modelBtn._agCsHasEffortTagged ||
@@ -384,7 +711,7 @@
           modelBtn._agCsHasEffortTagged = true;
           const winW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
           const effortAttr = activeEffortSpan.getAttribute ? activeEffortSpan.getAttribute('data-ag-cs-effort') || '' : '';
-          const cutSig = `${runtime.effortCutEpoch}|${winW}|${String(modelBtn.textContent || '')}|${String(activeEffortSpan.textContent || '')}|${effortAttr}|${runtime.cfg.effortSliderStyle || ''}|${runtime.cfg.effortAccent !== false ? '1' : '0'}`;
+          const cutSig = `${runtime.effortCutEpoch}|${winW}|${String(modelBtn.textContent || '')}|${modelBtn.getAttribute('data-ag-cs-orch-compact') || ''}|${String(activeEffortSpan.textContent || '')}|${effortAttr}|${runtime.cfg.effortSliderStyle || ''}|${runtime.cfg.effortAccent !== false ? '1' : '0'}`;
           const cachedCut = effortCutCache.get(modelBtn);
           let cutVal;
           if (cachedCut && cachedCut.sig === cutSig && cachedCut.span === activeEffortSpan) {
@@ -422,6 +749,7 @@
         (isHomeCard ? card.querySelector('[data-testid="input-box-bottom-toolbar"]') : null);
       syncPeriodicTrigger(card, footer, modelBtn);
       syncOrchestratorSwitch(card, footer, modelBtn);
+      if (typeof syncEffortSwitch === 'function') syncEffortSwitch(card, footer, modelBtn);
       const cascadeId = isHomeCard ? '' : resolveCascadeId(inputBox);
       const inConvo = Boolean(cascadeId || card.closest('[data-testid="conversation-view"]'));
       if (card === primaryCard) {
@@ -453,6 +781,7 @@
             });
           }
         }
+        syncSeasonalOverlays(card);
         continue;
       }
 
@@ -463,12 +792,14 @@
 
       syncPassiveQuotaCache();
       commitComposerHud(card, footer, baseData, { isPrimary, turnBadgeData: cached });
+      syncSeasonalOverlays(card);
 
       if (inConvo && cascadeId) {
         fetchActiveConvo(cascadeId, false, card).then((fresh) => {
           if (runtime.destroyed || !fresh || !isCardStillInCascade(card, cascadeId)) return;
           if (fresh !== cached) {
             commitComposerHud(card, footer, fresh, { isPrimary, turnBadgeData: fresh });
+            syncSeasonalOverlays(card);
             if (isPrimary && card === currentPrimaryCard) {
               syncCrab(card, fresh, cascadeId);
             }
@@ -510,31 +841,14 @@
 
     // Bottom-right circular ring displays REMAINING capacity percentage (usageCore.computeRingTelemetry)
     const { ring, draftEst } = precomputedTelemetry || getRingTelemetryForCard(card, d);
-
-    const turnsTxt = `${d.calls} ${ui.callsShortUnit || 'calls'} ${d.steps} ${ui.stepsUnit || 'steps'}`;
+    const polishedHud = runtime.cfg.hudPolish === true;
     const speedVal = Number(d.displaySpeed || d.lastSpeed || 0);
-    const speedTxt = speedVal > 0 ? ` · ${speedVal} tok/s` : '';
-    const totalTxt =
-      d.totalTokens > 0
-        ? ` · ${usageCore.formatCompactTokens(d.totalTokens)} tok`
-        : d.liveTokens > 0
-        ? ` · ~${usageCore.formatCompactTokens(d.liveTokens)} tok`
-        : draftEst.tokens > 0
-        ? ` · ~${usageCore.formatCompactTokens(draftEst.tokens)} tok`
-        : ' · 0 tok';
-    const cacheTxt = ` · ${Math.round(d.cacheHitPct || 0)}% ${ui.cacheShort || 'Cache'}`;
-    const statsKey = `${turnsTxt}|${speedTxt}|${totalTxt}|${cacheTxt}|${lang}`;
 
     if (!statsBtn) {
       statsBtn = document.createElement('button');
       statsBtn.type = 'button';
       statsBtn.className = 'ag-cs-inline-stats';
       statsBtn.setAttribute('data-ag-no-i18n', '');
-      for (const cls of ['ag-cs-stat-turns', 'ag-cs-stat-speed', 'ag-cs-stat-total', 'ag-cs-stat-cache']) {
-        const sp = document.createElement('span');
-        sp.className = cls;
-        statsBtn.appendChild(sp);
-      }
       statsBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         openContextPopover(statsBtn, resolveCardConvoData(card, d), 'breakdown');
@@ -542,19 +856,105 @@
       footer.appendChild(statsBtn);
     }
 
-    if (statsBtn.getAttribute('data-ag-cs-stats-key') !== statsKey) {
-      statsBtn.setAttribute('data-ag-cs-stats-key', statsKey);
-      const turnsEl = statsBtn.querySelector('.ag-cs-stat-turns');
-      const speedEl = statsBtn.querySelector('.ag-cs-stat-speed');
-      const totalEl = statsBtn.querySelector('.ag-cs-stat-total');
-      const cacheEl = statsBtn.querySelector('.ag-cs-stat-cache');
-      if (turnsEl && turnsEl.textContent !== turnsTxt) turnsEl.textContent = turnsTxt;
-      if (speedEl) {
-        if (speedEl.textContent !== speedTxt) speedEl.textContent = speedTxt;
-        speedEl.style.display = speedTxt ? '' : 'none';
+    if (polishedHud) {
+      const turnsVal = `${d.calls}/${d.steps}`;
+      const speedTxt = speedVal > 0 ? `${speedVal}/s` : '';
+      const totalVal =
+        d.totalTokens > 0
+          ? usageCore.formatCompactTokens(d.totalTokens)
+          : d.liveTokens > 0
+          ? `~${usageCore.formatCompactTokens(d.liveTokens)}`
+          : draftEst.tokens > 0
+          ? `~${usageCore.formatCompactTokens(draftEst.tokens)}`
+          : '0';
+      const cachePct = Math.round(d.cacheHitPct || 0);
+      const cacheVal = `${cachePct}%`;
+      const statsTitle = [
+        `${d.calls} ${ui.callsShortUnit || 'calls'} · ${d.steps} ${ui.stepsUnit || 'steps'}`,
+        speedVal > 0 ? `${speedVal} tok/s` : '',
+        `${totalVal} tok`,
+        `${cachePct}% ${ui.cacheShort || 'Cache'}`,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      const statsKey = `${turnsVal}|${speedTxt}|${totalVal}|${cacheVal}|${lang}|v2`;
+
+      if (!statsBtn.querySelector('.ag-cs-stat-val')) {
+        statsBtn.textContent = '';
+        for (const [cls, svg] of STAT_SPECS) {
+          const sp = document.createElement('span');
+          sp.className = cls;
+          const ico = document.createElement('span');
+          ico.className = 'ag-cs-stat-ico';
+          ico.innerHTML = svg;
+          const val = document.createElement('span');
+          val.className = 'ag-cs-stat-val';
+          sp.appendChild(ico);
+          sp.appendChild(val);
+          statsBtn.appendChild(sp);
+        }
+        statsBtn.removeAttribute('data-ag-cs-stats-key');
       }
-      if (totalEl && totalEl.textContent !== totalTxt) totalEl.textContent = totalTxt;
-      if (cacheEl && cacheEl.textContent !== cacheTxt) cacheEl.textContent = cacheTxt;
+
+      if (statsBtn.getAttribute('data-ag-cs-stats-key') !== statsKey) {
+        statsBtn.setAttribute('data-ag-cs-stats-key', statsKey);
+        if (statsBtn.getAttribute('title') !== statsTitle) {
+          statsBtn.setAttribute('title', statsTitle);
+          statsBtn.setAttribute('aria-label', statsTitle);
+        }
+        const turnsEl = statsBtn.querySelector('.ag-cs-stat-turns .ag-cs-stat-val');
+        const speedWrap = statsBtn.querySelector('.ag-cs-stat-speed');
+        const speedEl = statsBtn.querySelector('.ag-cs-stat-speed .ag-cs-stat-val');
+        const totalEl = statsBtn.querySelector('.ag-cs-stat-total .ag-cs-stat-val');
+        const cacheEl = statsBtn.querySelector('.ag-cs-stat-cache .ag-cs-stat-val');
+        if (turnsEl && turnsEl.textContent !== turnsVal) turnsEl.textContent = turnsVal;
+        if (speedWrap && speedEl) {
+          if (speedEl.textContent !== speedTxt) speedEl.textContent = speedTxt;
+          speedWrap.style.display = speedTxt ? '' : 'none';
+        }
+        if (totalEl && totalEl.textContent !== totalVal) totalEl.textContent = totalVal;
+        if (cacheEl && cacheEl.textContent !== cacheVal) cacheEl.textContent = cacheVal;
+      }
+    } else {
+      const turnsTxt = `${d.calls} ${ui.callsShortUnit || 'calls'} ${d.steps} ${ui.stepsUnit || 'steps'}`;
+      const speedTxt = speedVal > 0 ? ` · ${speedVal} tok/s` : '';
+      const totalTxt =
+        d.totalTokens > 0
+          ? ` · ${usageCore.formatCompactTokens(d.totalTokens)} tok`
+          : d.liveTokens > 0
+          ? ` · ~${usageCore.formatCompactTokens(d.liveTokens)} tok`
+          : draftEst.tokens > 0
+          ? ` · ~${usageCore.formatCompactTokens(draftEst.tokens)} tok`
+          : ' · 0 tok';
+      const cacheTxt = ` · ${Math.round(d.cacheHitPct || 0)}% ${ui.cacheShort || 'Cache'}`;
+      const statsKey = `${turnsTxt}|${speedTxt}|${totalTxt}|${cacheTxt}|${lang}|v1`;
+
+      if (statsBtn.querySelector('.ag-cs-stat-val') || !statsBtn.querySelector('.ag-cs-stat-turns')) {
+        statsBtn.textContent = '';
+        for (const cls of ['ag-cs-stat-turns', 'ag-cs-stat-speed', 'ag-cs-stat-total', 'ag-cs-stat-cache']) {
+          const sp = document.createElement('span');
+          sp.className = cls;
+          statsBtn.appendChild(sp);
+        }
+        statsBtn.removeAttribute('title');
+        statsBtn.removeAttribute('aria-label');
+        statsBtn.removeAttribute('data-ag-cs-stats-key');
+      }
+
+      if (statsBtn.getAttribute('data-ag-cs-stats-key') !== statsKey) {
+        statsBtn.setAttribute('data-ag-cs-stats-key', statsKey);
+        const turnsEl = statsBtn.querySelector('.ag-cs-stat-turns');
+        const speedEl = statsBtn.querySelector('.ag-cs-stat-speed');
+        const totalEl = statsBtn.querySelector('.ag-cs-stat-total');
+        const cacheEl = statsBtn.querySelector('.ag-cs-stat-cache');
+        if (turnsEl && turnsEl.textContent !== turnsTxt) turnsEl.textContent = turnsTxt;
+        if (speedEl) {
+          if (speedEl.textContent !== speedTxt) speedEl.textContent = speedTxt;
+          speedEl.style.display = speedTxt ? '' : 'none';
+        }
+        if (totalEl && totalEl.textContent !== totalTxt) totalEl.textContent = totalTxt;
+        if (cacheEl && cacheEl.textContent !== cacheTxt) cacheEl.textContent = cacheTxt;
+      }
     }
 
     if (resolveEffectiveRingMode(runtime.cfg.ringMode) === 'off') {
@@ -635,6 +1035,6 @@
   }
 
   return {
-    isCardStillInCascade, syncComposers, teardownNativeContext, beginQuietNativePanel, syncQuietPanels, clearQuietNativePanel,
+    isCardStillInCascade, syncComposers, teardownNativeContext, teardownSeasonalOverlays, beginQuietNativePanel, syncQuietPanels, clearQuietNativePanel,
   };
 });

@@ -5,20 +5,29 @@ import test from 'node:test';
 import { createPassiveQuotaSandbox } from './helpers/passive-quota-sandbox.mjs';
 
 const read = name => fs.readFileSync(new URL('../src/' + name, import.meta.url), 'utf8');
-const turn = () => new Promise(resolve => setImmediate(resolve));
-const id = 'swarm/swarm_board';
 const CLICK = { isTrusted: true, button: 0 };
 
-function fixture() {
+function fixture({ withDivider = false, browserPaneAvailable = true, browserPaneResult = true } = {}) {
   const { sandbox, body } = createPassiveQuotaSandbox({});
-  const ctx = vm.createContext(sandbox);
+  const externalOpens = [];
+  const browserOpens = [];
+  sandbox.electronNative = {
+    openExternal(url) { externalOpens.push(url); },
+  };
+  sandbox.window.electronNative = sandbox.electronNative;
+
   const doc = sandbox.document;
-  const cfg = { sidebarPolish: true, sidebarEmptyCollapse: true, sidebarExtensionsSection: true,
-    pinRightPane: 'off', toolbarPluginPin: false, language: 'en' };
-  const schedule = [], opens = [];
-  const r = { cfg, getLang: () => cfg.language, normalizeCascadeId: s => s || '',
+  const ctx = vm.createContext(sandbox);
+  const cfg = {
+    sidebarPolish: true, sidebarEmptyCollapse: true, sidebarExtensionsSection: true,
+    pinRightPane: 'off', toolbarPluginPin: false, language: 'zh-CN',
+  };
+  const schedule = [];
+  const r = {
+    cfg, getLang: () => cfg.language, normalizeCascadeId: s => s || '',
     foregroundConversationId: () => '',
-    scheduleSync: () => schedule.push(1), findVisibleConversationView: () => null };
+    scheduleSync: () => schedule.push(1), findVisibleConversationView: () => null,
+  };
   vm.runInContext(read('sidecar-core.js'), ctx);
   for (const name of ['runtime/dock.js', 'runtime/left-sidebar.js', 'runtime/chat-actions.js']) {
     sandbox.module = { exports: {} };
@@ -28,9 +37,13 @@ function fixture() {
   sandbox.module = { exports: {} };
   vm.runInContext(read('ui-runtime.js'), ctx);
   const sweep = sandbox.module.exports.clearRuntimeDom;
+
   function el(tag, parent, attrs = {}, text = '') {
     const n = doc.createElement(tag);
-    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'className') n.className = v;
+      else n.setAttribute(k, v);
+    }
     n.textContent = text;
     parent?.appendChild(n);
     return n;
@@ -38,12 +51,18 @@ function fixture() {
   const tid = t => ({ 'data-testid': t });
   const root = el('div', body, { id: 'root' });
   const split = el('div', root, tid('sidebar-split'));
-  const left = el('div', split), main = el('main', split);
-  const nav = el('div', left), newChat = el('button', nav, tid('new-conversation-button'));
+  const left = el('div', split);
+  const main = el('main', split);
+
+  const nav = el('div', left);
+  const newChat = el('button', nav, tid('new-conversation-button'));
   el('button', nav, tid('automations-button'));
   el('button', nav, tid('plugins-button'));
-  const projects = el('div', left), heading = el('div', projects, tid('section-header'));
+  const divider = withDivider ? el('div', left, { className: 'mt-3 h-px shrink-0' }) : null;
+  const projects = el('div', left);
+  const heading = el('div', projects, tid('section-header'));
   el('h2', heading, {}, 'Projects');
+
   function folder(name, parent = projects) {
     const group = el('div', parent);
     const header = el('button', group, { ...tid('project-header'), 'aria-expanded': 'true' }, name);
@@ -55,26 +74,34 @@ function fixture() {
   b.list.textContent = '还没有对话';
   c.list.textContent = 'No conversations yet';
   d.list.textContent = 'No conversations yet';
-  const plugins = [
-    { name: 'example', sidecars: [{ sidecarId: 'example/panel', config: { displayName: '<Panel>' } }] },
-    { name: 'off', disabled: true, sidecars: [{ sidecarId: 'off/panel' }] },
-    { name: 'noui', sidecars: [{ sidecarId: 'noui/panel', config: { hasWebUi: false } }] },
-    { name: 'off2', sidecars: [{ sidecarId: 'off2/panel', userConfig: { enabled: false } }] },
-  ];
-  const bundled = [{ sidecarId: id, config: { displayName: 'Swarm' }, isBundled: true }];
-  const bridge = { resolveSidecarLink: target => target === id + '/' ? { ok: true } : null,
-    onSidecarLinkClick: target => opens.push(target) };
-  root.__reactContainer$test = { current: { memoizedProps: { value: { plugins } },
-    child: { memoizedProps: { value: { get: () => ({ provider: { getState: () => bundled } }), featureNames: ['extensibility'] } },
-      child: { memoizedProps: { value: bridge } } } } };
+
+  root.__reactContainer$test = {
+    current: {
+      memoizedProps: {
+        value: {
+          isBrowserPaneAvailable: browserPaneAvailable,
+          openUrlInBrowserPane: (url) => {
+            browserOpens.push(url);
+            return browserPaneResult;
+          },
+        },
+      },
+    },
+  };
+
   const section = () => left.querySelector('.ag-cs-sidebar-extensions');
-  const button = title => section()?.querySelectorAll('.ag-cs-ext-item').find(n => n.textContent === title);
+  const chatBtn = () => section()?.querySelector('.ag-cs-chat-nav-btn');
   const sync = () => r.syncLeftSidebar();
   const click = (target, extra = {}) => target.dispatch('click', { ...CLICK, ...extra });
   const folderClick = (target, extra = {}) => r.onEmptyProjectClick({
-    ...CLICK, target, preventDefault() {}, stopPropagation() {}, ...extra });
-  return { sandbox, cfg, r, el, tid, root, left, main, nav, newChat, projects, heading, plugins, bundled,
-    a, b, c, d, row, bridge, section, button, click, folderClick, opens, schedule, sweep, sync };
+    ...CLICK, target, preventDefault() {}, stopPropagation() {}, ...extra,
+  });
+
+  return {
+    sandbox, body, cfg, r, el, tid, root, left, main, nav, divider, newChat, projects, heading,
+    a, b, c, d, row, section, chatBtn, click, folderClick, browserOpens, externalOpens,
+    schedule, sweep, sync,
+  };
 }
 
 test('tree and collapse operate independently on isolated native folders; sweep restores original nodes', () => {
@@ -146,130 +173,201 @@ test('ambiguous tree/slot, non-disclosures, stale, untrusted and modified header
   assert.equal(f.section(), null, 'navigation after Projects is not a valid mount point');
 });
 
-test('count, order, native active state, collapse, language changes, provider disable, toggle and remount', () => {
-  const f = fixture();
+test('Chat sidebar entry mounts before hairline divider, opens & maximizes native browser pane, toggles back on second click, and cleans up', async () => {
+  const f = fixture({ withDivider: true });
+  const auxSplit = f.el('div', f.main, f.tid('aux-pane-split'));
+  const auxHost = f.el('div', auxSplit, { 'data-aux-pane-open': 'true', 'data-split-overlaid': 'false' });
+  const strip = f.el('div', auxHost, { 'data-side-panel-strip': '', 'data-active-tab-id': 'browser__1' });
+  let maxClicks = 0;
+  const maxBtn = f.el('button', auxHost, f.tid('toggle-maximize-pane'));
+  maxBtn.click = () => {
+    maxClicks += 1;
+    const overlaid = auxHost.getAttribute('data-split-overlaid') === 'true';
+    auxHost.setAttribute('data-split-overlaid', overlaid ? 'false' : 'true');
+  };
+
   f.sync(); f.sync();
-  const sec = f.section(), toggle = sec.querySelector('.ag-cs-ext-toggle');
-  assert.deepEqual(f.left.children, [f.nav, sec, f.projects]);
-  assert.equal(sec.querySelector('.ag-cs-ext-count').textContent, '2');
-  assert.equal(f.button('<Panel>').children.length, 0, 'host labels are text, not markup');
-  assert.equal(f.r.isOwnPluginNode(f.button('Swarm')), true);
+  const sec = f.section();
+  const btn = f.chatBtn();
+  assert.ok(sec && btn && strip);
+  assert.deepEqual(f.left.children, [f.nav, sec, f.divider, f.projects], 'inserts above hairline divider as native nav row');
+  assert.equal(btn.querySelector('.ag-cs-chat-nav-label').textContent, 'Chat');
+  assert.equal(f.r.isOwnPluginNode(btn), true);
   assert.equal(f.r.isOwnPluginNode(f.a.header), false);
-  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
-  f.click(toggle);
+
+  // Untrusted or modified click does nothing
+  f.click(btn, { isTrusted: false });
+  f.click(btn, { metaKey: true });
+  assert.deepEqual(f.browserOpens, []);
+  assert.deepEqual(f.externalOpens, []);
+
+  // Trusted click calls native openUrlInBrowserPane and auto-clicks toggle-maximize-pane
+  f.click(btn);
+  assert.deepEqual(f.browserOpens, ['https://gemini.google.com/app']);
+  assert.deepEqual(f.externalOpens, []);
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(maxClicks, 1, 'auto-maximizes native browser pane once');
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'true');
   f.sync();
-  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(sec.querySelector('.ag-cs-ext-list').hidden, true);
-  assert.deepEqual(f.opens, []);
-  f.click(toggle);
-  const side = f.el('div', f.main, { 'data-aux-pane-open': 'true' });
-  f.el('div', side, { 'data-side-panel-strip': '', 'data-active-tab-id': 'sidecar__' + id + '__/' });
+  assert.equal(btn.getAttribute('aria-current'), 'page');
+
+  // Clicking Chat again while already maximized on native browser toggles back cleanly
+  f.click(btn);
+  assert.equal(maxClicks, 2, 'second click unmaximizes native browser pane');
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false');
+  assert.equal(f.browserOpens.length, 1, 'toggle-back does not reopen URL');
   f.sync();
-  assert.equal(f.button('Swarm').getAttribute('aria-current'), 'page');
-  f.click(f.button('Swarm'));
-  assert.deepEqual(f.opens, [], 'clicking an active native pane never closes or reopens it');
-  f.sandbox.location.pathname = '/view/sidecar/example/panel';
+  assert.equal(btn.hasAttribute('aria-current'), false);
+
+  // Turning feature off removes sidebar entry cleanly
+  f.cfg.sidebarExtensionsSection = false;
   f.sync();
-  assert.equal(f.button('<Panel>').getAttribute('aria-current'), 'page');
-  assert.equal(f.button('Swarm').hasAttribute('aria-current'), false);
-  f.cfg.language = 'zh-CN';
-  f.plugins[0].disabled = true;
-  f.r.invalidateHostSidecarPluginsCache();
-  f.sync();
-  assert.equal(toggle.querySelector('.ag-cs-ext-label').textContent, '扩展');
-  assert.equal(f.button('<Panel>'), undefined);
-  assert.equal(toggle.querySelector('.ag-cs-ext-count').textContent, '1');
-  f.cfg.sidebarExtensionsSection = false; f.sync();
   assert.equal(f.section(), null);
   assert.equal(f.b.list.getAttribute('data-ag-cs-empty-placeholder'), 'hidden');
-  f.cfg.sidebarExtensionsSection = true; f.sync();
-  assert.notEqual(f.section(), sec);
-  f.r.teardownLeftSidebar();
-  assert.deepEqual(f.left.children, [f.nav, f.projects]);
+
+  // Re-enabling remounts cleanly; sweep removes plugin node
+  f.cfg.sidebarExtensionsSection = true;
+  f.sync();
+  assert.ok(f.chatBtn());
+  f.sweep();
+  assert.equal(f.section(), null);
+  assert.deepEqual(f.left.children, [f.nav, f.divider, f.projects]);
 });
 
-test('canvas capability selection accepts only an advertised scoped route and legal ID', () => {
-  const { canvasRoute } = fixture().r;
-  const prefix = '/view/sidecar/';
-  for (const key of [id, '$pluginId/$panelId', '$sidecarId']) {
-    const path = prefix + key;
-    const plan = canvasRoute({ [path]: {} }, id);
-    assert.equal(plan.to, path);
-    if (key === '$sidecarId') assert.equal(plan.params.sidecarId, id);
-    if (key.includes('pluginId')) assert.equal(plan.params.panelId, 'swarm_board');
-  }
-  for (const registry of [null, {}, { '/$': {} }, { '/view/sidecar/$': {} }, { [prefix + id]: false }, { [prefix + id]: { fullPath: '/other' } }, Object.create({ [prefix + id]: {} })]) {
-    assert.equal(canvasRoute(registry, id), null);
-  }
-  for (const bad of ['p/..', 'p/%2f', 'p//s', 'p?x/s', '__proto__', 'https://host', 'p/a#b']) {
-    assert.equal(canvasRoute({ [prefix + '$sidecarId']: {} }, bad), null);
-  }
+test('Chat falls back to openExternal when native browser pane is unavailable or returns false', () => {
+  const fUnavailable = fixture({ browserPaneAvailable: false });
+  fUnavailable.sync();
+  fUnavailable.click(fUnavailable.chatBtn());
+  assert.deepEqual(fUnavailable.browserOpens, []);
+  assert.deepEqual(fUnavailable.externalOpens, ['https://gemini.google.com/app']);
+
+  const fReturnedFalse = fixture({ browserPaneAvailable: true, browserPaneResult: false });
+  fReturnedFalse.sync();
+  fReturnedFalse.click(fReturnedFalse.chatBtn());
+  assert.deepEqual(fReturnedFalse.browserOpens, ['https://gemini.google.com/app']);
+  assert.deepEqual(fReturnedFalse.externalOpens, ['https://gemini.google.com/app']);
 });
 
-test('trusted explicit click uses discovered Fiber router once, reflects memory history, does not open the side panel', async () => {
-  const f = fixture();
-  const routesByPath = { '/view/sidecar/$sidecarId': {} };
-  const calls = [], state = { location: { pathname: '/home' } };
-  f.newChat.__reactFiber$test = { return: { memoizedProps: { value: { router: {
-    routesByPath, state, navigate: async plan => { calls.push(plan); state.location.pathname = '/view/sidecar/' + encodeURIComponent(id); },
-  } } } } };
-  f.sync();
-  const button = f.button('Swarm');
-  f.click(button, { isTrusted: false }); f.click(button, { metaKey: true });
-  assert.equal(calls.length, 0);
-  f.click(button); await turn();
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].params.sidecarId, id);
-  f.sync();
-  assert.equal(button.getAttribute('aria-current'), 'page');
-  f.click(button); await turn();
-  assert.equal(calls.length, 1);
-  assert.deepEqual(f.opens, []);
-});
+test('Chat reuses existing gemini.google.com browser tab, distinguishes non-Chat browser tabs, and exits cleanly', async () => {
+  const f = fixture({ withDivider: true });
+  const auxSplit = f.el('div', f.main, f.tid('aux-pane-split'));
+  const auxHost = f.el('div', auxSplit, { 'data-aux-pane-open': 'true', 'data-split-overlaid': 'false' });
+  const strip = f.el('div', auxHost, { 'data-side-panel-strip': '', 'data-active-tab-id': 'browser__other' });
+  const urlInput = f.el('input', auxHost, { 'data-testid': 'browser-url-input', value: 'https://github.com/' });
+  urlInput.value = 'https://github.com/';
 
-test('unknown or rejected full-canvas route uses single resolved panel fallback, never an arbitrary navigation', async () => {
-  const f = fixture(), calls = [];
-  const router = f.sandbox.__TSR_ROUTER__ = { routesByPath: { '/$': {} }, navigate: async req => {
-    calls.push(req); throw Error('not available');
-  } };
-  f.sync(); f.click(f.button('Swarm')); await turn();
-  assert.equal(calls.length, 0);
-  assert.deepEqual(f.opens, [id + '/']);
-  router.routesByPath = { ['/view/sidecar/' + id]: {} };
-  f.click(f.button('Swarm')); await turn();
-  assert.equal(calls.length, 1);
-  assert.deepEqual(f.opens, [id + '/', id + '/']);
-  f.click(f.button('<Panel>')); await turn();
-  assert.deepEqual(f.opens, [id + '/', id + '/'], 'an unresolved Sidecar link is not opened');
-});
+  let geminiTabClicks = 0;
+  const geminiTabBtn = f.el('button', strip, { 'data-tab-id': 'browser__gemini_1' });
+  geminiTabBtn.__reactFiber$1 = {
+    memoizedProps: {
+      tab: {
+        id: 'browser__gemini_1',
+        content: {
+          customView: {
+            serializedInputs: JSON.stringify({
+              tabId: 'browser__gemini_1',
+              entryUrl: 'https://gemini.google.com/app',
+            }),
+          },
+        },
+      },
+    },
+  };
+  geminiTabBtn.click = () => {
+    geminiTabClicks += 1;
+    strip.setAttribute('data-active-tab-id', 'browser__gemini_1');
+    urlInput.value = 'https://gemini.google.com/app';
+  };
 
-test('registry is revalidated at click; stale, disabled, torn-down or superseded requests do not open panels', async () => {
-  const f = fixture(), pending = [];
-  f.sandbox.__TSR_ROUTER__ = { routesByPath: { '/view/sidecar/$sidecarId': {} },
-    navigate: () => new Promise((_res, rej) => pending.push(rej)) };
+  const otherTabBtn = f.el('button', strip, { 'data-tab-id': 'browser__other' });
+  otherTabBtn.__reactFiber$1 = {
+    memoizedProps: {
+      tab: {
+        id: 'browser__other',
+        content: {
+          customView: {
+            serializedInputs: JSON.stringify({
+              tabId: 'browser__other',
+              entryUrl: 'https://github.com/',
+            }),
+          },
+        },
+      },
+    },
+  };
+
+  let maxClicks = 0;
+  const maxBtn = f.el('button', auxHost, f.tid('toggle-maximize-pane'));
+  maxBtn.click = () => {
+    maxClicks += 1;
+    const overlaid = auxHost.getAttribute('data-split-overlaid') === 'true';
+    auxHost.setAttribute('data-split-overlaid', overlaid ? 'false' : 'true');
+  };
+
+  let auxToggleClicks = 0;
+  const auxToggleBtn = f.el('button', auxHost, f.tid('toggle-aux-sidebar'));
+  auxToggleBtn.click = () => {
+    auxToggleClicks += 1;
+    const isOpen = auxHost.getAttribute('data-aux-pane-open') === 'true';
+    auxHost.setAttribute('data-aux-pane-open', isOpen ? 'false' : 'true');
+  };
+
+  let leftOpen = true;
+  let leftToggleClicks = 0;
+  const leftToggleBtn = f.el('button', f.root, { ...f.tid('sidebar-toggle'), 'aria-expanded': 'true' });
+  leftToggleBtn.click = () => {
+    leftToggleClicks += 1;
+    leftOpen = !leftOpen;
+    leftToggleBtn.setAttribute('aria-expanded', leftOpen ? 'true' : 'false');
+    f.left.style.width = leftOpen ? '281px' : '0px';
+  };
+
+  // Non-Chat maximized browser tab must NOT activate Chat indicator
+  auxHost.setAttribute('data-split-overlaid', 'true');
   f.sync();
-  const old = f.button('Swarm');
-  f.bundled[0].config.disabled = true;
-  f.click(old);
-  assert.equal(pending.length, 0);
+  const chatBtn = f.chatBtn();
+  assert.equal(f.r.isChatBrowserActive(), false, 'github.com browser tab is not Chat browser');
+  assert.equal(chatBtn.hasAttribute('aria-current'), false, 'Chat nav button is not highlighted for non-Gemini browser');
+
+  // Clicking Chat reuses existing Gemini tab without calling openUrlInBrowserPane again and collapses left sidebar
+  auxHost.setAttribute('data-split-overlaid', 'false');
+  f.click(chatBtn);
+  assert.equal(f.browserOpens.length, 0, 'does not spawn a duplicate Gemini browser tab');
+  assert.equal(geminiTabClicks, 1, 'activates existing Gemini browser tab');
+  assert.equal(leftToggleClicks, 1, 'collapses left sidebar via native sidebar-toggle on enter');
+  assert.equal(leftOpen, false);
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(maxClicks, 1, 'auto-maximizes reused Gemini tab');
   f.sync();
-  f.bundled[0].config.disabled = false;
-  f.r.invalidateHostSidecarPluginsCache(); f.sync();
-  f.click(old);
-  assert.equal(pending.length, 0);
-  f.click(f.button('Swarm')); f.click(f.button('Swarm'));
-  assert.equal(pending.length, 2);
-  pending[0](Error('old generation')); await turn();
-  assert.deepEqual(f.opens, []);
-  f.r.teardownLeftSidebar(); pending[1](Error('destroyed')); await turn();
-  assert.deepEqual(f.opens, []);
+  assert.equal(f.r.isChatBrowserActive(), true);
+  assert.equal(chatBtn.getAttribute('aria-current'), 'page');
+
+  // Exiting Chat mode unmaximizes, restores left sidebar, and closes the aux pane back to conversation
+  assert.equal(f.r.exitChatMode(), true);
+  assert.equal(maxClicks, 2);
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false');
+  assert.equal(leftToggleClicks, 2, 'restores left sidebar on exit when collapsed by Chat mode');
+  assert.equal(leftOpen, true);
+  await new Promise(r => setTimeout(r, 110));
+  assert.equal(auxToggleClicks, 1, 'collapses aux pane back to conversation after unmaximize');
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'false');
+
+  // If user manually re-opens left sidebar while in Chat mode, exiting does NOT re-collapse it
+  f.click(chatBtn);
+  assert.equal(leftOpen, false);
+  await new Promise(r => setTimeout(r, 20));
+  leftToggleBtn.click(); // user manually re-opens left sidebar
+  assert.equal(leftOpen, true);
+  const clicksBeforeExit = leftToggleClicks;
+  assert.equal(f.r.exitChatMode(), true);
+  assert.equal(leftToggleClicks, clicksBeforeExit, 'does not toggle left sidebar when user already reopened it');
+  assert.equal(leftOpen, true);
 });
 
 test('TanStack Virtual flat list tags project rows and active header, excludes standalone section, and clears on sweep', () => {
   const f = fixture();
   const listWrap = f.el('div', f.left, f.tid('conversation-list-sidebar'));
   const vList = f.el('div', listWrap);
-  // Deliberately out of visual Y order to verify translateY sorting + sticky header first
   const standaloneRow = f.el('div', vList, {
     ...f.tid('conversation-row-sidebar'),
     style: 'position: absolute; transform: translateY(200px)',
@@ -297,7 +395,6 @@ test('TanStack Virtual flat list tags project rows and active header, excludes s
     style: 'position: sticky; top: 0px',
   });
   f.el('h2', projSec, {}, 'Projects');
-  // Put sticky section header at index 0 to match real TanStack Virtual sticky header placement
   vList.insertBefore(projSec, vList.firstChild);
 
   f.sync();
@@ -311,110 +408,6 @@ test('TanStack Virtual flat list tags project rows and active header, excludes s
   assert.equal(p1Row1.getAttribute('data-ag-cs-tree-row'), null);
   assert.equal(p1Row2.getAttribute('data-ag-cs-tree-row'), null);
   assert.equal(p1Hdr.getAttribute('data-ag-cs-project-active'), null);
-});
-
-test('supports real /view/$viewId route, viewPath preservation, subpath activeCanvas matching, missing-view fallback, and >180 Fiber depth', async () => {
-  const f = fixture();
-  const { canvasRoute } = f.r;
-  const routesByPath = { '/view/$viewId': {}, '/view/$viewId/$': {} };
-  assert.equal(canvasRoute(routesByPath, id), null, 'missing viewPath must not fabricate "/" for /view/$viewId');
-  assert.equal(canvasRoute(routesByPath, id, ''), null, 'empty viewPath must not route to /view/$viewId');
-  assert.deepEqual(JSON.parse(JSON.stringify(canvasRoute(routesByPath, id, '/'))), {
-    to: '/view/$viewId',
-    params: { viewId: 'sidecar/' + id + ':/' },
-  });
-  assert.deepEqual(JSON.parse(JSON.stringify(canvasRoute(routesByPath, id, 'board'))), {
-    to: '/view/$viewId',
-    params: { viewId: 'sidecar/' + id + ':board' },
-  });
-  assert.deepEqual(JSON.parse(JSON.stringify(canvasRoute(routesByPath, id, '/board'))), {
-    to: '/view/$viewId',
-    params: { viewId: 'sidecar/' + id + ':/board' },
-  });
-  assert.equal(canvasRoute(routesByPath, id, '/../secret'), null);
-  assert.equal(canvasRoute(routesByPath, id, '/bad?x=1'), null);
-  assert.equal(canvasRoute(routesByPath, id, 'bad path'), null);
-
-  const calls = [];
-  const state = { location: { pathname: '/home' }, matches: [] };
-  let tail = {
-    memoizedProps: {
-      value: {
-        router: {
-          routesByPath,
-          state,
-          navigate: async plan => {
-            calls.push(plan);
-            state.location.pathname = '/view/' + encodeURIComponent(plan.params.viewId);
-          },
-        },
-      },
-    },
-  };
-  for (let i = 0; i < 220; i++) tail = { return: tail };
-  f.newChat.__reactFiber$test = tail;
-
-  // Without a declared view in uiConfig.views, /view/$viewId is skipped and host side-panel adapter is used once.
-  f.sync();
-  f.click(f.button('Swarm'));
-  await turn();
-  assert.equal(calls.length, 0);
-  assert.deepEqual(f.opens, [id + '/']);
-
-  // Relative rawViewPath is preserved verbatim (no forced leading slash).
-  f.bundled[0].config.uiConfig = { views: [{ path: 'board', entrypoint: 1, title: 'Swarm' }] };
-  f.r.invalidateHostSidecarPluginsCache();
-  f.sync();
-  const btn = f.button('Swarm');
-  f.click(btn);
-  await turn();
-  assert.equal(calls.length, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), {
-    to: '/view/$viewId',
-    params: { viewId: 'sidecar/' + id + ':board' },
-  });
-  f.sync();
-  assert.equal(btn.getAttribute('aria-current'), 'page');
-
-  // /view/$viewId/$ subpath keeps aria-current and clicking does not reset back to root.
-  state.location.pathname = '/view/' + encodeURIComponent('sidecar/' + id + ':board') + '/detail';
-  f.sync();
-  assert.equal(btn.getAttribute('aria-current'), 'page');
-  f.click(btn);
-  await turn();
-  assert.equal(calls.length, 1, 'subpage click must not re-navigate to root');
-
-  state.location.pathname = '/view/sidecar/' + id + ':board/detail/';
-  f.sync();
-  assert.equal(btn.getAttribute('aria-current'), 'page');
-
-  // Prefix without "/" boundary must not match.
-  state.location.pathname = '/view/sidecar/' + id + ':board2';
-  f.sync();
-  assert.equal(btn.hasAttribute('aria-current'), false);
-
-  state.location.pathname = '/view/%E0%A4%A';
-  f.sync();
-  assert.equal(btn.hasAttribute('aria-current'), false);
-
-  // router.state.matches params.viewId match works even without pathname match.
-  f.bundled[0].config.uiConfig = { views: [{ path: '/', entrypoint: 1, title: 'Swarm' }] };
-  f.r.invalidateHostSidecarPluginsCache();
-  state.location.pathname = '/other';
-  state.matches = [{ params: { viewId: 'sidecar/' + id + ':/' } }];
-  f.sync();
-  assert.equal(btn.getAttribute('aria-current'), 'page');
-  state.matches = [];
-
-  state.location.pathname = '/view/' + encodeURIComponent('sidecar/' + id + ':/') + '/detail';
-  f.sync();
-  assert.equal(btn.getAttribute('aria-current'), 'page');
-  state.location.pathname = '/view/sidecar/' + id + ':/';
-  f.sync();
-  assert.equal(btn.getAttribute('aria-current'), 'page');
-  state.location.pathname = '/view/sidecar/' + id + '://';
-  f.sync();
-  assert.equal(btn.getAttribute('aria-current'), 'page');
 });
 
 test('TanStack Virtual flat list collapses empty project placeholders (up to 6 nested wrappers), toggles on click, and ignores stale DOM on shift', () => {
@@ -435,7 +428,6 @@ test('TanStack Virtual flat list collapses empty project placeholders (up to 6 n
     'data-sidebar-section-drop-id': 'group-1',
     style: 'position: absolute; transform: translateY(50px)',
   });
-  // 6 nested wrapper layers inside the virtualized row
   let leaf = e1Placeholder;
   for (const tag of ['div', 'div', 'div', 'span', 'p', 'span']) leaf = f.el(tag, leaf);
   leaf.textContent = '还没有对话';
@@ -481,7 +473,6 @@ test('TanStack Virtual flat list collapses empty project placeholders (up to 6 n
   assert.equal(e1Hdr.getAttribute('data-ag-cs-empty-project'), 'collapsed');
   assert.equal(e1Placeholder.getAttribute('data-ag-cs-empty-placeholder'), 'hidden');
 
-  // Virtual list shift/insert between sync and click must pass through untouched.
   f.el('div', vList, {
     ...f.tid('conversation-row-sidebar'),
     style: 'position: absolute; transform: translateY(35px)',
@@ -493,4 +484,161 @@ test('TanStack Virtual flat list collapses empty project placeholders (up to 6 n
   f.sweep();
   assert.equal(e1Hdr.hasAttribute('data-ag-cs-empty-project'), false);
   assert.equal(e1Placeholder.hasAttribute('data-ag-cs-empty-placeholder'), false);
+});
+
+test('Chat mode preserves restore state across left sidebar unmount and restores host layout on feature disable or teardown', async () => {
+  const f = fixture({ withDivider: true });
+  const split = f.left.parentElement;
+  const auxSplit = f.el('div', f.main, f.tid('aux-pane-split'));
+  const auxHost = f.el('div', auxSplit, { 'data-aux-pane-open': 'false', 'data-split-overlaid': 'false' });
+  const strip = f.el('div', auxHost, { 'data-side-panel-strip': '', 'data-active-tab-id': 'browser__gemini' });
+  const urlInput = f.el('input', auxHost, { 'data-testid': 'browser-url-input', value: 'https://gemini.google.com/app' });
+  urlInput.value = 'https://gemini.google.com/app';
+
+  const geminiTabBtn = f.el('button', strip, { 'data-tab-id': 'browser__gemini' });
+  geminiTabBtn.__reactFiber$1 = {
+    memoizedProps: {
+      tab: {
+        id: 'browser__gemini',
+        content: {
+          customView: {
+            serializedInputs: JSON.stringify({
+              tabId: 'browser__gemini',
+              entryUrl: 'https://gemini.google.com/app',
+            }),
+          },
+        },
+      },
+    },
+  };
+  geminiTabBtn.click = () => {
+    strip.setAttribute('data-active-tab-id', 'browser__gemini');
+    urlInput.value = 'https://gemini.google.com/app';
+  };
+
+  let maxClicks = 0;
+  const maxBtn = f.el('button', auxHost, f.tid('toggle-maximize-pane'));
+  maxBtn.click = () => {
+    maxClicks += 1;
+    const overlaid = auxHost.getAttribute('data-split-overlaid') === 'true';
+    auxHost.setAttribute('data-split-overlaid', overlaid ? 'false' : 'true');
+  };
+
+  let auxToggleClicks = 0;
+  const auxToggleBtn = f.el('button', auxHost, f.tid('toggle-aux-sidebar'));
+  auxToggleBtn.click = () => {
+    auxToggleClicks += 1;
+    const isOpen = auxHost.getAttribute('data-aux-pane-open') === 'true';
+    auxHost.setAttribute('data-aux-pane-open', isOpen ? 'false' : 'true');
+  };
+
+  let leftOpen = true;
+  let leftToggleClicks = 0;
+  const leftToggleBtn = f.el('button', f.root, { ...f.tid('sidebar-toggle'), 'aria-expanded': 'true' });
+  leftToggleBtn.click = () => {
+    leftToggleClicks += 1;
+    leftOpen = !leftOpen;
+    leftToggleBtn.setAttribute('aria-expanded', leftOpen ? 'true' : 'false');
+    if (!leftOpen) {
+      // Simulate host React completely unmounting left sidebar DOM when collapsed
+      f.left.remove();
+    } else if (!f.left.parentElement) {
+      split.insertBefore(f.left, f.main);
+    }
+  };
+
+  f.sync();
+  const btn = f.chatBtn();
+  assert.ok(btn);
+
+  // 1. Entering Chat collapses and unmounts left sidebar; subsequent sync() must NOT wipe restore state or cancel maximize
+  f.click(btn);
+  assert.equal(leftOpen, false);
+  assert.equal(f.left.parentElement, null, 'left sidebar unmounted by host on collapse');
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'true');
+  f.sync(); // slot is null now!
+  assert.equal(f.section(), null, 'only section DOM is removed when sidebar unmounts');
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(maxClicks, 1, 'maximize retry must survive temporary sidebar unmount');
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'true');
+
+  // Exiting Chat via exitChatMode restores unmounted left sidebar and unmaximizes
+  assert.equal(f.r.exitChatMode(), true);
+  assert.equal(leftOpen, true, 'exitChatMode restores left sidebar after unmount');
+  assert.equal(f.left.parentElement, split);
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false');
+  await new Promise(r => setTimeout(r, 110));
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'false');
+
+  // 2. Disabling sidebarExtensionsSection while in Chat mode (even with sidebar unmounted & other sidebar features off) restores layout
+  f.cfg.sidebarPolish = false;
+  f.cfg.sidebarEmptyCollapse = false;
+  f.sync();
+  f.click(f.chatBtn());
+  assert.equal(leftOpen, false);
+  f.sync(); // unmounted -> section is now null
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'true');
+
+  f.cfg.sidebarExtensionsSection = false;
+  f.sync();
+  assert.equal(leftOpen, true, 'disabling sidebarExtensionsSection restores left sidebar');
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false', 'disabling sidebarExtensionsSection unmaximizes Chat pane');
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'false', 'disabling sidebarExtensionsSection closes plugin-opened aux pane');
+  assert.equal(f.section(), null);
+
+  // 3. Teardown during plugin unload (with runtime.destroyed = true) still restores Chat layout
+  f.cfg.sidebarExtensionsSection = true;
+  f.sync();
+  f.click(f.chatBtn());
+  assert.equal(leftOpen, false);
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'true');
+
+  f.r.destroyed = true;
+  f.r.teardownLeftSidebar();
+  assert.equal(leftOpen, true, 'teardown restores left sidebar even when runtime.destroyed is true');
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false', 'teardown unmaximizes Chat pane even when runtime.destroyed is true');
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'false', 'teardown closes plugin-opened aux pane');
+
+  // 4. Async restoring transition on disable: a subsequent sync tick while disabled must NOT cancel the scheduled 80ms aux-close retry
+  f.r.destroyed = false;
+  f.cfg.sidebarExtensionsSection = true;
+  f.sync();
+  f.click(f.chatBtn());
+  assert.equal(leftOpen, false);
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'true');
+  const origMaxClick = maxBtn.click;
+  maxBtn.click = () => {
+    origMaxClick();
+    // Simulate real Antigravity entering async 'restoring' transition when unmaximizing
+    auxSplit.setAttribute('data-split-transition', 'restoring');
+  };
+  f.cfg.sidebarExtensionsSection = false;
+  f.sync();
+  maxBtn.click = origMaxClick;
+  // Immediately run another sync tick while disabled (simulating scheduleSync next frame)
+  f.sync();
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false');
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'true', 'aux pane waits while restoring');
+  auxSplit.setAttribute('data-split-transition', '');
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal(auxHost.getAttribute('data-aux-pane-open'), 'false', 'subsequent disabled sync must not cancel scheduled 80ms aux-close retry');
+
+  // 5. If user manually maximized browser WITHOUT entering Chat via plugin, disable/teardown must NOT touch host layout
+  f.r.destroyed = false;
+  f.cfg.sidebarExtensionsSection = true;
+  f.sync();
+  auxHost.setAttribute('data-aux-pane-open', 'true');
+  auxHost.setAttribute('data-split-overlaid', 'true');
+  const maxBefore = maxClicks;
+  const leftBefore = leftToggleClicks;
+  const auxBefore = auxToggleClicks;
+  f.cfg.sidebarExtensionsSection = false;
+  f.sync();
+  f.r.teardownLeftSidebar();
+  assert.equal(maxClicks, maxBefore, 'must not unmaximize user-initiated browser pane');
+  assert.equal(leftToggleClicks, leftBefore, 'must not toggle left sidebar when plugin did not collapse it');
+  assert.equal(auxToggleClicks, auxBefore, 'must not close user-opened aux pane');
 });

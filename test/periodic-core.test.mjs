@@ -61,7 +61,8 @@ test('groupModelOptions maps Gemini 4 models accurately without colliding with O
   assert.equal(tileC.isAvailableInHost, false);
   assert.equal(tileC.isDisabledInHost, false);
   assert.equal(tileC.isSubscriptionLocked, true);
-  assert.match(tileC.spec.pricing, /\$2\.00/);
+  assert.match(tileC.spec.context, /64K output/);
+  assert.match(tileC.spec.pricing, /\$4\.00/);
 
   const tileNe = res.tiles.find((t) => t.symbol === 'Ne');
   assert.equal(tileNe.isHero, true);

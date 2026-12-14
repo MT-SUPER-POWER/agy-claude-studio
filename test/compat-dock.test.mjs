@@ -269,6 +269,7 @@ test('persistent Claude Studio dock stays pinned across Studio tab / closed aux 
         while (cur) {
           if (sel === '[data-testid="sidecar-iframe-slot"]' && cur.getAttribute('data-testid') === 'sidecar-iframe-slot') return cur;
           if (sel === '[data-testid="conversation-view"]' && cur.getAttribute('data-testid') === 'conversation-view') return cur;
+          if (sel === '[data-testid="aux-pane-split"]' && cur.getAttribute('data-testid') === 'aux-pane-split') return cur;
           if (sel === '[data-testid="agent-input-box"]' && cur.getAttribute('data-testid') === 'agent-input-box') return cur;
           if (sel === '[data-testid="toggle-aux-sidebar"]' && cur.getAttribute('data-testid') === 'toggle-aux-sidebar') return cur;
           if (sel === '[data-cascade-id]' && cur.hasAttribute('data-cascade-id')) return cur;
@@ -288,11 +289,15 @@ test('persistent Claude Studio dock stays pinned across Studio tab / closed aux 
           if (p === '[data-side-panel-strip]') return c.hasAttribute('data-side-panel-strip');
           if (p === '[data-testid="toggle-aux-sidebar"]') return c.getAttribute('data-testid') === 'toggle-aux-sidebar';
           if (p === '[data-testid="toggle-maximize-pane"]') return c.getAttribute('data-testid') === 'toggle-maximize-pane';
+          if (p === '[data-testid="browser-url-input"]') return c.getAttribute('data-testid') === 'browser-url-input';
+          if (p === '[data-testid="ag-cs-dock-chat-exit-btn"]') return c.getAttribute('data-testid') === 'ag-cs-dock-chat-exit-btn';
           if (p === '[data-testid="side-panel-new-tab-button"]') return c.getAttribute('data-testid') === 'side-panel-new-tab-button';
           if (p === 'iframe[src*="agy-claude-studio--studio"]') return c.tagName === 'IFRAME' && String(c.getAttribute('src') || '').includes('agy-claude-studio--studio');
           if (p === '[data-ag-cs-dock-open]') return c.hasAttribute('data-ag-cs-dock-open');
           if (p === '[data-ag-cs-dock-solo]') return c.hasAttribute('data-ag-cs-dock-solo');
           if (p === '[data-ag-cs-dock-aux-max]') return c.hasAttribute('data-ag-cs-dock-aux-max');
+          if (p === '[data-ag-cs-dock-chat-mode]') return c.hasAttribute('data-ag-cs-dock-chat-mode');
+          if (p === '[data-ag-cs-chat-mode]') return c.hasAttribute('data-ag-cs-chat-mode');
           if (p === '[data-ag-cs-docked-slot]') return c.hasAttribute('data-ag-cs-docked-slot');
           if (p === '[data-ag-cs-dock-hidden]') return c.hasAttribute('data-ag-cs-dock-hidden');
           if (p === '.ag-cs-pinned-dock') return c.classList.contains('ag-cs-pinned-dock');
@@ -618,34 +623,75 @@ test('persistent Claude Studio dock stays pinned across Studio tab / closed aux 
     assert.equal(split.hasAttribute('data-ag-cs-dock-solo'), false, 'Other plugin opens Column 3 alongside pinned Studio dock');
     assert.equal(studioSlot.getAttribute('data-ag-cs-docked-slot'), '1');
 
-    // 5d. Maximizing the right aux pane (e.g. fullscreen image/file viewer) hides the pinned Studio dock & iframe
-    // during maximizing, settled overlaid, and restoring transitions, then restores cleanly without losing state
+    // 5d. Maximizing the right aux pane (e.g. fullscreen browser/file viewer) keeps the pinned Studio dock & iframe
+    // visible on the right across maximizing, settled overlaid, and restoring transitions; collapsing while maximized
+    // uses the slim 28px rail (not 0px hidden toolbar), and Chat browser mode shows the Dock bottom exit button.
     chatCol.setAttribute('data-split-overlaid', 'true');
     split.setAttribute('data-split-transition', 'maximizing');
     sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, pinRightPane: 'studio', pinnedToolbarPlugins: [] });
     assert.equal(split.getAttribute('data-ag-cs-dock-aux-max'), '1', 'Marks split aux-maximized during maximize');
-    assert.equal(studioSlot.hasAttribute('data-ag-cs-docked-slot'), false, 'Releases docked slot while aux pane is maximized');
-    assert.equal(studioSlot.getAttribute('data-ag-cs-dock-hidden'), '1', 'Hides Studio iframe while aux pane is maximized');
+    assert.equal(studioSlot.getAttribute('data-ag-cs-docked-slot'), '1', 'Keeps Studio docked while aux pane is maximized');
+    assert.equal(studioSlot.hasAttribute('data-ag-cs-dock-hidden'), false, 'Does not hide Studio iframe while aux pane is maximized');
     assert.equal(sandbox.window.__agClaudeStudio.getState().pinnedDockAuxMaximized, true);
+    assert.equal(dockEl.hasAttribute('data-ag-cs-chat-mode'), false, 'Non-browser maximized pane does not show Chat exit footer');
 
-    // Settled maximized state (transition cleared, data-split-overlaid remains)
+    // Settled maximized state (transition cleared, data-split-overlaid remains; host also sets
+    // visibility: hidden on the overlaid conversation-view underneath — Dock must stay mounted!)
     split.removeAttribute('data-split-transition');
+    chatCol.style.visibility = 'hidden';
     sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, pinRightPane: 'studio', pinnedToolbarPlugins: [] });
-    assert.equal(split.getAttribute('data-ag-cs-dock-aux-max'), '1', 'Stays hidden while aux pane remains overlaid');
-    assert.equal(studioSlot.getAttribute('data-ag-cs-dock-hidden'), '1');
+    assert.equal(split.getAttribute('data-ag-cs-dock-aux-max'), '1', 'Marks split aux-maximized while overlaid');
+    assert.equal(split.querySelector('.ag-cs-pinned-dock'), dockEl, 'Keeps Studio Dock mounted even when overlaid conversation-view has visibility: hidden');
+    assert.equal(studioSlot.getAttribute('data-ag-cs-docked-slot'), '1', 'Keeps Studio docked while aux pane remains overlaid');
+    assert.equal(studioSlot.hasAttribute('data-ag-cs-dock-hidden'), false);
+
+    // Chat browser maximized mode activates Dock bottom exit button only for gemini.google.com tabs
+    const urlInput = auxWrap.appendChild(makeEl('input', { attrs: { 'data-testid': 'browser-url-input', value: 'https://gemini.google.com/app' } }));
+    urlInput.value = 'https://gemini.google.com/app';
+    let maxToggleClicks = 0;
+    const maxToggleBtn = topControlsInner.querySelector('[data-testid="toggle-maximize-pane"]');
+    const onMaxToggleClick = () => {
+      maxToggleClicks += 1;
+      chatCol.removeAttribute('data-split-overlaid');
+    };
+    maxToggleBtn.addEventListener('click', onMaxToggleClick);
+    strip.setAttribute('data-active-tab-id', 'browser__google');
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, pinRightPane: 'studio', sidebarExtensionsSection: true, pinnedToolbarPlugins: [] });
+    assert.equal(dockEl.getAttribute('data-ag-cs-chat-mode'), '1', 'Marks Dock in Chat mode when maximized on gemini.google.com');
+    assert.equal(split.getAttribute('data-ag-cs-dock-chat-mode'), '1');
+    assert.equal(sandbox.window.__agClaudeStudio.getState().pinnedDockChatMode, true);
+    const exitChatBtn = dockEl.querySelector('[data-testid="ag-cs-dock-chat-exit-btn"]');
+    assert.ok(exitChatBtn, 'Renders Exit Chat Mode button in Dock footer');
+
+    // Switching URL to a non-Chat site hides the Chat exit button while keeping Dock visible
+    urlInput.value = 'https://github.com/eosglyph/agy-claude-studio';
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, pinRightPane: 'studio', sidebarExtensionsSection: true, pinnedToolbarPlugins: [] });
+    assert.equal(dockEl.hasAttribute('data-ag-cs-chat-mode'), false, 'Hides Chat exit footer on non-Gemini browser tabs');
+    assert.equal(studioSlot.getAttribute('data-ag-cs-docked-slot'), '1', 'Keeps Studio Dock visible for non-Chat browser tabs too');
+
+    // Switch back to Gemini and click Exit Chat Mode button
+    urlInput.value = 'https://gemini.google.com/app';
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, pinRightPane: 'studio', sidebarExtensionsSection: true, pinnedToolbarPlugins: [] });
+    assert.equal(dockEl.getAttribute('data-ag-cs-chat-mode'), '1');
+    exitChatBtn.click();
+    assert.equal(maxToggleClicks, 1, 'Exit Chat Mode button clicks toggle-maximize-pane');
+    urlInput.remove();
+    strip.setAttribute('data-active-tab-id', 'sidecar__swarm/swarm_board__/');
 
     // Restoring transition (data-split-overlaid removed, data-split-transition="restoring" still active)
     chatCol.removeAttribute('data-split-overlaid');
+    chatCol.style.visibility = '';
     split.setAttribute('data-split-transition', 'restoring');
     sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, pinRightPane: 'studio', pinnedToolbarPlugins: [] });
-    assert.equal(split.getAttribute('data-ag-cs-dock-aux-max'), '1', 'Keeps Studio hidden during restoring slide animation');
-    assert.equal(studioSlot.getAttribute('data-ag-cs-dock-hidden'), '1');
+    assert.equal(split.getAttribute('data-ag-cs-dock-aux-max'), '1', 'Keeps aux-max marker during restoring slide animation');
+    assert.equal(studioSlot.getAttribute('data-ag-cs-docked-slot'), '1', 'Keeps Studio docked during restoring slide animation');
+    assert.equal(dockEl.hasAttribute('data-ag-cs-chat-mode'), false, 'Hides Chat exit footer once restoring begins');
 
-    // Settled restored state -> re-docks Studio cleanly
+    // Settled restored state -> clears aux-max marker cleanly
     split.removeAttribute('data-split-transition');
     sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, pinRightPane: 'studio', pinnedToolbarPlugins: [] });
     assert.equal(split.hasAttribute('data-ag-cs-dock-aux-max'), false, 'Clears aux-max attribute once restored');
-    assert.equal(studioSlot.getAttribute('data-ag-cs-docked-slot'), '1', 'Re-docks Studio iframe after restore');
+    assert.equal(studioSlot.getAttribute('data-ag-cs-docked-slot'), '1', 'Keeps Studio iframe docked after restore');
     assert.equal(studioSlot.hasAttribute('data-ag-cs-dock-hidden'), false);
     assert.equal(sandbox.window.__agClaudeStudio.getState().pinnedDockAuxMaximized, false);
 
@@ -692,9 +738,14 @@ test('persistent Claude Studio dock stays pinned across Studio tab / closed aux 
     chatCol.setAttribute('data-split-overlaid', 'true');
     sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, pinRightPane: 'studio', pinnedToolbarPlugins: [] });
     assert.equal(split.getAttribute('data-ag-cs-dock-aux-max'), '1');
+    // Collapsing while maximized keeps slim 28px rail (never 0px toolbar-collapsed behind overlaid pane)
     sandbox.window.__agClaudeStudio.setPinnedDockCollapsed(true);
+    assert.equal(dockEl.classList.contains('is-toolbar-collapsed'), false, 'Uses slim 28px rail instead of covered toolbar when collapsing during maximize');
+    assert.equal(split.style.getPropertyValue('--ag-cs-dock-w'), '28px');
     assert.equal(studioSlot.getAttribute('data-ag-cs-dock-hidden'), '1');
-    assert.ok(titlebarToolbar.querySelector('.ag-cs-dock-toolbar-btn'), 'Toolbar button mounted before remove');
+    chatCol.removeAttribute('data-split-overlaid');
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, pinRightPane: 'studio', pinnedToolbarPlugins: [] });
+    assert.ok(titlebarToolbar.querySelector('.ag-cs-dock-toolbar-btn'), 'Toolbar button mounted once unmaximized');
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox);
     assert.equal(winListeners.get('message').length, 0, 'both width and theme listeners removed');
     assert.equal(split.style.getPropertyValue('--ag-cs-dock-w'), '');
@@ -703,6 +754,7 @@ test('persistent Claude Studio dock stays pinned across Studio tab / closed aux 
     assert.equal(split.hasAttribute('data-ag-cs-dock-open'), false);
     assert.equal(split.hasAttribute('data-ag-cs-dock-solo'), false);
     assert.equal(split.hasAttribute('data-ag-cs-dock-aux-max'), false);
+    assert.equal(split.hasAttribute('data-ag-cs-dock-chat-mode'), false);
     assert.equal(split.style.getPropertyValue('--ag-cs-dock-solo-pr'), '');
     assert.equal(studioSlot.hasAttribute('data-ag-cs-docked-slot'), false);
     assert.equal(studioSlot.hasAttribute('data-ag-cs-dock-hidden'), false);
