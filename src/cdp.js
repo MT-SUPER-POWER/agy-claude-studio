@@ -156,9 +156,13 @@ const DEFAULT_CONFIG = {
   pinRightPane: 'studio',
   usageStatsEnabled: true,
   inlineStats: true,
+  footerLayout: 'compact',
+  cacheTtlHint: false,
   ringMode: 'quota',
+  quotaCycleMode: 'auto',
   quotaRingStyle: 'claude',
   nativeContextRing: 'auto',
+  ringOrder: 'native-left',
   turnBadges: true,
   hudTopBar: true,
   hudTopBarMode: 'remaining',
@@ -222,9 +226,13 @@ const CONFIG_VALIDATORS = {
   pinRightPane: ['off', 'studio'],
   usageStatsEnabled: 'boolean',
   inlineStats: 'boolean',
+  footerLayout: ['compact', 'centered'],
+  cacheTtlHint: 'boolean',
   ringMode: ['quota', 'quota-used', 'context', 'context-used', 'off'],
-  quotaRingStyle: ['claude', 'apple'],
+  quotaCycleMode: ['auto', '5h', 'weekly'],
+  quotaRingStyle: ['claude', 'apple', 'single'],
   nativeContextRing: ['hide', 'auto'],
+  ringOrder: ['native-left', 'studio-left'],
   turnBadges: 'boolean',
   hudTopBar: 'boolean',
   hudTopBarMode: ['remaining', 'used'],
@@ -1069,12 +1077,11 @@ function nonNegNum(val) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-function sanitizeUsageCacheRecord(raw, fallbackId = '') {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (!raw.days || typeof raw.days !== 'object' || Array.isArray(raw.days)) return null;
+function sanitizeUsageDays(rawDays) {
   const days = Object.create(null);
+  if (!rawDays || typeof rawDays !== 'object' || Array.isArray(rawDays)) return days;
   let dayCount = 0;
-  for (const [dk, dayRaw] of Object.entries(raw.days)) {
+  for (const [dk, dayRaw] of Object.entries(rawDays)) {
     if (dayCount >= 2000) break;
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dk) || !dayRaw || typeof dayRaw !== 'object' || Array.isArray(dayRaw)) continue;
     const hours = new Array(24).fill(0);
@@ -1110,6 +1117,13 @@ function sanitizeUsageCacheRecord(raw, fallbackId = '') {
     };
     dayCount += 1;
   }
+  return days;
+}
+
+function sanitizeUsageCacheRecord(raw, fallbackId = '') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!raw.days || typeof raw.days !== 'object' || Array.isArray(raw.days)) return null;
+  const days = sanitizeUsageDays(raw.days);
   const cascadeId = typeof raw.cascadeId === 'string' && raw.cascadeId.length <= 128 ? raw.cascadeId : fallbackId;
   const out = {
     cascadeId,
@@ -1130,6 +1144,14 @@ function sanitizeUsageCacheRecord(raw, fallbackId = '') {
     if (typeof out.homeVersion === 'string' && out.homeVersion.endsWith('|false')) {
       out.homeVersion = out.homeVersion.slice(0, -6) + '|true';
     }
+  }
+  const forkParentRaw = typeof raw.forkParentId === 'string' ? raw.forkParentId.trim() : '';
+  if (forkParentRaw && isSafeCacheKey(forkParentRaw, 128) && forkParentRaw !== cascadeId) {
+    out.forkParentId = forkParentRaw;
+  }
+  if (out.forkParentId && raw.ownDays && typeof raw.ownDays === 'object' && !Array.isArray(raw.ownDays)) {
+    out.ownDays = sanitizeUsageDays(raw.ownDays);
+    out.ownCalls = Math.floor(nonNegNum(raw.ownCalls));
   }
   return out;
 }
@@ -1692,7 +1714,7 @@ function readPinnedPluginIcons(pinnedSidecarIds, opts = {}) {
   return out;
 }
 
-const FRAME_EARLY_SKIP_GUARD_JS = `const _agSkip=(()=>{const g=globalThis,l=g.location,p=(l?.protocol||'').toLowerCase();if(!p)return 0;if(/^(about|blob|data|chrome(-extension)?|devtools|vscode-webview|agy-favicon):$/.test(p))return 1;let u,sf=0;try{u=l.href&&new URL(l.href)}catch{}try{const w=g.window;sf=!!w?.top&&w.top!=w}catch{sf=1}if(p=='plugin:')return!/^swarm--/i.test(l.hostname||l.host||u?.hostname||'')&&!/^plugin:\\/\\/swarm--/i.test(l.href||'');const pn=l.pathname||u?.pathname||'';if(/^(vscode-)?file:$/.test(p))return sf||/\\.pdf$/i.test(pn);return /^https?:$/.test(p)&&sf?!/^(127\\.0\\.0\\.1|localhost|\\[?::1\\]?)$/i.test(l.hostname||u?.hostname||'')||!(/[?&]extension(View|Variant)(=|&|$)/i.test(u?.search||l.search||'')||/\\/c\\/[\\da-f]{8}(-[\\da-f]{4}){3}-[\\da-f]{12}(\\/|$)/i.test(pn)):0})();`;
+const FRAME_EARLY_SKIP_GUARD_JS = `(()=>{let g=globalThis,l=g.location||{},p=l.protocol,u=l,f,r=l.href;if(/^(about|blob|data|chrome(-extension)?|devtools|vscode-webview|agy-favicon):$/i.test(p))return 1;try{u=new URL(r)}catch{}let n=l.pathname||u.pathname,h=l.hostname,s=h||u.hostname;try{let w=g.window,t=w?.top;f=t&&t!=w}catch{f=1}if(/^plugin:$/i.test(p))return!/^swarm--/i.test(h||l.host||s)&&!/^plugin:\\/\\/swarm--/i.test(r);if(/^(vscode-)?file:$/i.test(p))return f||/\\.pdf$/i.test(n);return/^https?:$/i.test(p)&&f&&(!/^(127\\.0\\.0\\.1|localhost|::1|\\[::1\\])$/i.test(s)||!(/(^\\?|&)extension(View|Variant)(=|&|$)/i.test(u.search||l.search)||/\\/c\\/[\\da-f]{8}(-[\\da-f]{4}){3}-[\\da-f]{12}(\\/|$)/i.test(n)))})()`;
 
 // Only renderer switches and precomputed display overrides may cross the CDP boundary.
 // In particular, never serialize credentials, endpoints, or prompts from ai-translate.json.
@@ -1710,8 +1732,7 @@ function buildInjectExpression(customConfig) {
   const bundle = readRuntimeBundle();
   const codeHash = computeHash(bundle);
   return `(() => {
-    ${FRAME_EARLY_SKIP_GUARD_JS}
-    if (_agSkip) {
+    if (${FRAME_EARLY_SKIP_GUARD_JS}) {
       return { version: ${JSON.stringify(PLUGIN_VERSION)}, status: 'skipped-non-host', state: null };
     }
     const css = ${JSON.stringify(css)};
@@ -1871,7 +1892,6 @@ function buildConfigScriptExpression(customConfig, expectedCodeHash) {
   delete payload.autoRelaunchWithCdp;
   delete payload.exitOnHostClose;
   delete payload.receivePrerelease;
-  if (payload.pollIntervalMs === DEFAULT_CONFIG.pollIntervalMs) delete payload.pollIntervalMs;
   if (payload.compactPreset !== 'custom') delete payload.compactCustomText;
   payload.i18nOptOutSelectors = Array.isArray(extraOptOut) ? extraOptOut : [];
   payload.periodicOverride = periodicOverride || null;
@@ -1885,7 +1905,7 @@ function buildConfigScriptExpression(customConfig, expectedCodeHash) {
     payload.i18nPackOverride = null;
     payload.i18nPackHash = '';
   }
-  const encode = (details = '') => `(()=>{${FRAME_EARLY_SKIP_GUARD_JS}if(_agSkip)return null;const c=${JSON.stringify(payload)},h=c.codeHash,a=window.__agClaudeStudio;globalThis.__agCsOverrideConfig=c;if(a?.refreshConfig&&(!h||a.codeHash===h)){a.refreshConfig(c);return{status: 'refreshed'${details}}}})()`;
+  const encode = (details = '') => `(()=>{if(${FRAME_EARLY_SKIP_GUARD_JS})return null;const c=${JSON.stringify(payload)},h=c.codeHash,a=window.__agClaudeStudio;globalThis.__agCsOverrideConfig=c;if(a?.refreshConfig&&(!h||a.codeHash===h))return a.refreshConfig(c),{status: 'refreshed'${details}}})()`;
   let script = encode(`,version:${JSON.stringify(PLUGIN_VERSION)},state:a.getState?.()||null`);
   if (script.length >= 3072) {
     delete payload.pinnedPluginIcons;
