@@ -200,7 +200,7 @@
       if (!itemDef) return null;
       const [labelText, rawDescText, options] = itemDef;
       const crossDepHint =
-        (key === 'footerLayout' || key === 'ringOrder') && cfg?.composerRestyle === false
+        (key === 'footerLayout' || key === 'ringOrder' || key === 'orchestratorCompactIcon') && cfg?.composerRestyle === false
           ? t.subCluster?.requiresComposerRestyle || ''
           : '';
       const descText = crossDepHint || rawDescText;
@@ -1055,13 +1055,37 @@
           }
 
           if (key === 'effortSliderStyle') {
+            consumedKeys.add('effortDockPill');
             consumedKeys.add('effortAccent');
             const mainRow = buildStandardRow('effortSliderStyle', cfg, t, statsOn);
-            if (cfg.effortSliderStyle === 'claude') {
+            const showDockPill = !isRowCollapsedByParent('effortDockPill', cfg);
+            const showAccent = !isRowCollapsedByParent('effortAccent', cfg);
+            if (showDockPill || showAccent) {
               const cluster = createClusterWrapper('effortSliderStyle');
               if (mainRow) cluster.appendChild(mainRow);
-              const accentRow = buildStandardRow('effortAccent', cfg, t, statsOn, { attached: true, smallSwitch: true });
-              if (accentRow) cluster.appendChild(accentRow);
+              if (showDockPill) {
+                const dockRow = buildStandardRow('effortDockPill', cfg, t, statsOn, { attached: true, smallSwitch: true });
+                if (dockRow) cluster.appendChild(dockRow);
+              }
+              if (showAccent) {
+                const accentRow = buildStandardRow('effortAccent', cfg, t, statsOn, { attached: true, smallSwitch: true });
+                if (accentRow) cluster.appendChild(accentRow);
+              }
+              body.appendChild(cluster);
+            } else if (mainRow) {
+              body.appendChild(mainRow);
+            }
+            continue;
+          }
+
+          if (key === 'orchestratorSwitch') {
+            consumedKeys.add('orchestratorCompactIcon');
+            const mainRow = buildStandardRow('orchestratorSwitch', cfg, t, statsOn);
+            if (!isRowCollapsedByParent('orchestratorCompactIcon', cfg)) {
+              const cluster = createClusterWrapper('orchestratorSwitch');
+              if (mainRow) cluster.appendChild(mainRow);
+              const iconRow = buildStandardRow('orchestratorCompactIcon', cfg, t, statsOn, { attached: true, smallSwitch: true });
+              if (iconRow) cluster.appendChild(iconRow);
               body.appendChild(cluster);
             } else if (mainRow) {
               body.appendChild(mainRow);

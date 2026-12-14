@@ -363,6 +363,7 @@
   let lastAppliedLang = '';
   let lastAppliedI18nPackKey = 'none';
   let lastTranslationDepth = 'full';
+  let lastHudPolishAttr = '';
 
   function computeI18nPackKey(pack, hash) {
     if (!pack) return 'none';
@@ -815,8 +816,20 @@
     }
     removeHtmlAttr('data-ag-cs-hud-compact');
     setHtmlAttr('data-ag-cs-effort-slider', nextEffortEnabled ? 'on' : 'off');
-    setHtmlAttr('data-ag-cs-effort-accent', runtime.cfg.effortAccent === false ? 'off' : 'on');
+    const effortStyleMode = effortCore?.normalizeEffortStyle
+      ? effortCore.normalizeEffortStyle(runtime.cfg.effortSliderStyle)
+      : runtime.cfg.effortSliderStyle === 'claude'
+      ? 'claude'
+      : 'chatgpt';
+    setHtmlAttr('data-ag-cs-effort-accent', effortStyleMode === 'claude' && runtime.cfg.effortAccent === false ? 'off' : 'on');
     setHtmlAttr('data-ag-cs-periodic', runtime.cfg.periodicSelector === false ? 'off' : 'on');
+    setHtmlAttr('data-ag-cs-orch-icon', runtime.cfg.orchestratorSwitch !== false && runtime.cfg.orchestratorCompactIcon === true ? 'on' : 'off');
+    const nextHudPolishAttr = isUsageStatsEnabled() && runtime.cfg.hudPolish === true ? 'on' : 'off';
+    setHtmlAttr('data-ag-cs-hud-polish', nextHudPolishAttr);
+    if (lastHudPolishAttr && lastHudPolishAttr !== nextHudPolishAttr) {
+      refreshOpenContextPopover();
+    }
+    lastHudPolishAttr = nextHudPolishAttr;
     setHtmlAttr('data-ag-cs-lang', lang);
     const isCjk = i18nCore && typeof i18nCore.isCjkLanguage === 'function' ? i18nCore.isCjkLanguage(lang) : isZh();
     if (isCjk) setHtmlAttr('data-ag-cs-cjk', '1');

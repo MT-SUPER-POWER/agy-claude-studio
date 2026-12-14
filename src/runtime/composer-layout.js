@@ -11,12 +11,24 @@
     singleRingSvg, dualRingSvg, renderContextPopoverContent, positionPopoverAboveAnchor,
     openContextPopover, fetchActiveConvo, syncCrab, clearTurnBadges, syncTurnBadges,
     hasAnySurroundHudEnabled, syncSurroundHud, closeEffortPopover, getModelFiberProps,
-    stripEffortBadgeSuffix, findModelEffortBadgeSpan, isModelButtonLocked, syncPeriodicTrigger,
-    syncOrchestratorSwitch, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
+    stripEffortBadgeSuffix, findModelEffortBadgeSpan, clearInlineEffortBadge, isModelButtonLocked, syncPeriodicTrigger,
+    syncOrchestratorSwitch, syncEffortSwitch, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
     syncPinRightPane, setAttrIfChanged, removeAttrIfPresent,
     findHomeRoot, isHomeComposer, isHostViewHidden, pickPrimaryComposer,
     requestAnimationFrame, cancelAnimationFrame,
   } = runtime;
+
+  // Icons adapted from Lucide (https://lucide.dev), ISC License
+  const STAT_ICON_TURNS = '<svg class="ag-cs-stat-svg is-turns" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
+  const STAT_ICON_SPEED = '<svg class="ag-cs-stat-svg is-speed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>';
+  const STAT_ICON_TOTAL = '<svg class="ag-cs-stat-svg is-total" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2"/></svg>';
+  const STAT_ICON_CACHE = '<svg class="ag-cs-stat-svg is-cache" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>';
+  const STAT_SPECS = [
+    ['ag-cs-stat-turns', STAT_ICON_TURNS],
+    ['ag-cs-stat-speed', STAT_ICON_SPEED],
+    ['ag-cs-stat-total', STAT_ICON_TOTAL],
+    ['ag-cs-stat-cache', STAT_ICON_CACHE],
+  ];
 
   const SEASONAL_SNOW_PROPS = ['--ag-cs-snow-top', '--ag-cs-snow-bottom'];
   const SEASONAL_FROST_PROPS = ['--ag-cs-frost-top', '--ag-cs-frost-bottom'];
@@ -624,35 +636,33 @@
         syncCompactGuideHint(card, ui);
       }
 
-      // 2. Effort level accent badge inside [data-testid="model-selector-trigger"]
+      // 2. Sync model controls & Effort trigger/badge inside [data-testid="model-selector-trigger"]
       const modelBtn = card.querySelector('[data-testid="model-selector-trigger"]');
-      if (modelBtn) {
-        if (!isEffortSliderEnabled()) {
-          effortCutCache.delete(modelBtn);
-          if (
-            modelBtn._agCsHasEffortTagged ||
-            modelBtn.hasAttribute('data-ag-cs-has-effort') ||
-            modelBtn.style?.getPropertyValue?.('--ag-cs-effort-cut')
-          ) {
-            if (runtime.openEffortPop && runtime.openEffortModelBtn === modelBtn) {
-              closeEffortPopover();
-            }
-            for (const el of modelBtn.querySelectorAll('.ag-cs-effort-badge, [data-ag-cs-effort]')) {
-              if (el.hasAttribute('data-ag-cs-effort')) el.removeAttribute('data-ag-cs-effort');
-              if (el.classList.contains('ag-cs-effort-badge')) el.classList.remove('ag-cs-effort-badge');
-            }
-            if (modelBtn.hasAttribute('data-ag-cs-has-effort')) {
-              modelBtn.removeAttribute('data-ag-cs-has-effort');
-            }
-            if (modelBtn.style?.getPropertyValue?.('--ag-cs-effort-cut')) {
-              modelBtn.style.removeProperty('--ag-cs-effort-cut');
-            }
-            modelBtn._agCsHasEffortTagged = false;
-          }
+      const isHomeCard = isHomeComposer(card, home);
+      const footer = card.querySelector('.agy-composer-footer') ||
+        (isHomeCard ? card.querySelector('[data-testid="input-box-bottom-toolbar"]') : null);
+      syncPeriodicTrigger(card, footer, modelBtn);
+      syncOrchestratorSwitch(card, footer, modelBtn);
+      if (typeof syncEffortSwitch === 'function') syncEffortSwitch(card, footer, modelBtn);
+      if (
+        runtime.openEffortPop &&
+        (runtime.openEffortCard === card || (modelBtn && runtime.openEffortModelBtn === modelBtn))
+      ) {
+        if (typeof runtime.syncOpenEffortPopoverFromLive === 'function') {
+          runtime.syncOpenEffortPopoverFromLive(modelBtn, null);
         } else {
-        if (isModelButtonLocked(modelBtn) && runtime.openEffortPop && runtime.openEffortModelBtn === modelBtn) {
-          closeEffortPopover();
+          const lockedNow = Boolean(!modelBtn || !modelBtn.isConnected || isModelButtonLocked(modelBtn));
+          const btnSwapped = Boolean(modelBtn && runtime.openEffortModelBtn && runtime.openEffortModelBtn !== modelBtn);
+          if (lockedNow || btnSwapped) closeEffortPopover();
         }
+      }
+      if (modelBtn) {
+        if (!isEffortSliderEnabled() || modelBtn.getAttribute('data-ag-cs-effort-docked') === '1') {
+          if (!isEffortSliderEnabled() && runtime.openEffortPop && runtime.openEffortModelBtn === modelBtn) {
+            closeEffortPopover();
+          }
+          clearInlineEffortBadge(modelBtn, { closeInlinePopover: true });
+        } else {
         const sub = findModelEffortBadgeSpan(modelBtn, { preferTagged: false });
         for (const el of modelBtn.querySelectorAll('.ag-cs-effort-badge, [data-ag-cs-effort]')) {
           if (el !== sub) {
@@ -700,7 +710,7 @@
           modelBtn._agCsHasEffortTagged = true;
           const winW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
           const effortAttr = activeEffortSpan.getAttribute ? activeEffortSpan.getAttribute('data-ag-cs-effort') || '' : '';
-          const cutSig = `${runtime.effortCutEpoch}|${winW}|${String(modelBtn.textContent || '')}|${String(activeEffortSpan.textContent || '')}|${effortAttr}|${runtime.cfg.effortSliderStyle || ''}|${runtime.cfg.effortAccent !== false ? '1' : '0'}`;
+          const cutSig = `${runtime.effortCutEpoch}|${winW}|${String(modelBtn.textContent || '')}|${modelBtn.getAttribute('data-ag-cs-orch-compact') || ''}|${String(activeEffortSpan.textContent || '')}|${effortAttr}|${runtime.cfg.effortSliderStyle || ''}|${runtime.cfg.effortAccent !== false ? '1' : '0'}`;
           const cachedCut = effortCutCache.get(modelBtn);
           let cutVal;
           if (cachedCut && cachedCut.sig === cutSig && cachedCut.span === activeEffortSpan) {
@@ -733,11 +743,6 @@
       }
 
       // 3. Inline stats, remaining-usage ring, turn badges & surround HUD (both new conversations & active chats)
-      const isHomeCard = isHomeComposer(card, home);
-      const footer = card.querySelector('.agy-composer-footer') ||
-        (isHomeCard ? card.querySelector('[data-testid="input-box-bottom-toolbar"]') : null);
-      syncPeriodicTrigger(card, footer, modelBtn);
-      syncOrchestratorSwitch(card, footer, modelBtn);
       const cascadeId = isHomeCard ? '' : resolveCascadeId(inputBox);
       const inConvo = Boolean(cascadeId || card.closest('[data-testid="conversation-view"]'));
       if (card === primaryCard) {
@@ -927,31 +932,14 @@
 
     // Bottom-right circular ring displays REMAINING capacity percentage (usageCore.computeRingTelemetry)
     const { ring, draftEst } = precomputedTelemetry || getRingTelemetryForCard(card, d);
-
-    const turnsTxt = `${d.calls} ${ui.callsShortUnit || 'calls'} ${d.steps} ${ui.stepsUnit || 'steps'}`;
+    const polishedHud = runtime.cfg.hudPolish === true;
     const speedVal = Number(d.displaySpeed || d.lastSpeed || 0);
-    const speedTxt = speedVal > 0 ? ` · ${speedVal} tok/s` : '';
-    const totalTxt =
-      d.totalTokens > 0
-        ? ` · ${usageCore.formatCompactTokens(d.totalTokens)} tok`
-        : d.liveTokens > 0
-        ? ` · ~${usageCore.formatCompactTokens(d.liveTokens)} tok`
-        : draftEst.tokens > 0
-        ? ` · ~${usageCore.formatCompactTokens(draftEst.tokens)} tok`
-        : ' · 0 tok';
-    const cacheTxt = ` · ${Math.round(d.cacheHitPct || 0)}% ${ui.cacheShort || 'Cache'}`;
-    const statsKey = `${turnsTxt}|${speedTxt}|${totalTxt}|${cacheTxt}|${lang}`;
 
     if (!statsBtn) {
       statsBtn = document.createElement('button');
       statsBtn.type = 'button';
       statsBtn.className = 'ag-cs-inline-stats';
       statsBtn.setAttribute('data-ag-no-i18n', '');
-      for (const cls of ['ag-cs-stat-turns', 'ag-cs-stat-speed', 'ag-cs-stat-total', 'ag-cs-stat-cache']) {
-        const sp = document.createElement('span');
-        sp.className = cls;
-        statsBtn.appendChild(sp);
-      }
       statsBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         openContextPopover(statsBtn, resolveCardConvoData(card, d), 'breakdown');
@@ -959,19 +947,105 @@
       footer.appendChild(statsBtn);
     }
 
-    if (statsBtn.getAttribute('data-ag-cs-stats-key') !== statsKey) {
-      statsBtn.setAttribute('data-ag-cs-stats-key', statsKey);
-      const turnsEl = statsBtn.querySelector('.ag-cs-stat-turns');
-      const speedEl = statsBtn.querySelector('.ag-cs-stat-speed');
-      const totalEl = statsBtn.querySelector('.ag-cs-stat-total');
-      const cacheEl = statsBtn.querySelector('.ag-cs-stat-cache');
-      if (turnsEl && turnsEl.textContent !== turnsTxt) turnsEl.textContent = turnsTxt;
-      if (speedEl) {
-        if (speedEl.textContent !== speedTxt) speedEl.textContent = speedTxt;
-        speedEl.style.display = speedTxt ? '' : 'none';
+    if (polishedHud) {
+      const turnsVal = `${d.calls}/${d.steps}`;
+      const speedTxt = speedVal > 0 ? `${speedVal}/s` : '';
+      const totalVal =
+        d.totalTokens > 0
+          ? usageCore.formatCompactTokens(d.totalTokens)
+          : d.liveTokens > 0
+          ? `~${usageCore.formatCompactTokens(d.liveTokens)}`
+          : draftEst.tokens > 0
+          ? `~${usageCore.formatCompactTokens(draftEst.tokens)}`
+          : '0';
+      const cachePct = Math.round(d.cacheHitPct || 0);
+      const cacheVal = `${cachePct}%`;
+      const statsTitle = [
+        `${d.calls} ${ui.callsShortUnit || 'calls'} · ${d.steps} ${ui.stepsUnit || 'steps'}`,
+        speedVal > 0 ? `${speedVal} tok/s` : '',
+        `${totalVal} tok`,
+        `${cachePct}% ${ui.cacheShort || 'Cache'}`,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      const statsKey = `${turnsVal}|${speedTxt}|${totalVal}|${cacheVal}|${lang}|v2`;
+
+      if (!statsBtn.querySelector('.ag-cs-stat-val')) {
+        statsBtn.textContent = '';
+        for (const [cls, svg] of STAT_SPECS) {
+          const sp = document.createElement('span');
+          sp.className = cls;
+          const ico = document.createElement('span');
+          ico.className = 'ag-cs-stat-ico';
+          ico.innerHTML = svg;
+          const val = document.createElement('span');
+          val.className = 'ag-cs-stat-val';
+          sp.appendChild(ico);
+          sp.appendChild(val);
+          statsBtn.appendChild(sp);
+        }
+        statsBtn.removeAttribute('data-ag-cs-stats-key');
       }
-      if (totalEl && totalEl.textContent !== totalTxt) totalEl.textContent = totalTxt;
-      if (cacheEl && cacheEl.textContent !== cacheTxt) cacheEl.textContent = cacheTxt;
+
+      if (statsBtn.getAttribute('data-ag-cs-stats-key') !== statsKey) {
+        statsBtn.setAttribute('data-ag-cs-stats-key', statsKey);
+        if (statsBtn.getAttribute('title') !== statsTitle) {
+          statsBtn.setAttribute('title', statsTitle);
+          statsBtn.setAttribute('aria-label', statsTitle);
+        }
+        const turnsEl = statsBtn.querySelector('.ag-cs-stat-turns .ag-cs-stat-val');
+        const speedWrap = statsBtn.querySelector('.ag-cs-stat-speed');
+        const speedEl = statsBtn.querySelector('.ag-cs-stat-speed .ag-cs-stat-val');
+        const totalEl = statsBtn.querySelector('.ag-cs-stat-total .ag-cs-stat-val');
+        const cacheEl = statsBtn.querySelector('.ag-cs-stat-cache .ag-cs-stat-val');
+        if (turnsEl && turnsEl.textContent !== turnsVal) turnsEl.textContent = turnsVal;
+        if (speedWrap && speedEl) {
+          if (speedEl.textContent !== speedTxt) speedEl.textContent = speedTxt;
+          speedWrap.style.display = speedTxt ? '' : 'none';
+        }
+        if (totalEl && totalEl.textContent !== totalVal) totalEl.textContent = totalVal;
+        if (cacheEl && cacheEl.textContent !== cacheVal) cacheEl.textContent = cacheVal;
+      }
+    } else {
+      const turnsTxt = `${d.calls} ${ui.callsShortUnit || 'calls'} ${d.steps} ${ui.stepsUnit || 'steps'}`;
+      const speedTxt = speedVal > 0 ? ` · ${speedVal} tok/s` : '';
+      const totalTxt =
+        d.totalTokens > 0
+          ? ` · ${usageCore.formatCompactTokens(d.totalTokens)} tok`
+          : d.liveTokens > 0
+          ? ` · ~${usageCore.formatCompactTokens(d.liveTokens)} tok`
+          : draftEst.tokens > 0
+          ? ` · ~${usageCore.formatCompactTokens(draftEst.tokens)} tok`
+          : ' · 0 tok';
+      const cacheTxt = ` · ${Math.round(d.cacheHitPct || 0)}% ${ui.cacheShort || 'Cache'}`;
+      const statsKey = `${turnsTxt}|${speedTxt}|${totalTxt}|${cacheTxt}|${lang}|v1`;
+
+      if (statsBtn.querySelector('.ag-cs-stat-val') || !statsBtn.querySelector('.ag-cs-stat-turns')) {
+        statsBtn.textContent = '';
+        for (const cls of ['ag-cs-stat-turns', 'ag-cs-stat-speed', 'ag-cs-stat-total', 'ag-cs-stat-cache']) {
+          const sp = document.createElement('span');
+          sp.className = cls;
+          statsBtn.appendChild(sp);
+        }
+        statsBtn.removeAttribute('title');
+        statsBtn.removeAttribute('aria-label');
+        statsBtn.removeAttribute('data-ag-cs-stats-key');
+      }
+
+      if (statsBtn.getAttribute('data-ag-cs-stats-key') !== statsKey) {
+        statsBtn.setAttribute('data-ag-cs-stats-key', statsKey);
+        const turnsEl = statsBtn.querySelector('.ag-cs-stat-turns');
+        const speedEl = statsBtn.querySelector('.ag-cs-stat-speed');
+        const totalEl = statsBtn.querySelector('.ag-cs-stat-total');
+        const cacheEl = statsBtn.querySelector('.ag-cs-stat-cache');
+        if (turnsEl && turnsEl.textContent !== turnsTxt) turnsEl.textContent = turnsTxt;
+        if (speedEl) {
+          if (speedEl.textContent !== speedTxt) speedEl.textContent = speedTxt;
+          speedEl.style.display = speedTxt ? '' : 'none';
+        }
+        if (totalEl && totalEl.textContent !== totalTxt) totalEl.textContent = totalTxt;
+        if (cacheEl && cacheEl.textContent !== cacheTxt) cacheEl.textContent = cacheTxt;
+      }
     }
     syncInlineCacheTtl(statsBtn, d, lang);
 

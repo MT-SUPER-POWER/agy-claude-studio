@@ -39,7 +39,9 @@ const ALL_OFF_CONFIG = {
   hudTopBarQuotaLabel: 'reset', // A non-default label must not wake the HUD.
   hudBottomBar: false,
   hudRimProgress: false,
+  hudPolish: false,
   effortSliderStyle: 'off',
+  effortDockPill: false,
   effortAccent: false,
   smoothCaret: false,
   sidebarRestyle: false,
@@ -52,6 +54,7 @@ const ALL_OFF_CONFIG = {
   compactPreset: 'clean', // Intentionally non-empty to verify runtime guard when compactEnhance=false
   periodicSelector: false,
   orchestratorSwitch: false,
+  orchestratorCompactIcon: false,
   pluginPageTranslate: false,
   fileLinkContextMenu: false,
   imageContextMenu: false,
@@ -556,6 +559,7 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     'logoInk',
     'periodicSelector',
     'effortSliderStyle',
+    'effortDockPill',
     'effortAccent',
   ]);
   assert.deepEqual(byId.efficiency, [
@@ -563,6 +567,7 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     'stepTimelineStyle',
     'workedForSummary',
     'orchestratorSwitch',
+    'orchestratorCompactIcon',
     'toolbarPluginPin',
     'fileLinkContextMenu',
     'imageContextMenu',
@@ -599,15 +604,33 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     assert.equal(api.isRowDimmed(key, { [parent]: on }), false);
   }
   for (const subKey of [
-    'sidebarGlassOpacity', 'placeholderStyle', 'effortAccent', 'compactPreset',
+    'sidebarGlassOpacity', 'placeholderStyle', 'effortDockPill', 'effortAccent', 'orchestratorCompactIcon', 'compactPreset',
     'ringMode', 'nativeContextRing', 'hudTopBarMode', 'hudTopBarQuota', 'thoughtAutoExpand',
   ]) {
     assert.equal(api.ATTACHED_SUB_KEYS.has(subKey), true, `${subKey} must be styled as attached sub-item`);
   }
   assert.equal(api.isRowCollapsedByParent('placeholderStyle', { composerRestyle: false }), true);
   assert.equal(api.isRowCollapsedByParent('placeholderStyle', { composerRestyle: true }), false);
+  assert.equal(api.isRowCollapsedByParent('effortDockPill', { composerRestyle: true, effortSliderStyle: 'off' }), true);
+  assert.equal(api.isRowCollapsedByParent('effortDockPill', { composerRestyle: false, effortSliderStyle: 'chatgpt' }), true);
+  assert.equal(api.isRowCollapsedByParent('effortDockPill', { composerRestyle: true, effortSliderStyle: 'chatgpt' }), false);
   assert.equal(api.isRowCollapsedByParent('effortAccent', { effortSliderStyle: 'codex' }), true);
   assert.equal(api.isRowCollapsedByParent('effortAccent', { effortSliderStyle: 'claude' }), false);
+  assert.equal(api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: false }), true);
+  assert.equal(
+    api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: false, orchestratorSwitch: true }),
+    false,
+    'cross-tab orchestratorCompactIcon stays visible when only composerRestyle is off'
+  );
+  assert.equal(
+    api.isRowDimmed('orchestratorCompactIcon', { composerRestyle: false, orchestratorSwitch: true }),
+    true,
+    'cross-tab orchestratorCompactIcon is dimmed when composerRestyle is off'
+  );
+  assert.equal(api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: true }), false);
+  assert.equal(api.isRowDimmed('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: true }), false);
+  assert.equal(api.isRowCollapsedByParent('hudPolish', { usageStatsEnabled: false }), true);
+  assert.equal(api.isRowCollapsedByParent('hudPolish', { usageStatsEnabled: true }), false);
   assert.equal(api.isRowCollapsedByParent('compactPreset', { compactEnhance: false }), true);
   assert.equal(api.isRowCollapsedByParent('compactPreset', { compactEnhance: true }), false);
   assert.equal(api.isRowCollapsedByParent('hudTopBarMode', { usageStatsEnabled: true, hudTopBar: false }), true);
@@ -961,9 +984,9 @@ test('dormancy classification accounts for every default and config validator', 
   const b = RUNTIME.indexOf('\n  }', a) + 4;
   const disabled = vm.runInNewContext(`(${RUNTIME.slice(a, b)})`);
   const passive = ['configSchemaVersion', 'pollIntervalMs', 'autoRelaunchWithCdp', 'exitOnHostClose',
-    'sidebarGlassOpacity', 'homeRipple', 'placeholderStyle', 'effortAccent',
-    'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress',
-    'compactPreset', 'compactCustomText',
+    'sidebarGlassOpacity', 'homeRipple', 'placeholderStyle', 'effortDockPill', 'effortAccent',
+    'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish',
+    'orchestratorCompactIcon', 'compactPreset', 'compactCustomText',
     'pluginPageTranslate', 'translationDepth', 'i18nIgnoreSelectors', 'pinnedToolbarPlugins', 'receivePrerelease',
     'thoughtAutoTranslate', 'thoughtAutoExpand'];
   assert.equal(cdp.sanitizeConfig({ sidebarExtensionsSection: true }).sidebarExtensionsSection, true, 'unlocked Labs Chat toggle preserves true');
