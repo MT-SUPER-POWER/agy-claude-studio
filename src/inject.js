@@ -339,18 +339,23 @@ function retirePageScripts(entry) {
 
 function isScriptNotFoundError(err) {
   const msg = String(err?.message || err || '').toLowerCase();
-  return /not\s*found|invalid\s+identifier|no\s+script|unknown\s+script/.test(msg);
+  return /script\s+not\s+found|no\s+script(?:\s+with\s+given\s+identifier|\s+for\s+identifier)?|invalid\s+script\s+identifier|unknown\s+script/.test(msg);
 }
 
 async function tryRemoveRegisteredScript(entry, identifier) {
   if (!identifier) return true;
+  const clearTracked = () => {
+    entry.staleScriptIds?.delete?.(identifier);
+    if (entry.configScriptId === identifier) entry.configScriptId = null;
+    if (entry.bootstrapScriptId === identifier) entry.bootstrapScriptId = null;
+  };
   try {
     await entry.session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
-    entry.staleScriptIds?.delete?.(identifier);
+    clearTracked();
     return true;
   } catch (err) {
     if (isScriptNotFoundError(err)) {
-      entry.staleScriptIds?.delete?.(identifier);
+      clearTracked();
       return true;
     }
     (entry.staleScriptIds ||= new Set()).add(identifier);
@@ -372,37 +377,28 @@ async function removePageScripts(entry) {
   await entry.pending;
   const ids = new Set([entry.configScriptId, entry.bootstrapScriptId, ...(entry.staleScriptIds || [])].filter(Boolean));
   for (const identifier of ids) {
-    const ok = await tryRemoveRegisteredScript(entry, identifier);
-    if (ok) {
-      if (entry.configScriptId === identifier) entry.configScriptId = null;
-      if (entry.bootstrapScriptId === identifier) entry.bootstrapScriptId = null;
-    }
+    await tryRemoveRegisteredScript(entry, identifier);
   }
   await entry.session.evaluate(cdpApi.REMOVE_EXPRESSION).catch(() => {});
 }
 
 async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, buildFreshExpr = null } = {}) {
   const wrapRegisteredBootstrap = (source) => `(()=>{const __agCsWaitForConfig=true;return ${source}})()`;
+  const hasStaleScripts = () => Boolean(entry.staleScriptIds && entry.staleScriptIds.size > 0);
 
   const clearConfigScript = async () => {
     if (!entry.configScriptId) return true;
-    const id = entry.configScriptId;
-    const ok = await tryRemoveRegisteredScript(entry, id);
-    if (ok) entry.configScriptId = null;
-    return ok;
+    return await tryRemoveRegisteredScript(entry, entry.configScriptId);
   };
   const clearBootstrapScript = async () => {
     if (!entry.bootstrapScriptId) return true;
-    const id = entry.bootstrapScriptId;
-    const ok = await tryRemoveRegisteredScript(entry, id);
-    if (ok) entry.bootstrapScriptId = null;
-    return ok;
+    return await tryRemoveRegisteredScript(entry, entry.bootstrapScriptId);
   };
 
   if (refreshOnly && configExpr && entry.bootstrapScriptId) {
     const staleOk = await drainStaleScripts(entry);
     const oldCfgRemoved = await clearConfigScript();
-    if (staleOk && oldCfgRemoved) {
+    if (staleOk && oldCfgRemoved && !hasStaleScripts()) {
       try {
         const { identifier } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
           source: configExpr,
@@ -416,21 +412,21 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
     }
   }
 
-  const oldCfgRemoved = await clearConfigScript();
-  const oldBootRemoved = await clearBootstrapScript();
-  const staleCleared = await drainStaleScripts(entry);
+  await clearConfigScript();
+  await clearBootstrapScript();
+  await drainStaleScripts(entry);
 
   let effectiveExpr = expr;
   const registerBootstrap = async (source) => {
-    const prevBootOk = await clearBootstrapScript();
+    await clearBootstrapScript();
     const { identifier } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
       source: wrapRegisteredBootstrap(source),
     });
     entry.bootstrapScriptId = identifier;
-    return prevBootOk;
   };
 
-  const bootRegOk = await registerBootstrap(effectiveExpr);
+  await registerBootstrap(effectiveExpr);
+  await drainStaleScripts(entry);
 
   if (configExpr) {
     let configErr = null;
@@ -446,14 +442,14 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
     }
 
     if (configErr) {
-      const failedCfgRemoved = await clearConfigScript();
-      const postFailStaleCleared = await drainStaleScripts(entry);
+      await clearConfigScript();
+      await drainStaleScripts(entry);
       // Always rebuild a fresh full bootstrap whenever buildFreshExpr is provided,
       // even when refreshOnly is false (e.g., new-window attach with stale cached expr).
-      let freshBootOk = true;
       if (typeof buildFreshExpr === 'function') {
         effectiveExpr = buildFreshExpr();
-        freshBootOk = await registerBootstrap(effectiveExpr);
+        await registerBootstrap(effectiveExpr);
+        await drainStaleScripts(entry);
       } else if (refreshOnly) {
         await entry.session.evaluate('delete globalThis.__agCsOverrideConfig').catch(() => {});
         return {
@@ -461,7 +457,7 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
           error: configErr && configErr.message ? configErr.message : String(configErr),
         };
       }
-      if (!oldCfgRemoved || !failedCfgRemoved || !postFailStaleCleared || !freshBootOk) {
+      if (hasStaleScripts() || entry.configScriptId) {
         await entry.session.evaluate('delete globalThis.__agCsOverrideConfig').catch(() => {});
         return {
           status: 'error',
@@ -480,7 +476,7 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
     }
   }
 
-  if (!oldCfgRemoved || !oldBootRemoved || !staleCleared || !bootRegOk) {
+  if (hasStaleScripts() || (!configExpr && entry.configScriptId)) {
     if (configExpr === '') {
       await entry.session.evaluate('delete globalThis.__agCsOverrideConfig').catch(() => {});
     }

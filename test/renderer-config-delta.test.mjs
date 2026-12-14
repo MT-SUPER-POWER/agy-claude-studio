@@ -1877,3 +1877,113 @@ test('D57–D65: UTF-8 byte budget, exact 3071/3072 boundary, oversized fallback
     assert.equal(Object.hasOwn(d65BaseCfg, hostKey), false, `D65: full bootstrap baseCfg must exclude host-only key ${hostKey}`);
   }
 });
+
+test('P2-09 & P2-10: same-round stale drain recovers cleanly and non-script not-found errors stay tracked', async () => {
+  const hash = cdp.computeHash(cdp.readRuntimeBundle());
+  const fullObsidian = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian', pinnedToolbarPlugins: [] });
+  const fullHost = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'host', pinnedToolbarPlugins: [] });
+
+  // P2-09: old configScript fails removal once, then succeeds on same-round drainStaleScripts -> current page gets fresh bootstrap & returns ok
+  const domRecover = createMiniDomSandbox();
+  try {
+    const registry = new Map([['oldboot', fullObsidian], ['oldcfg', 'globalThis.__agCsOverrideConfig = {_d:1};']]);
+    let oldCfgRemoveAttempts = 0;
+    let seq = 1;
+    const entry = {
+      bootstrapScriptId: 'oldboot',
+      configScriptId: 'oldcfg',
+      session: {
+        async send(method, params) {
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+            const id = 'new-' + seq++;
+            registry.set(id, params.source);
+            return { identifier: id };
+          }
+          if (method === 'Page.removeScriptToEvaluateOnNewDocument') {
+            if (params.identifier === 'oldcfg') {
+              oldCfgRemoveAttempts += 1;
+              if (oldCfgRemoveAttempts === 1) throw new Error('transient CDP busy');
+            }
+            registry.delete(params.identifier);
+            return {};
+          }
+          return {};
+        },
+        async evaluate(src) {
+          return domRecover.run(src);
+        },
+      },
+    };
+    const res = await injectMod.applyPageScripts(entry, { expr: fullHost, configExpr: '', refreshOnly: false });
+    assert.equal(res?.status, 'ok', 'P2-09: same-round drain recovery must succeed and apply fresh bootstrap');
+    assert.equal(entry.configScriptId, null, 'P2-09: drained oldcfg must clear entry.configScriptId');
+    assert.equal(entry.staleScriptIds?.size || 0, 0, 'P2-09: staleScriptIds must be empty after drain');
+    assert.deepEqual([...registry.keys()], [entry.bootstrapScriptId], 'P2-09: registry retains only fresh bootstrap');
+    assert.equal(domRecover.sandbox.__agClaudeStudio.getState().cfg.palette, 'host', 'P2-09: current window applied latest full bootstrap');
+  } finally {
+    domRecover.cleanup();
+  }
+
+  // P2-10: non-script "not found" errors (Session/Target/Method not found) must NOT be treated as script-already-deleted
+  for (const errMsg of ['Session not found', 'Target not found', 'Method not found']) {
+    const domErr = createMiniDomSandbox();
+    try {
+      const registry = new Map([['oldboot', fullObsidian], ['oldcfg', 'globalThis.__agCsOverrideConfig = {_d:1};']]);
+      const entry = {
+        bootstrapScriptId: 'oldboot',
+        configScriptId: 'oldcfg',
+        session: {
+          async send(method, params) {
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+              const id = 'next-' + Math.random();
+              registry.set(id, params.source);
+              return { identifier: id };
+            }
+            if (method === 'Page.removeScriptToEvaluateOnNewDocument' && params.identifier === 'oldcfg') {
+              throw new Error(errMsg);
+            }
+            registry.delete(params?.identifier);
+            return {};
+          },
+          async evaluate(src) {
+            return domErr.run(src);
+          },
+        },
+      };
+      const res = await injectMod.applyPageScripts(entry, { expr: fullHost, configExpr: '', refreshOnly: false });
+      assert.equal(res?.status, 'error', `P2-10 (${errMsg}): must return error instead of assuming script deleted`);
+      assert.equal(entry.staleScriptIds?.has('oldcfg'), true, `P2-10 (${errMsg}): oldcfg must remain tracked in staleScriptIds`);
+      assert.equal(registry.has('oldcfg'), true, `P2-10 (${errMsg}): oldcfg is still in registry`);
+    } finally {
+      domErr.cleanup();
+    }
+  }
+
+  // Positive control: explicit "Script not found" is still treated idempotently as removed
+  const domOk = createMiniDomSandbox();
+  try {
+    const entry = {
+      bootstrapScriptId: 'oldboot',
+      configScriptId: 'gonecfg',
+      session: {
+        async send(method, params) {
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'fresh-boot' };
+          if (method === 'Page.removeScriptToEvaluateOnNewDocument' && params.identifier === 'gonecfg') {
+            throw new Error('Script not found');
+          }
+          return {};
+        },
+        async evaluate(src) {
+          return domOk.run(src);
+        },
+      },
+    };
+    const res = await injectMod.applyPageScripts(entry, { expr: fullHost, configExpr: '', refreshOnly: false });
+    assert.equal(res?.status, 'ok', 'P2-10 positive control: explicit Script not found succeeds cleanly');
+    assert.equal(entry.configScriptId, null);
+    assert.equal(entry.staleScriptIds?.size || 0, 0);
+    assert.equal(domOk.sandbox.__agClaudeStudio.getState().cfg.palette, 'host');
+  } finally {
+    domOk.cleanup();
+  }
+});
