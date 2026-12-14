@@ -99,7 +99,7 @@ function inspectProcessIdentity(pid) {
     }
   }
   try {
-    const out = execFileSync('ps', ['-p', String(pid), '-o', 'args='], {
+    const out = execFileSync('ps', ['-ww', '-p', String(pid), '-o', 'args='], {
       encoding: 'utf8',
       timeout: 1500,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -1763,6 +1763,9 @@ async function triggerDesktopHostRelaunch({
   homeDir = os.homedir(),
   stalePortFiles = [],
   tempDir = '',
+  hostKind = '',
+  appBundlePath = '',
+  executablePath = '',
   execFileFn = null,
   spawnFn = null,
   existsFn = fs.existsSync,
@@ -1779,9 +1782,19 @@ async function triggerDesktopHostRelaunch({
     return { ok: false, status: 403, error: 'Disabled in test sandbox' };
   }
 
-  let hostInfo = resolveDesktopHostExecutable({ env, platform, homeDir, existsFn });
-  if (!hostInfo.found) {
-    hostInfo = await discoverRunningHostExecutable({ platform, execFileFn });
+  let hostInfo;
+  if (appBundlePath && existsFn(appBundlePath)) {
+    hostInfo = {
+      found: true,
+      kind: hostKind || 'desktop',
+      executablePath: executablePath || appBundlePath,
+      appBundlePath,
+    };
+  } else {
+    hostInfo = resolveDesktopHostExecutable({ env, platform, homeDir, existsFn });
+    if (!hostInfo.found) {
+      hostInfo = await discoverRunningHostExecutable({ platform, execFileFn });
+    }
   }
   if (!hostInfo.found) {
     return {
@@ -1852,10 +1865,11 @@ async function triggerDesktopHostRelaunch({
     const appName = hostInfo.kind === 'ide' ? 'Antigravity IDE' : 'Antigravity';
     const shScript = [
       'sleep 0.45',
-      `osascript -e 'tell application "${appName}" to quit' >/dev/null 2>&1 || true`,
-      `i=0; while [ $i -lt 25 ] && pgrep -x "${appName}" >/dev/null 2>&1; do sleep 0.2; i=$((i+1)); done`,
-      `if pgrep -x "${appName}" >/dev/null 2>&1; then killall "${appName}" >/dev/null 2>&1 || true; sleep 0.4; fi`,
+      `pkill -TERM -ax "${appName}" >/dev/null 2>&1 || true`,
+      `i=0; while [ $i -lt 30 ] && pgrep -ax "${appName}" >/dev/null 2>&1; do sleep 0.2; i=$((i+1)); done`,
+      `if pgrep -ax "${appName}" >/dev/null 2>&1; then pkill -KILL -ax "${appName}" >/dev/null 2>&1 || true; i=0; while [ $i -lt 10 ] && pgrep -ax "${appName}" >/dev/null 2>&1; do sleep 0.2; i=$((i+1)); done; fi`,
       'IFS=":"; for f in $AGY_STALE_PORT_FILES; do [ -n "$f" ] && rm -f "$f"; done',
+      'sleep 0.25',
       'open -a "$AGY_RELAUNCH_APP" --args --remote-debugging-port=0 >/dev/null 2>&1',
     ].join('; ');
     await spawner('/bin/sh', ['-c', shScript], {
@@ -2097,6 +2111,349 @@ function cleanupLegacyFlatRootFiles(rootDir) {
   };
 }
 
+const AUTO_RELAUNCH_COOLDOWN_MS = 90000;
+const AUTO_RELAUNCH_STATE_FILE = '.desktop-relaunch.json';
+
+function writeLifecycleTextAtomic(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+    fs.writeFileSync(filePath, content, 'utf8');
+  }
+}
+
+function inspectProcessWithParent(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { alive: false, ppid: 0, exeName: '', commandLine: '' };
+  }
+  if (process.platform === 'win32') {
+    const info = inspectProcessIdentity(pid);
+    return {
+      alive: Boolean(info && info.alive),
+      ppid: 0,
+      exeName: info?.exeName || '',
+      commandLine: info?.commandLine || '',
+    };
+  }
+  try {
+    const out = execFileSync('ps', ['-ww', '-p', String(pid), '-o', 'ppid=,args='], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const trimmed = String(out || '').trim();
+    const match = trimmed.match(/^(\d+)\s+([\s\S]+)$/);
+    if (!match) {
+      return { alive: false, ppid: 0, exeName: '', commandLine: '' };
+    }
+    const parsedPpid = parseInt(match[1], 10);
+    const cmdLine = match[2].trim();
+    const firstToken = cmdLine.split(/\s+/)[0] || '';
+    return {
+      alive: true,
+      ppid: Number.isInteger(parsedPpid) ? parsedPpid : 0,
+      exeName: path.basename(firstToken),
+      commandLine: cmdLine,
+    };
+  } catch {
+    return { alive: false, ppid: 0, exeName: '', commandLine: '' };
+  }
+}
+
+function extractMacAppBundlePath(cmd, bundleRe) {
+  const match = String(cmd || '').match(bundleRe);
+  return match && match[1] ? match[1].trim() : '';
+}
+
+function detectCurrentHostContext({
+  env = process.env,
+  platform = process.platform,
+  ppid = process.ppid,
+  inspectWithParent = inspectProcessWithParent,
+} = {}) {
+  const dataPaths = [
+    env?.AGY_CLAUDE_STUDIO_PLUGIN_DATA,
+    env?.AGY_CLAUDE_STYLE_PLUGIN_DATA,
+    env?.PLUGIN_DATA,
+    env?.ANTIGRAVITY_EXECUTABLE_DATA_DIR,
+  ]
+    .map((v) => (typeof v === 'string' && !v.includes('${') ? v.trim() : ''))
+    .filter(Boolean);
+
+  for (const dataPath of dataPaths) {
+    if (/(?:^|[\\/])antigravity-cli[\\/](?:plugin_data|sidecar_data)(?:[\\/]|$)/i.test(dataPath)) {
+      return {
+        kind: 'cli',
+        hostPid: 0,
+        hostCmd: '',
+        hasRemoteDebuggingArg: null,
+        appBundlePath: '',
+      };
+    }
+  }
+
+  let kind = 'unknown';
+  let hostPid = 0;
+  let hostCmd = '';
+  let hasRemoteDebuggingArg = null;
+  let appBundlePath = '';
+
+  const exeHints = [
+    env?.AGY_CLAUDE_STUDIO_HOST_EXE,
+    env?.AGY_CLAUDE_STYLE_HOST_EXE,
+    env?.ANTIGRAVITY_AGENTAPI_EXE,
+    env?.CHROME_DEVTOOLS_MCP_JS,
+  ]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .filter(Boolean);
+
+  for (const hint of exeHints) {
+    if (/antigravity\s*ide(?:\.app|\.exe)?(?:[\\/]|$)/i.test(hint) || /antigravity-ide/i.test(hint)) {
+      kind = 'ide';
+      const bundle = extractMacAppBundlePath(hint, /(.*?Antigravity\s*IDE\.app)(?:[\\/]|$)/i);
+      if (bundle) appBundlePath = bundle;
+      break;
+    }
+    if (
+      /antigravity\.app(?:[\\/]|$)/i.test(hint) ||
+      /(?:^|[\\/])antigravity\.exe$/i.test(hint) ||
+      /(?:^|[\\/])antigravity$/i.test(hint)
+    ) {
+      kind = 'desktop';
+      const bundle = extractMacAppBundlePath(hint, /(.*?Antigravity\.app)(?:[\\/]|$)/i);
+      if (bundle) appBundlePath = bundle;
+      break;
+    }
+  }
+
+  if (platform !== 'win32') {
+    const visited = new Set();
+    let curPid = Number(ppid) || 0;
+    for (let depth = 0; curPid > 1 && depth < 5 && !visited.has(curPid); depth += 1) {
+      visited.add(curPid);
+      const info = inspectWithParent(curPid);
+      if (!info || !info.alive) break;
+      const cmd = String(info.commandLine || '');
+      const isIdeCmd =
+        /antigravity\s*ide\.app/i.test(cmd) ||
+        /--override_ide_name\s+antigravity-ide(?:\s|$)/i.test(cmd) ||
+        /(?:^|[\\/])antigravity ide(?:[\\/\s]|$)/i.test(cmd);
+      if (isIdeCmd) {
+        kind = 'ide';
+        const bundle = extractMacAppBundlePath(cmd, /(.*?Antigravity\s*IDE\.app)(?:[\\/\s]|$)/i);
+        if (bundle && !appBundlePath) appBundlePath = bundle;
+        if (!/helper|language_server/i.test(cmd)) {
+          hostPid = curPid;
+          hostCmd = cmd;
+          hasRemoteDebuggingArg = REMOTE_DEBUG_ANY_RE.test(cmd);
+          break;
+        }
+        curPid = Number(info.ppid) || 0;
+        continue;
+      }
+
+      const macDesktopMain =
+        /(?:^|[\\/])Antigravity\.app\/Contents\/MacOS\/Antigravity(?:\s|$)/i.test(cmd) &&
+        !/helper/i.test(cmd);
+      const linuxDesktopMain =
+        platform === 'linux' &&
+        /(?:^|[\\/])antigravity(?:\s|$)/i.test(cmd) &&
+        !/language_server|antigravity-ide/i.test(cmd);
+      if (macDesktopMain || linuxDesktopMain) {
+        kind = 'desktop';
+        hostPid = curPid;
+        hostCmd = cmd;
+        hasRemoteDebuggingArg = REMOTE_DEBUG_ANY_RE.test(cmd);
+        if (macDesktopMain) {
+          const bundle = extractMacAppBundlePath(cmd, /(.*?Antigravity\.app)\/Contents\/MacOS\/Antigravity(?:\s|$)/i);
+          if (bundle) appBundlePath = bundle;
+        }
+        break;
+      }
+
+      const isDesktopLsOrChild =
+        /\/Antigravity\.app\/Contents\/Resources\/bin\/language_server/i.test(cmd) ||
+        /--override_ide_name\s+antigravity(?:\s|$)/i.test(cmd);
+      if (isDesktopLsOrChild) {
+        kind = 'desktop';
+        const bundle = extractMacAppBundlePath(cmd, /(.*?Antigravity\.app)\//i);
+        if (bundle && !appBundlePath) appBundlePath = bundle;
+      }
+
+      curPid = Number(info.ppid) || 0;
+    }
+  }
+
+  if (kind === 'unknown') {
+    for (const dataPath of dataPaths) {
+      if (/(?:^|[\\/])antigravity-ide[\\/](?:plugin_data|sidecar_data)(?:[\\/]|$)/i.test(dataPath)) {
+        kind = 'ide';
+        break;
+      }
+      if (/(?:^|[\\/])antigravity[\\/](?:plugin_data|sidecar_data)(?:[\\/]|$)/i.test(dataPath)) {
+        kind = 'desktop';
+        break;
+      }
+    }
+  }
+
+  return {
+    kind,
+    hostPid,
+    hostCmd,
+    hasRemoteDebuggingArg,
+    appBundlePath,
+  };
+}
+
+function detectCurrentHostKind(options = {}) {
+  return detectCurrentHostContext(options).kind;
+}
+
+async function defaultProbeDesktopCdpPort(port) {
+  if (!Number.isInteger(port) || port <= 0) return false;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(800),
+      redirect: 'manual',
+    });
+    if (!res || !res.ok) return false;
+    const info = await res.json().catch(() => null);
+    return Boolean(info && typeof info === 'object');
+  } catch {
+    return false;
+  }
+}
+
+async function maybeAutoRelaunchDesktopWithCdp({
+  stateDir = '',
+  env = process.env,
+  platform = process.platform,
+  config = null,
+  isAllFeaturesDisabledFn = null,
+  detectHostContextFn = detectCurrentHostContext,
+  readDesktopPortsFn = () => [],
+  probePortFn = defaultProbeDesktopCdpPort,
+  resolveDesktopPortFilesFn = () => [],
+  triggerRelaunchFn = triggerDesktopHostRelaunch,
+  nowFn = Date.now,
+  sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  log = () => {},
+  cooldownMs = AUTO_RELAUNCH_COOLDOWN_MS,
+  graceAttempts = 3,
+  graceIntervalMs = 800,
+  allowInTest = false,
+} = {}) {
+  if (
+    !allowInTest &&
+    (String(env?.AGY_CLAUDE_STUDIO_SKIP_AUTO_RELAUNCH || '') === '1' ||
+      String(env?.AGY_CLAUDE_STUDIO_SKIP_LAUNCHER_PROVISION || env?.AGY_CLAUDE_STYLE_SKIP_LAUNCHER_PROVISION || '') === '1' ||
+      String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim() === 'test.invalid' ||
+      Boolean(String(env?.AG_CDP_PORT || '').trim()))
+  ) {
+    return { triggered: false, reason: 'skipped' };
+  }
+
+  if (config?.autoRelaunchWithCdp !== true) {
+    return { triggered: false, reason: 'disabled_in_config' };
+  }
+
+  if (typeof isAllFeaturesDisabledFn === 'function' && isAllFeaturesDisabledFn(config)) {
+    return { triggered: false, reason: 'all_features_disabled' };
+  }
+
+  const hostCtx = detectHostContextFn({ env, platform });
+  if (!hostCtx || hostCtx.kind !== 'desktop') {
+    return {
+      triggered: false,
+      reason: 'non_desktop_host',
+      hostKind: hostCtx?.kind || 'unknown',
+    };
+  }
+
+  if (hostCtx.hasRemoteDebuggingArg === true) {
+    return { triggered: false, reason: 'already_has_cdp_flag' };
+  }
+
+  const maxAttempts = hostCtx.hasRemoteDebuggingArg === false
+    ? 1
+    : Math.max(1, Number(graceAttempts) || 1);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (attempt > 0) {
+      await sleepFn(Math.max(50, Number(graceIntervalMs) || 800));
+    }
+    const ports = Array.isArray(readDesktopPortsFn()) ? readDesktopPortsFn() : [];
+    for (const port of ports) {
+      try {
+        if (await probePortFn(port)) {
+          return { triggered: false, reason: 'cdp_reachable', port };
+        }
+      } catch {}
+    }
+  }
+
+  const now = Number(nowFn());
+  const cooldownFile = stateDir ? path.join(stateDir, AUTO_RELAUNCH_STATE_FILE) : '';
+  if (cooldownFile) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cooldownFile, 'utf8'));
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        Number.isFinite(parsed.lastAttemptAt) &&
+        now - parsed.lastAttemptAt < cooldownMs
+      ) {
+        return { triggered: false, reason: 'cooldown_active' };
+      }
+      if (parsed && hostCtx.hostPid > 0 && parsed.hostPid === hostCtx.hostPid) {
+        return { triggered: false, reason: 'already_attempted_for_pid' };
+      }
+    } catch {}
+  }
+
+  if (cooldownFile) {
+    try {
+      writeLifecycleTextAtomic(
+        cooldownFile,
+        JSON.stringify({
+          lastAttemptAt: now,
+          hostPid: hostCtx.hostPid || 0,
+          pid: process.pid,
+          platform,
+        })
+      );
+    } catch {}
+  }
+
+  try {
+    log('[↻] 检测到 Antigravity 桌面端未开启调试端口，正在自动温和重启并附加 --remote-debugging-port=0 ...');
+  } catch {}
+
+  const stalePortFiles = Array.isArray(resolveDesktopPortFilesFn()) ? resolveDesktopPortFilesFn() : [];
+  const res = await triggerRelaunchFn({
+    env,
+    platform,
+    stalePortFiles,
+    tempDir: stateDir,
+    hostKind: 'desktop',
+    appBundlePath: hostCtx.appBundlePath || '',
+    allowInTest,
+  });
+
+  return {
+    triggered: Boolean(res?.ok),
+    reason: res?.ok ? 'relaunched' : (res?.error || 'relaunch_failed'),
+    result: res,
+  };
+}
+
 function exitProcessCleanly(code = 0, settleMs = 50) {
   process.exitCode = code;
   try {
@@ -2144,6 +2501,11 @@ module.exports = {
   resolveDesktopHostExecutable,
   buildWindowsRelaunchInnerScript,
   triggerDesktopHostRelaunch,
+  AUTO_RELAUNCH_COOLDOWN_MS,
+  inspectProcessWithParent,
+  detectCurrentHostContext,
+  detectCurrentHostKind,
+  maybeAutoRelaunchDesktopWithCdp,
   LEGACY_FLAT_ROOT_SHA256,
   LEGACY_FLAT_ROOT_FILES,
   cleanupLegacyFlatRootFiles,

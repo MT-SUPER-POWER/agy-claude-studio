@@ -136,7 +136,7 @@ Each run sends a short conversation digest and title instructions to Hydrogen (`
 | `i18nIgnoreSelectors` | `string[]` | `[]` | *(由 `studio-translation-protect` 技能或 `config.json` 管理)* 自定义免翻译 CSS 选择器 / Custom protected CSS selectors |
 | `receivePrerelease` | `boolean` | `false` | 订阅测试版（prerelease）更新并解锁「实验」栏功能 / Opt in to beta channel & Labs features |
 | `pollIntervalMs` | `number` | `2500` | *(高级 `config.json` 项)* 内置 HUD 轮询间隔（毫秒） / Built-in HUD poll interval (ms) |
-| `autoRelaunchWithCdp` | `boolean` | `true` | *(仅独立 CLI 守护模式)* 未检测到 CDP 时自动带参数重启 / Standalone CLI watcher auto-relaunch |
+| `autoRelaunchWithCdp` | `boolean` | `true` | *(高级 `config.json` 项)* 插件模式（桌面端）与独立 CLI 守护模式下未检测到 CDP 时自动温和重启并附加调试端口 / Auto-relaunch Antigravity Desktop with `--remote-debugging-port=0` when CDP is missing (plugin & standalone CLI modes) |
 | `exitOnHostClose` | `boolean` | `false` | *(仅独立 CLI 守护模式)* 宿主退出时自动结束守护进程 / Standalone CLI watcher exit on host close |
 
 #### 自定义思考翻译服务 / Custom thought translation provider

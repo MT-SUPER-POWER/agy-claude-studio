@@ -80,11 +80,25 @@ function detectUsageMonitorInstalled(pluginDirs) {
   return false;
 }
 
-async function getStudioStatus() {
-  refreshConfigModulesIfChanged();
-  const config = cdp.readConfig();
-  const ports = cdp.readActivePorts();
-  const watcherLock = lifecycle.readWatcherLockInfo(cdp.PID_FILE, cdp.LOCK_FILE);
+function resolveHostPortFilter(lifecycleApi = lifecycle) {
+  try {
+    const hostKind = typeof lifecycleApi.detectCurrentHostKind === 'function'
+      ? lifecycleApi.detectCurrentHostKind()
+      : 'unknown';
+    return hostKind === 'desktop' || hostKind === 'ide' ? { hostKind } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function getStudioStatus({ cdpClient = cdp, lifecycleApi = lifecycle } = {}) {
+  if (cdpClient === cdp) {
+    refreshConfigModulesIfChanged();
+  }
+  const config = cdpClient.readConfig();
+  const portFilter = resolveHostPortFilter(lifecycleApi);
+  const ports = portFilter ? cdpClient.readActivePorts(portFilter) : cdpClient.readActivePorts();
+  const watcherLock = lifecycleApi.readWatcherLockInfo(cdpClient.PID_FILE, cdpClient.LOCK_FILE);
   const watcherAlive = Boolean(watcherLock && watcherLock.alive);
   const watcherPid = watcherAlive ? watcherLock.pid : null;
   const usageMonitorInstalled = detectUsageMonitorInstalled();
@@ -94,13 +108,13 @@ async function getStudioStatus() {
   let windowCount = 0;
   for (const port of ports) {
     try {
-      const list = await cdp.listPages(port);
+      const list = await cdpClient.listPages(port);
       activePort = port;
       pages = list.map((p) => ({
         id: p.id,
         title: p.title || p.url || 'Antigravity',
       }));
-      windowCount = list.filter((p) => cdp.isAntigravityPageTarget(p)).length || pages.length;
+      windowCount = list.filter((p) => cdpClient.isAntigravityPageTarget(p)).length || pages.length;
       if (pages.length > 0) break;
     } catch {}
   }
@@ -108,11 +122,11 @@ async function getStudioStatus() {
   const launcher = !activePort
     ? await getLauncherDiagnosticsCached()
     : { checked: false, configured: true, updated: false, updatedCount: 0, configuredCount: 0, reason: '' };
-  const hostInfo = !activePort ? lifecycle.resolveDesktopHostExecutable() : { found: false };
+  const hostInfo = !activePort ? lifecycleApi.resolveDesktopHostExecutable() : { found: false };
   const canRelaunch = Boolean(hostInfo.found || process.platform === 'win32' || process.platform === 'darwin');
 
   const remoteManifest = remoteLocaleManifestCache.read();
-  const compatInfo = cdp.readI18nCompatData();
+  const compatInfo = cdpClient.readI18nCompatData();
   const updateState = await inspectGitRepoStateAsyncCached(PLUGIN_ROOT_DIR);
   const hasPluginManifest = existsSync(join(PLUGIN_ROOT_DIR, 'plugin.json'));
   const updateMode = updateState.isGitRepo
@@ -125,9 +139,9 @@ async function getStudioStatus() {
 
   return {
     ok: true,
-    version: cdp.PLUGIN_VERSION,
+    version: cdpClient.PLUGIN_VERSION,
     config,
-    defaults: cdp.DEFAULT_CONFIG,
+    defaults: cdpClient.DEFAULT_CONFIG,
     watcher: {
       alive: watcherAlive,
       pid: watcherAlive ? watcherPid : null,
@@ -143,7 +157,7 @@ async function getStudioStatus() {
       selectorCount: compatInfo.selectors.length,
     },
     i18nPack: {
-      ...i18nSync.getLocalePackStatus(config.language, cdp.PLUGIN_DATA_DIR || cdp.STATE_DIR, {
+      ...i18nSync.getLocalePackStatus(config.language, cdpClient.PLUGIN_DATA_DIR || cdpClient.STATE_DIR, {
         remoteManifest: remoteManifest.value,
       }),
       stale: remoteManifest.stale,
@@ -172,9 +186,15 @@ async function getStudioStatus() {
 async function relaunchDesktopHost() {
   await lifecycle.ensureDesktopRemoteDebuggingLaunchers({ enabled: true }).catch(() => null);
   launcherDiagCache = { at: 0, value: null };
+  const hostCtx = typeof lifecycle.detectCurrentHostContext === 'function'
+    ? lifecycle.detectCurrentHostContext()
+    : { kind: 'unknown', appBundlePath: '' };
+  const portFilter = hostCtx.kind === 'desktop' || hostCtx.kind === 'ide' ? { hostKind: hostCtx.kind } : undefined;
   return lifecycle.triggerDesktopHostRelaunch({
-    stalePortFiles: cdp.resolvePortCandidates(),
+    stalePortFiles: portFilter ? cdp.resolvePortCandidates(portFilter) : cdp.resolvePortCandidates(),
     tempDir: cdp.STATE_DIR,
+    hostKind: hostCtx.kind === 'desktop' || hostCtx.kind === 'ide' ? hostCtx.kind : '',
+    appBundlePath: hostCtx.appBundlePath || '',
   });
 }
 

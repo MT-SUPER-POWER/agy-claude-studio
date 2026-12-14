@@ -37,32 +37,58 @@ function shortTitle(page) {
   return t.length > 60 ? t.slice(0, 57) + '...' : t;
 }
 
-async function resolveReachableTarget() {
-  const ports = readActivePorts();
-  if (!ports.length) return { port: null, pages: null };
-  let fallbackReachable = null;
-  for (const port of ports) {
-    try {
-      const pages = await listPages(port);
-      if (pages.length > 0) {
-        return { port, pages };
+async function resolveReachableTargets(options = {}) {
+  const hostKind = options && typeof options.hostKind === 'string' ? options.hostKind.trim() : '';
+  const ports = readActivePorts(hostKind && hostKind !== 'all' ? { hostKind } : undefined);
+  if (!ports.length) return { targets: [], ports: [], pages: [] };
+  const results = await Promise.all(
+    ports.map(async (port) => {
+      try {
+        const pages = await listPages(port);
+        return {
+          port,
+          pages: Array.isArray(pages) ? pages : [],
+          reachable: true,
+        };
+      } catch {
+        return { port, pages: [], reachable: false };
       }
-      if (!fallbackReachable) {
-        fallbackReachable = { port, pages };
-      }
-    } catch {
-      // Port is unreachable or stale; try next candidate
+    })
+  );
+  const targets = results
+    .filter((r) => r.reachable)
+    .map(({ port, pages }) => ({ port, pages }));
+  const reachablePorts = targets.map((t) => t.port);
+  const flatPages = [];
+  for (const { port, pages } of targets) {
+    for (const page of pages) {
+      flatPages.push({
+        port,
+        targetKey: `${port}:${page.id}`,
+        page,
+      });
     }
   }
-  return fallbackReachable || { port: ports[0], pages: null };
+  return { targets, ports: reachablePorts, pages: flatPages };
+}
+
+async function resolveReachableTarget(options = {}) {
+  const { targets } = await resolveReachableTargets(options);
+  if (targets.length === 0) {
+    const hostKind = options && typeof options.hostKind === 'string' ? options.hostKind.trim() : '';
+    const ports = readActivePorts(hostKind && hostKind !== 'all' ? { hostKind } : undefined);
+    return { port: ports.length > 0 ? ports[0] : null, pages: null };
+  }
+  const withPages = targets.find((t) => t.pages.length > 0);
+  return withPages || targets[0];
 }
 
 async function removeInjectedUiFromReachablePages({ timeoutMs = 1200 } = {}) {
   const run = async () => {
-    const target = await resolveReachableTarget();
-    if (!target.pages || target.pages.length === 0) return;
+    const { pages } = await resolveReachableTargets();
+    if (!pages || pages.length === 0) return;
     await Promise.allSettled(
-      target.pages.map(async (page) => {
+      pages.map(async ({ page }) => {
         const session = await CdpSession.connect(page.webSocketDebuggerUrl, 800);
         try {
           await session.evaluate(REMOVE_EXPRESSION);
@@ -141,6 +167,7 @@ async function startWatchController(options = {}) {
   );
 
   const attached = new Map();
+  const activePorts = new Set();
   const enabled = require('./cdp').createWatcherEnabledReader(options.antigravityConfigPath);
   const skippedTargets = new Map();
   const idleTracker = createIdleHostTracker({ maxIdleFailures, keepAlive });
@@ -186,21 +213,22 @@ async function startWatchController(options = {}) {
     return res;
   }
 
-  async function attach(page) {
+  async function attach(page, { port = null, targetKey = null } = {}) {
     if (stopped) return;
-    attached.set(page.id, null);
+    const key = targetKey || (port != null ? `${port}:${page.id}` : String(page.id));
+    attached.set(key, null);
     try {
       const session = await CdpSession.connect(page.webSocketDebuggerUrl);
       if (stopped) {
         session.close();
-        attached.delete(page.id);
+        attached.delete(key);
         return;
       }
-      const entry = { session, bootstrapScriptId: null, configScriptId: null, page };
-      attached.set(page.id, entry);
+      const entry = { session, bootstrapScriptId: null, configScriptId: null, page, port, targetKey: key };
+      attached.set(key, entry);
 
       session.onClose = () => {
-        attached.delete(page.id);
+        attached.delete(key);
         if (!stopped) {
           logger.log(`[-] 窗口已关闭: ${shortTitle(page)}`);
         }
@@ -315,7 +343,7 @@ async function startWatchController(options = {}) {
           session.onClose = null;
           await retirePageScripts(entry);
           session.close();
-          attached.delete(page.id);
+          attached.delete(key);
         }
         return;
       }
@@ -328,19 +356,19 @@ async function startWatchController(options = {}) {
         }
         session.onClose = null;
         session.close();
-        attached.delete(page.id);
-        skippedTargets.set(page.id, page.url || '');
+        attached.delete(key);
+        skippedTargets.set(key, page.url || '');
         return;
       }
       idleTracker.markAttached();
       logger.log(`[✓] 已注入 agy-claude-studio: ${shortTitle(page)} (${res.status})`);
     } catch (err) {
-      const entry = attached.get(page.id);
+      const entry = attached.get(key);
       if (entry && entry.session) {
         entry.session.onClose = null;
         entry.session.close();
       }
-      attached.delete(page.id);
+      attached.delete(key);
       if (!stopped) {
         logger.log(`[!] 注入失败，稍后重试: ${shortTitle(page)} — ${err.message}`);
       }
@@ -414,10 +442,10 @@ async function startWatchController(options = {}) {
         clearAttachedSessions();
       }
       if (!active && !watchHostExit) return;
-      const { port, pages } = await resolveReachableTarget();
+      const { ports: reachablePorts, pages: flatPages } = await resolveReachableTargets();
       if (stopped) return;
 
-      if (!pages) {
+      if (!reachablePorts || reachablePorts.length === 0) {
         if (attached.size > 0) {
           clearAttachedSessions();
         }
@@ -428,33 +456,53 @@ async function startWatchController(options = {}) {
           return;
         }
         if (idleTracker.shouldBackoff()) {
+          activePorts.clear();
           lastPort = null;
         }
         return;
       }
 
-      if (port !== lastPort) {
-        if (attached.size > 0) {
-          clearAttachedSessions();
-        }
-        logger.log(`[+] 连接到调试端口 ${port}`);
-        lastPort = port;
-      }
-
-      const activePageUrls = new Map(pages.map((p) => [p.id, p.url || '']));
-      for (const [id, prevUrl] of skippedTargets.entries()) {
-        if (!activePageUrls.has(id) || activePageUrls.get(id) !== prevUrl) {
-          skippedTargets.delete(id);
+      const reachablePortSet = new Set(reachablePorts);
+      for (const [key, entry] of attached.entries()) {
+        if (entry && entry.port != null && !reachablePortSet.has(entry.port)) {
+          if (entry.session) {
+            entry.session.onClose = null;
+            entry.session.close();
+          }
+          attached.delete(key);
         }
       }
+      for (const port of Array.from(activePorts)) {
+        if (!reachablePortSet.has(port)) {
+          activePorts.delete(port);
+        }
+      }
+      for (const port of reachablePorts) {
+        if (!activePorts.has(port)) {
+          logger.log(`[+] 连接到调试端口 ${port}`);
+          activePorts.add(port);
+        }
+      }
+      lastPort = reachablePorts[0] ?? null;
 
-      if (active) await Promise.all(
-        pages.filter((p) => !attached.has(p.id) && !skippedTargets.has(p.id)).map(attach)
-      );
+      const activePageUrls = new Map(flatPages.map(({ targetKey, page }) => [targetKey, page.url || '']));
+      for (const [key, prevUrl] of skippedTargets.entries()) {
+        if (!activePageUrls.has(key) || activePageUrls.get(key) !== prevUrl) {
+          skippedTargets.delete(key);
+        }
+      }
+
+      if (active) {
+        await Promise.all(
+          flatPages
+            .filter(({ targetKey }) => !attached.has(targetKey) && !skippedTargets.has(targetKey))
+            .map(({ port, targetKey, page }) => attach(page, { port, targetKey }))
+        );
+      }
 
       idleTracker.recordTick({
         reachable: true,
-        pageCount: pages.length,
+        pageCount: flatPages.length,
         attachedCount: attached.size,
       });
 
@@ -592,6 +640,7 @@ async function startWatchController(options = {}) {
     tick,
     getAttachedCount: () => attached.size,
     getLastPort: () => lastPort,
+    getActivePorts: () => Array.from(activePorts),
     isStopped: () => stopped,
   };
 }
@@ -599,6 +648,7 @@ async function startWatchController(options = {}) {
 module.exports = {
   LOG_FILE,
   shortTitle,
+  resolveReachableTargets,
   resolveReachableTarget,
   removeInjectedUiFromReachablePages,
   startWatchController,

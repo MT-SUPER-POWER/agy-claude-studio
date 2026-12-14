@@ -764,38 +764,49 @@ function prepareBackgroundProcess({ stateDir = STATE_DIR, env = process.env, chd
   return { changedDir: false };
 }
 
-function resolvePortCandidates() {
+function normalizePortHostKind(options) {
+  const raw = typeof options === 'string' ? options : options?.hostKind;
+  const kind = String(raw || 'all').trim().toLowerCase();
+  return kind === 'desktop' || kind === 'ide' ? kind : 'all';
+}
+
+function resolvePortCandidates(options = {}) {
+  const kind = normalizePortHostKind(options);
+  let desktopCandidates;
+  let ideCandidates;
   if (IS_MAC) {
-    return [
-      PORT_FILE,
+    desktopCandidates = [PORT_FILE];
+    ideCandidates = [
       path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity IDE', 'DevToolsActivePort'),
     ];
-  }
-  if (IS_WIN) {
+  } else if (IS_WIN) {
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    return Array.from(
+    desktopCandidates = Array.from(
+      new Set([PORT_FILE, path.join(localAppData, 'Antigravity', 'DevToolsActivePort')])
+    );
+    ideCandidates = Array.from(
       new Set([
-        PORT_FILE,
-        path.join(localAppData, 'Antigravity', 'DevToolsActivePort'),
         path.join(APP_DATA, 'Antigravity IDE', 'DevToolsActivePort'),
         path.join(localAppData, 'Antigravity IDE', 'DevToolsActivePort'),
       ])
     );
+  } else {
+    desktopCandidates = [PORT_FILE];
+    ideCandidates = [path.join(APP_DATA, 'Antigravity IDE', 'DevToolsActivePort')];
   }
-  return [
-    PORT_FILE,
-    path.join(APP_DATA, 'Antigravity IDE', 'DevToolsActivePort'),
-  ];
+  if (kind === 'desktop') return desktopCandidates;
+  if (kind === 'ide') return ideCandidates;
+  return Array.from(new Set([...desktopCandidates, ...ideCandidates]));
 }
 
-function readActivePorts() {
+function readActivePorts(options = {}) {
   if (process.env.AG_CDP_PORT) {
     const envPort = parseInt(process.env.AG_CDP_PORT, 10);
     return Number.isInteger(envPort) && envPort > 0 ? [envPort] : [];
   }
   const ports = [];
   const seen = new Set();
-  for (const candidate of resolvePortCandidates()) {
+  for (const candidate of resolvePortCandidates(options)) {
     try {
       const text = fs.readFileSync(candidate, 'utf8');
       const port = parseInt(text.split(/\r?\n/)[0].trim(), 10);
@@ -808,8 +819,8 @@ function readActivePorts() {
   return ports;
 }
 
-function readPort() {
-  const ports = readActivePorts();
+function readPort(options = {}) {
+  const ports = readActivePorts(options);
   return ports.length > 0 ? ports[0] : null;
 }
 
