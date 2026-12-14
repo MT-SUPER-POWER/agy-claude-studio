@@ -144,6 +144,7 @@
       win.__agClaudeStudio &&
       win.__agClaudeStudio.sidecar === true &&
       win.__agClaudeStudio.version === VERSION &&
+      typeof win.__agClaudeStudio.refreshDelta === 'function' &&
       (!CODE_HASH || win.__agClaudeStudio.codeHash === CODE_HASH)
     ) {
       win.__agClaudeStudio.refreshConfig(initialConfig);

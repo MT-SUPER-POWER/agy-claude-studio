@@ -362,6 +362,7 @@
     if (
       window.__agClaudeStudio &&
       window.__agClaudeStudio.version === VERSION &&
+      typeof window.__agClaudeStudio.refreshDelta === 'function' &&
       (!CODE_HASH || window.__agClaudeStudio.codeHash === CODE_HASH)
     ) {
       window.__agClaudeStudio.refreshConfig(initialConfig);

@@ -1773,10 +1773,17 @@ function buildRendererConfigDelta(config, expectedHash, runtime = {}, rendererDe
     codeHash: expectedHash,
   };
 
+  const hasRawPins = Object.hasOwn(src, 'pinnedToolbarPlugins') && src.pinnedToolbarPlugins !== undefined;
+  const normalizedPins = sanitizePinnedToolbarPlugins(
+    hasRawPins ? src.pinnedToolbarPlugins : rendererDefaults.pinnedToolbarPlugins
+  );
+
   for (const [key, defaultValue] of Object.entries(rendererDefaults)) {
     if (key === 'compactCustomText') continue;
     const value =
-      Object.hasOwn(src, key) && src[key] !== undefined
+      key === 'pinnedToolbarPlugins'
+        ? normalizedPins
+        : Object.hasOwn(src, key) && src[key] !== undefined
         ? src[key]
         : defaultValue;
     if (!sameRendererConfigValue(value, defaultValue)) {
@@ -1795,11 +1802,7 @@ function buildRendererConfigDelta(config, expectedHash, runtime = {}, rendererDe
   payload.i18nOptOutSelectors = Array.isArray(rt.extraOptOut) ? [...rt.extraOptOut] : [];
   payload.periodicOverride = rt.periodicOverride || null;
 
-  const rawPins =
-    Object.hasOwn(src, 'pinnedToolbarPlugins') && src.pinnedToolbarPlugins !== undefined
-      ? src.pinnedToolbarPlugins
-      : rendererDefaults.pinnedToolbarPlugins;
-  if (sanitizePinnedToolbarPlugins(rawPins).length === 0) {
+  if (normalizedPins.length === 0) {
     payload.pinnedPluginIcons = {};
   }
 

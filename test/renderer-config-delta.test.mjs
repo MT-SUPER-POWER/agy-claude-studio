@@ -1020,17 +1020,162 @@ test('D21–D30: startup execution order, cancelable next-task wait, deferred HT
       domRefreshFail.cleanup();
     }
 
-    // 6. One-shot injectOnce clears stale same-hash __agCsOverrideConfig before evaluating fresh bootstrap
-    const domOneShot = createMiniDomSandbox({ hasDocumentElement: true });
+    // 6. P1-02a: New-window attach (refreshOnly omitted/false) with stale cached bootstrap + buildFreshExpr + failing configScript
+    //    must invoke buildFreshExpr, mount fresh 'host', AND replay registered scripts as 'host' on reload!
+    const domNewAttach = createMiniDomSandbox({ hasDocumentElement: true });
     try {
-      domOneShot.run(cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian' }, hash, EMPTY_RUNTIME));
-      assert.equal(domOneShot.run('globalThis.__agCsOverrideConfig?.palette'), 'obsidian');
-      domOneShot.run('delete globalThis.__agCsOverrideConfig');
       const freshHostBoot = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'host' });
-      assert.equal(domOneShot.run(freshHostBoot)?.status, 'ok');
-      assert.equal(domOneShot.sandbox.__agClaudeStudio.getState().cfg.palette, 'host');
+      const registered = new Map();
+      let seq = 1;
+      let freshCalls = 0;
+      const entry = {
+        bootstrapScriptId: null,
+        configScriptId: null,
+        session: {
+          async send(method, params) {
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+              const id = 'na-' + seq++;
+              registered.set(id, params.source);
+              return { identifier: id };
+            }
+            if (method === 'Page.removeScriptToEvaluateOnNewDocument') {
+              registered.delete(params.identifier);
+            }
+            return {};
+          },
+          async evaluate(src) {
+            if (src === darkDeltaExpr) throw new Error('simulated configScript failure on new-window attach');
+            return domNewAttach.run(src);
+          },
+        },
+      };
+      const res = await injectMod.applyPageScripts(entry, {
+        expr: staleBoot, // stale 'obsidian' cached bootstrap
+        configExpr: darkDeltaExpr,
+        // refreshOnly omitted (new-window attach path)
+        buildFreshExpr: () => {
+          freshCalls += 1;
+          return freshHostBoot;
+        },
+      });
+      assert.equal(res?.status, 'ok');
+      assert.equal(freshCalls, 1, 'P1-02a: buildFreshExpr must be invoked even when refreshOnly is false');
+      assert.equal(domNewAttach.sandbox.__agClaudeStudio.getState().cfg.palette, 'host', 'P1-02a: new window must mount fresh host config');
+      assert.equal(registered.size, 1, 'P1-02a: only fresh bootstrap remains registered');
+
+      // Replay registered script on reload -> must still be 'host' (not stale 'obsidian')
+      const reloadDom = createMiniDomSandbox({ hasDocumentElement: true, useManualTimers: true });
+      try {
+        for (const src of registered.values()) reloadDom.run(src);
+        reloadDom.flushTimeouts();
+        assert.equal(reloadDom.sandbox.__agClaudeStudio.getState().cfg.palette, 'host', 'P1-02a: reload must keep fresh host config');
+      } finally {
+        reloadDom.cleanup();
+      }
     } finally {
-      domOneShot.cleanup();
+      domNewAttach.cleanup();
+    }
+
+    // 7. P2-06: Direct injectOnce() call — clears stale same-hash override on success, fails cleanly (0 injected) when clear throws
+    {
+      const freshHostBoot = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'host' });
+      const runInjectOnceMock = async ({ failClear }) => {
+        const domOneShot = createMiniDomSandbox({ hasDocumentElement: true });
+        domOneShot.run(cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian' }, hash, EMPTY_RUNTIME));
+        let evalExprCalled = false;
+        const mockCdp = {
+          createWatcherEnabledReader: () => () => true,
+          readActivePorts: () => [9222],
+          listPages: async () => [{ id: 'p1', title: 'Mock', url: 'file:///workbench.html', webSocketDebuggerUrl: 'ws://mock' }],
+          buildInjectExpression: () => freshHostBoot,
+          CdpSession: {
+            connect: async () => ({
+              async evaluate(src) {
+                if (src === 'delete globalThis.__agCsOverrideConfig' && failClear) {
+                  throw new Error('simulated clear override failure');
+                }
+                if (src === freshHostBoot) evalExprCalled = true;
+                return domOneShot.run(src);
+              },
+              close() {},
+            }),
+          },
+        };
+        try {
+          const result = await injectMod.injectOnce({ log: () => {}, cdp: mockCdp });
+          return { result, palette: domOneShot.sandbox.__agClaudeStudio?.getState()?.cfg?.palette, evalExprCalled };
+        } finally {
+          domOneShot.cleanup();
+        }
+      };
+
+      const okShot = await runInjectOnceMock({ failClear: false });
+      assert.deepEqual(okShot.result, { port: 9222, injected: 1, skipped: 0 });
+      assert.equal(okShot.palette, 'host', 'P2-06: injectOnce clears stale override and applies fresh bootstrap');
+
+      await assert.rejects(
+        () => runInjectOnceMock({ failClear: true }),
+        /simulated clear override failure/,
+        'P2-06: injectOnce must fail instead of returning injected:1 when clearing stale override throws'
+      );
+    }
+
+    // 8. P2-07: Failed removal of old registered configScript retains ID in staleScriptIds, returns error (not fake ok), and drains on retry
+    {
+      const domStale = createMiniDomSandbox({ hasDocumentElement: true });
+      try {
+        const freshHostBoot = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'host' });
+        const registered = new Map([['old-boot', staleBoot], ['old-cfg', cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian' }, hash, EMPTY_RUNTIME)]]);
+        let blockRemoveOldCfg = true;
+        let seq = 1;
+        const entry = {
+          bootstrapScriptId: 'old-boot',
+          configScriptId: 'old-cfg',
+          session: {
+            async send(method, params) {
+              if (method === 'Page.removeScriptToEvaluateOnNewDocument') {
+                if (params.identifier === 'old-cfg' && blockRemoveOldCfg) {
+                  throw new Error('transient CDP removal timeout');
+                }
+                registered.delete(params.identifier);
+                return {};
+              }
+              if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+                const id = 'p207-' + seq++;
+                registered.set(id, params.source);
+                return { identifier: id };
+              }
+              return {};
+            },
+            async evaluate(src) {
+              if (src === darkDeltaExpr) throw new Error('simulated configScript failure');
+              return domStale.run(src);
+            },
+          },
+        };
+
+        const failRes = await injectMod.applyPageScripts(entry, {
+          expr: staleBoot,
+          configExpr: darkDeltaExpr,
+          refreshOnly: true,
+          buildFreshExpr: () => freshHostBoot,
+        });
+        assert.equal(failRes?.status, 'error', 'P2-07: must return error when stale configScript could not be removed');
+        assert.equal(entry.staleScriptIds?.has('old-cfg'), true, 'P2-07: failed removal ID must remain tracked');
+
+        // Once CDP recovers, next applyPageScripts drains staleScriptIds cleanly
+        blockRemoveOldCfg = false;
+        const okRes = await injectMod.applyPageScripts(entry, {
+          expr: freshHostBoot,
+          configExpr: '',
+          refreshOnly: false,
+        });
+        assert.equal(okRes?.status, 'ok');
+        assert.equal(entry.staleScriptIds?.size || 0, 0, 'P2-07: staleScriptIds drained on recovery');
+        assert.equal(registered.has('old-cfg'), false, 'P2-07: stale old-cfg removed from registry');
+      } finally {
+        domStale.cleanup();
+      }
     }
   }
 });
@@ -1299,14 +1444,23 @@ test('D41–D50: 3-layer icon retention/pruning/clearing, dormant vs sidecar iso
     }
   }
 
-  // P2-04: Invalid/unsanitized pins emit pinnedPluginIcons:{}; unsafe/oversized icons & bad sidecar IDs rejected
+  // P2-04: Invalid/unsanitized pins normalize to [] on wire and emit pinnedPluginIcons:{}; unsafe/oversized icons & bad sidecar IDs rejected
   {
     const badPinsDelta = cdp.buildRendererConfigDelta(
       { ...cdp.DEFAULT_CONFIG, pinnedToolbarPlugins: ['../invalid', ''] },
       hash,
       EMPTY_RUNTIME
     );
+    assert.deepEqual(badPinsDelta.pinnedToolbarPlugins, [], 'P2-04: invalid pin IDs must be normalized to [] in wire payload');
     assert.deepEqual(badPinsDelta.pinnedPluginIcons, {}, 'P2-04: invalid pins treated as empty and emit pinnedPluginIcons:{}');
+
+    const mixedDefaultPinsDelta = cdp.buildRendererConfigDelta(
+      { ...cdp.DEFAULT_CONFIG, pinnedToolbarPlugins: ['agy-claude-studio/studio', '../invalid', 'swarm/swarm_board'] },
+      hash,
+      EMPTY_RUNTIME
+    );
+    assert.equal(Object.hasOwn(mixedDefaultPinsDelta, 'pinnedToolbarPlugins'), false, 'P2-04: sanitized pins matching defaults must be omitted');
+    assert.equal(Object.hasOwn(mixedDefaultPinsDelta, 'pinnedPluginIcons'), false);
 
     const domSafety = createMiniDomSandbox();
     try {
@@ -1500,13 +1654,13 @@ test('D51–D56: protocol version checks, hash mismatch, legacy controller, and 
     dom.cleanup();
   }
 
-  // D53: Same-hash legacy controller missing refreshDelta triggers full applyPageScripts fallback and replaces controller
+  // D53: Same-version same-hash legacy controller missing refreshDelta triggers full applyPageScripts fallback and replaces controller
   {
     const domLegacy = createMiniDomSandbox();
     try {
       let legacyCalls = 0;
       domLegacy.sandbox.__agClaudeStudio = {
-        version: 1,
+        version: 2,
         codeHash: hash,
         refreshConfig() { legacyCalls += 1; },
         destroy() {},

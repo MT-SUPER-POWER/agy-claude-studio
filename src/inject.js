@@ -114,54 +114,69 @@ async function handleThoughtTranslateBinding(session, msg, trustedSource, execut
   }
 }
 
-async function injectOnce({ log: outLog = log } = {}) {
-  const enabled = cdpApi.createWatcherEnabledReader();
+async function injectOnce({ log: outLog = log, cdp = cdpApi } = {}) {
+  const enabled = cdp.createWatcherEnabledReader();
   if (!enabled()) {
     outLog('[*] 宿主已禁用 Claude Studio，跳过注入');
     return { port: null, injected: 0, skipped: 0 };
   }
-  const ports = typeof cdpApi.readActivePorts === 'function' ? cdpApi.readActivePorts() : [cdpApi.readPort()].filter(Boolean);
+  const ports = typeof cdp.readActivePorts === 'function' ? cdp.readActivePorts() : [cdp.readPort()].filter(Boolean);
   if (!ports.length) {
-    const proc = cdpApi.detectAntigravityProcess();
-    throw new Error(cdpApi.formatCdpUnavailableMessage({ running: proc.running, port: null }));
+    const proc = cdp.detectAntigravityProcess();
+    throw new Error(cdp.formatCdpUnavailableMessage({ running: proc.running, port: null }));
   }
   let port = null;
   let pages = null;
   for (const cand of ports) {
     try {
-      const list = await cdpApi.listPages(cand);
+      const list = await cdp.listPages(cand);
       port = cand;
       pages = list;
       if (pages.length > 0) break;
     } catch {}
   }
   if (!pages) {
-    const proc = cdpApi.detectAntigravityProcess();
-    throw new Error(cdpApi.formatCdpUnavailableMessage({ running: proc.running, port: ports[0] }));
+    const proc = cdp.detectAntigravityProcess();
+    throw new Error(cdp.formatCdpUnavailableMessage({ running: proc.running, port: ports[0] }));
   }
   if (pages.length === 0) throw new Error('未找到 Antigravity 窗口页面');
 
   outLog(`[+] 调试端口 ${port}，发现 ${pages.length} 个窗口`);
-  const expr = cdpApi.buildInjectExpression();
+  const expr = cdp.buildInjectExpression();
   let injected = 0;
   let skipped = 0;
+  let failed = 0;
+  let lastError = null;
   for (const page of pages) {
-    const session = await cdpApi.CdpSession.connect(page.webSocketDebuggerUrl);
+    const session = await cdp.CdpSession.connect(page.webSocketDebuggerUrl);
     try {
       if (!enabled()) break;
-      await session.evaluate('delete globalThis.__agCsOverrideConfig').catch(() => {});
+      await session.evaluate('delete globalThis.__agCsOverrideConfig');
       const res = await session.evaluate(expr);
       if (res && res.status === 'skipped-non-host') {
         skipped += 1;
         continue;
       }
+      if (!res || (typeof res.status === 'string' && res.status.startsWith('error'))) {
+        failed += 1;
+        lastError = new Error(res?.error || res?.status || 'inject_failed');
+        outLog(`[!] ${shortTitle(page)} 注入失败: ${lastError.message}`);
+        continue;
+      }
       injected += 1;
       outLog(`[✓] ${shortTitle(page)} (agy-claude-studio ${res.version} · 状态: ${res.status})`);
+    } catch (err) {
+      failed += 1;
+      lastError = err;
+      outLog(`[!] ${shortTitle(page)} 注入失败: ${err?.message || err}`);
     } finally {
       session.close();
     }
   }
-  return { port, injected, skipped };
+  if (failed > 0 && injected === 0 && skipped === 0 && lastError) {
+    throw lastError;
+  }
+  return failed > 0 ? { port, injected, skipped, failed } : { port, injected, skipped };
 }
 
 async function launchWithCdp({ autoRelaunchFromConfig = false } = {}) {
@@ -322,10 +337,46 @@ function retirePageScripts(entry) {
   return entry.cleanup ||= removePageScripts(entry);
 }
 
+function isScriptNotFoundError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return /not\s*found|invalid\s+identifier|no\s+script|unknown\s+script/.test(msg);
+}
+
+async function tryRemoveRegisteredScript(entry, identifier) {
+  if (!identifier) return true;
+  try {
+    await entry.session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+    entry.staleScriptIds?.delete?.(identifier);
+    return true;
+  } catch (err) {
+    if (isScriptNotFoundError(err)) {
+      entry.staleScriptIds?.delete?.(identifier);
+      return true;
+    }
+    (entry.staleScriptIds ||= new Set()).add(identifier);
+    return false;
+  }
+}
+
+async function drainStaleScripts(entry) {
+  if (!entry.staleScriptIds || entry.staleScriptIds.size === 0) return true;
+  let allRemoved = true;
+  for (const id of Array.from(entry.staleScriptIds)) {
+    const ok = await tryRemoveRegisteredScript(entry, id);
+    if (!ok) allRemoved = false;
+  }
+  return allRemoved;
+}
+
 async function removePageScripts(entry) {
   await entry.pending;
-  for (const identifier of [entry.configScriptId, entry.bootstrapScriptId]) {
-    if (identifier) await entry.session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
+  const ids = new Set([entry.configScriptId, entry.bootstrapScriptId, ...(entry.staleScriptIds || [])].filter(Boolean));
+  for (const identifier of ids) {
+    const ok = await tryRemoveRegisteredScript(entry, identifier);
+    if (ok) {
+      if (entry.configScriptId === identifier) entry.configScriptId = null;
+      if (entry.bootstrapScriptId === identifier) entry.bootstrapScriptId = null;
+    }
   }
   await entry.session.evaluate(cdpApi.REMOVE_EXPRESSION).catch(() => {});
 }
@@ -333,54 +384,53 @@ async function removePageScripts(entry) {
 async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, buildFreshExpr = null } = {}) {
   const wrapRegisteredBootstrap = (source) => `(()=>{const __agCsWaitForConfig=true;return ${source}})()`;
 
+  const clearConfigScript = async () => {
+    if (!entry.configScriptId) return true;
+    const id = entry.configScriptId;
+    const ok = await tryRemoveRegisteredScript(entry, id);
+    if (ok) entry.configScriptId = null;
+    return ok;
+  };
+  const clearBootstrapScript = async () => {
+    if (!entry.bootstrapScriptId) return true;
+    const id = entry.bootstrapScriptId;
+    const ok = await tryRemoveRegisteredScript(entry, id);
+    if (ok) entry.bootstrapScriptId = null;
+    return ok;
+  };
+
   if (refreshOnly && configExpr && entry.bootstrapScriptId) {
-    if (entry.configScriptId) {
-      await entry.session
-        .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.configScriptId })
-        .catch(() => {});
-      entry.configScriptId = null;
-    }
-    try {
-      const { identifier } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
-        source: configExpr,
-      });
-      entry.configScriptId = identifier;
-      const fastRes = await entry.session.evaluate(configExpr);
-      if (fastRes && fastRes.status === 'refreshed') return fastRes;
-    } catch {
-      // Fall through to full bootstrap recovery below.
+    const staleOk = await drainStaleScripts(entry);
+    const oldCfgRemoved = await clearConfigScript();
+    if (staleOk && oldCfgRemoved) {
+      try {
+        const { identifier } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: configExpr,
+        });
+        entry.configScriptId = identifier;
+        const fastRes = await entry.session.evaluate(configExpr);
+        if (fastRes && fastRes.status === 'refreshed') return fastRes;
+      } catch {
+        // Fall through to full bootstrap recovery below.
+      }
     }
   }
 
-  if (entry.configScriptId) {
-    await entry.session
-      .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.configScriptId })
-      .catch(() => {});
-    entry.configScriptId = null;
-  }
-  if (entry.bootstrapScriptId) {
-    await entry.session
-      .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.bootstrapScriptId })
-      .catch(() => {});
-    entry.bootstrapScriptId = null;
-  }
+  const oldCfgRemoved = await clearConfigScript();
+  const oldBootRemoved = await clearBootstrapScript();
+  const staleCleared = await drainStaleScripts(entry);
 
   let effectiveExpr = expr;
-  let bootstrapWasFresh = !refreshOnly;
   const registerBootstrap = async (source) => {
-    if (entry.bootstrapScriptId) {
-      await entry.session
-        .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.bootstrapScriptId })
-        .catch(() => {});
-      entry.bootstrapScriptId = null;
-    }
+    const prevBootOk = await clearBootstrapScript();
     const { identifier } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
       source: wrapRegisteredBootstrap(source),
     });
     entry.bootstrapScriptId = identifier;
+    return prevBootOk;
   };
 
-  await registerBootstrap(effectiveExpr);
+  const bootRegOk = await registerBootstrap(effectiveExpr);
 
   if (configExpr) {
     let configErr = null;
@@ -396,24 +446,27 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
     }
 
     if (configErr) {
-      if (entry.configScriptId) {
-        await entry.session
-          .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.configScriptId })
-          .catch(() => {});
-        entry.configScriptId = null;
+      const failedCfgRemoved = await clearConfigScript();
+      const postFailStaleCleared = await drainStaleScripts(entry);
+      // Always rebuild a fresh full bootstrap whenever buildFreshExpr is provided,
+      // even when refreshOnly is false (e.g., new-window attach with stale cached expr).
+      let freshBootOk = true;
+      if (typeof buildFreshExpr === 'function') {
+        effectiveExpr = buildFreshExpr();
+        freshBootOk = await registerBootstrap(effectiveExpr);
+      } else if (refreshOnly) {
+        await entry.session.evaluate('delete globalThis.__agCsOverrideConfig').catch(() => {});
+        return {
+          status: 'error',
+          error: configErr && configErr.message ? configErr.message : String(configErr),
+        };
       }
-      if (!bootstrapWasFresh) {
-        if (typeof buildFreshExpr === 'function') {
-          effectiveExpr = buildFreshExpr();
-          bootstrapWasFresh = true;
-          await registerBootstrap(effectiveExpr);
-        } else {
-          await entry.session.evaluate('delete globalThis.__agCsOverrideConfig').catch(() => {});
-          return {
-            status: 'error',
-            error: configErr && configErr.message ? configErr.message : String(configErr),
-          };
-        }
+      if (!oldCfgRemoved || !failedCfgRemoved || !postFailStaleCleared || !freshBootOk) {
+        await entry.session.evaluate('delete globalThis.__agCsOverrideConfig').catch(() => {});
+        return {
+          status: 'error',
+          error: 'Failed to remove stale registered script during fallback',
+        };
       }
       try {
         await entry.session.evaluate('delete globalThis.__agCsOverrideConfig');
@@ -427,7 +480,26 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
     }
   }
 
-  if (configExpr === '') await entry.session.evaluate('delete globalThis.__agCsOverrideConfig');
+  if (!oldCfgRemoved || !oldBootRemoved || !staleCleared || !bootRegOk) {
+    if (configExpr === '') {
+      await entry.session.evaluate('delete globalThis.__agCsOverrideConfig').catch(() => {});
+    }
+    return {
+      status: 'error',
+      error: 'Failed to remove stale registered script',
+    };
+  }
+
+  if (configExpr === '') {
+    try {
+      await entry.session.evaluate('delete globalThis.__agCsOverrideConfig');
+    } catch (clearErr) {
+      return {
+        status: 'error',
+        error: clearErr && clearErr.message ? clearErr.message : String(clearErr),
+      };
+    }
+  }
   return await entry.session.evaluate(effectiveExpr);
 }
 
@@ -522,7 +594,7 @@ async function watch({
   }
 
   async function apply(entry, opts = {}) {
-    return applyPageScripts(entry, {
+    const res = await applyPageScripts(entry, {
       expr,
       configExpr,
       enabled,
@@ -532,6 +604,10 @@ async function watch({
         return expr;
       },
     });
+    if (res && typeof res.status === 'string' && res.status.startsWith('error')) {
+      throw new Error(res.error || res.status);
+    }
+    return res;
   }
 
   async function attach(page) {
@@ -810,7 +886,9 @@ async function watch({
         try {
           await apply(entry, { refreshOnly });
           n++;
-        } catch {}
+        } catch (err) {
+          log(`[!] 热更新窗口失败: ${err?.message || err}`);
+        }
       }
       log(`[↻] ${filename} 已变更，已热更新 ${n} 个窗口${refreshOnly ? '（轻量配置同步）' : ''}`);
     }, 180);
