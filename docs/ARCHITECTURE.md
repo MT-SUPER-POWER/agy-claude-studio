@@ -94,7 +94,15 @@ flowchart TD
 
 提交时重读目标和相关设置，再用宿主 `UpdateConversationAnnotations` 的合并模式单独更新标题。采纳与删除前复核唯一标签和单轮提示词。创建前在私有 `smart-rename/creating/` 目录写入源 CID、标签、时间及提示词哈希。迟到 Stop 或 Sidecar 启动时（每次最多 8 条）在原锁下复核并尝试补偿删除。清理意图保留 24 小时，Stop 中转文件保留 1 小时，内部 CID 和自动去重标记保留 30 天，分批过期。活跃任务每轮只读取一次标记目录，在会话列表、轨迹摘要与 CDP 回退间共享内部 CID 集合。
 
-设置面板在进入或重新聚焦时重读私有配置，保留未保存的文案。在线升级期间，旧脚本清单或缺失的后端路由只影响智能重命名设置。配置迁移复用渲染层的全关判断，避免新菜单唤醒原本休眠的窗口。工具栏图标由完整注入和 Dock 缓存提供。轻量刷新脚本达到 3072 字符时，两种 watcher 都改用最新配置完整注入，避免截断用户设置。
+设置面板在进入或重新聚焦时重读私有配置，保留未保存的文案。在线升级期间，旧脚本清单或缺失的后端路由只影响智能重命名设置。配置迁移复用渲染层的全关判断，避免新菜单唤醒原本休眠的窗口。工具栏图标由完整注入和 Dock 缓存提供。轻量刷新脚本达到 3072 UTF-8 字节时，两种 watcher 都改用最新配置完整注入，避免截断用户设置。
+
+### 渲染层配置差量刷新协议 (`RendererConfigDeltaV1`)
+
+- **同代默认基线**：`src/cdp.js` 从 `DEFAULT_CONFIG` 剔除 4 个宿主专用键（`configSchemaVersion`、`autoRelaunchWithCdp`、`exitOnHostClose`、`receivePrerelease`）生成冻结的 `RENDERER_DEFAULTS`。`readRuntimeBundle()` 在拼接 `src/ui-runtime.js` 时将唯一替换点 `/*__AG_CS_RENDERER_DEFAULTS__*/ null` 替换为 `JSON.stringify(RENDERER_DEFAULTS)`（缺失或重复时抛错），使 `computeHash(readRuntimeBundle())` 自动覆盖默认基线变更。
+- **独立快照差量与 UTF-8 预算**：`buildRendererConfigDelta()` 生成带 `_d: 1` 与 `codeHash` 的自包含差量，仅携带与基线不同的渲染键（`compactCustomText` 仅在 `compactPreset === 'custom'` 且非空时发送），并保留 C3 显式清空字段（`i18nOptOutSelectors`、`periodicOverride`、`i18nPackOverride`、`i18nPackHash`）；仅当有效钉选列表为空时发送 `pinnedPluginIcons: {}`（精简档亦不剥离）。`buildConfigScriptExpression()` 对详细档与精简档统一按 `< 3072` UTF-8 字节校验，超限返回 `''` 触发完整重注入并清理旧 `__agCsOverrideConfig`，绝不截断用户数据。
+- **字段所有权与三层清理**：`src/ui-runtime.js` 的 `decodeRendererDelta()` 同时服务 bootstrap 首挂载、主窗口 `refreshDelta()` 与 `src/sidecar-core.js` 的 Swarm Sidecar 刷新（普通 `refreshConfig()` 保留向后兼容，但遇到含 `_d` 的对象时强制转交 `refreshDelta()`）。解码按默认基线重建全量配置、保留可信 `binding` 与 `codeHash`、`i18nPackOverride` 为空时强制清零 `i18nPackHash`，且绝不泄漏 `_d`、未知键或凭据。`loadSettings()` 与无参 `refreshConfig()` 从文件对比和本地设置中双向过滤 `NON_LOCAL_SETTINGS`（`_d`、`binding`、`codeHash`、`pollIntervalMs`、`pinnedPluginIcons` 及 C3 覆盖字段）。`src/runtime/dock.js` 通过 `reconcileToolbarPluginIcons()` 同步清理配置层、内存 `Map` 与 `localStorage` 三层图标缓存；主窗口全关闭休眠态同样在钉选为空时清除持久缓存，Sidecar 不触碰主窗口缓存。
+- **新文档注册启动顺序**：当存在 `configExpr` 时，`src/inject.js` 的 `writePageScripts()` 为注册到 `Page.addScriptToEvaluateOnNewDocument` 的 bootstrap 注入词法标志 `__agCsWaitForConfig`，在 DOM 已就绪的新文档上将首次 `mount()` 延迟到下一任务（登记到 `__agCsPendingReady`，可被重注入与 `REMOVE_EXPRESSION` 取消），待紧随执行的配置脚本写入 `__agCsOverrideConfig` 后再读取最新配置；当前页面主动 `evaluate(expr)` 仍同步执行并返回 `{ status: 'ok', ... }`。
+- **跨代与 C# 安装器边界**：Windows C# 注入器（`installer/common/CdpClient.cs`）第一阶段维持完整普通配置 `refreshConfig()` 协议；因 Node 端在 `readRuntimeBundle()` 注入默认基线，两者 bundle hash 有意分离，跨代或交接时安全回退到完整重注入。
 
 ### Windows 离线安装器与发布版本
 

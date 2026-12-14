@@ -932,7 +932,7 @@ test('all-off owns no resources; the same controller can wake and sleep repeated
       for (const fn of storeSubs) fn(); // queues a debounce that must not survive detach
       ctl.refreshConfig(off);
       assertIdle();
-      assert.deepEqual(Object.keys(ctl).sort(), ['codeHash', 'destroy', 'refreshConfig', 'version']);
+      assert.deepEqual(Object.keys(ctl).sort(), ['codeHash', 'destroy', 'refreshConfig', 'refreshDelta', 'version']);
     }
     ctl.destroy();
     ctl.refreshConfig({ palette: 'claude' });

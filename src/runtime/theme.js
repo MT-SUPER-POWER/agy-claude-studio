@@ -362,6 +362,7 @@
   let lastThemeKey = '';
   let lastAppliedLang = '';
   let lastAppliedI18nPackHash = '';
+  let lastAppliedI18nPackPresent = false;
   let lastTranslationDepth = 'full';
 
   function refreshOpenContextPopover() {
@@ -823,25 +824,30 @@
       domTranslator.setExtraOptOut(mergedOptOut, document);
     }
 
-    activeI18nPackOverride =
+    const nextPackOverride =
       runtime.cfg.i18nPackOverride && typeof runtime.cfg.i18nPackOverride === 'object' && typeof runtime.cfg.i18nPackOverride.lang === 'string'
         ? runtime.cfg.i18nPackOverride
         : null;
-    const nextPackHash = typeof runtime.cfg.i18nPackHash === 'string' ? runtime.cfg.i18nPackHash : '';
+    const nextPackPresent = Boolean(nextPackOverride);
+    const nextPackHash = nextPackOverride && typeof runtime.cfg.i18nPackHash === 'string' ? runtime.cfg.i18nPackHash : '';
     const prevLang = lastAppliedLang;
     const prevPackHash = lastAppliedI18nPackHash;
+    const prevPackPresent = lastAppliedI18nPackPresent;
+    const packChanged = nextPackHash !== prevPackHash || nextPackPresent !== prevPackPresent;
+    activeI18nPackOverride = nextPackOverride;
     const depth = runtime.cfg.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
-    if (lang !== prevLang || nextPackHash !== prevPackHash || depth !== lastTranslationDepth) {
+    if (lang !== prevLang || packChanged || depth !== lastTranslationDepth) {
       lastTranslationDepth = depth;
       lastAppliedLang = lang;
       lastAppliedI18nPackHash = nextPackHash;
+      lastAppliedI18nPackPresent = nextPackPresent;
       if (typeof window !== 'undefined' && window.__agI18n && typeof window.__agI18n.revert === 'function') {
         try {
           window.__agI18n.revert();
         } catch {}
       }
       if (domTranslator && typeof domTranslator.setLanguage === 'function') {
-        domTranslator.setLanguage(lang, document, nextPackHash !== prevPackHash, depth);
+        domTranslator.setLanguage(lang, document, packChanged, depth);
       }
       if (prevLang !== '') {
         refreshOpenUiForLanguage();

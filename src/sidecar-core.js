@@ -132,7 +132,7 @@
     return SWARM_EXTRA_RULES[lang] || [];
   }
 
-  function mountSidecar(initialConfig) {
+  function mountSidecar(initialConfig, decodeDelta) {
     const VERSION = 2;
     const CODE_HASH = initialConfig?.codeHash || '';
     const win = typeof window !== 'undefined' ? window : globalThis;
@@ -179,14 +179,41 @@
       ...(Array.isArray(cfg?.i18nIgnoreSelectors) ? cfg.i18nIgnoreSelectors : []),
     ];
 
+    const resolvePackOverride = (cfg) =>
+      cfg?.i18nPackOverride &&
+      typeof cfg.i18nPackOverride === 'object' &&
+      typeof cfg.i18nPackOverride.lang === 'string'
+        ? cfg.i18nPackOverride
+        : null;
+
+    let base = { ...(initialConfig && typeof initialConfig === 'object' ? initialConfig : {}) };
+    let activeI18nPackOverride = resolvePackOverride(base);
+    let lastPackPresent = Boolean(activeI18nPackOverride);
+    let lastPackHash =
+      activeI18nPackOverride && typeof base.i18nPackHash === 'string' ? base.i18nPackHash : '';
+    let disposed = false;
+
+    function resolveActiveLocaleBundle(targetLang) {
+      if (
+        activeI18nPackOverride &&
+        typeof activeI18nPackOverride === 'object' &&
+        activeI18nPackOverride.lang === targetLang
+      ) {
+        return activeI18nPackOverride;
+      }
+      return i18nLocales && typeof i18nLocales.resolveLocaleBundle === 'function'
+        ? i18nLocales.resolveLocaleBundle(targetLang)
+        : null;
+    }
+
     const domTranslator =
       i18nCore && i18nLocales && typeof i18nCore.createDomTranslator === 'function'
-        ? i18nCore.createDomTranslator(i18nLocales.resolveLocaleBundle, {
+        ? i18nCore.createDomTranslator(resolveActiveLocaleBundle, {
             content: SWARM_CONTENT_SELECTORS,
             names: SWARM_NAME_SELECTORS,
             controls: SWARM_CONTROL_SELECTORS,
             extraRules: getSwarmExtraRules,
-            optOut: collectOptOut(initialConfig),
+            optOut: collectOptOut(base),
           })
         : null;
 
@@ -194,42 +221,61 @@
       win.__agCsI18n = domTranslator;
     }
 
-    let currentLang = normalize(initialConfig?.language, 'zh-CN');
-    let depth = initialConfig?.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
+    let currentLang = normalize(base.language, 'zh-CN');
+    let depth = base.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
 
-    function applyLang(lang) {
-      currentLang = normalize(lang, 'zh-CN');
+    function applyConfig(nextBase, forceInitial = false) {
+      if (domTranslator && typeof domTranslator.setExtraOptOut === 'function' && !forceInitial) {
+        domTranslator.setExtraOptOut(collectOptOut(nextBase), doc);
+      }
+
+      const nextPack = resolvePackOverride(nextBase);
+      const nextPackPresent = Boolean(nextPack);
+      const nextPackHash =
+        nextPack && typeof nextBase?.i18nPackHash === 'string' ? nextBase.i18nPackHash : '';
+      const packChanged =
+        nextPack !== activeI18nPackOverride ||
+        nextPackPresent !== lastPackPresent ||
+        nextPackHash !== lastPackHash;
+      activeI18nPackOverride = nextPack;
+      lastPackPresent = nextPackPresent;
+      lastPackHash = nextPackHash;
+
+      const nextLang = normalize(nextBase?.language, 'zh-CN');
+      const nextDepth = nextBase?.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
+      const changed = forceInitial || nextLang !== currentLang || nextDepth !== depth || packChanged;
+      currentLang = nextLang;
+      depth = nextDepth;
+
       if (doc?.documentElement) {
         doc.documentElement.setAttribute('data-ag-cs-lang', currentLang);
       }
-      if (domTranslator && doc) {
-        domTranslator.setLanguage(currentLang, doc, false, depth);
+      if (changed && domTranslator && doc) {
+        domTranslator.setLanguage(currentLang, doc, packChanged, depth);
       }
     }
 
-    applyLang(currentLang);
+    applyConfig(base, true);
 
     const api = {
       version: VERSION,
       codeHash: CODE_HASH,
       sidecar: true,
+      refreshDelta(wire) {
+        if (disposed || typeof decodeDelta !== 'function') return false;
+        const next = decodeDelta(base, wire, CODE_HASH);
+        if (!next) return false;
+        base = next;
+        applyConfig(base);
+        return true;
+      },
       refreshConfig(next) {
-        if (next && typeof next === 'object') {
-          if (domTranslator && typeof domTranslator.setExtraOptOut === 'function') {
-            if (
-              Object.prototype.hasOwnProperty.call(next, 'i18nOptOutSelectors') ||
-              Object.prototype.hasOwnProperty.call(next, 'i18nIgnoreSelectors')
-            ) {
-              domTranslator.setExtraOptOut(collectOptOut(next), doc);
-            }
-          }
-          if (Object.prototype.hasOwnProperty.call(next, 'translationDepth')) {
-            depth = next.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
-          }
-          if ('language' in next || 'translationDepth' in next) {
-            applyLang(next.language ?? currentLang);
-          }
+        if (disposed || !next || typeof next !== 'object') return;
+        if (Object.hasOwn(next, '_d')) {
+          return api.refreshDelta(next);
         }
+        base = { ...base, ...next };
+        applyConfig(base);
       },
       getState() {
         return {
@@ -239,6 +285,8 @@
         };
       },
       destroy() {
+        if (disposed) return;
+        disposed = true;
         if (domTranslator) {
           try {
             domTranslator.destroy();

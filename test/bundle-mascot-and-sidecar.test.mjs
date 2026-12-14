@@ -712,7 +712,9 @@ test('inject expression enters sidecar-lite mode on plugin://swarm-- iframe with
   const msgBody = makeEl('div', { className: 'msg-body' });
   const postText = makeEl('p', { text: 'Board' });
   msgBody.append(postText);
-  body.append(tabBoard, select, msgBody);
+  const optOutNode = makeEl('span', { className: 'keep-en', text: 'Board' });
+  const termNode = makeEl('button', { text: 'Status' });
+  body.append(tabBoard, select, msgBody, optOutNode, termNode);
 
   const doc = {
     nodeType: 9,
@@ -791,19 +793,48 @@ test('inject expression enters sidecar-lite mode on plugin://swarm-- iframe with
 
   // Lightweight config sync switches language live in Swarm sidecar
   const refreshRes = vm.runInNewContext(
-    cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, language: 'ja' }, codeHash),
+    cdp.buildConfigScriptExpression(
+      { ...cdp.DEFAULT_CONFIG, language: 'ja', translationDepth: 'keep-terms', i18nIgnoreSelectors: ['.keep-en'] },
+      codeHash
+    ),
     sandbox
   );
   assert.equal(refreshRes.status, 'refreshed');
+  assert.equal(sandbox.window.__agClaudeStudio.getState().language, 'ja');
+  assert.equal(html.getAttribute('data-ag-cs-lang'), 'ja');
+  assert.equal(sandbox.window.__agCsI18n.translationDepth, 'keep-terms');
   assert.equal(tabBoard.textContent, 'ボード');
   assert.equal(optAll.textContent, 'すべての投稿者');
   assert.equal(optCoord.textContent, '送信者: coordinator');
+  assert.equal(optOutNode.textContent, 'Board', 'i18nIgnoreSelectors must protect .keep-en');
+  assert.equal(termNode.textContent, 'Status', 'keep-terms must preserve technical term');
+
+  // Delta with default language (zh-CN), default depth (full), and default empty selectors restores defaults
+  const restoreRes = vm.runInNewContext(
+    cdp.buildConfigScriptExpression(
+      { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', translationDepth: 'full', i18nIgnoreSelectors: [] },
+      codeHash
+    ),
+    sandbox
+  );
+  assert.equal(restoreRes.status, 'refreshed');
+  assert.equal(doc.getElementById(cdp.STYLE_ID), null, 'sidecar must still not inject main style.css');
+  assert.equal(sandbox.window.__agClaudeStudio.getState().language, 'zh-CN');
+  assert.equal(html.getAttribute('data-ag-cs-lang'), 'zh-CN');
+  assert.equal(sandbox.window.__agCsI18n.translationDepth, 'full');
+  assert.equal(tabBoard.textContent, '看板');
+  assert.equal(optAll.textContent, '来自所有人');
+  assert.equal(optCoord.textContent, '来自 coordinator');
+  assert.equal(optOutNode.textContent, '看板', 'clearing i18nIgnoreSelectors back to [] must resume translation');
+  assert.equal(termNode.textContent, '状态', 'restoring translationDepth=full must translate technical term');
 
   // Remove expression restores DOM text and cleans globals
   vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox);
   assert.equal(tabBoard.textContent, 'Board');
   assert.equal(optAll.textContent, 'From anyone');
   assert.equal(optCoord.textContent, 'From coordinator');
+  assert.equal(optOutNode.textContent, 'Board');
+  assert.equal(termNode.textContent, 'Status');
   assert.equal(html.getAttribute('lang'), 'en');
   assert.equal(sandbox.window.__agClaudeStudio, undefined);
   assert.equal(sandbox.globalThis.__agCsSidecarCore, undefined);

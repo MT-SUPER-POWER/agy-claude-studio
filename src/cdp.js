@@ -3,6 +3,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { isDeepStrictEqual } = require('node:util');
 const { execFileSync, spawn } = require('child_process');
 const usageCore = require('./usage-core.js');
 
@@ -1614,8 +1615,47 @@ const RUNTIME_PARTS = [
   'ui-runtime.js',
 ];
 
-function readRuntimeBundle() {
-  return RUNTIME_PARTS.map((f) => fs.readFileSync(path.join(__dirname, f), 'utf8')).join('\n');
+const RENDERER_DELTA_VERSION = 1;
+const CONFIG_SCRIPT_BUDGET_BYTES = 3072;
+const RENDERER_DEFAULTS_MARKER = '/*__AG_CS_RENDERER_DEFAULTS__*/ null';
+const HOST_ONLY_CONFIG_KEYS = new Set([
+  'configSchemaVersion',
+  'autoRelaunchWithCdp',
+  'exitOnHostClose',
+  'receivePrerelease',
+]);
+
+function buildRendererDefaults(defaultsObj = DEFAULT_CONFIG, hostOnlyKeys = HOST_ONLY_CONFIG_KEYS) {
+  const excluded = hostOnlyKeys instanceof Set ? hostOnlyKeys : new Set(hostOnlyKeys || []);
+  return Object.freeze(
+    Object.fromEntries(
+      Object.entries(defaultsObj)
+        .filter(([key]) => !excluded.has(key))
+        .map(([key, value]) => [key, Array.isArray(value) ? Object.freeze([...value]) : value])
+    )
+  );
+}
+
+const RENDERER_DEFAULTS = buildRendererDefaults(DEFAULT_CONFIG, HOST_ONLY_CONFIG_KEYS);
+
+function assembleRuntimeBundle(partsOrSources, rendererDefaults = RENDERER_DEFAULTS) {
+  const marker = RENDERER_DEFAULTS_MARKER;
+  const entries = Array.isArray(partsOrSources) ? partsOrSources : Object.entries(partsOrSources);
+  return entries
+    .map(([file, source]) => {
+      if (file !== 'ui-runtime.js') return source;
+      const first = source.indexOf(marker);
+      if (first < 0 || source.indexOf(marker, first + marker.length) !== -1) {
+        throw new Error('Invalid renderer defaults marker in ui-runtime.js');
+      }
+      return source.replace(marker, () => JSON.stringify(rendererDefaults));
+    })
+    .join('\n');
+}
+
+function readRuntimeBundle(rendererDefaults = RENDERER_DEFAULTS) {
+  const entries = RUNTIME_PARTS.map((f) => [f, fs.readFileSync(path.join(__dirname, f), 'utf8')]);
+  return assembleRuntimeBundle(entries, rendererDefaults);
 }
 
 function computeHash(str) {
@@ -1714,6 +1754,72 @@ const FRAME_EARLY_SKIP_GUARD_JS = `const _agSkip=(()=>{const g=globalThis,l=g.lo
 // In particular, never serialize credentials, endpoints, or prompts from ai-translate.json.
 const RENDERER_OVERRIDE_FIELDS = new Set(['i18nOptOutSelectors', 'periodicOverride', 'pinnedPluginIcons', 'i18nPackOverride', 'i18nPackHash']);
 
+function sameRendererConfigValue(a, b) {
+  if (Object.is(a, b)) return true;
+  return (
+    a !== null &&
+    b !== null &&
+    typeof a === 'object' &&
+    typeof b === 'object' &&
+    isDeepStrictEqual(a, b)
+  );
+}
+
+function buildRendererConfigDelta(config, expectedHash, runtime = {}, rendererDefaults = RENDERER_DEFAULTS) {
+  const src = config && typeof config === 'object' ? config : {};
+  const rt = runtime && typeof runtime === 'object' ? runtime : {};
+  const payload = {
+    _d: RENDERER_DELTA_VERSION,
+    codeHash: expectedHash,
+  };
+
+  for (const [key, defaultValue] of Object.entries(rendererDefaults)) {
+    if (key === 'compactCustomText') continue;
+    const value =
+      Object.hasOwn(src, key) && src[key] !== undefined
+        ? src[key]
+        : defaultValue;
+    if (!sameRendererConfigValue(value, defaultValue)) {
+      payload[key] = Array.isArray(value) ? [...value] : value;
+    }
+  }
+
+  if (
+    src.compactPreset === 'custom' &&
+    typeof src.compactCustomText === 'string' &&
+    src.compactCustomText !== ''
+  ) {
+    payload.compactCustomText = src.compactCustomText;
+  }
+
+  payload.i18nOptOutSelectors = Array.isArray(rt.extraOptOut) ? [...rt.extraOptOut] : [];
+  payload.periodicOverride = rt.periodicOverride || null;
+
+  const pins =
+    Object.hasOwn(src, 'pinnedToolbarPlugins') && src.pinnedToolbarPlugins !== undefined
+      ? src.pinnedToolbarPlugins
+      : rendererDefaults.pinnedToolbarPlugins;
+  if (Array.isArray(pins) && pins.length === 0) {
+    payload.pinnedPluginIcons = {};
+  }
+
+  payload.i18nPackOverride = rt.cloudPack?.pack || null;
+  payload.i18nPackHash = rt.cloudPack?.pack ? rt.cloudPack.hash || '' : '';
+
+  return payload;
+}
+
+function encodeConfigScriptPayload(payload, budgetBytes = CONFIG_SCRIPT_BUDGET_BYTES) {
+  const encode = (details = '') =>
+    `(()=>{${FRAME_EARLY_SKIP_GUARD_JS}if(_agSkip)return null;const c=${JSON.stringify(payload)},h=c.codeHash,a=window.__agClaudeStudio;globalThis.__agCsOverrideConfig=c;if(h&&a?.codeHash===h&&a.refreshDelta?.(c))return {status: 'refreshed'${details}}})()`;
+  const fits = (script) => Buffer.byteLength(script, 'utf8') < budgetBytes;
+  const detailed = encode(`,version:${JSON.stringify(PLUGIN_VERSION)},state:a.getState?.()||null`);
+  if (fits(detailed)) return detailed;
+  const minimal = encode();
+  // Signal the watchers to rebuild the full bootstrap instead of truncating user data.
+  return fits(minimal) ? minimal : '';
+}
+
 function rendererConfig(customConfig) {
   return Object.fromEntries(Object.entries(customConfig || readConfig()).filter(
     ([key]) => Object.hasOwn(DEFAULT_CONFIG, key) || RENDERER_OVERRIDE_FIELDS.has(key)
@@ -1737,6 +1843,30 @@ function buildInjectExpression(customConfig) {
       const remove = () => { document.removeEventListener(event, fn); pending.delete(remove); };
       pending.add(remove);
       document.addEventListener(event, fn, opts);
+      return remove;
+    };
+    const deferUntilNextTask = (fn) => {
+      const pending = globalThis.__agCsPendingReady ||= new Set();
+      let cancelled = false;
+      let timerId = null;
+      const cancel = () => {
+        cancelled = true;
+        if (timerId !== null && typeof clearTimeout === 'function') clearTimeout(timerId);
+        timerId = null;
+        pending.delete(cancel);
+      };
+      pending.add(cancel);
+      if (typeof setTimeout === 'function') {
+        timerId = setTimeout(() => {
+          timerId = null;
+          pending.delete(cancel);
+          if (!cancelled) fn();
+        }, 0);
+      } else {
+        pending.delete(cancel);
+        fn();
+      }
+      return cancel;
     };
     const applyStyle = () => {
       const targetParent = document.head || document.documentElement;
@@ -1838,12 +1968,7 @@ function buildInjectExpression(customConfig) {
               return out;
             })()
           )};
-          const ov = globalThis.__agCsOverrideConfig;
-          const nextCfg =
-            ov && typeof ov === 'object' && ov.codeHash === baseCfg.codeHash
-              ? { ...baseCfg, ...ov, binding: baseCfg.binding, codeHash: baseCfg.codeHash }
-              : baseCfg;
-          globalThis.__agCsUiMain(nextCfg);
+          globalThis.__agCsUiMain(baseCfg, globalThis.__agCsOverrideConfig);
         }
       } catch (e) {
         status = 'error: ' + (e && e.message ? e.message : String(e));
@@ -1853,19 +1978,27 @@ function buildInjectExpression(customConfig) {
       }
     };
 
+    const waitForConfig = typeof __agCsWaitForConfig !== 'undefined' && Boolean(__agCsWaitForConfig);
     if (document.documentElement) {
-      mount();
+      if (waitForConfig) {
+        status = 'deferred';
+        deferUntilNextTask(mount);
+      } else {
+        mount();
+      }
     } else {
       status = 'deferred';
+      let cancelReadyState = null;
+      let cancelDomLoaded = null;
       const onReady = () => {
         if (document.documentElement) {
-          document.removeEventListener('readystatechange', onReady);
-          document.removeEventListener('DOMContentLoaded', onReady);
+          cancelReadyState?.();
+          cancelDomLoaded?.();
           mount();
         }
       };
-      listenUntilReady('readystatechange', onReady);
-      listenUntilReady('DOMContentLoaded', onReady);
+      cancelReadyState = listenUntilReady('readystatechange', onReady);
+      cancelDomLoaded = listenUntilReady('DOMContentLoaded', onReady);
     }
     const st = window.__agClaudeStudio && window.__agClaudeStudio.getState ? window.__agClaudeStudio.getState() : null;
     return {
@@ -1876,38 +2009,16 @@ function buildInjectExpression(customConfig) {
   })()`;
 }
 
-function buildConfigScriptExpression(customConfig, expectedCodeHash) {
+function buildConfigScriptExpression(customConfig, expectedCodeHash, runtimeOverride = null) {
   const config = rendererConfig(customConfig);
-  const expectedHash = expectedCodeHash || '';
-  const extraOptOut = resolveExtraI18nOptOutSelectors(config);
-  const periodicOverride = readPeriodicOverride();
-  const cloudPack = readCloudLocalePackOverride(config.language);
-  const payload = { ...config, codeHash: expectedHash };
-  delete payload.configSchemaVersion;
-  delete payload.autoRelaunchWithCdp;
-  delete payload.exitOnHostClose;
-  delete payload.receivePrerelease;
-  if (payload.compactPreset !== 'custom') delete payload.compactCustomText;
-  payload.i18nOptOutSelectors = Array.isArray(extraOptOut) ? extraOptOut : [];
-  payload.periodicOverride = periodicOverride || null;
-  // The full bootstrap and the dock cache own icon data, never resend base64 on a toggle.
-  delete payload.pinnedPluginIcons;
-  if (!payload.pinnedToolbarPlugins?.length) payload.pinnedPluginIcons = {};
-  if (cloudPack && cloudPack.pack) {
-    payload.i18nPackOverride = cloudPack.pack;
-    payload.i18nPackHash = cloudPack.hash || '';
-  } else {
-    payload.i18nPackOverride = null;
-    payload.i18nPackHash = '';
-  }
-  const encode = (details = '') => `(()=>{${FRAME_EARLY_SKIP_GUARD_JS}if(_agSkip)return null;const c=${JSON.stringify(payload)},h=c.codeHash,a=window.__agClaudeStudio;globalThis.__agCsOverrideConfig=c;if(a?.refreshConfig&&(!h||a.codeHash===h))return a.refreshConfig(c),{status: 'refreshed'${details}}})()`;
-  let script = encode(`,version:${JSON.stringify(PLUGIN_VERSION)},state:a.getState?.()||null`);
-  if (script.length >= 3072) {
-    delete payload.pinnedPluginIcons;
-    script = encode();
-  }
-  // Signal the watchers to rebuild the full bootstrap instead of truncating user data.
-  return script.length < 3072 ? script : '';
+  const expectedHash = expectedCodeHash || computeHash(readRuntimeBundle());
+  const runtime = runtimeOverride || {
+    extraOptOut: resolveExtraI18nOptOutSelectors(config),
+    periodicOverride: readPeriodicOverride(),
+    cloudPack: readCloudLocalePackOverride(config.language),
+  };
+  const payload = buildRendererConfigDelta(config, expectedHash, runtime);
+  return encodeConfigScriptPayload(payload);
 }
 
 function buildRefreshExpression(customConfig, expectedCodeHash) {
@@ -3262,7 +3373,16 @@ module.exports = {
   CdpSession,
   readCss,
   readRuntimeBundle,
+  assembleRuntimeBundle,
   computeHash,
+  RENDERER_DELTA_VERSION,
+  CONFIG_SCRIPT_BUDGET_BYTES,
+  HOST_ONLY_CONFIG_KEYS,
+  RENDERER_DEFAULTS,
+  buildRendererDefaults,
+  sameRendererConfigValue,
+  buildRendererConfigDelta,
+  encodeConfigScriptPayload,
   sanitizePinnedToolbarPlugins,
   readPluginLogoDataUri,
   readPinnedPluginIcons,

@@ -104,7 +104,8 @@ test('top quota switch and label round-trip and stay grouped under the metric in
     assert.equal(cdp.validateConfigSetting(labelKey, mode), true);
     assert.equal(cdp.sanitizeConfig({ [labelKey]: mode })[labelKey], mode);
     const script = cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, [labelKey]: mode, pinnedToolbarPlugins: [] }, hash);
-    assert.ok(Buffer.byteLength(script) < 3072, `Config script: ${Buffer.byteLength(script)} bytes`);
+    const bytes = Buffer.byteLength(script, 'utf8');
+    assert.ok(bytes > 0 && bytes < 3072, `Config script: ${bytes} bytes`);
   }
   for (const invalid of ['timer', true, null]) {
     assert.equal(cdp.validateConfigSetting(labelKey, invalid), false);
@@ -564,6 +565,25 @@ for (const [name, disabled] of [
       assert.equal(vm.runInNewContext(refresh, env.sandbox)?.status, 'refreshed');
       assert.equal(pill().textContent, '60% 2h12m');
       assert.equal(floating()?.textContent, tip);
+      assert.equal(env.getQuotaRpcCalls(), 0);
+
+      // Round-trip non-defaults back to defaults (omitted in delta)
+      const nonDefaultRefresh = cdp.buildConfigScriptExpression(
+        { ...cfg, hudTopBarQuotaLabel: 'reset', hudTopBarQuota: false, quotaRingStyle: 'single', ringOrder: 'studio-left' },
+        hash
+      );
+      assert.equal(vm.runInNewContext(nonDefaultRefresh, env.sandbox)?.status, 'refreshed');
+      assert.equal(pill(), null);
+      assert.equal(env.sandbox.document.documentElement.getAttribute('data-ag-cs-quota-ring-style'), 'single');
+
+      const backToDefault = cdp.buildConfigScriptExpression(
+        { ...cfg, hudTopBarQuotaLabel: 'window', hudTopBarQuota: true, quotaRingStyle: 'claude', ringOrder: 'native-left' },
+        hash
+      );
+      assert.equal(vm.runInNewContext(backToDefault, env.sandbox)?.status, 'refreshed');
+      assert.equal(pill()?.textContent, '当前配额 60%');
+      assert.equal(env.sandbox.document.documentElement.getAttribute('data-ag-cs-quota-ring-style'), 'claude');
+      assert.equal(env.sandbox.document.documentElement.getAttribute('data-ag-cs-ring-order'), null);
       assert.equal(env.getQuotaRpcCalls(), 0);
     } finally {
       env.sandbox.__agClaudeStudio?.destroy();
