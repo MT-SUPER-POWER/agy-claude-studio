@@ -156,9 +156,9 @@ test('release.yml enforces strict version parity across tag, package/plugin mani
   assert.match(buildWorkflow, /build_macos:/);
   assert.match(buildWorkflow, /if:\s*\$\{\{\s*inputs\.build_macos\s*\}\}/);
   assert.match(buildWorkflow, /scripts\/build-macos-installer\.mjs/);
-  assert.match(workflow, /build_windows:\s*\$\{\{\s*needs\.prepare\.outputs\.prerelease != 'true'\s*\}\}/);
-  assert.match(workflow, /build_macos:\s*\$\{\{\s*needs\.prepare\.outputs\.prerelease != 'true'\s*\}\}/);
-  assert.match(workflow, /if:\s*\$\{\{\s*needs\.prepare\.outputs\.prerelease != 'true'\s*\}\}/);
+  assert.match(workflow, /build_windows:\s*\$\{\{\s*needs\.prepare\.outputs\.include_installers == 'true'\s*\}\}/);
+  assert.match(workflow, /build_macos:\s*\$\{\{\s*needs\.prepare\.outputs\.include_installers == 'true'\s*\}\}/);
+  assert.match(workflow, /if:\s*\$\{\{\s*needs\.prepare\.outputs\.include_installers == 'true'\s*\}\}/);
   assert.match(workflow, /sha256sum "\$PLUGIN_ZIP" > SHA256SUMS\.txt/);
 
   // Execute the embedded version gate script from release.yml against real repo files
