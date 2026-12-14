@@ -294,15 +294,18 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
   // Appearance clusters when active
   assert.ok(q('[data-cluster-parent="glassEffect"] [data-row-key="sidebarGlassOpacity"]'));
   assert.ok(q('[data-cluster-parent="composerRestyle"] [data-row-key="placeholderStyle"] .sub-seg-control'));
+  assert.ok(q('[data-cluster-parent="effortSliderStyle"] [data-row-key="effortDockPill"] .switch.is-sub-sm'));
   assert.ok(q('[data-cluster-parent="effortSliderStyle"] [data-row-key="effortAccent"] .switch.is-sub-sm'));
 
   // Efficiency clusters
+  assert.ok(q('[data-cluster-parent="orchestratorSwitch"] [data-row-key="orchestratorCompactIcon"] .switch.is-sub-sm'));
   assert.ok(q('[data-cluster-parent="contextMenus"] [data-row-key="contextMenuTypes"]'));
   assert.ok(q('[data-cluster-parent="compactEnhance"] button.cluster-summary-btn[data-cluster-key="compactEnhance"]'));
 
   // Telemetry clusters
   assert.ok(q('[data-cluster-parent="inlineStats"] button.cluster-summary-btn[data-cluster-key="inlineStats"]'));
   assert.ok(q('[data-cluster-parent="hudTopBar"] [data-row-key="hudTopBarControls"] .sub-chip-row'));
+  assert.ok(q('[data-group-id="telemetry"] [data-row-key="hudPolish"] .switch'));
 
   // Thought auto mode cluster
   assert.ok(q('[data-cluster-parent="thoughtTranslate"] .ai-tr-warn-banner'));
@@ -323,7 +326,10 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
   assert.equal(q('[data-cluster-parent="composerRestyle"]'), null);
   assert.equal(q('[data-row-key="placeholderStyle"]'), null);
   assert.equal(q('[data-cluster-parent="effortSliderStyle"]'), null);
+  assert.equal(q('[data-row-key="effortDockPill"]'), null);
   assert.equal(q('[data-row-key="effortAccent"]'), null);
+  assert.equal(q('[data-cluster-parent="orchestratorSwitch"]'), null);
+  assert.equal(q('[data-row-key="orchestratorCompactIcon"]'), null);
   assert.equal(q('[data-cluster-parent="hudTopBar"]'), null);
   assert.equal(q('[data-row-key="hudTopBarControls"]'), null);
   assert.equal(q('[data-cluster-parent="thoughtTranslate"]'), null);

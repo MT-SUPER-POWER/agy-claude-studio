@@ -96,8 +96,8 @@
       data-ag-cs-fx-glass data-ag-cs-fx-glow data-ag-cs-fx-media data-ag-cs-fx-scrollbar data-ag-cs-fx-terminal
       data-ag-cs-fx-voice data-ag-cs-gemini-loader data-ag-cs-gemini-loader-host data-ag-cs-glass
       data-ag-cs-glass-search data-ag-cs-has-effort data-ag-cs-has-glyph data-ag-cs-has-hud-widgets
-      data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
-      data-ag-cs-home-ripple data-ag-cs-home-sheet data-ag-cs-host-theme data-ag-cs-hud-compact
+      data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-orch-compact data-ag-cs-orch-icon data-ag-cs-effort-docked data-ag-cs-effort-tier data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
+      data-ag-cs-home-ripple data-ag-cs-home-sheet data-ag-cs-host-theme data-ag-cs-hud-compact data-ag-cs-hud-polish
       data-ag-cs-i18n-ignore data-ag-cs-in-home data-ag-cs-inline-model-wrap data-ag-cs-lang
       data-ag-cs-logo-ink data-ag-cs-native-quiet data-ag-cs-native-ctx-pct data-ag-cs-native-ctx-level data-ag-cs-native-ctx-ring data-ag-cs-quota-ring-style data-ag-cs-palette data-ag-cs-periodic
       data-ag-cs-periodic-open data-ag-cs-pin-sidecar data-ag-cs-placeholder data-ag-cs-pt-key
@@ -161,7 +161,7 @@
       style#ag-cs-aurora-theme-css, style#ag-token-hud-style, .ag-cs-pinned-dock, .ag-cs-dock-toolbar-btn,
       .ag-cs-sidebar-extensions, .ag-cs-toolbar-pin-group, .ag-cs-toolbar-pin-btn, .ag-cs-menu-pin-btn, .ag-cs-home-panel-seat,
       .ag-cs-ripple-host, .ag-cs-ripple-canvas, .ag-cs-crab, .ag-cs-inline-stats, .ag-cs-periodic-trigger,
-      .ag-cs-orch-switch, .ag-cs-ps-backdrop, .ag-cs-ps-drawer, .ag-cs-context-ring, .ag-cs-um-ctx-proxy,
+      .ag-cs-orch-switch, .ag-cs-effort-switch, .ag-cs-ps-backdrop, .ag-cs-ps-drawer, .ag-cs-context-ring, .ag-cs-um-ctx-proxy,
       .ag-cs-native-compact, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-smooth-caret, .ag-cs-compact-hint, .ag-cs-compact-plan-card, .ag-cs-turn-bar,
       .ag-cs-hud-top-bar, .ag-cs-quota-floating-tip, .ag-cs-hud-bottom-bar, .ag-cs-hud-rim-progress, .ag-cs-hud-footer-chip,
       .ag-cs-thought-tr-bar, .ag-cs-thought-tr-btn, .ag-cs-thought-tr-box, .ag-cs-quota-retry-wrap,
@@ -709,6 +709,7 @@
     const badge = t.closest('[data-testid="model-selector-trigger"] .ag-cs-effort-badge, [data-testid="model-selector-trigger"] [data-ag-cs-effort]');
     if (!badge) return null;
     const modelBtn = badge.closest('[data-testid="model-selector-trigger"]');
+    if (modelBtn && modelBtn.getAttribute('data-ag-cs-effort-docked') === '1') return null;
     if (isModelButtonLocked(modelBtn)) return null;
     return badge;
   }

@@ -11,6 +11,13 @@
     getDomConvoSignal, scheduleSync,
   } = runtime;
 
+  // Lucide-style inline icons (stroke = currentColor) replacing OS emoji in turn badges.
+  const TB_ICON_ATTRS = 'class="ag-cs-tb-ico %CLS%" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+  const ICON_TOOL_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-tool')}><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>`;
+  const ICON_SPEED_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-speed')}><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>`;
+  const ICON_BOT_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-bot')}><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>`;
+  const ICON_CACHE_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-cache')}><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>`;
+
   // ── Pixel Crab Mascot Player ───────────────────────────────────────────
   let crabState = {
     root: null,
@@ -652,23 +659,62 @@
       const dSign = t.ctxDelta >= 0 ? '+' : '';
       const dCls = t.ctxDelta >= 15000 ? 'is-high' : t.ctxDelta >= 5000 ? 'is-mid' : 'is-low';
       const shortModel = String(t.model || data.lastModel || '').replace(/\s*\([^)]*\)\s*/g, '').trim() || 'Model';
-      const barKey = `${t.turn}|${t.ctxUsed}|${t.ctxDelta}|${t.output}|${t.thinking}|${t.toolCalls || 0}|${t.speed}|${t.cacheHitPct}|${t.subagentCalls}|${lang}`;
-      if (bar.getAttribute('data-ag-cs-turn-key') !== barKey) {
-        bar.setAttribute('data-ag-cs-turn-key', barKey);
-        bar.innerHTML = `
-          <span class="ag-cs-tb-idx">#T${t.turn}</span>
-          <span class="ag-cs-tb-model">${escapeHtml(shortModel)}</span>
-          <span class="ag-cs-tb-sep">·</span>
-          <span class="ag-cs-tb-item">${escapeHtml(ui.ctxShort || 'Ctx')} <strong>${formatCompactK(t.ctxUsed)}</strong></span>
-          <span class="ag-cs-tb-delta ${dCls}">${dSign}${formatCompactK(t.ctxDelta)}</span>
-          <span class="ag-cs-tb-sep">·</span>
-          <span class="ag-cs-tb-item">${escapeHtml(ui.outShort || 'Out')} <strong>${formatCompactK(t.output)}</strong></span>
-          ${t.thinking > 0 ? `<span class="ag-cs-tb-item is-think">${escapeHtml(ui.thinkShort || 'Think')} ${formatCompactK(t.thinking)}</span>` : ''}
-          ${t.toolCalls > 0 ? `<span class="ag-cs-tb-item">🔧 ×${t.toolCalls}</span>` : ''}
-          ${t.subagentCalls > 0 ? `<span class="ag-cs-tb-sub">🤖 ×${t.subagentCount || t.subagentCalls} (${formatCompactK(t.subagentTokens)})</span>` : ''}
-          ${t.speed > 0 ? `<span class="ag-cs-tb-item">⚡ ${t.speed} tok/s</span>` : ''}
-          <span class="ag-cs-tb-item">${escapeHtml(ui.cacheShort || 'Cache')} ${t.cacheHitPct}%</span>
-        `;
+      const polishedHud = runtime.cfg.hudPolish === true;
+      if (polishedHud) {
+        const turnWeight = (x) => Math.max(0, Number(x?.ctxDelta || 0)) + Number(x?.output || 0) + Number(x?.thinking || 0);
+        const maxTurnWeight = turns.reduce((m, x) => Math.max(m, turnWeight(x)), 1);
+        const heatPct = Math.round(Math.min(100, Math.max(8, (turnWeight(t) / maxTurnWeight) * 100)));
+        const heatLevel = heatPct >= 75 ? 'high' : heatPct >= 40 ? 'mid' : 'low';
+        if (bar.style.getPropertyValue('--ag-cs-turn-heat') !== `${heatPct}%`) bar.style.setProperty('--ag-cs-turn-heat', `${heatPct}%`);
+        if (bar.getAttribute('data-heat-level') !== heatLevel) bar.setAttribute('data-heat-level', heatLevel);
+        const barKey = `${t.turn}|${t.ctxUsed}|${t.ctxDelta}|${t.output}|${t.thinking}|${t.toolCalls || 0}|${t.speed}|${t.cacheHitPct}|${t.subagentCalls}|${heatPct}|${lang}|v3`;
+        const heatTip = String(lang || '').startsWith('zh')
+          ? `本轮消耗强度：最重轮次的 ${heatPct}% · 点击查看轮次明细`
+          : lang === 'ja'
+          ? `このターンの消費比率：最大ターンの ${heatPct}% · クリックで詳細`
+          : `Turn cost bar: ${heatPct}% of the heaviest turn · Click for turn details`;
+        if (bar.getAttribute('title') !== heatTip) bar.setAttribute('title', heatTip);
+        if (bar.getAttribute('data-ag-cs-turn-key') !== barKey) {
+          bar.setAttribute('data-ag-cs-turn-key', barKey);
+          const cacheTip = `${escapeHtml(ui.cacheShort || 'Cache')} ${t.cacheHitPct}%`;
+          const toolsTip = `${escapeHtml(ui.toolsShort || 'Tools')} ×${t.toolCalls}`;
+          bar.innerHTML = `
+            <span class="ag-cs-tb-idx">#T${t.turn}</span>
+            <span class="ag-cs-tb-model">${escapeHtml(shortModel)}</span>
+            <span class="ag-cs-tb-sep">·</span>
+            <span class="ag-cs-tb-item">${escapeHtml(ui.ctxShort || 'Ctx')} <strong>${formatCompactK(t.ctxUsed)}</strong></span>
+            <span class="ag-cs-tb-delta ${dCls}">${dSign}${formatCompactK(t.ctxDelta)}</span>
+            <span class="ag-cs-tb-sep">·</span>
+            <span class="ag-cs-tb-item">${escapeHtml(ui.outShort || 'Out')} <strong>${formatCompactK(t.output)}</strong></span>
+            ${t.thinking > 0 ? `<span class="ag-cs-tb-item is-think">${escapeHtml(ui.thinkShort || 'Think')} ${formatCompactK(t.thinking)}</span>` : ''}
+            ${t.toolCalls > 0 ? `<span class="ag-cs-tb-item" title="${toolsTip}">${ICON_TOOL_SVG}×${t.toolCalls}</span>` : ''}
+            ${t.subagentCalls > 0 ? `<span class="ag-cs-tb-sub">${ICON_BOT_SVG}×${t.subagentCount || t.subagentCalls} (${formatCompactK(t.subagentTokens)})</span>` : ''}
+            ${t.speed > 0 ? `<span class="ag-cs-tb-item">${ICON_SPEED_SVG}${t.speed} tok/s</span>` : ''}
+            <span class="ag-cs-tb-item is-cache" title="${cacheTip}">${ICON_CACHE_SVG}${t.cacheHitPct}%</span>
+          `;
+        }
+      } else {
+        if (bar.style?.getPropertyValue?.('--ag-cs-turn-heat')) bar.style.removeProperty('--ag-cs-turn-heat');
+        if (bar.hasAttribute('data-heat-level')) bar.removeAttribute('data-heat-level');
+        if (bar.hasAttribute('title')) bar.removeAttribute('title');
+        const barKey = `${t.turn}|${t.ctxUsed}|${t.ctxDelta}|${t.output}|${t.thinking}|${t.toolCalls || 0}|${t.speed}|${t.cacheHitPct}|${t.subagentCalls}|${lang}|v2`;
+        if (bar.getAttribute('data-ag-cs-turn-key') !== barKey) {
+          bar.setAttribute('data-ag-cs-turn-key', barKey);
+          bar.innerHTML = `
+            <span class="ag-cs-tb-idx">#T${t.turn}</span>
+            <span class="ag-cs-tb-model">${escapeHtml(shortModel)}</span>
+            <span class="ag-cs-tb-sep">·</span>
+            <span class="ag-cs-tb-item">${escapeHtml(ui.ctxShort || 'Ctx')} <strong>${formatCompactK(t.ctxUsed)}</strong></span>
+            <span class="ag-cs-tb-delta ${dCls}">${dSign}${formatCompactK(t.ctxDelta)}</span>
+            <span class="ag-cs-tb-sep">·</span>
+            <span class="ag-cs-tb-item">${escapeHtml(ui.outShort || 'Out')} <strong>${formatCompactK(t.output)}</strong></span>
+            ${t.thinking > 0 ? `<span class="ag-cs-tb-item is-think">${escapeHtml(ui.thinkShort || 'Think')} ${formatCompactK(t.thinking)}</span>` : ''}
+            ${t.toolCalls > 0 ? `<span class="ag-cs-tb-item">🔧 ×${t.toolCalls}</span>` : ''}
+            ${t.subagentCalls > 0 ? `<span class="ag-cs-tb-sub">🤖 ×${t.subagentCount || t.subagentCalls} (${formatCompactK(t.subagentTokens)})</span>` : ''}
+            ${t.speed > 0 ? `<span class="ag-cs-tb-item">⚡ ${t.speed} tok/s</span>` : ''}
+            <span class="ag-cs-tb-item">${escapeHtml(ui.cacheShort || 'Cache')} ${t.cacheHitPct}%</span>
+          `;
+        }
       }
     };
 
