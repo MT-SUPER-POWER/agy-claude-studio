@@ -3,7 +3,8 @@
   else (globalThis.__agCsRuntimeParts ||= []).push(factory);
 })(function createMascotAndBadges(runtime) {
   const {
-    usageCore, mascotCore, crabAssets, isUsageStatsEnabled, setTimeout, clearTimeout, getLang,
+    usageCore, mascotCore, crabAssets, cornerDotsCore, isUsageStatsEnabled, setTimeout, clearTimeout,
+    requestAnimationFrame, cancelAnimationFrame, getLang,
     uiText, fmtBucketReset, fmtBucketResetCompact, sameCascadeId, motionReduced, activeTrajCache,
     getKnownMaxContextForCard, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
     formatCompactK, escapeHtml, getRingTelemetryForCard, fillCompactCommand, ringDasharray,
@@ -354,6 +355,269 @@
       needsStep = true;
     }
     if (needsStep || !crabState.stage.current) stepCrab();
+  }
+
+  // ── Claude Semantic Working Dots (Live Conversation Status Row) ────────
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const DOTS_HIDDEN_ANCESTOR_SEL = '[hidden], [inert], [aria-hidden="true"], [data-visible="false"], .hidden';
+  const DOTS_FORBIDDEN_HOST_SEL =
+    '[data-testid="conversation-view"], [data-step-rows="true"], [data-testid="agent-response"], [data-testid="planner-response-text"], .select-text, .prose, .markdown-body, ol, ul, li, pre, code';
+
+  let workingDotsState = {
+    root: null,
+    svg: null,
+    dotEls: [],
+    host: null,
+    engine: null,
+    rafId: null,
+    lastTs: 0,
+    cascadeId: '',
+    lastActiveInfo: null,
+  };
+  let hasMountedWorkingDots = false;
+
+  function dotsNowMs() {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
+  function isNodeHiddenForDots(el) {
+    if (!el || el.isConnected === false) return true;
+    return Boolean(typeof el.closest === 'function' && el.closest(DOTS_HIDDEN_ANCESTOR_SEL));
+  }
+
+  function isForbiddenDotsHost(el, view) {
+    if (!el || el === view || el === document.body || el === document.documentElement) return true;
+    if (runtime.isOwnPluginNode(el)) return true;
+    if (typeof el.matches === 'function' && el.matches(DOTS_FORBIDDEN_HOST_SEL)) return true;
+    return false;
+  }
+
+  function findWorkingDotsHost(activeCard) {
+    const view =
+      (activeCard && typeof activeCard.closest === 'function' && activeCard.closest('[data-testid="conversation-view"]')) ||
+      (typeof document.querySelector === 'function' ? document.querySelector('[data-testid="conversation-view"]') : null);
+    if (!view || isNodeHiddenForDots(view) || typeof view.querySelectorAll !== 'function') return null;
+
+    const inSubagent = Boolean(
+      activeCard && typeof activeCard.closest === 'function' && activeCard.closest('[data-testid="subagent-tab-conversation"]')
+    );
+    const inScope = (el) => {
+      if (!el || isNodeHiddenForDots(el) || runtime.isOwnPluginNode(el)) return false;
+      if (!inSubagent && typeof el.closest === 'function' && el.closest('[data-testid="subagent-tab-conversation"]')) {
+        return false;
+      }
+      return true;
+    };
+
+    const shimmers = view.querySelectorAll('.animate-shimmer-text');
+    for (let i = shimmers.length - 1; i >= 0; i -= 1) {
+      const shimmer = shimmers[i];
+      if (!inScope(shimmer)) continue;
+      const host =
+        (typeof shimmer.closest === 'function' &&
+          shimmer.closest(
+            'button[data-testid="tool-group-collapsible"], button[data-testid="thinking-collapsible-trigger"], [data-testid="agent-loading"]'
+          )) ||
+        shimmer.parentElement;
+      if (host && !isForbiddenDotsHost(host, view)) {
+        return {
+          host,
+          shimmerText: String(shimmer.textContent || '').trim(),
+          hostTestId: typeof host.getAttribute === 'function' ? host.getAttribute('data-testid') || '' : '',
+        };
+      }
+    }
+
+    const loadings = view.querySelectorAll('[data-testid="agent-loading"]');
+    for (let i = loadings.length - 1; i >= 0; i -= 1) {
+      const el = loadings[i];
+      if (!inScope(el) || isForbiddenDotsHost(el, view)) continue;
+      return {
+        host: el,
+        shimmerText: String(el.textContent || '').trim(),
+        hostTestId: 'agent-loading',
+      };
+    }
+
+    return null;
+  }
+
+  function createSvgEl(tag) {
+    if (typeof document.createElementNS === 'function') {
+      return document.createElementNS(SVG_NS, tag);
+    }
+    return document.createElement(tag);
+  }
+
+  function buildWorkingDotsNode() {
+    const root = document.createElement('span');
+    root.className = 'ag-cs-working-dots';
+    root.setAttribute('aria-hidden', 'true');
+    root.setAttribute('data-ag-no-i18n', '');
+    const svg = createSvgEl('svg');
+    svg.setAttribute('viewBox', '0 0 48 48');
+    svg.setAttribute('width', '22');
+    svg.setAttribute('height', '22');
+    svg.setAttribute('class', 'ag-cs-working-dots-svg');
+    svg.setAttribute('aria-hidden', 'true');
+    const dotEls = [];
+    for (let i = 0; i < 4; i += 1) {
+      const el = createSvgEl('ellipse');
+      el.setAttribute('fill', 'currentColor');
+      svg.appendChild(el);
+      dotEls.push(el);
+    }
+    root.appendChild(svg);
+    return { root, svg, dotEls };
+  }
+
+  function renderWorkingDotsPose() {
+    if (!workingDotsState.engine || !workingDotsState.dotEls.length || !cornerDotsCore) return;
+    const pose = workingDotsState.engine.currentPose();
+    const hub = cornerDotsCore.HUB;
+    const unused = workingDotsState.dotEls.length - pose.length;
+    for (let i = 0; i < workingDotsState.dotEls.length; i += 1) {
+      const el = workingDotsState.dotEls[i];
+      const sample = i < unused ? { cx: hub.cx, cy: hub.cy, rx: 0, ry: 0, opacity: 0 } : pose[i - unused];
+      el.setAttribute('cx', sample.cx.toFixed(2));
+      el.setAttribute('cy', sample.cy.toFixed(2));
+      el.setAttribute('rx', sample.rx.toFixed(2));
+      el.setAttribute('ry', sample.ry.toFixed(2));
+      el.setAttribute('opacity', sample.opacity.toFixed(3));
+    }
+    workingDotsState.root?.setAttribute?.('data-dot-state', workingDotsState.engine.getState());
+  }
+
+  function stopWorkingDotsLoop() {
+    if (workingDotsState.rafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(workingDotsState.rafId);
+      }
+      workingDotsState.rafId = null;
+    }
+  }
+
+  function startWorkingDotsLoop() {
+    if (runtime.destroyed || !workingDotsState.root || !workingDotsState.engine || document.hidden) return;
+    if (motionReduced()) {
+      stopWorkingDotsLoop();
+      const targetState = workingDotsState.engine.getQueuedState() || workingDotsState.engine.getState();
+      workingDotsState.engine.showStatic(targetState);
+      renderWorkingDotsPose();
+      return;
+    }
+    if (workingDotsState.rafId !== null || typeof requestAnimationFrame !== 'function') return;
+    workingDotsState.lastTs = dotsNowMs();
+    const tick = (ts) => {
+      if (runtime.destroyed || !workingDotsState.root || !workingDotsState.engine || document.hidden || motionReduced()) {
+        workingDotsState.rafId = null;
+        return;
+      }
+      workingDotsState.rafId = requestAnimationFrame(tick);
+      const nowTs = Number.isFinite(ts) ? ts : dotsNowMs();
+      const dt = Math.min(0.1, Math.max(0, (nowTs - workingDotsState.lastTs) / 1000));
+      workingDotsState.lastTs = nowTs;
+      workingDotsState.engine.step(dt);
+      renderWorkingDotsPose();
+    };
+    workingDotsState.rafId = requestAnimationFrame(tick);
+  }
+
+  function syncWorkingDotsVisibility() {
+    if (document.hidden) {
+      stopWorkingDotsLoop();
+    } else if (
+      !runtime.destroyed &&
+      runtime.cfg.workingDots !== false &&
+      workingDotsState.root &&
+      workingDotsState.host &&
+      workingDotsState.host.isConnected !== false
+    ) {
+      startWorkingDotsLoop();
+    }
+  }
+
+  function clearWorkingDotsHostAttr(host) {
+    if (!host) return;
+    try {
+      host.removeAttribute?.('data-ag-cs-working-dots-host');
+    } catch {}
+  }
+
+  function unmountWorkingDots() {
+    stopWorkingDotsLoop();
+    if (workingDotsState.root && workingDotsState.root.parentElement) {
+      try {
+        workingDotsState.root.parentElement.removeChild(workingDotsState.root);
+      } catch {}
+    }
+    clearWorkingDotsHostAttr(workingDotsState.host);
+    if (hasMountedWorkingDots && typeof document.querySelectorAll === 'function') {
+      try {
+        document.querySelectorAll('[data-ag-cs-working-dots-host]').forEach((el) => clearWorkingDotsHostAttr(el));
+      } catch {}
+    }
+    hasMountedWorkingDots = false;
+    workingDotsState.root = null;
+    workingDotsState.svg = null;
+    workingDotsState.dotEls = [];
+    workingDotsState.host = null;
+    workingDotsState.engine = null;
+    workingDotsState.lastTs = 0;
+    workingDotsState.cascadeId = '';
+    workingDotsState.lastActiveInfo = null;
+  }
+
+  function syncWorkingDots(activeCard, activeInfo, cascadeId = '') {
+    if (runtime.destroyed || runtime.cfg.workingDots === false || !cornerDotsCore) {
+      if (hasMountedWorkingDots || workingDotsState.root || workingDotsState.rafId !== null) unmountWorkingDots();
+      return;
+    }
+    const target = findWorkingDotsHost(activeCard);
+    if (!target) {
+      if (hasMountedWorkingDots || workingDotsState.root || workingDotsState.rafId !== null) unmountWorkingDots();
+      return;
+    }
+    if (cascadeId && workingDotsState.cascadeId && workingDotsState.cascadeId !== cascadeId) {
+      unmountWorkingDots();
+    }
+    if (activeInfo !== undefined) {
+      workingDotsState.lastActiveInfo = activeInfo;
+    }
+    if (cascadeId) {
+      workingDotsState.cascadeId = cascadeId;
+    }
+    const nextState = cornerDotsCore.resolveWorkingDotState({
+      activeInfo: workingDotsState.lastActiveInfo,
+      shimmerText: target.shimmerText,
+      hostTestId: target.hostTestId,
+    });
+    if (!workingDotsState.root || !workingDotsState.engine) {
+      const built = buildWorkingDotsNode();
+      workingDotsState.root = built.root;
+      workingDotsState.svg = built.svg;
+      workingDotsState.dotEls = built.dotEls;
+      workingDotsState.engine = cornerDotsCore.createCornerDotsEngine({ state: nextState });
+      renderWorkingDotsPose();
+    } else {
+      workingDotsState.engine.setState(nextState);
+      if (motionReduced()) {
+        workingDotsState.engine.showStatic(nextState);
+        renderWorkingDotsPose();
+      }
+    }
+    if (workingDotsState.host !== target.host || workingDotsState.root.parentElement !== target.host) {
+      if (workingDotsState.host && workingDotsState.host !== target.host) {
+        clearWorkingDotsHostAttr(workingDotsState.host);
+      }
+      target.host.setAttribute('data-ag-cs-working-dots-host', '1');
+      target.host.appendChild(workingDotsState.root);
+      workingDotsState.host = target.host;
+    }
+    hasMountedWorkingDots = true;
+    startWorkingDotsLoop();
   }
 
   // ── Per-Turn Token Badges (.ag-cs-turn-bar) & Surround HUD Bars ────────
@@ -1242,9 +1506,11 @@
   }
 
   return {
-    stepCrab, clearCrabPress, syncCrabVisibility, unmountCrab, syncCrab, clearTurnBadges,
+    stepCrab, clearCrabPress, syncCrabVisibility, unmountCrab, syncCrab,
+    syncWorkingDotsVisibility, unmountWorkingDots, syncWorkingDots, clearTurnBadges,
     extractFiberTurnContainer, syncTurnBadges, hasAnySurroundHudEnabled, hideQuotaTip,
     closeDetachedHudOverlays, syncSurroundHud,
     get crabState() { return crabState; },
+    get workingDotsState() { return workingDotsState; },
   };
 });

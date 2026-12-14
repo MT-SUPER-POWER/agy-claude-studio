@@ -217,7 +217,7 @@
         'sidebarRestyle', 'sidebarCompact', 'compactEnhance', 'periodicSelector', 'orchestratorSwitch',
         'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu',
         'conversationFork', 'toolbarPluginPin', 'geminiLoader', 'quotaAutoRetry',
-        'thoughtTranslate'].every(key => cfg[key] === false);
+        'thoughtTranslate', 'workingDots'].every(key => cfg[key] === false);
   }
 
   // Self-contained: cdp.js embeds this same sweep when no live controller survives.
@@ -252,6 +252,7 @@
       data-ag-cs-smart-rename-current data-ag-cs-smooth-caret data-ag-cs-stats-key data-ag-cs-step-body data-ag-cs-step-icon
       data-ag-cs-step-timeline data-ag-cs-compact-chat data-ag-cs-compact-plan-src data-ag-cs-collapsed-last-turn data-ag-cs-duplicate-style data-ag-cs-style data-ag-cs-takeover data-ag-cs-thought-scroll
       data-ag-cs-tool-counts data-ag-cs-top-key data-ag-cs-turn-key data-ag-cs-wf-row-summary data-ag-cs-wf-summary data-ag-cs-wf-text
+      data-ag-cs-working-dots data-ag-cs-working-dots-host
     `.trim().split(/\s+/);
     const strip = el => {
       if (!el) return;
@@ -301,7 +302,7 @@
     const nodes = document.querySelectorAll(`
       style#ag-cs-aurora-theme-css, style#ag-token-hud-style, .ag-cs-pinned-dock, .ag-cs-dock-toolbar-btn,
       .ag-cs-sidebar-extensions, .ag-cs-toolbar-pin-group, .ag-cs-toolbar-pin-btn, .ag-cs-menu-pin-btn, .ag-cs-home-panel-seat,
-      .ag-cs-ripple-host, .ag-cs-ripple-canvas, .ag-cs-crab, .ag-cs-inline-stats, .ag-cs-periodic-trigger,
+      .ag-cs-ripple-host, .ag-cs-ripple-canvas, .ag-cs-crab, .ag-cs-working-dots, .ag-cs-inline-stats, .ag-cs-periodic-trigger,
       .ag-cs-orch-switch, .ag-cs-effort-switch, .ag-cs-ps-backdrop, .ag-cs-ps-drawer, .ag-cs-context-ring, .ag-cs-um-ctx-proxy,
       .ag-cs-native-compact, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-smooth-caret, .ag-cs-compact-hint, .ag-cs-compact-plan-card, .ag-cs-turn-bar,
       .ag-cs-hud-top-bar, .ag-cs-quota-floating-tip, .ag-cs-hud-bottom-bar, .ag-cs-hud-rim-progress, .ag-cs-hud-footer-chip,
@@ -530,7 +531,7 @@
     cancelSideQuestionRestore, openSideQuestion, fillCompactCommand,
     syncCompactPlanCards, teardownCompactPlanCards,
     renderContextPopoverContent, positionPopoverAboveAnchor, openContextPopover, stepCrab,
-    clearCrabPress, syncCrabVisibility, unmountCrab, clearTurnBadges, hideQuotaTip,
+    clearCrabPress, syncCrabVisibility, unmountCrab, syncWorkingDotsVisibility, unmountWorkingDots, clearTurnBadges, hideQuotaTip,
     closeDetachedHudOverlays, closeEffortPopover, refreshOpenEffortPopover,
     positionEffortPopover, openEffortPopover, closePeriodicSelector,
     refreshOpenPeriodicSelector, isModelButtonLocked, openPeriodicSelector,
@@ -1390,6 +1391,15 @@
         return true;
       }
     }
+    if (cfg.workingDots !== false) {
+      if (
+        targetEl.classList?.contains?.('animate-shimmer-text') ||
+        targetEl.getAttribute?.('data-ag-cs-working-dots-host') === '1' ||
+        targetEl.parentElement?.getAttribute?.('data-ag-cs-working-dots-host') === '1'
+      ) {
+        return true;
+      }
+    }
     if (
       typeof targetEl.closest === 'function' &&
       targetEl.closest('[data-testid="agent-input-box"]') &&
@@ -1727,6 +1737,7 @@
     if (typeof document.removeEventListener === 'function') {
       try {
         document.removeEventListener('visibilitychange', syncCrabVisibility);
+        document.removeEventListener('visibilitychange', syncWorkingDotsVisibility);
       } catch {}
     }
   }
@@ -1864,6 +1875,7 @@
     }
     if (typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', syncCrabVisibility);
+      document.addEventListener('visibilitychange', syncWorkingDotsVisibility);
     }
 
     syncPollTimer();
@@ -1990,6 +2002,7 @@
         hasPanel: Boolean(runtime.panelEl && runtime.panelEl.isConnected),
         hasRipple: Boolean(runtime.rippleMount && runtime.rippleMount.canvas.isConnected),
         hasCrab: Boolean(runtime.crabState.root && runtime.crabState.root.isConnected),
+        hasWorkingDots: Boolean(runtime.workingDotsState?.root && runtime.workingDotsState.root.isConnected),
         hasPinnedDock: Boolean(pinnedDock.el && pinnedDock.el.isConnected),
         pinnedDockCollapsed: Boolean(pinnedDock.collapsed),
         pinnedDockSolo: Boolean(pinnedDock.soloMode),
@@ -2067,6 +2080,7 @@
       unmountPanelSeat,
       () => runtime.teardownUsageCacheBridge?.(),
       unmountCrab,
+      unmountWorkingDots,
       () => cleanupUsageMonitorFooterSplit(true),
       cleanupLegacyAuroraArtifacts,
       restoreGreetings,

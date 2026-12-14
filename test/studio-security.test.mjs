@@ -312,6 +312,7 @@ test('requiresBackendRestart only flags persistent backend files and UI refreshe
     'src/i18n-core.js',
     'src/ripple-core.js',
     'src/mascot-core.js',
+    'src/corner-dots-core.js',
     'sidecars/studio/index.html',
     'sidecars/studio/ui/index.template.html',
     'sidecars/studio/ui/scripts/tabs.js',

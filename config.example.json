@@ -11,6 +11,7 @@
   "stepTimelineStyle": "card",
   "workedForSummary": true,
   "mascot": "crab",
+  "workingDots": true,
   "logoInk": "accent",
   "geminiLoader": true,
   "pinRightPane": "studio",
