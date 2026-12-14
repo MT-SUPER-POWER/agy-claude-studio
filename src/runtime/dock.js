@@ -1771,6 +1771,8 @@
     if (!pins.length) {
       toolbarPluginIcons.clear();
       clearToolbarPluginIconsCache();
+      if (runtime.cfg && typeof runtime.cfg === 'object') runtime.cfg.pinnedPluginIcons = {};
+      runtime.pruneBasePinnedIcons?.([]);
       return;
     }
     hydrateToolbarPluginIcons(iconMapObj);
@@ -1780,6 +1782,20 @@
         toolbarPluginIcons.delete(id);
       }
     }
+    if (runtime.cfg && typeof runtime.cfg === 'object') {
+      const nextCfgIcons = {};
+      const curIcons = runtime.cfg.pinnedPluginIcons;
+      if (curIcons && typeof curIcons === 'object') {
+        for (const id of pins) {
+          const src = curIcons[id];
+          if (typeof src === 'string' && isSafePluginIconSrc(src)) {
+            nextCfgIcons[id] = src.trim();
+          }
+        }
+      }
+      runtime.cfg.pinnedPluginIcons = nextCfgIcons;
+    }
+    runtime.pruneBasePinnedIcons?.(pins);
     persistToolbarPluginIconsCache();
   }
 

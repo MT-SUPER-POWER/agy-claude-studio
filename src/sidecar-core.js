@@ -144,6 +144,7 @@
       win.__agClaudeStudio &&
       win.__agClaudeStudio.sidecar === true &&
       win.__agClaudeStudio.version === VERSION &&
+      typeof win.__agClaudeStudio.refreshDelta === 'function' &&
       (!CODE_HASH || win.__agClaudeStudio.codeHash === CODE_HASH)
     ) {
       win.__agClaudeStudio.refreshConfig(initialConfig);
@@ -186,11 +187,22 @@
         ? cfg.i18nPackOverride
         : null;
 
+    const computePackKey = (pack, hash) => {
+      if (!pack) return 'none';
+      if (typeof hash === 'string' && hash) return 'h:' + hash;
+      try {
+        return 'raw:' + JSON.stringify(pack);
+      } catch {
+        return 'raw:';
+      }
+    };
+
     let base = { ...(initialConfig && typeof initialConfig === 'object' ? initialConfig : {}) };
     let activeI18nPackOverride = resolvePackOverride(base);
-    let lastPackPresent = Boolean(activeI18nPackOverride);
-    let lastPackHash =
-      activeI18nPackOverride && typeof base.i18nPackHash === 'string' ? base.i18nPackHash : '';
+    let lastPackKey = computePackKey(
+      activeI18nPackOverride,
+      activeI18nPackOverride && typeof base.i18nPackHash === 'string' ? base.i18nPackHash : ''
+    );
     let disposed = false;
 
     function resolveActiveLocaleBundle(targetLang) {
@@ -230,16 +242,12 @@
       }
 
       const nextPack = resolvePackOverride(nextBase);
-      const nextPackPresent = Boolean(nextPack);
       const nextPackHash =
         nextPack && typeof nextBase?.i18nPackHash === 'string' ? nextBase.i18nPackHash : '';
-      const packChanged =
-        nextPack !== activeI18nPackOverride ||
-        nextPackPresent !== lastPackPresent ||
-        nextPackHash !== lastPackHash;
+      const nextPackKey = computePackKey(nextPack, nextPackHash);
+      const packChanged = nextPackKey !== lastPackKey;
       activeI18nPackOverride = nextPack;
-      lastPackPresent = nextPackPresent;
-      lastPackHash = nextPackHash;
+      lastPackKey = nextPackKey;
 
       const nextLang = normalize(nextBase?.language, 'zh-CN');
       const nextDepth = nextBase?.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';

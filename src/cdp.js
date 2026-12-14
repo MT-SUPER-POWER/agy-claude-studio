@@ -1779,10 +1779,17 @@ function buildRendererConfigDelta(config, expectedHash, runtime = {}, rendererDe
     codeHash: expectedHash,
   };
 
+  const hasRawPins = Object.hasOwn(src, 'pinnedToolbarPlugins') && src.pinnedToolbarPlugins !== undefined;
+  const normalizedPins = sanitizePinnedToolbarPlugins(
+    hasRawPins ? src.pinnedToolbarPlugins : rendererDefaults.pinnedToolbarPlugins
+  );
+
   for (const [key, defaultValue] of Object.entries(rendererDefaults)) {
     if (key === 'compactCustomText') continue;
     const value =
-      Object.hasOwn(src, key) && src[key] !== undefined
+      key === 'pinnedToolbarPlugins'
+        ? normalizedPins
+        : Object.hasOwn(src, key) && src[key] !== undefined
         ? src[key]
         : defaultValue;
     if (!sameRendererConfigValue(value, defaultValue)) {
@@ -1801,11 +1808,7 @@ function buildRendererConfigDelta(config, expectedHash, runtime = {}, rendererDe
   payload.i18nOptOutSelectors = Array.isArray(rt.extraOptOut) ? [...rt.extraOptOut] : [];
   payload.periodicOverride = rt.periodicOverride || null;
 
-  const pins =
-    Object.hasOwn(src, 'pinnedToolbarPlugins') && src.pinnedToolbarPlugins !== undefined
-      ? src.pinnedToolbarPlugins
-      : rendererDefaults.pinnedToolbarPlugins;
-  if (Array.isArray(pins) && pins.length === 0) {
+  if (normalizedPins.length === 0) {
     payload.pinnedPluginIcons = {};
   }
 
@@ -1828,7 +1831,9 @@ function encodeConfigScriptPayload(payload, budgetBytes = CONFIG_SCRIPT_BUDGET_B
 
 function rendererConfig(customConfig) {
   return Object.fromEntries(Object.entries(customConfig || readConfig()).filter(
-    ([key]) => Object.hasOwn(DEFAULT_CONFIG, key) || RENDERER_OVERRIDE_FIELDS.has(key)
+    ([key]) =>
+      (Object.hasOwn(DEFAULT_CONFIG, key) && !HOST_ONLY_CONFIG_KEYS.has(key)) ||
+      RENDERER_OVERRIDE_FIELDS.has(key)
   ));
 }
 

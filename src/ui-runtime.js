@@ -33,19 +33,47 @@
     return out;
   }
 
+  function isSafePluginIconSrc(src) {
+    if (typeof src !== 'string') return false;
+    const s = src.trim();
+    if (!s || s.length > 96 * 1024) return false;
+    return /^data:image\/(?:svg\+xml|png|webp|jpeg|jpg|gif|x-icon);/i.test(s) || /^https?:\/\//i.test(s);
+  }
+
+  function normalizePinnedToolbarIds(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of raw) {
+      const s = typeof item === 'string' ? item.trim().replace(/\/+$/, '') : '';
+      if (!s || s.length > 120 || !TOOLBAR_SIDECAR_ID_RE.test(s)) continue;
+      if (s.split('/').some((seg) => !seg || seg === '.' || seg === '..') || seen.has(s)) continue;
+      seen.add(s);
+      out.push(s);
+      if (out.length >= 12) break;
+    }
+    return out;
+  }
+
   function retainPinnedIcons(previousIcons, pins) {
     const result = {};
     if (!previousIcons || typeof previousIcons !== 'object') return result;
-    for (const id of pins) {
-      if (
-        typeof id === 'string' &&
-        Object.hasOwn(previousIcons, id) &&
-        typeof previousIcons[id] === 'string'
-      ) {
-        result[id] = previousIcons[id];
+    const normalizedPins = normalizePinnedToolbarIds(pins);
+    for (const id of normalizedPins) {
+      if (Object.hasOwn(previousIcons, id) && isSafePluginIconSrc(previousIcons[id])) {
+        result[id] = previousIcons[id].trim();
       }
     }
     return result;
+  }
+
+  function prunePinnedIconsForConfig(targetCfg) {
+    if (!targetCfg || typeof targetCfg !== 'object') return targetCfg;
+    const pins = normalizePinnedToolbarIds(targetCfg.pinnedToolbarPlugins);
+    targetCfg.pinnedPluginIcons = pins.length
+      ? retainPinnedIcons(targetCfg.pinnedPluginIcons, pins)
+      : {};
+    return targetCfg;
   }
 
   function decodeRendererDelta(previous, wire, expectedHash) {
@@ -87,8 +115,8 @@
       next.compactCustomText = '';
     }
 
-    const pins = next.pinnedToolbarPlugins;
-    if (!Array.isArray(pins) || pins.length === 0) {
+    const pins = normalizePinnedToolbarIds(next.pinnedToolbarPlugins);
+    if (pins.length === 0) {
       next.pinnedPluginIcons = {};
     } else {
       next.pinnedPluginIcons = retainPinnedIcons(previous?.pinnedPluginIcons, pins);
@@ -98,17 +126,7 @@
   }
 
   function clearPersistedToolbarPluginIconsIfEmpty(effectiveCfg) {
-    const raw = Array.isArray(effectiveCfg?.pinnedToolbarPlugins) ? effectiveCfg.pinnedToolbarPlugins : [];
-    const hasAny = raw.some((item) => {
-      const s = typeof item === 'string' ? item.trim().replace(/\/+$/, '') : '';
-      return Boolean(
-        s &&
-          s.length <= 120 &&
-          TOOLBAR_SIDECAR_ID_RE.test(s) &&
-          !s.split('/').some((seg) => !seg || seg === '.' || seg === '..')
-      );
-    });
-    if (hasAny) return;
+    if (normalizePinnedToolbarIds(effectiveCfg?.pinnedToolbarPlugins).length > 0) return;
     try {
       if (localStorage.getItem(TOOLBAR_PLUGIN_ICONS_KEY) === null) return;
       if (typeof localStorage.removeItem === 'function') {
@@ -122,6 +140,7 @@
   function loadSettings(base) {
     const finalize = (result) => {
       if (result.compactPreset !== 'custom') result.compactCustomText = '';
+      prunePinnedIconsForConfig(result);
       return result;
     };
     try {
@@ -166,8 +185,10 @@
           }
         }
         try {
-          localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
+          // Commit merged settings BEFORE advancing lastFileConfig so a partial-write failure
+          // never leaves lastFileConfig ahead of stale settings on the next identical refresh.
           localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(merged));
+          localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
         } catch {}
         return finalize({ ...base, ...merged });
       }
@@ -341,6 +362,7 @@
     if (
       window.__agClaudeStudio &&
       window.__agClaudeStudio.version === VERSION &&
+      typeof window.__agClaudeStudio.refreshDelta === 'function' &&
       (!CODE_HASH || window.__agClaudeStudio.codeHash === CODE_HASH)
     ) {
       window.__agClaudeStudio.refreshConfig(initialConfig);
@@ -397,13 +419,24 @@
       }
     }
 
+    function pruneBasePinnedIcons(pins) {
+      const normalized = normalizePinnedToolbarIds(pins);
+      base.pinnedPluginIcons = normalized.length
+        ? retainPinnedIcons(base.pinnedPluginIcons, normalized)
+        : {};
+    }
+
     function reconcile() {
       if (isAllFeaturesDisabled(cfg)) {
+        prunePinnedIconsForConfig(cfg);
+        if (!normalizePinnedToolbarIds(cfg.pinnedToolbarPlugins).length) {
+          pruneBasePinnedIcons([]);
+        }
         clearPersistedToolbarPluginIconsIfEmpty(cfg);
         detachActiveRuntime();
       } else if (!active) {
         // A fresh generation isolates delayed host promises and feature caches from reactivation.
-        active = attachActiveRuntime(base, cfg, STORAGE_SETTINGS_KEY, reconcile, getParts());
+        active = attachActiveRuntime(base, cfg, STORAGE_SETTINGS_KEY, reconcile, getParts(), pruneBasePinnedIcons);
         (globalThis.__agCsCleanups ||= []).push(destroy);
         Object.assign(controller, active.api);
         active.start();
@@ -438,6 +471,8 @@
           }
         } catch {}
         if (cfg.compactPreset !== 'custom') cfg.compactCustomText = '';
+        prunePinnedIconsForConfig(cfg);
+        pruneBasePinnedIcons(cfg.pinnedToolbarPlugins);
       }
       reconcile();
     }
@@ -451,6 +486,10 @@
 
     window.__agClaudeStudio = controller;
     if (isAllFeaturesDisabled(cfg)) {
+      prunePinnedIconsForConfig(cfg);
+      if (!normalizePinnedToolbarIds(cfg.pinnedToolbarPlugins).length) {
+        pruneBasePinnedIcons([]);
+      }
       clearPersistedToolbarPluginIconsIfEmpty(cfg);
       try { globalThis[Symbol.for('ag-cs.pdf-measure-guard')]?.(); } catch {}
       clearRuntimeDom();
@@ -459,7 +498,7 @@
 
   if (typeof module === 'object' && module.exports) module.exports = Object.assign(mount, { clearRuntimeDom, isAllFeaturesDisabled });
   else root.__agCsUiMain = mount;
-})(typeof globalThis !== 'undefined' ? globalThis : window, function (initialConfig, cfg, STORAGE_SETTINGS_KEY, reconcile, factories) {
+})(typeof globalThis !== 'undefined' ? globalThis : window, function (initialConfig, cfg, STORAGE_SETTINGS_KEY, reconcile, factories, pruneBasePinnedIcons) {
   function setAttrIfChanged(el, name, value) {
     if (el.getAttribute(name) !== value) el.setAttribute(name, value);
   }
@@ -468,7 +507,7 @@
   }
   // Mutable bindings stay with their owner. Accessors keep refresh and teardown in sync.
   const runtime = {
-    initialConfig, STORAGE_SETTINGS_KEY, reconcile, ensureSettingsSection, scheduleSync, onStoreChanged,
+    initialConfig, STORAGE_SETTINGS_KEY, reconcile, pruneBasePinnedIcons, ensureSettingsSection, scheduleSync, onStoreChanged,
     setAttrIfChanged, removeAttrIfPresent,
     get cfg() { return cfg; },
     get submitSyncTimers() { return submitSyncTimers; },

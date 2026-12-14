@@ -75,6 +75,7 @@ function createMiniDomSandbox({
   location = { protocol: 'file:', pathname: '/workbench.html', href: 'file:///workbench.html' },
   localStorageSeed = {},
   throwOnSetItem = false,
+  throwOnSetItemKey = null,
   isHostGlobal = true,
   useManualTimers = false,
 } = {}) {
@@ -112,6 +113,20 @@ function createMiniDomSandbox({
         this._text = String(v ?? '');
         this.childNodes = this._text ? [makeText(this._text, this)] : [];
         this.children = [];
+      },
+      _innerHTML: '',
+      get innerHTML() {
+        return this._innerHTML;
+      },
+      set innerHTML(v) {
+        this._innerHTML = String(v ?? '');
+        for (const ch of this.children) {
+          ch.parentElement = null;
+          ch.parentNode = null;
+          ch.isConnected = false;
+        }
+        this.children = [];
+        this.childNodes = [];
       },
       style: {
         setProperty(k, v) { styles.set(k, String(v)); },
@@ -341,7 +356,9 @@ function createMiniDomSandbox({
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => {
-        if (throwOnSetItem) throw new Error('QuotaExceededError');
+        if (throwOnSetItem || (throwOnSetItemKey && k === throwOnSetItemKey)) {
+          throw new Error('QuotaExceededError');
+        }
         storageOps.set.push([k, String(v)]);
         storage.set(k, String(v));
       },
@@ -749,10 +766,11 @@ test('D21–D30: startup execution order, cancelable next-task wait, deferred HT
     }
   }
 
-  // D28: Page reload replays registered scripts from applyPageScripts in exact registration order
+  // D28: Page reload replays registered scripts after genuine lightweight refresh (bootstrapScriptId untouched)
   {
     const registered = new Map();
     let seq = 1;
+    const liveDom = createMiniDomSandbox({ hasDocumentElement: true });
     const entry = {
       bootstrapScriptId: null,
       configScriptId: null,
@@ -768,23 +786,105 @@ test('D21–D30: startup execution order, cancelable next-task wait, deferred HT
           }
           return {};
         },
-        async evaluate() {
-          return { status: 'ok' };
+        async evaluate(src) {
+          return liveDom.run(src);
         },
       },
     };
-    await injectMod.applyPageScripts(entry, { expr: staleBoot, configExpr: darkDeltaExpr, refreshOnly: false });
-    await injectMod.applyPageScripts(entry, { expr: staleBoot, configExpr: defaultDeltaExpr, refreshOnly: true });
-    assert.equal(registered.size, 2);
-
-    const dom = createMiniDomSandbox({ hasDocumentElement: true, useManualTimers: true });
     try {
-      for (const src of registered.values()) dom.run(src);
-      dom.flushTimeouts();
-      assert.equal(dom.sandbox.__agClaudeStudio.getState().cfg.palette, 'claude');
-      assert.equal(dom.sandbox.__agClaudeStudio.getState().cfg.pollIntervalMs, 2500);
+      await injectMod.applyPageScripts(entry, { expr: staleBoot, configExpr: darkDeltaExpr, refreshOnly: false });
+      const origBootId = entry.bootstrapScriptId;
+      const fastRes = await injectMod.applyPageScripts(entry, { expr: staleBoot, configExpr: defaultDeltaExpr, refreshOnly: true });
+      assert.equal(fastRes?.status, 'refreshed', 'D28: config-only change must take lightweight refresh path');
+      assert.equal(entry.bootstrapScriptId, origBootId, 'D28: bootstrapScriptId must stay untouched');
+      assert.equal(registered.size, 2);
+
+      const reloadDom = createMiniDomSandbox({ hasDocumentElement: true, useManualTimers: true });
+      try {
+        for (const src of registered.values()) reloadDom.run(src);
+        reloadDom.flushTimeouts();
+        assert.equal(reloadDom.sandbox.__agClaudeStudio.getState().cfg.palette, 'claude');
+        assert.equal(reloadDom.sandbox.__agClaudeStudio.getState().cfg.pollIntervalMs, 2500);
+      } finally {
+        reloadDom.cleanup();
+      }
     } finally {
-      dom.cleanup();
+      liveDom.cleanup();
+    }
+  }
+
+  // P1-01 (D23 + D28 + D63 combined): oversized full inject -> lightweight delta recovery -> reload retains unsynced local edit
+  {
+    const registered = new Map();
+    let seq = 1;
+    const liveDom = createMiniDomSandbox({ hasDocumentElement: true });
+    const oversizedObsidianCfg = {
+      ...cdp.DEFAULT_CONFIG,
+      palette: 'obsidian',
+      compactPreset: 'custom',
+      compactCustomText: '中'.repeat(600),
+      i18nIgnoreSelectors: Array.from({ length: 40 }, (_, i) => `.p101-${i}-${'x'.repeat(64)}`),
+      pinnedToolbarPlugins: [],
+    };
+    assert.equal(cdp.buildConfigScriptExpression(oversizedObsidianCfg, hash, EMPTY_RUNTIME), '');
+    const oversizedBoot = cdp.buildInjectExpression(oversizedObsidianCfg);
+    const entry = {
+      bootstrapScriptId: null,
+      configScriptId: null,
+      session: {
+        async send(method, params) {
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+            const id = 'p101-' + seq++;
+            registered.set(id, params.source);
+            return { identifier: id };
+          }
+          if (method === 'Page.removeScriptToEvaluateOnNewDocument') {
+            registered.delete(params.identifier);
+          }
+          return {};
+        },
+        async evaluate(src) {
+          return liveDom.run(src);
+        },
+      },
+    };
+    try {
+      await injectMod.applyPageScripts(entry, { expr: oversizedBoot, configExpr: '', refreshOnly: false });
+      const oversizedBootId = entry.bootstrapScriptId;
+      assert.equal(registered.size, 1);
+
+      // Recover to lightweight default delta (palette: 'claude' omitted) without replacing bootstrapScriptId
+      const recoverRes = await injectMod.applyPageScripts(entry, {
+        expr: oversizedBoot,
+        configExpr: defaultDeltaExpr,
+        refreshOnly: true,
+      });
+      assert.equal(recoverRes?.status, 'refreshed');
+      assert.equal(entry.bootstrapScriptId, oversizedBootId);
+      assert.equal(registered.size, 2);
+
+      // Reload onto a fresh document whose DOM is already ready and has unsynced local palette='host'
+      const prevCleanBase = { ...cdp.RENDERER_DEFAULTS };
+      delete prevCleanBase.pollIntervalMs;
+      const reloadDom = createMiniDomSandbox({
+        hasDocumentElement: true,
+        readyState: 'interactive',
+        useManualTimers: true,
+        localStorageSeed: {
+          'agClaudeStyle.lastFileConfig.v1': JSON.stringify(prevCleanBase),
+          'agClaudeStyle.settings.v1': JSON.stringify({ palette: 'host' }),
+        },
+      });
+      try {
+        for (const src of registered.values()) reloadDom.run(src);
+        assert.equal(reloadDom.sandbox.__agClaudeStudio, undefined, 'P1-01: registered bootstrap from oversized fallback must still defer');
+        reloadDom.flushTimeouts();
+        assert.equal(reloadDom.sandbox.__agClaudeStudio.getState().cfg.palette, 'host', 'P1-01: unsynced local palette=host must survive reload');
+      } finally {
+        reloadDom.cleanup();
+      }
+    } finally {
+      liveDom.cleanup();
     }
   }
 
@@ -803,16 +903,279 @@ test('D21–D30: startup execution order, cancelable next-task wait, deferred HT
     }
   }
 
-  // D30: Missing/failing configScript still lets registered bootstrap fall back to baseCfg
+  // D30 & P1-02: Missing configScript fallback, configScript eval/registration failure with stale override, refreshOnly error vs buildFreshExpr
   {
+    // 1. Missing configScript on new document falls back to baseCfg
     const dom = createMiniDomSandbox({ hasDocumentElement: true, useManualTimers: true });
     try {
       dom.run(wrapRegistered(staleBoot));
-      // No configScript executed
       dom.flushTimeouts();
       assert.equal(dom.sandbox.__agClaudeStudio.getState().cfg.palette, 'obsidian');
     } finally {
       dom.cleanup();
+    }
+
+    // 2. Existing stale override ('obsidian') + fresh full bootstrap ('host') + configExpr evaluate() throws -> clears override and mounts 'host'
+    const domEvalFail = createMiniDomSandbox({ hasDocumentElement: true });
+    try {
+      const staleOverride = cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian' }, hash, EMPTY_RUNTIME);
+      domEvalFail.run(staleOverride);
+      const freshHostBoot = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'host' });
+      const registered = new Map();
+      let seq = 1;
+      const entry = {
+        bootstrapScriptId: null,
+        configScriptId: null,
+        session: {
+          async send(method, params) {
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+              const id = 'ef-' + seq++;
+              registered.set(id, params.source);
+              return { identifier: id };
+            }
+            if (method === 'Page.removeScriptToEvaluateOnNewDocument') registered.delete(params.identifier);
+            return {};
+          },
+          async evaluate(src) {
+            if (src === darkDeltaExpr) throw new Error('simulated configScript eval failure');
+            return domEvalFail.run(src);
+          },
+        },
+      };
+      const res = await injectMod.applyPageScripts(entry, { expr: freshHostBoot, configExpr: darkDeltaExpr, refreshOnly: false });
+      assert.equal(res?.status, 'ok');
+      assert.equal(entry.configScriptId, null, 'P1-02: failed configScript must not remain registered');
+      assert.equal(domEvalFail.run('typeof globalThis.__agCsOverrideConfig'), 'undefined');
+      assert.equal(domEvalFail.sandbox.__agClaudeStudio.getState().cfg.palette, 'host', 'P1-02: fresh full bootstrap must win over stale override');
+    } finally {
+      domEvalFail.cleanup();
+    }
+
+    // 3. Page.addScriptToEvaluateOnNewDocument fails for configExpr -> clears stale override and mounts fresh full bootstrap
+    const domAddFail = createMiniDomSandbox({ hasDocumentElement: true });
+    try {
+      domAddFail.run(cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian' }, hash, EMPTY_RUNTIME));
+      const freshHostBoot = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'host' });
+      let addCount = 0;
+      const entry = {
+        bootstrapScriptId: null,
+        configScriptId: null,
+        session: {
+          async send(method, params) {
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+              addCount += 1;
+              if (params.source === darkDeltaExpr) throw new Error('simulated addScript failure');
+              return { identifier: 'af-' + addCount };
+            }
+            return {};
+          },
+          async evaluate(src) {
+            return domAddFail.run(src);
+          },
+        },
+      };
+      const res = await injectMod.applyPageScripts(entry, { expr: freshHostBoot, configExpr: darkDeltaExpr, refreshOnly: false });
+      assert.equal(res?.status, 'ok');
+      assert.equal(domAddFail.sandbox.__agClaudeStudio.getState().cfg.palette, 'host');
+    } finally {
+      domAddFail.cleanup();
+    }
+
+    // 4. refreshOnly=true with stale cached expr & failing configExpr WITHOUT buildFreshExpr must return error (never fake ok)
+    const domRefreshFail = createMiniDomSandbox({ hasDocumentElement: true });
+    try {
+      domRefreshFail.run(cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian' }, hash, EMPTY_RUNTIME));
+      const entry = {
+        bootstrapScriptId: 'old-boot',
+        configScriptId: 'old-cfg',
+        session: {
+          async send(method) {
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'rf-' + Math.random() };
+            return {};
+          },
+          async evaluate(src) {
+            if (src === darkDeltaExpr) throw new Error('simulated refreshOnly configScript throw');
+            return domRefreshFail.run(src);
+          },
+        },
+      };
+      const resNoBuilder = await injectMod.applyPageScripts(entry, {
+        expr: staleBoot,
+        configExpr: darkDeltaExpr,
+        refreshOnly: true,
+      });
+      assert.equal(resNoBuilder?.status, 'error', 'P1-02: refreshOnly without buildFreshExpr must not claim ok on stale bootstrap');
+
+      // 5. Same failure WITH buildFreshExpr rebuilds fresh bootstrap ('host') and recovers cleanly
+      const freshHostBoot = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'host' });
+      const resWithBuilder = await injectMod.applyPageScripts(entry, {
+        expr: staleBoot,
+        configExpr: darkDeltaExpr,
+        refreshOnly: true,
+        buildFreshExpr: () => freshHostBoot,
+      });
+      assert.equal(resWithBuilder?.status, 'ok');
+      assert.equal(domRefreshFail.sandbox.__agClaudeStudio.getState().cfg.palette, 'host');
+    } finally {
+      domRefreshFail.cleanup();
+    }
+
+    // 6. P1-02a: New-window attach (refreshOnly omitted/false) with stale cached bootstrap + buildFreshExpr + failing configScript
+    //    must invoke buildFreshExpr, mount fresh 'host', AND replay registered scripts as 'host' on reload!
+    const domNewAttach = createMiniDomSandbox({ hasDocumentElement: true });
+    try {
+      const freshHostBoot = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'host' });
+      const registered = new Map();
+      let seq = 1;
+      let freshCalls = 0;
+      const entry = {
+        bootstrapScriptId: null,
+        configScriptId: null,
+        session: {
+          async send(method, params) {
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+              const id = 'na-' + seq++;
+              registered.set(id, params.source);
+              return { identifier: id };
+            }
+            if (method === 'Page.removeScriptToEvaluateOnNewDocument') {
+              registered.delete(params.identifier);
+            }
+            return {};
+          },
+          async evaluate(src) {
+            if (src === darkDeltaExpr) throw new Error('simulated configScript failure on new-window attach');
+            return domNewAttach.run(src);
+          },
+        },
+      };
+      const res = await injectMod.applyPageScripts(entry, {
+        expr: staleBoot, // stale 'obsidian' cached bootstrap
+        configExpr: darkDeltaExpr,
+        // refreshOnly omitted (new-window attach path)
+        buildFreshExpr: () => {
+          freshCalls += 1;
+          return freshHostBoot;
+        },
+      });
+      assert.equal(res?.status, 'ok');
+      assert.equal(freshCalls, 1, 'P1-02a: buildFreshExpr must be invoked even when refreshOnly is false');
+      assert.equal(domNewAttach.sandbox.__agClaudeStudio.getState().cfg.palette, 'host', 'P1-02a: new window must mount fresh host config');
+      assert.equal(registered.size, 1, 'P1-02a: only fresh bootstrap remains registered');
+
+      // Replay registered script on reload -> must still be 'host' (not stale 'obsidian')
+      const reloadDom = createMiniDomSandbox({ hasDocumentElement: true, useManualTimers: true });
+      try {
+        for (const src of registered.values()) reloadDom.run(src);
+        reloadDom.flushTimeouts();
+        assert.equal(reloadDom.sandbox.__agClaudeStudio.getState().cfg.palette, 'host', 'P1-02a: reload must keep fresh host config');
+      } finally {
+        reloadDom.cleanup();
+      }
+    } finally {
+      domNewAttach.cleanup();
+    }
+
+    // 7. P2-06: Direct injectOnce() call — clears stale same-hash override on success, fails cleanly (0 injected) when clear throws
+    {
+      const freshHostBoot = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'host' });
+      const runInjectOnceMock = async ({ failClear }) => {
+        const domOneShot = createMiniDomSandbox({ hasDocumentElement: true });
+        domOneShot.run(cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian' }, hash, EMPTY_RUNTIME));
+        let evalExprCalled = false;
+        const mockCdp = {
+          createWatcherEnabledReader: () => () => true,
+          readActivePorts: () => [9222],
+          listPages: async () => [{ id: 'p1', title: 'Mock', url: 'file:///workbench.html', webSocketDebuggerUrl: 'ws://mock' }],
+          buildInjectExpression: () => freshHostBoot,
+          CdpSession: {
+            connect: async () => ({
+              async evaluate(src) {
+                if (src === 'delete globalThis.__agCsOverrideConfig' && failClear) {
+                  throw new Error('simulated clear override failure');
+                }
+                if (src === freshHostBoot) evalExprCalled = true;
+                return domOneShot.run(src);
+              },
+              close() {},
+            }),
+          },
+        };
+        try {
+          const result = await injectMod.injectOnce({ log: () => {}, cdp: mockCdp });
+          return { result, palette: domOneShot.sandbox.__agClaudeStudio?.getState()?.cfg?.palette, evalExprCalled };
+        } finally {
+          domOneShot.cleanup();
+        }
+      };
+
+      const okShot = await runInjectOnceMock({ failClear: false });
+      assert.deepEqual(okShot.result, { port: 9222, injected: 1, skipped: 0 });
+      assert.equal(okShot.palette, 'host', 'P2-06: injectOnce clears stale override and applies fresh bootstrap');
+
+      await assert.rejects(
+        () => runInjectOnceMock({ failClear: true }),
+        /simulated clear override failure/,
+        'P2-06: injectOnce must fail instead of returning injected:1 when clearing stale override throws'
+      );
+    }
+
+    // 8. P2-07: Failed removal of old registered configScript retains ID in staleScriptIds, returns error (not fake ok), and drains on retry
+    {
+      const domStale = createMiniDomSandbox({ hasDocumentElement: true });
+      try {
+        const freshHostBoot = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'host' });
+        const registered = new Map([['old-boot', staleBoot], ['old-cfg', cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian' }, hash, EMPTY_RUNTIME)]]);
+        let blockRemoveOldCfg = true;
+        let seq = 1;
+        const entry = {
+          bootstrapScriptId: 'old-boot',
+          configScriptId: 'old-cfg',
+          session: {
+            async send(method, params) {
+              if (method === 'Page.removeScriptToEvaluateOnNewDocument') {
+                if (params.identifier === 'old-cfg' && blockRemoveOldCfg) {
+                  throw new Error('transient CDP removal timeout');
+                }
+                registered.delete(params.identifier);
+                return {};
+              }
+              if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+                const id = 'p207-' + seq++;
+                registered.set(id, params.source);
+                return { identifier: id };
+              }
+              return {};
+            },
+            async evaluate(src) {
+              if (src === darkDeltaExpr) throw new Error('simulated configScript failure');
+              return domStale.run(src);
+            },
+          },
+        };
+
+        const failRes = await injectMod.applyPageScripts(entry, {
+          expr: staleBoot,
+          configExpr: darkDeltaExpr,
+          refreshOnly: true,
+          buildFreshExpr: () => freshHostBoot,
+        });
+        assert.equal(failRes?.status, 'error', 'P2-07: must return error when stale configScript could not be removed');
+        assert.equal(entry.staleScriptIds?.has('old-cfg'), true, 'P2-07: failed removal ID must remain tracked');
+
+        // Once CDP recovers, next applyPageScripts drains staleScriptIds cleanly
+        blockRemoveOldCfg = false;
+        const okRes = await injectMod.applyPageScripts(entry, {
+          expr: freshHostBoot,
+          configExpr: '',
+          refreshOnly: false,
+        });
+        assert.equal(okRes?.status, 'ok');
+        assert.equal(entry.staleScriptIds?.size || 0, 0, 'P2-07: staleScriptIds drained on recovery');
+        assert.equal(registered.has('old-cfg'), false, 'P2-07: stale old-cfg removed from registry');
+      } finally {
+        domStale.cleanup();
+      }
     }
   }
 });
@@ -904,7 +1267,7 @@ test('D31–D40: 3-way localStorage merge, NON_LOCAL_SETTINGS isolation, resilie
     }
   }
 
-  // D38: localStorage.setItem throws -> config recovery still succeeds
+  // D38 & P1-03: total localStorage.setItem throw AND partial-write failure (only settings.v1 throws) preserve idempotency
   {
     const dom = createMiniDomSandbox({ throwOnSetItem: true });
     try {
@@ -914,6 +1277,29 @@ test('D31–D40: 3-way localStorage merge, NON_LOCAL_SETTINGS isolation, resilie
       assert.equal(dom.sandbox.__agClaudeStudio.getState().cfg.palette, 'claude');
     } finally {
       dom.cleanup();
+    }
+
+    // P1-03: Only settings.v1 write fails -> lastFileConfig must NOT advance ahead of stale settings
+    const prevClean = { ...cdp.RENDERER_DEFAULTS };
+    delete prevClean.pollIntervalMs;
+    const domPartial = createMiniDomSandbox({
+      throwOnSetItemKey: 'agClaudeStyle.settings.v1',
+      localStorageSeed: {
+        'agClaudeStyle.lastFileConfig.v1': JSON.stringify(prevClean),
+        'agClaudeStyle.settings.v1': JSON.stringify({ palette: 'host' }),
+      },
+    });
+    try {
+      domPartial.run(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG));
+      assert.equal(domPartial.sandbox.__agClaudeStudio.getState().cfg.palette, 'host');
+      const obsDelta = cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian' }, hash, EMPTY_RUNTIME);
+      domPartial.run(obsDelta);
+      assert.equal(domPartial.sandbox.__agClaudeStudio.getState().cfg.palette, 'obsidian');
+      // Repeating the exact same delta must still produce 'obsidian' (never resurrect stale 'host')
+      domPartial.run(obsDelta);
+      assert.equal(domPartial.sandbox.__agClaudeStudio.getState().cfg.palette, 'obsidian', 'P1-03: partial write failure must not resurrect stale local setting');
+    } finally {
+      domPartial.cleanup();
     }
   }
 
@@ -1026,20 +1412,72 @@ test('D41–D50: 3-layer icon retention/pruning/clearing, dormant vs sidecar iso
     }
   }
 
-  // D43b: Unpinning last plugin via toggleToolbarPluginPin clears persistent cache
+  // D43b & P2-01: Unpinning last plugin via toggleToolbarPluginPin clears cfg, Map, and cache; re-pinning does NOT resurrect old icon
   {
     const dom = createMiniDomSandbox();
     try {
+      const toolbar = dom.makeEl('div');
+      toolbar.setAttribute('data-testid', 'pane-titlebar-toolbar');
+      dom.body.appendChild(toolbar);
+
       dom.run(cdp.buildInjectExpression({
         ...cdp.DEFAULT_CONFIG,
         pinnedToolbarPlugins: ['plugin-a/panel'],
         pinnedPluginIcons: { 'plugin-a/panel': ICON_A },
       }));
       assert.ok(dom.storage.has('agCsToolbarPluginIconsV1'));
+      assert.equal(dom.sandbox.__agClaudeStudio.getState().cfg.pinnedPluginIcons['plugin-a/panel'], ICON_A);
+      assert.equal(toolbar.querySelector('.ag-cs-toolbar-pin-icon')?.src, ICON_A);
+
+      // Unpin last plugin locally
       dom.sandbox.__agClaudeStudio.toggleToolbarPluginPin('plugin-a/panel');
-      assert.equal(dom.storage.has('agCsToolbarPluginIconsV1'), false);
+      assert.equal(dom.storage.has('agCsToolbarPluginIconsV1'), false, 'P2-01: persistent cache cleared on local unpin');
+      assert.deepEqual(plain(dom.sandbox.__agClaudeStudio.getState().cfg.pinnedPluginIcons), {}, 'P2-01: cfg.pinnedPluginIcons cleared on local unpin');
+
+      // Re-pin without providing a new iconSrc -> old icon must NOT resurrect in cfg, Map (DOM <img>), or localStorage
+      dom.sandbox.__agClaudeStudio.toggleToolbarPluginPin('plugin-a/panel');
+      assert.deepEqual(plain(dom.sandbox.__agClaudeStudio.getState().cfg.pinnedPluginIcons), {}, 'P2-01: old icon must not resurrect in cfg');
+      assert.equal(toolbar.querySelector('.ag-cs-toolbar-pin-icon'), null, 'P2-01: old icon must not resurrect in dock Map / DOM');
+      assert.deepEqual(JSON.parse(dom.storage.get('agCsToolbarPluginIconsV1') || '{}'), {}, 'P2-01: old icon must not resurrect in localStorage');
     } finally {
       dom.cleanup();
+    }
+  }
+
+  // P2-04: Invalid/unsanitized pins normalize to [] on wire and emit pinnedPluginIcons:{}; unsafe/oversized icons & bad sidecar IDs rejected
+  {
+    const badPinsDelta = cdp.buildRendererConfigDelta(
+      { ...cdp.DEFAULT_CONFIG, pinnedToolbarPlugins: ['../invalid', ''] },
+      hash,
+      EMPTY_RUNTIME
+    );
+    assert.deepEqual(badPinsDelta.pinnedToolbarPlugins, [], 'P2-04: invalid pin IDs must be normalized to [] in wire payload');
+    assert.deepEqual(badPinsDelta.pinnedPluginIcons, {}, 'P2-04: invalid pins treated as empty and emit pinnedPluginIcons:{}');
+
+    const mixedDefaultPinsDelta = cdp.buildRendererConfigDelta(
+      { ...cdp.DEFAULT_CONFIG, pinnedToolbarPlugins: ['agy-claude-studio/studio', '../invalid', 'swarm/swarm_board'] },
+      hash,
+      EMPTY_RUNTIME
+    );
+    assert.equal(Object.hasOwn(mixedDefaultPinsDelta, 'pinnedToolbarPlugins'), false, 'P2-04: sanitized pins matching defaults must be omitted');
+    assert.equal(Object.hasOwn(mixedDefaultPinsDelta, 'pinnedPluginIcons'), false);
+
+    const domSafety = createMiniDomSandbox();
+    try {
+      const oversizedIcon = 'data:image/png;base64,' + 'A'.repeat(100 * 1024);
+      domSafety.run(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        pinnedToolbarPlugins: ['plugin-a/panel', '../escape'],
+        pinnedPluginIcons: {
+          'plugin-a/panel': 'javascript:alert(1)',
+          '../escape': ICON_A,
+          'plugin-b/panel': oversizedIcon,
+        },
+      }));
+      assert.deepEqual(plain(domSafety.sandbox.__agClaudeStudio.getState().cfg.pinnedPluginIcons), {}, 'P2-04: unsafe/oversized icons must not survive into cfg');
+      assert.deepEqual(JSON.parse(domSafety.storage.get('agCsToolbarPluginIconsV1') || '{}'), {}, 'P2-04: unsafe icons must never be persisted');
+    } finally {
+      domSafety.cleanup();
     }
   }
 
@@ -1068,7 +1506,7 @@ test('D41–D50: 3-layer icon retention/pruning/clearing, dormant vs sidecar iso
     }
   }
 
-  // D46, D47, D48, D49: periodicOverride -> null, i18nPackOverride -> null / hash update, compactCustomText -> ''
+  // D46, D47, D48, D49, P2-02, P2-03: periodicOverride -> null, hashless V1 -> V2 -> null, hashed pack & Sidecar no-redundant-retranslate
   {
     const dom = createMiniDomSandbox();
     try {
@@ -1076,6 +1514,7 @@ test('D41–D50: 3-layer icon retention/pruning/clearing, dormant vs sidecar iso
       dom.body.appendChild(label);
 
       const packV1 = { lang: 'zh-CN', updatedAt: '2099-01-01', dict: { Settings: '云端设置V1' } };
+      const packV1b = { lang: 'zh-CN', updatedAt: '2099-01-01', dict: { Settings: '云端设置V1B' } };
       const packV2 = { lang: 'zh-CN', updatedAt: '2099-01-02', dict: { Settings: '云端设置V2' } };
 
       dom.run(cdp.buildInjectExpression({
@@ -1084,31 +1523,80 @@ test('D41–D50: 3-layer icon retention/pruning/clearing, dormant vs sidecar iso
         compactCustomText: 'custom directive',
         periodicOverride: { css: '.ag-cs-d46{opacity:1}', specs: [{ id: 'd46', sym: 'D46', num: 120 }] },
         i18nPackOverride: packV1,
-        i18nPackHash: '', // test hashless pack presence change too
+        i18nPackHash: '',
       }));
       assert.ok(dom.doc.getElementById('ag-cs-periodic-dynamic'), 'D46: periodic style mounted');
-      assert.equal(label.textContent, '云端设置V1', 'D47: custom pack applied');
+      assert.equal(label.textContent, '云端设置V1', 'D47: hashless custom pack V1 applied');
       assert.equal(dom.sandbox.__agClaudeStudio.getState().cfg.compactCustomText, 'custom directive');
 
-      // D49: Same language, pack hash changes to V2
-      const packV2Expr = cdp.buildConfigScriptExpression(
+      // P2-02: Hashless pack V1 -> hashless pack V1B must re-translate in main window
+      dom.run(cdp.buildConfigScriptExpression(
         { ...cdp.DEFAULT_CONFIG, compactPreset: 'clean' },
         hash,
-        { extraOptOut: [], periodicOverride: null, cloudPack: { pack: packV2, hash: 'h-v2' } }
-      );
-      dom.run(packV2Expr);
-      assert.equal(label.textContent, '云端设置V2', 'D49: updated pack hash applies new locale pack');
+        { extraOptOut: [], periodicOverride: null, cloudPack: { pack: packV1b, hash: '' } }
+      ));
+      assert.equal(label.textContent, '云端设置V1B', 'P2-02: switching between two hashless packs must re-translate');
       assert.equal(dom.doc.getElementById('ag-cs-periodic-dynamic'), null, 'D46: dynamic periodic style removed');
       assert.equal(dom.sandbox.__agClaudeStudio.getState().cfg.compactCustomText, '', 'D48: non-custom clears active custom text');
 
-      // D47: Pack cleared back to null/'' -> built-in locale bundle restored
+      // D47 direct hashless -> null
+      dom.run(cdp.buildConfigScriptExpression(cdp.DEFAULT_CONFIG, hash, EMPTY_RUNTIME));
+      assert.equal(label.textContent, '设置', 'D47: direct hashless -> null restores built-in translation');
+
+      // D49: Hashed pack V1 -> hashed pack V2 -> null
+      dom.run(cdp.buildConfigScriptExpression(
+        cdp.DEFAULT_CONFIG,
+        hash,
+        { extraOptOut: [], periodicOverride: null, cloudPack: { pack: packV1, hash: 'h-v1' } }
+      ));
+      assert.equal(label.textContent, '云端设置V1');
+      dom.run(cdp.buildConfigScriptExpression(
+        cdp.DEFAULT_CONFIG,
+        hash,
+        { extraOptOut: [], periodicOverride: null, cloudPack: { pack: packV2, hash: 'h-v2' } }
+      ));
+      assert.equal(label.textContent, '云端设置V2', 'D49: updated pack hash applies new locale pack');
+
       const clearPackExpr = cdp.buildConfigScriptExpression(cdp.DEFAULT_CONFIG, hash, EMPTY_RUNTIME);
       dom.run(clearPackExpr);
-      assert.equal(label.textContent, '设置', 'D47: clearing pack override restores built-in translation');
+      assert.equal(label.textContent, '设置', 'D47: clearing hashed pack override restores built-in translation');
       assert.equal(dom.sandbox.__agClaudeStudio.getState().cfg.i18nPackOverride, null);
       assert.equal(dom.sandbox.__agClaudeStudio.getState().cfg.i18nPackHash, '');
     } finally {
       dom.cleanup();
+    }
+
+    // P2-03: Sidecar does not redundantly force re-translation when same hashed pack arrives as fresh JSON object
+    const domSidecar = createMiniDomSandbox({
+      location: { protocol: 'plugin:', href: 'plugin://swarm--swarm_board-2/', hostname: 'swarm--swarm_board-2' },
+    });
+    try {
+      const btn = domSidecar.makeEl('button', 'Settings');
+      domSidecar.body.appendChild(btn);
+      const packHashed = { lang: 'zh-CN', updatedAt: '2099-01-01', dict: { Settings: '侧栏词库' } };
+      domSidecar.run(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        i18nPackOverride: packHashed,
+        i18nPackHash: 'sidecar-h1',
+      }));
+      assert.equal(btn.textContent, '侧栏词库');
+
+      let setLangCalls = 0;
+      const origSetLang = domSidecar.sandbox.__agCsI18n.setLanguage;
+      domSidecar.sandbox.__agCsI18n.setLanguage = function (...args) {
+        setLangCalls += 1;
+        return origSetLang.apply(this, args);
+      };
+
+      const samePackExpr = cdp.buildConfigScriptExpression(
+        cdp.DEFAULT_CONFIG,
+        hash,
+        { extraOptOut: [], periodicOverride: null, cloudPack: { pack: { ...packHashed }, hash: 'sidecar-h1' } }
+      );
+      assert.equal(domSidecar.run(samePackExpr)?.status, 'refreshed');
+      assert.equal(setLangCalls, 0, 'P2-03: Sidecar must not redundantly re-translate on identical pack hash');
+    } finally {
+      domSidecar.cleanup();
     }
   }
 
@@ -1131,7 +1619,7 @@ test('D41–D50: 3-layer icon retention/pruning/clearing, dormant vs sidecar iso
 
 // ── F. Generations, Budget & Fallback (D51–D65) ───────────────────────────
 
-test('D51–D56: protocol version checks, hash mismatch, legacy controller, and plain patch compatibility', () => {
+test('D51–D56: protocol version checks, hash mismatch, legacy controller, and plain patch compatibility', async () => {
   const hash = cdp.computeHash(cdp.readRuntimeBundle());
   const dom = createMiniDomSandbox();
   try {
@@ -1166,24 +1654,40 @@ test('D51–D56: protocol version checks, hash mismatch, legacy controller, and 
     dom.cleanup();
   }
 
-  // D53: Same hash controller missing refreshDelta triggers full fallback without touching refreshConfig
+  // D53: Same-version same-hash legacy controller missing refreshDelta triggers full applyPageScripts fallback and replaces controller
   {
-    let legacyCalls = 0;
-    const sb = {
-      location: { protocol: 'file:', pathname: '/workbench.html', href: 'file:///workbench.html' },
-      window: {
-        __agClaudeStudio: {
-          codeHash: hash,
-          refreshConfig() { legacyCalls += 1; },
+    const domLegacy = createMiniDomSandbox();
+    try {
+      let legacyCalls = 0;
+      domLegacy.sandbox.__agClaudeStudio = {
+        version: 2,
+        codeHash: hash,
+        refreshConfig() { legacyCalls += 1; },
+        destroy() {},
+      };
+      const deltaObs = cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian' }, hash, EMPTY_RUNTIME);
+      const fullBoot = cdp.buildInjectExpression(cdp.DEFAULT_CONFIG);
+      const entry = {
+        bootstrapScriptId: 'legacy-boot',
+        configScriptId: null,
+        session: {
+          async send(method) {
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'd53-' + Math.random() };
+            return {};
+          },
+          async evaluate(src) {
+            return domLegacy.run(src);
+          },
         },
-      },
-      URL,
-    };
-    sb.window.top = sb.window;
-    sb.globalThis = sb;
-    const res = vm.runInNewContext(cdp.buildConfigScriptExpression(cdp.DEFAULT_CONFIG, hash, EMPTY_RUNTIME), sb);
-    assert.equal(res, undefined);
-    assert.equal(legacyCalls, 0);
+      };
+      const res = await injectMod.applyPageScripts(entry, { expr: fullBoot, configExpr: deltaObs, refreshOnly: true });
+      assert.equal(res?.status, 'ok', 'D53: watcher must fall back to full bootstrap');
+      assert.equal(legacyCalls, 0, 'D53: legacy refreshConfig must never be called with _d:1 delta');
+      assert.equal(typeof domLegacy.sandbox.__agClaudeStudio.refreshDelta, 'function', 'D53: new controller exposes refreshDelta');
+      assert.equal(domLegacy.sandbox.__agClaudeStudio.getState().cfg.palette, 'obsidian', 'D53: fallback applies latest delta');
+    } finally {
+      domLegacy.cleanup();
+    }
   }
 });
 
@@ -1347,7 +1851,12 @@ test('D57–D65: UTF-8 byte budget, exact 3071/3072 boundary, oversized fallback
   };
   const d65Delta = cdp.buildRendererConfigDelta(secretCfg, hash, EMPTY_RUNTIME);
   const d65Script = cdp.buildConfigScriptExpression(secretCfg, hash, EMPTY_RUNTIME);
+  assertRefreshFits(d65Script, 'D65 secret-stripped config script');
   const d65Boot = cdp.buildInjectExpression(secretCfg);
+  assert.ok(d65Boot.length > 0);
+  const baseCfgMatch = d65Boot.match(/const baseCfg = (\{[\s\S]*?\});\s*globalThis\.__agCsUiMain/);
+  assert.ok(baseCfgMatch, 'D65: bootstrap must serialize baseCfg');
+  const d65BaseCfg = JSON.parse(baseCfgMatch[1]);
   const defaultsJson = JSON.stringify(cdp.RENDERER_DEFAULTS);
 
   for (const forbidden of [
@@ -1365,5 +1874,116 @@ test('D57–D65: UTF-8 byte budget, exact 3071/3072 boundary, oversized fallback
   for (const hostKey of cdp.HOST_ONLY_CONFIG_KEYS) {
     assert.equal(Object.hasOwn(cdp.RENDERER_DEFAULTS, hostKey), false);
     assert.equal(Object.hasOwn(d65Delta, hostKey), false);
+    assert.equal(Object.hasOwn(d65BaseCfg, hostKey), false, `D65: full bootstrap baseCfg must exclude host-only key ${hostKey}`);
+  }
+});
+
+test('P2-09 & P2-10: same-round stale drain recovers cleanly and non-script not-found errors stay tracked', async () => {
+  const hash = cdp.computeHash(cdp.readRuntimeBundle());
+  const fullObsidian = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian', pinnedToolbarPlugins: [] });
+  const fullHost = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'host', pinnedToolbarPlugins: [] });
+
+  // P2-09: old configScript fails removal once, then succeeds on same-round drainStaleScripts -> current page gets fresh bootstrap & returns ok
+  const domRecover = createMiniDomSandbox();
+  try {
+    const registry = new Map([['oldboot', fullObsidian], ['oldcfg', 'globalThis.__agCsOverrideConfig = {_d:1};']]);
+    let oldCfgRemoveAttempts = 0;
+    let seq = 1;
+    const entry = {
+      bootstrapScriptId: 'oldboot',
+      configScriptId: 'oldcfg',
+      session: {
+        async send(method, params) {
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+            const id = 'new-' + seq++;
+            registry.set(id, params.source);
+            return { identifier: id };
+          }
+          if (method === 'Page.removeScriptToEvaluateOnNewDocument') {
+            if (params.identifier === 'oldcfg') {
+              oldCfgRemoveAttempts += 1;
+              if (oldCfgRemoveAttempts === 1) throw new Error('transient CDP busy');
+            }
+            registry.delete(params.identifier);
+            return {};
+          }
+          return {};
+        },
+        async evaluate(src) {
+          return domRecover.run(src);
+        },
+      },
+    };
+    const res = await injectMod.applyPageScripts(entry, { expr: fullHost, configExpr: '', refreshOnly: false });
+    assert.equal(res?.status, 'ok', 'P2-09: same-round drain recovery must succeed and apply fresh bootstrap');
+    assert.equal(entry.configScriptId, null, 'P2-09: drained oldcfg must clear entry.configScriptId');
+    assert.equal(entry.staleScriptIds?.size || 0, 0, 'P2-09: staleScriptIds must be empty after drain');
+    assert.deepEqual([...registry.keys()], [entry.bootstrapScriptId], 'P2-09: registry retains only fresh bootstrap');
+    assert.equal(domRecover.sandbox.__agClaudeStudio.getState().cfg.palette, 'host', 'P2-09: current window applied latest full bootstrap');
+  } finally {
+    domRecover.cleanup();
+  }
+
+  // P2-10: non-script "not found" errors (Session/Target/Method not found) must NOT be treated as script-already-deleted
+  for (const errMsg of ['Session not found', 'Target not found', 'Method not found']) {
+    const domErr = createMiniDomSandbox();
+    try {
+      const registry = new Map([['oldboot', fullObsidian], ['oldcfg', 'globalThis.__agCsOverrideConfig = {_d:1};']]);
+      const entry = {
+        bootstrapScriptId: 'oldboot',
+        configScriptId: 'oldcfg',
+        session: {
+          async send(method, params) {
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+              const id = 'next-' + Math.random();
+              registry.set(id, params.source);
+              return { identifier: id };
+            }
+            if (method === 'Page.removeScriptToEvaluateOnNewDocument' && params.identifier === 'oldcfg') {
+              throw new Error(errMsg);
+            }
+            registry.delete(params?.identifier);
+            return {};
+          },
+          async evaluate(src) {
+            return domErr.run(src);
+          },
+        },
+      };
+      const res = await injectMod.applyPageScripts(entry, { expr: fullHost, configExpr: '', refreshOnly: false });
+      assert.equal(res?.status, 'error', `P2-10 (${errMsg}): must return error instead of assuming script deleted`);
+      assert.equal(entry.staleScriptIds?.has('oldcfg'), true, `P2-10 (${errMsg}): oldcfg must remain tracked in staleScriptIds`);
+      assert.equal(registry.has('oldcfg'), true, `P2-10 (${errMsg}): oldcfg is still in registry`);
+    } finally {
+      domErr.cleanup();
+    }
+  }
+
+  // Positive control: explicit "Script not found" is still treated idempotently as removed
+  const domOk = createMiniDomSandbox();
+  try {
+    const entry = {
+      bootstrapScriptId: 'oldboot',
+      configScriptId: 'gonecfg',
+      session: {
+        async send(method, params) {
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'fresh-boot' };
+          if (method === 'Page.removeScriptToEvaluateOnNewDocument' && params.identifier === 'gonecfg') {
+            throw new Error('Script not found');
+          }
+          return {};
+        },
+        async evaluate(src) {
+          return domOk.run(src);
+        },
+      },
+    };
+    const res = await injectMod.applyPageScripts(entry, { expr: fullHost, configExpr: '', refreshOnly: false });
+    assert.equal(res?.status, 'ok', 'P2-10 positive control: explicit Script not found succeeds cleanly');
+    assert.equal(entry.configScriptId, null);
+    assert.equal(entry.staleScriptIds?.size || 0, 0);
+    assert.equal(domOk.sandbox.__agClaudeStudio.getState().cfg.palette, 'host');
+  } finally {
+    domOk.cleanup();
   }
 });
