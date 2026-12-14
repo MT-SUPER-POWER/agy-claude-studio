@@ -96,7 +96,7 @@
       data-ag-cs-fx-glass data-ag-cs-fx-glow data-ag-cs-fx-media data-ag-cs-fx-scrollbar data-ag-cs-fx-terminal
       data-ag-cs-fx-voice data-ag-cs-gemini-loader data-ag-cs-gemini-loader-host data-ag-cs-glass
       data-ag-cs-glass-search data-ag-cs-has-effort data-ag-cs-has-glyph data-ag-cs-has-hud-widgets
-      data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-orch-compact data-ag-cs-orch-icon data-ag-cs-effort-docked data-ag-cs-effort-tier data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
+      data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-orch-compact data-ag-cs-orch-icon data-ag-cs-effort-docked data-ag-cs-effort-dock-hidden data-ag-cs-effort-tier data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
       data-ag-cs-home-ripple data-ag-cs-home-sheet data-ag-cs-host-theme data-ag-cs-hud-compact data-ag-cs-hud-polish
       data-ag-cs-i18n-ignore data-ag-cs-in-home data-ag-cs-inline-model-wrap data-ag-cs-lang
       data-ag-cs-logo-ink data-ag-cs-native-quiet data-ag-cs-native-ctx-pct data-ag-cs-native-ctx-level data-ag-cs-native-ctx-ring data-ag-cs-quota-ring-style data-ag-cs-palette data-ag-cs-periodic
@@ -560,7 +560,13 @@
   function runSync() {
     if (runtime.destroyed) return;
     lastRunSyncAt = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
-    if (runtime.openEffortPop && (!runtime.openEffortPop.isConnected || !runtime.openEffortAnchor || !runtime.openEffortAnchor.isConnected)) {
+    if (
+      runtime.openEffortPop &&
+      (!runtime.openEffortPop.isConnected ||
+        !runtime.openEffortAnchor ||
+        !runtime.openEffortAnchor.isConnected ||
+        (runtime.openEffortModelBtn && !runtime.openEffortModelBtn.isConnected))
+    ) {
       closeEffortPopover();
     }
     applyRootAttrs();
@@ -719,14 +725,15 @@
     if (ev && typeof ev.button === 'number' && ev.button !== 0) return null;
     const t = ev?.target;
     if (!t || !t.closest) return null;
+    const modelBtn = t.closest('[data-testid="model-selector-trigger"]');
+    if (!modelBtn) return null;
     if (
       isEffortSliderEnabled() &&
+      modelBtn.getAttribute('data-ag-cs-effort-docked') !== '1' &&
       t.closest('[data-testid="model-selector-trigger"] .ag-cs-effort-badge, [data-testid="model-selector-trigger"] [data-ag-cs-effort]')
     ) {
       return null;
     }
-    const modelBtn = t.closest('[data-testid="model-selector-trigger"]');
-    if (!modelBtn) return null;
     if (isNativeModelMenuBypassed(ev, modelBtn)) return null;
     return modelBtn;
   }
@@ -934,6 +941,7 @@
       ev.key === 'Enter' &&
       !ev.shiftKey &&
       !ev.isComposing &&
+      !isOwnPluginNode(ev.target) &&
       ev.target?.closest &&
       ev.target.closest('[data-testid="agent-input-box"]')
     ) {

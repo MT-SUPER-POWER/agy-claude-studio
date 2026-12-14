@@ -806,7 +806,12 @@
     }
     removeHtmlAttr('data-ag-cs-hud-compact');
     setHtmlAttr('data-ag-cs-effort-slider', nextEffortEnabled ? 'on' : 'off');
-    setHtmlAttr('data-ag-cs-effort-accent', runtime.cfg.effortAccent === false ? 'off' : 'on');
+    const effortStyleMode = effortCore?.normalizeEffortStyle
+      ? effortCore.normalizeEffortStyle(runtime.cfg.effortSliderStyle)
+      : runtime.cfg.effortSliderStyle === 'claude'
+      ? 'claude'
+      : 'chatgpt';
+    setHtmlAttr('data-ag-cs-effort-accent', effortStyleMode === 'claude' && runtime.cfg.effortAccent === false ? 'off' : 'on');
     setHtmlAttr('data-ag-cs-periodic', runtime.cfg.periodicSelector === false ? 'off' : 'on');
     setHtmlAttr('data-ag-cs-orch-icon', runtime.cfg.orchestratorSwitch !== false && runtime.cfg.orchestratorCompactIcon === true ? 'on' : 'off');
     const nextHudPolishAttr = isUsageStatsEnabled() && runtime.cfg.hudPolish === true ? 'on' : 'off';

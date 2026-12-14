@@ -113,12 +113,18 @@
 
     const pctOf = (v) => Math.max(0, Math.min(100, (v / totalW) * 100)).toFixed(2);
     const polishedHud = runtime.cfg.hudPolish === true;
-    const isZhLang = String(lang || '').startsWith('zh');
-    const compactTickTip = isZhLang
-      ? '75% 建议手动 /compact 区间（在自动压缩前主动收口更稳）'
-      : lang === 'ja'
-      ? '75% 手動 /compact 推奨ライン（自動圧縮前の整理に最適）'
-      : '75% recommended /compact zone (compact before auto-summarization to keep key constraints)';
+    const compactTickTip =
+      lang === 'zh-CN'
+        ? '75% 建议手动 /compact 区间（在自动压缩前主动收口更稳）'
+        : lang === 'zh-TW'
+        ? '75% 建議手動 /compact 區間（在自動壓縮前主動收口更穩）'
+        : lang === 'yue'
+        ? '75% 建議手動 /compact 區間（喺自動壓縮之前主動收口更穩陣）'
+        : lang === 'ja'
+        ? '75% 手動 /compact 推奨ライン（自動圧縮前の整理に最適）'
+        : lang === 'ko'
+        ? '75% 수동 /compact 권장 구간 (자동 압축 전에 정리하면 안전합니다)'
+        : '75% recommended /compact zone (compact before auto-summarization to keep key constraints)';
     const turnCount = Array.isArray(data?.turnDetails) ? data.turnDetails.length : data?.turns || 0;
     const toolCount = (Array.isArray(data?.toolBreakdown) ? data.toolBreakdown.length : 0) + Number(data?.subagentCount || 0);
 
@@ -226,8 +232,18 @@
               const fillable = polishedHud && r.id !== 'rem' && r.id !== 'draft';
               const rowPct = Math.max(0, Math.min(100, (r.val / totalW) * 100));
               const usedShare = ring.usedTokens > 0 ? r.val / ring.usedTokens : 0;
+              const domTagLabel =
+                lang === 'zh-CN'
+                  ? '主占比'
+                  : lang === 'zh-TW' || lang === 'yue'
+                  ? '主佔比'
+                  : lang === 'ja'
+                  ? '主力'
+                  : lang === 'ko'
+                  ? '주력'
+                  : 'Top';
               const domTag = fillable && ring.usedTokens >= 15000 && usedShare >= 0.45
-                ? `<span class="ag-cs-ctx-dom-tag">${escapeHtml(isZhLang ? '主占比' : lang === 'ja' ? '主力' : 'Top')}</span>`
+                ? `<span class="ag-cs-ctx-dom-tag">${escapeHtml(domTagLabel)}</span>`
                 : '';
               const fillStyle = fillable ? ` style="--ag-cs-row-pct:${rowPct.toFixed(1)}%;--ag-cs-row-color:${r.color}"` : '';
               return `

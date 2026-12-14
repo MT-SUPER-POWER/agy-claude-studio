@@ -1,13 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { matchesSelector, buildChildrenFromHtml } from './helpers/mock-dom.mjs';
 
 const require = createRequire(import.meta.url);
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cdp = require('../src/cdp.js');
 
-function createPolishHarness({ orchestratorSelected = false, turns = [], sysTokens = 0, msgTokens = 1000 } = {}) {
+function createPolishHarness({
+  orchestratorSelected = false,
+  turns = [],
+  sysTokens = 0,
+  msgTokens = 1000,
+  realV240Dom = false,
+  modelOptions: customModelOptions = null,
+  orchestratorPlanners: customPlanners = null,
+  selectedModelIndex = null,
+  noFiber = false,
+  noSetter = false,
+  noPlannerSetter = false,
+  noEffortSpan = false,
+  labelPrefix = null,
+  lastStepEpochMs = 0,
+} = {}) {
   const timers = new Set();
   const makeEl = (tag, opts = {}) => {
     const attrs = new Map(Object.entries(opts.attrs || {}));
@@ -163,40 +182,65 @@ function createPolishHarness({ orchestratorSelected = false, turns = [], sysToke
   const modelWrap = makeEl('div', { className: 'no-focus-agent-input' });
   const modelBtn = makeEl('button', { attrs: { 'data-testid': 'model-selector-trigger' } });
   const labelOuter = makeEl('span', { attrs: { 'data-testid': 'model-selector-trigger-label' } });
-  const nameSpan = makeEl('span', { text: orchestratorSelected ? 'Gemini 4 Neon' : 'Gemini 4 Neon' });
-  const effortSpan = makeEl('span', { text: 'High' });
-  if (orchestratorSelected) labelOuter._text = 'Orchestrator ';
-  labelOuter.appendChild(nameSpan);
-  labelOuter.appendChild(effortSpan);
+  let nameSpan = null;
+  let effortSpan = null;
+  if (realV240Dom) {
+    labelOuter._text = labelPrefix !== null ? labelPrefix : 'Gemini 4 Neon';
+    if (!noEffortSpan) {
+      effortSpan = makeEl('span', { className: 'opacity-70', text: ' High' });
+      labelOuter.appendChild(effortSpan);
+    }
+  } else {
+    nameSpan = makeEl('span', { text: 'Gemini 4 Neon' });
+    if (orchestratorSelected) labelOuter._text = labelPrefix !== null ? labelPrefix : 'Orchestrator ';
+    else if (labelPrefix !== null) labelOuter._text = labelPrefix;
+    labelOuter.appendChild(nameSpan);
+    if (!noEffortSpan) {
+      effortSpan = makeEl('span', { text: 'High' });
+      labelOuter.appendChild(effortSpan);
+    }
+  }
   modelBtn.appendChild(labelOuter);
 
-  const modelOptions = [
+  const defaultModelOptions = [
     { label: 'Gemini 4 Neon (Low)', model: 'MODEL_NEON_LOW', value: 'm1' },
     { label: 'Gemini 4 Neon (Medium)', model: 'MODEL_NEON_MED', value: 'm2' },
     { label: 'Gemini 4 Neon (High)', model: 'MODEL_NEON_HIGH', value: 'm3' },
     { label: 'Orchestrator (Gemini 4 Neon)', model: 'MODEL_ORCH', value: 'orch' },
   ];
-  const orchestratorPlanners = [
+  const defaultPlanners = [
     { label: 'Gemini 4 Neon (Low)', modelId: 'MODEL_NEON_LOW', value: 'p_low' },
     { label: 'Gemini 4 Neon (Medium)', modelId: 'MODEL_NEON_MED', value: 'p_med' },
     { label: 'Gemini 4 Neon (High)', modelId: 'MODEL_NEON_HIGH', value: 'p_high' },
   ];
-  let selectedModel = orchestratorSelected ? modelOptions[3] : modelOptions[2];
-  let selectedPlanner = 'p_high';
-  modelBtn.__reactFiber$test = {
-    memoizedProps: {
-      modelOptions,
-      get selectedModel() { return selectedModel; },
-      setSelectedModel(opt) { selectedModel = opt; },
-      orchestratorPlanners,
-      orchestratorDefaultPlanner: orchestratorPlanners[2],
-      orchestratorPick: {
-        get selected() { return selectedPlanner; },
-        select(v) { selectedPlanner = v; },
-      },
+  let modelOptions = customModelOptions ? customModelOptions.slice() : defaultModelOptions;
+  let orchestratorPlanners = customPlanners ? customPlanners.slice() : defaultPlanners;
+  let selectedModel =
+    selectedModelIndex !== null
+      ? modelOptions[selectedModelIndex]
+      : orchestratorSelected
+      ? modelOptions[modelOptions.length - 1]
+      : modelOptions[Math.min(2, modelOptions.length - 1)];
+  let selectedPlanner = orchestratorPlanners[orchestratorPlanners.length - 1]?.value;
+  const setModelCalls = [];
+  const selectPlannerCalls = [];
+  const fiberProps = {
+    get modelOptions() { return modelOptions; },
+    get selectedModel() { return selectedModel; },
+    ...(noSetter ? {} : { setSelectedModel(opt) { selectedModel = opt; setModelCalls.push(opt); } }),
+    get orchestratorPlanners() { return orchestratorPlanners; },
+    get orchestratorDefaultPlanner() { return orchestratorPlanners[orchestratorPlanners.length - 1] || null; },
+    orchestratorPick: {
+      get selected() { return selectedPlanner; },
+      ...(noPlannerSetter ? {} : { select(v) { selectedPlanner = v; selectPlannerCalls.push(v); } }),
     },
-    return: null,
   };
+  if (!noFiber) {
+    modelBtn.__reactFiber$test = {
+      memoizedProps: fiberProps,
+      return: null,
+    };
+  }
 
   modelWrap.appendChild(modelBtn);
   leftInner.appendChild(modelWrap);
@@ -208,23 +252,62 @@ function createPolishHarness({ orchestratorSelected = false, turns = [], sysToke
   convView.appendChild(inputBox);
   body.appendChild(convView);
 
+  const turnHosts = [];
+  if (turns.length > 1) {
+    convView.removeChild(turnHost);
+    for (let i = 0; i < turns.length; i++) {
+      const th = makeEl('div', { attrs: { 'data-turn-content': String(i + 1) } });
+      th.appendChild(makeEl('div', { attrs: { 'data-testid': 'agent-response' }, text: `Done ${i + 1}` }));
+      convView.insertBefore(th, inputBox);
+      turnHosts.push(th);
+    }
+  } else {
+    turnHosts.push(turnHost);
+  }
+
+  let stepCursor = 0;
+  const trajSteps = [];
+  const trajMeta = [];
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i];
+    const startIdx = stepCursor;
+    trajSteps.push({ status: 3, step: { case: 'userInput', value: { query: t.prompt || 'Hi' } } });
+    stepCursor += 1;
+    for (let j = 0; j < (t.toolCalls || 0); j++) {
+      trajSteps.push({ status: 3, step: { case: 'viewFile', value: { path: 'a.js' } } });
+      stepCursor += 1;
+    }
+    const respStep = {
+      status: 3,
+      step: { case: 'plannerResponse', value: { response: 'Ok' } },
+      ...(lastStepEpochMs && i === turns.length - 1
+        ? { metadata: { completedAt: new Date(lastStepEpochMs).toISOString() } }
+        : {}),
+    };
+    trajSteps.push(respStep);
+    const endIdx = stepCursor;
+    stepCursor += 1;
+    trajMeta.push({
+      stepIndices: [startIdx, endIdx],
+      metadata: {
+        value: {
+          modelDisplayName: t.model || 'Gemini 4 Neon (High)',
+          usage: {
+            inputTokens: String(t.input || 1000),
+            cacheReadTokens: String(t.cache || 9000),
+            outputTokens: String(t.output ?? 300),
+            ...(t.thinking != null ? { thinkingTokens: String(t.thinking) } : {}),
+          },
+          chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: t.ctxUsed || 20000, maxContextTokens: 200000 } },
+          ...(lastStepEpochMs && i === turns.length - 1 ? { completedAt: new Date(lastStepEpochMs).toISOString() } : {}),
+        },
+      },
+    });
+  }
   const trajPayload = {
     trajectory: {
-      steps: turns.flatMap((t) => [
-        { status: 3, step: { case: 'userInput', value: { query: t.prompt || 'Hi' } } },
-        ...Array.from({ length: t.toolCalls || 0 }, () => ({ status: 3, step: { case: 'viewFile', value: { path: 'a.js' } } })),
-        { status: 3, step: { case: 'plannerResponse', value: { response: 'Ok' } } },
-      ]),
-      generatorMetadata: turns.map((t, idx) => ({
-        stepIndices: [0, 1 + (t.toolCalls || 0)],
-        metadata: {
-          value: {
-            modelDisplayName: t.model || 'Gemini 4 Neon (High)',
-            usage: { inputTokens: String(t.input || 1000), cacheReadTokens: String(t.cache || 9000), outputTokens: String(t.output || 300) },
-            chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: t.ctxUsed || 20000, maxContextTokens: 200000 } },
-          },
-        },
-      })),
+      steps: trajSteps,
+      generatorMetadata: trajMeta,
     },
   };
 
@@ -277,6 +360,7 @@ function createPolishHarness({ orchestratorSelected = false, turns = [], sysToke
   appRoot._reactRootContainer = { _internalRoot: { current: rootFiber } };
   body.appendChild(appRoot);
 
+  const scheduledTimeoutDelays = [];
   const sandbox = {
     window: null,
     document: doc,
@@ -288,7 +372,7 @@ function createPolishHarness({ orchestratorSelected = false, turns = [], sysToke
     ResizeObserver: class { observe() {} disconnect() {} },
     requestAnimationFrame: (fn) => { const id = setTimeout(() => { timers.delete(id); fn(Date.now()); }, 5); timers.add(id); return id; },
     cancelAnimationFrame: (id) => { clearTimeout(id); timers.delete(id); },
-    setTimeout: (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; },
+    setTimeout: (fn, ms) => { scheduledTimeoutDelays.push(ms); const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; },
     clearTimeout: (id) => { clearTimeout(id); timers.delete(id); },
     setInterval: () => 1,
     clearInterval: () => {},
@@ -314,10 +398,31 @@ function createPolishHarness({ orchestratorSelected = false, turns = [], sysToke
     sandbox,
     html,
     body,
+    convView,
+    inputBox,
     card,
     footer,
+    modelWrap,
     modelBtn,
+    labelOuter,
+    nameSpan,
     effortSpan,
+    turnHosts,
+    makeEl,
+    setModelCalls,
+    selectPlannerCalls,
+    scheduledTimeoutDelays,
+    dispatchDoc(type, ev = {}) {
+      const eventObj = { type, stopPropagation() {}, stopImmediatePropagation() {}, preventDefault() {}, ...ev };
+      for (const fn of [...(docListeners.get(type) || [])]) fn(eventObj);
+      return eventObj;
+    },
+    setModelState({ options, selected, planners, plannerSelected }) {
+      if (options) modelOptions = options;
+      if (selected !== undefined) selectedModel = selected;
+      if (planners) orchestratorPlanners = planners;
+      if (plannerSelected !== undefined) selectedPlanner = plannerSelected;
+    },
     cleanup: () => {
       try { vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox); } catch {}
       for (const id of timers) clearTimeout(id);
@@ -467,4 +572,434 @@ test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, a
   } finally {
     h.cleanup();
   }
+});
+
+test('effortDockPill refuses to mount on fixed single-tier models, missing Fiber, missing setter, or single-tier Orchestrator planners', () => {
+  const fixedOpts = [{ label: 'Fixed Model', model: 'MODEL_FIXED', value: 'fixed' }];
+
+  for (const style of ['chatgpt', 'claude']) {
+    // 1. Fixed single-tier model with no effort variants
+    const hFixed = createPolishHarness({
+      realV240Dom: true,
+      noEffortSpan: true,
+      labelPrefix: 'Fixed Model',
+      modelOptions: fixedOpts,
+      selectedModelIndex: 0,
+    });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), hFixed.sandbox);
+      assert.equal(hFixed.footer.querySelector('.ag-cs-effort-switch'), null, `fixed model (${style}) must not mount effort pill`);
+      assert.equal(hFixed.modelBtn.getAttribute('data-ag-cs-effort-docked'), null);
+    } finally {
+      hFixed.cleanup();
+    }
+
+    // 2. Missing Fiber
+    const hNoFiber = createPolishHarness({ realV240Dom: true, noFiber: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), hNoFiber.sandbox);
+      assert.equal(hNoFiber.footer.querySelector('.ag-cs-effort-switch'), null, `missing Fiber (${style}) must not mount effort pill`);
+    } finally {
+      hNoFiber.cleanup();
+    }
+
+    // 3. Missing setSelectedModel setter
+    const hNoSetter = createPolishHarness({ realV240Dom: true, noSetter: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), hNoSetter.sandbox);
+      assert.equal(hNoSetter.footer.querySelector('.ag-cs-effort-switch'), null, `missing setter (${style}) must not mount effort pill`);
+    } finally {
+      hNoSetter.cleanup();
+    }
+  }
+
+  // 4. Single-tier Orchestrator planner must NOT mount; multi-tier Orchestrator planner MUST mount
+  const hSingleOrch = createPolishHarness({
+    orchestratorSelected: true,
+    orchestratorPlanners: [{ label: 'Gemini 4 Neon (High)', modelId: 'MODEL_NEON_HIGH', value: 'p_high' }],
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), hSingleOrch.sandbox);
+    assert.equal(hSingleOrch.footer.querySelector('.ag-cs-effort-switch'), null, 'single-tier Orchestrator planner must not mount effort pill');
+  } finally {
+    hSingleOrch.cleanup();
+  }
+
+  const hMultiOrch = createPolishHarness({ orchestratorSelected: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), hMultiOrch.sandbox);
+    assert.ok(hMultiOrch.footer.querySelector('.ag-cs-effort-switch'), 'multi-tier Orchestrator planner mounts effort pill');
+  } finally {
+    hMultiOrch.cleanup();
+  }
+
+  // 5. Adjustable -> Fixed -> Adjustable transition removes pill & closes popover cleanly, then restores
+  const hSwap = createPolishHarness({ realV240Dom: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'claude',
+      effortDockPill: true,
+    }), hSwap.sandbox);
+    const pill = hSwap.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill);
+    pill.dispatch('click');
+    assert.ok(hSwap.body.querySelector('.ag-cs-effort-popover'));
+
+    hSwap.setModelState({ options: fixedOpts, selected: fixedOpts[0] });
+    hSwap.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+    assert.equal(hSwap.footer.querySelector('.ag-cs-effort-switch'), null, 'switching to fixed model removes pill');
+    assert.equal(hSwap.body.querySelector('.ag-cs-effort-popover'), null, 'switching to fixed model closes open popover');
+
+    const neonOpts = [
+      { label: 'Gemini 4 Neon (Low)', model: 'MODEL_NEON_LOW', value: 'm1' },
+      { label: 'Gemini 4 Neon (High)', model: 'MODEL_NEON_HIGH', value: 'm3' },
+    ];
+    hSwap.setModelState({ options: neonOpts, selected: neonOpts[1] });
+    hSwap.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+    assert.ok(hSwap.footer.querySelector('.ag-cs-effort-switch'), 'switching back to adjustable model restores pill');
+  } finally {
+    hSwap.cleanup();
+  }
+});
+
+test('real Antigravity v2.40.0 DOM hides ONLY native effort suffix via data-ag-cs-effort-dock-hidden, strips inline badge synchronously, and cleans up', () => {
+  const h = createPolishHarness({ realV240Dom: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: false,
+    }), h.sandbox);
+
+    assert.equal(h.labelOuter._text, 'Gemini 4 Neon', 'React direct text node preserved');
+    assert.equal(h.effortSpan.classList.contains('ag-cs-effort-badge'), true);
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), null);
+
+    // Enable docked pill — MUST strip inline badge & mark dock-hidden synchronously (zero 1-frame window)
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-effort-docked'), '1');
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), '1', 'ONLY native effort suffix gets dock-hidden');
+    assert.equal(h.labelOuter.getAttribute('data-ag-cs-effort-dock-hidden'), null, 'label outer span is never hidden');
+    assert.equal(h.labelOuter._text, 'Gemini 4 Neon', 'React model name text node stays untouched');
+    assert.equal(h.effortSpan.textContent, ' High', 'React effort span text stays untouched');
+    assert.equal(h.effortSpan.classList.contains('ag-cs-effort-badge'), false, 'stale inline badge cleared synchronously');
+    assert.equal(h.modelBtn.hasAttribute('data-ag-cs-has-effort'), false, 'stale has-effort attr cleared synchronously');
+
+    // Disable docked pill — synchronously clears dock-hidden and restores inline badge
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: false });
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-effort-docked'), null);
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), null);
+    assert.equal(h.effortSpan.classList.contains('ag-cs-effort-badge'), true);
+
+    // Re-enable, simulate lost controller, verify REMOVE_EXPRESSION still sweeps data-ag-cs-effort-dock-hidden
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), '1');
+    delete h.sandbox.window.__agClaudeStudio;
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, h.sandbox);
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), null, 'controllerless REMOVE_EXPRESSION sweeps dock-hidden');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-effort-docked'), null);
+    assert.equal(h.footer.querySelector('.ag-cs-effort-switch'), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('effort popover closes on running lock, model switch, modelBtn swap, and conversation card reuse', () => {
+  for (const style of ['chatgpt', 'claude']) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill);
+      pill.dispatch('click');
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'), `${style} docked popover opens`);
+
+      // Running lock closes open docked popover
+      h.modelBtn.disabled = true;
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(pill.getAttribute('aria-disabled'), 'true');
+      assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, `${style} docked popover closes on host lock`);
+
+      // Unlock and re-open, then switch to a different model family on the same card
+      h.modelBtn.disabled = false;
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      pill.dispatch('click');
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'));
+
+      const carbonOpts = [
+        { label: 'Gemini 4 Carbon (Low)', model: 'MODEL_CARBON_LOW', value: 'c1' },
+        { label: 'Gemini 4 Carbon (High)', model: 'MODEL_CARBON_HIGH', value: 'c2' },
+      ];
+      h.setModelState({ options: carbonOpts, selected: carbonOpts[1] });
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, `${style} popover closes when model family switches`);
+
+      // Re-open, then simulate React replacing modelBtn inside the same card
+      pill.dispatch('click');
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'));
+      const newModelBtn = h.makeEl('button', { attrs: { 'data-testid': 'model-selector-trigger' } });
+      const newLabel = h.makeEl('span', { attrs: { 'data-testid': 'model-selector-trigger-label' } });
+      newLabel._text = 'Gemini 4 Carbon';
+      newLabel.appendChild(h.makeEl('span', { className: 'opacity-70', text: ' High' }));
+      newModelBtn.appendChild(newLabel);
+      newModelBtn.__reactFiber$test = h.modelBtn.__reactFiber$test;
+      h.modelWrap.removeChild(h.modelBtn);
+      h.modelWrap.appendChild(newModelBtn);
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, `${style} popover closes when React swaps modelBtn`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('effort switch is treated as own plugin node, Enter on it does not mark user submit, and chatgpt mode ignores hidden effortAccent=false', () => {
+  const h = createPolishHarness({ realV240Dom: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortAccent: false,
+      effortDockPill: true,
+    }), h.sandbox);
+
+    assert.equal(
+      h.html.getAttribute('data-ag-cs-effort-accent'),
+      'on',
+      'hidden effortAccent=false must not mute docked pill in chatgpt mode'
+    );
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ effortSliderStyle: 'claude', effortAccent: false });
+    assert.equal(
+      h.html.getAttribute('data-ag-cs-effort-accent'),
+      'off',
+      'effortAccent=false applies in claude mode'
+    );
+
+    const pill = h.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill);
+    // Verify chat-actions isOwnPluginNode includes .ag-cs-effort-switch
+    const chatActionsSrc = fs.readFileSync(path.join(ROOT, 'src', 'runtime', 'chat-actions.js'), 'utf8');
+    assert.match(chatActionsSrc, /\.ag-cs-orch-switch,\s*\.ag-cs-effort-switch,/);
+
+    // Pressing Enter while focused on .ag-cs-effort-switch must NOT trigger markUserSubmitted (which schedules 350ms & 1100ms timers)
+    h.scheduledTimeoutDelays.length = 0;
+    let prevented = false;
+    h.dispatchDoc('keydown', {
+      key: 'Enter',
+      shiftKey: false,
+      isComposing: false,
+      target: pill,
+      preventDefault() { prevented = true; },
+    });
+    assert.equal(prevented, false, 'Enter on docked effort pill preserves native button activation');
+    assert.equal(h.scheduledTimeoutDelays.includes(350), false, 'Enter on docked effort pill must not call markUserSubmitted');
+    assert.equal(h.scheduledTimeoutDelays.includes(1100), false, 'Enter on docked effort pill must not schedule submit sync');
+
+    // Control check: pressing Enter on the Lexical editor inside agent-input-box DOES call markUserSubmitted
+    h.scheduledTimeoutDelays.length = 0;
+    const editorEl = h.card.querySelector('[data-lexical-editor="true"]');
+    h.dispatchDoc('keydown', { key: 'Enter', shiftKey: false, isComposing: false, target: editorEl });
+    assert.equal(h.scheduledTimeoutDelays.includes(350), true, 'Enter in editor still calls markUserSubmitted');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('orchestratorCompactIcon rejects non-Orchestrator label structure (Gemini 4 Neon <span>High</span>) and non-direct labelSpan', () => {
+  // Even if Fiber says orchestratorSelected, DOM without Orchestrator prefix + non-effort child span must NEVER get data-ag-cs-orch-compact
+  const hBad = createPolishHarness({
+    orchestratorSelected: true,
+    realV240Dom: true,
+    labelPrefix: 'Gemini 4 Neon ',
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), hBad.sandbox);
+    assert.equal(
+      hBad.modelBtn.getAttribute('data-ag-cs-orch-compact'),
+      null,
+      'must not hide model name when label direct text is model name and child span is only High'
+    );
+  } finally {
+    hBad.cleanup();
+  }
+
+  // Non-direct labelSpan wrapped in an extra div must also be rejected
+  const hNested = createPolishHarness({ orchestratorSelected: true });
+  const wrapper = hNested.makeEl('div');
+  hNested.modelBtn.removeChild(hNested.labelOuter);
+  wrapper.appendChild(hNested.labelOuter);
+  hNested.modelBtn.appendChild(wrapper);
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), hNested.sandbox);
+    assert.equal(
+      hNested.modelBtn.getAttribute('data-ag-cs-orch-compact'),
+      null,
+      'must not set orch-compact when labelSpan is not a direct child of modelBtn'
+    );
+  } finally {
+    hNested.cleanup();
+  }
+});
+
+test('hudPolish preserves narrow-width @container rules, centered effort order, cacheTtlHint compatibility, real heatPct tooltip, and 6-locale strings (including yue/ko)', async () => {
+  const composerCss = fs.readFileSync(path.join(ROOT, 'src', 'styles', 'composer.css'), 'utf8');
+
+  // CSS contracts: low-specificity :where() for polish spans, cacheTtl SVG currentColor, centered effort order, dock-hidden hide rule, scoped orch-compact, non-icon SVG hide
+  assert.match(composerCss, /:where\(html\[data-ag-cs-hud-polish="on"\] \.ag-cs-inline-stats > span\)/);
+  assert.match(composerCss, /\.ag-cs-inline-stats \.ag-cs-stat-cache\[data-ag-cs-cache-ttl\] \.ag-cs-stat-svg\.is-cache\s*\{\s*color:\s*currentColor;/);
+  assert.match(composerCss, /\[data-ag-cs-footer-layout="centered"\] \.agy-composer-footer \.ag-cs-effort-switch\s*\{\s*order:\s*6\s*!important;/);
+  assert.match(composerCss, /\[data-testid="model-selector-trigger"\]\[data-ag-cs-effort-docked="1"\] \[data-ag-cs-effort-dock-hidden="1"\]\s*\{\s*display:\s*none\s*!important;/);
+  assert.match(composerCss, /\[data-ag-cs-orch-compact="1"\] > \[data-testid="model-selector-trigger-label"\]/);
+  assert.match(composerCss, /\[data-testid="model-selector-trigger"\] > svg:not\(\[data-testid="model-selector-icon"\]\):not\(\[data-icon\]\)/);
+
+  // Real heatPct (0%/1%/5% vs 8% min visual bar width) + cacheTtlHint + yue/zh-TW/ko locale check
+  const warnEpochMs = Date.now() - 4 * 60 * 1000; // 4m ago => warn
+  const h = createPolishHarness({
+    lastStepEpochMs: warnEpochMs,
+    turns: [
+      { prompt: 'Heavy 100%', model: 'Gemini 4 Neon (High)', input: 10000, cache: 10000, output: 20000, ctxUsed: 20000 },
+      { prompt: 'Tiny 0%', model: 'Gemini 4 Neon (High)', input: 100, cache: 19900, output: 0, ctxUsed: 20000 },
+      { prompt: 'Tiny 1%', model: 'Gemini 4 Neon (High)', input: 100, cache: 19900, output: 200, ctxUsed: 20000 },
+      { prompt: 'Small 5%', model: 'Gemini 4 Neon (High)', input: 100, cache: 19900, output: 1000, ctxUsed: 20000 },
+    ],
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      language: 'yue',
+      usageStatsEnabled: true,
+      inlineStats: true,
+      cacheTtlHint: true,
+      turnBadges: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+      hudPolish: true,
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Cache TTL works in hudPolish=true and survives toggling to hudPolish=false
+    const statsBtn = h.footer.querySelector('.ag-cs-inline-stats');
+    assert.equal(statsBtn.querySelector('.ag-cs-stat-cache')?.getAttribute('data-ag-cs-cache-ttl'), 'warn', 'cacheTtlHint active in hudPolish mode');
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ hudPolish: false });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(statsBtn.querySelector('.ag-cs-stat-cache')?.getAttribute('data-ag-cs-cache-ttl'), 'warn', 'cacheTtlHint preserved when switching back to classic HUD');
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ hudPolish: true });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(statsBtn.querySelector('.ag-cs-stat-cache')?.getAttribute('data-ag-cs-cache-ttl'), 'warn', 'cacheTtlHint re-applied when switching back to hudPolish');
+
+    // Heat bar: tiny turns have 8% visual bar width, but tooltip shows REAL 0% / 1% / 5% in Cantonese (not English!)
+    const bars = h.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 4);
+    assert.equal(bars[0].style.getPropertyValue('--ag-cs-turn-heat'), '100%');
+    assert.match(bars[0].getAttribute('title') || '', /今輪相對權重估算：最重輪次嘅 100%/);
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '8%', '0% turn clamps visual bar to 8%');
+    assert.match(bars[1].getAttribute('title') || '', /今輪相對權重估算：最重輪次嘅 0%/, '0% turn shows real 0% in yue tooltip');
+    assert.equal(bars[2].style.getPropertyValue('--ag-cs-turn-heat'), '8%', '1% turn clamps visual bar to 8%');
+    assert.match(bars[2].getAttribute('title') || '', /今輪相對權重估算：最重輪次嘅 1%/, '1% turn shows real 1% in yue tooltip');
+    assert.equal(bars[3].style.getPropertyValue('--ag-cs-turn-heat'), '8%', '5% turn clamps visual bar to 8%');
+    assert.match(bars[3].getAttribute('title') || '', /今輪相對權重估算：最重輪次嘅 5%/, '5% turn shows real 5% in yue tooltip');
+
+    // Docked effort pill tooltip in yue (not English/Simplified!)
+    const pill = h.footer.querySelector('.ag-cs-effort-switch');
+    assert.match(pill.getAttribute('title') || '', /撳呢度調整/, 'yue docked effort tooltip uses Cantonese');
+
+    // Context popover 75% tick in yue (not English!)
+    statsBtn.dispatch('click');
+    const pop = h.body.querySelector('.ag-cs-ctx-popover');
+    assert.match(pop.querySelector('.ag-cs-ctx-compact-tick')?.getAttribute('title') || '', /喺自動壓縮之前/, 'yue 75% tick uses Cantonese');
+
+    // Switch across zh-TW, ja, and en to verify full 5-locale support without accidental fallback
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ language: 'zh-TW' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.match(bars[0].getAttribute('title') || '', /本輪相對權重估算/);
+    assert.match(pill.getAttribute('title') || '', /點擊調整/);
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ language: 'ja' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.match(bars[0].getAttribute('title') || '', /このターンの相対負荷目安/);
+    assert.match(pill.getAttribute('title') || '', /クリックで調整/);
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ language: 'en' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.match(bars[0].getAttribute('title') || '', /Estimated turn load: 100% of the heaviest turn/);
+    assert.equal(pill.querySelector('.ag-cs-effort-switch-val')?.textContent, 'High');
+    assert.match(pill.getAttribute('title') || '', /Reasoning effort: High/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('FRAME_EARLY_SKIP_GUARD_JS rejects query-value smuggling (?next=?extensionView, ?redirect=?extensionVariant=1, ?x=extensionView) while allowing real host subframes', () => {
+  const injectSrc = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG });
+  const guardMatch = injectSrc.match(/const _agSkip=\(\(\)=>\{[\s\S]*?\}\)\(\);/);
+  assert.ok(guardMatch, 'guard expression found in buildInjectExpression');
+  const runGuard = (href, isSubframe = true) => {
+    const u = new URL(href);
+    const win = { top: isSubframe ? {} : null };
+    if (!isSubframe) win.top = win;
+    const ctx = {
+      location: { protocol: u.protocol, href: u.href, pathname: u.pathname, hostname: u.hostname, host: u.host, search: u.search },
+      window: win,
+      URL,
+    };
+    ctx.globalThis = ctx;
+    return Boolean(vm.runInNewContext(`${guardMatch[0]} _agSkip;`, ctx));
+  };
+
+  // Negative cases: must skip (_agSkip === true)
+  assert.equal(runGuard('http://localhost/?next=?extensionView', true), true, 'must skip ?next=?extensionView');
+  assert.equal(runGuard('http://localhost/?redirect=?extensionVariant=1', true), true, 'must skip ?redirect=?extensionVariant=1');
+  assert.equal(runGuard('http://localhost/?x=extensionView', true), true, 'must skip ?x=extensionView');
+  assert.equal(runGuard('https://example.com/?extensionView=1', true), true, 'must skip remote origin subframe');
+
+  // Positive cases: must allow (_agSkip === false)
+  assert.equal(runGuard('http://localhost/?extensionView=1', true), false, 'allows real ?extensionView');
+  assert.equal(runGuard('http://127.0.0.1/?foo=1&extensionVariant=2', true), false, 'allows real &extensionVariant=');
+  assert.equal(runGuard('http://[::1]:3000/?extensionView=1', true), false, 'allows IPv6 loopback [::1]');
+  assert.equal(runGuard('http://localhost/c/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', true), false, 'allows conversation /c/<uuid> subframe');
 });

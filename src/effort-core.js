@@ -136,6 +136,20 @@
       .trim();
   }
 
+  function parseEffortBadge(text) {
+    const raw = stripContextWindowSuffix(text).replace(/\s+/g, ' ').trim();
+    if (!raw) return '';
+    const unwrapped = raw.replace(/^\((.+)\)$/, '$1').trim();
+    const m = unwrapped.match(
+      /^(none|off|minimal|light|low|med(?:ium)?|high|extra\s+high|extra|xhigh|max|ultra)(?:\s+thinking)?$/i
+    );
+    if (!m) return '';
+    const tok = m[1].toLowerCase().replace(/\s+/g, ' ');
+    if (tok === 'med') return 'medium';
+    if (tok === 'extra' || tok === 'extra high') return 'xhigh';
+    return tok;
+  }
+
   function parseModelLabelEffort(label) {
     const raw = stripContextWindowSuffix(label);
     const m = raw.match(
@@ -698,6 +712,7 @@
     DETENT,
     DRAG_THRESHOLD_PX,
     stripContextWindowSuffix,
+    parseEffortBadge,
     parseModelLabelEffort,
     orderEffortSteps,
     resolveClaudeEffortSteps,

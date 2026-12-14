@@ -42,7 +42,7 @@
       if (key === 'placeholderStyle') return cfg?.composerRestyle === false;
       if (key === 'effortDockPill') return cfg?.effortSliderStyle === 'off' || cfg?.composerRestyle === false;
       if (key === 'effortAccent') return cfg?.effortSliderStyle !== 'claude';
-      if (key === 'orchestratorCompactIcon') return cfg?.orchestratorSwitch === false || cfg?.composerRestyle === false;
+      if (key === 'orchestratorCompactIcon') return cfg?.orchestratorSwitch === false;
       if (key === 'compactPreset') return cfg?.compactEnhance === false;
       if (key === 'pluginPageTranslate') return cfg?.language === 'en';
       if (HUD_CHILD_KEYS.has(key) && !isUsageStatsOn(cfg)) return true;

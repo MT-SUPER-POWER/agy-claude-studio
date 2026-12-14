@@ -617,8 +617,18 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
   assert.equal(api.isRowCollapsedByParent('effortAccent', { effortSliderStyle: 'codex' }), true);
   assert.equal(api.isRowCollapsedByParent('effortAccent', { effortSliderStyle: 'claude' }), false);
   assert.equal(api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: false }), true);
-  assert.equal(api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: false, orchestratorSwitch: true }), true);
+  assert.equal(
+    api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: false, orchestratorSwitch: true }),
+    false,
+    'cross-tab orchestratorCompactIcon stays visible when only composerRestyle is off'
+  );
+  assert.equal(
+    api.isRowDimmed('orchestratorCompactIcon', { composerRestyle: false, orchestratorSwitch: true }),
+    true,
+    'cross-tab orchestratorCompactIcon is dimmed when composerRestyle is off'
+  );
   assert.equal(api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: true }), false);
+  assert.equal(api.isRowDimmed('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: true }), false);
   assert.equal(api.isRowCollapsedByParent('hudPolish', { usageStatsEnabled: false }), true);
   assert.equal(api.isRowCollapsedByParent('hudPolish', { usageStatsEnabled: true }), false);
   assert.equal(api.isRowCollapsedByParent('compactPreset', { compactEnhance: false }), true);

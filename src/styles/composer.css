@@ -513,7 +513,7 @@ html[data-ag-cs-hud-polish="on"] .ag-cs-inline-stats {
   line-height: 1;
   text-overflow: clip;
 }
-html[data-ag-cs-hud-polish="on"] .ag-cs-inline-stats > span {
+:where(html[data-ag-cs-hud-polish="on"] .ag-cs-inline-stats > span) {
   display: inline-flex;
   align-items: center;
   gap: 3.5px;
@@ -534,6 +534,9 @@ html[data-ag-cs-hud-polish="on"] .ag-cs-inline-stats > span {
 }
 .ag-cs-stat-svg.is-speed { color: #f59e0b; opacity: 0.88; }
 .ag-cs-stat-svg.is-cache { color: #34d399; opacity: 0.84; }
+.ag-cs-inline-stats .ag-cs-stat-cache[data-ag-cs-cache-ttl] .ag-cs-stat-svg.is-cache {
+  color: currentColor;
+}
 
 /* Orchestrator quick toggle chip — pinned between model selector and right context ring (0px jump!) */
 .ag-cs-orch-switch {
@@ -586,6 +589,8 @@ html[data-ag-cs-hud-polish="on"] .ag-cs-inline-stats > span {
 }
 .ag-cs-orch-switch.is-inline {
   order: initial;
+  height: 26px;
+  border-radius: 6px;
   margin-left: 0;
   margin-right: 2px;
 }
@@ -729,12 +734,14 @@ html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer > div:nth-
 html[data-ag-cs-style]:is([data-ag-cs-composer="on"], [data-ag-cs-effort-slider="on"]) [data-testid="model-selector-trigger"] {
   position: relative !important;
   isolation: isolate !important;
-  height: 24px !important;
+  height: 26px !important;
   padding: 0 6px !important;
-  border-radius: 7px !important;
+  border-radius: 6px !important;
   background: transparent !important;
 }
 html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-testid="model-selector-trigger"] {
+  height: 24px !important;
+  border-radius: 7px !important;
   font-size: 12.5px !important;
   font-weight: 500 !important;
   color: var(--foreground) !important;
@@ -758,10 +765,14 @@ html[data-ag-cs-style]:is([data-ag-cs-composer="on"], [data-ag-cs-effort-slider=
   right: var(--ag-cs-effort-cut, 0px);
   z-index: -1;
   pointer-events: none;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
   transition: background-color 140ms ease;
 }
+html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-testid="model-selector-trigger"]::before {
+  border-radius: 7px;
+}
+/* Icons adapted from Lucide (https://lucide.dev), ISC License */
 html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"]::after {
   content: "";
   order: -1;
@@ -787,28 +798,37 @@ html[data-ag-cs-style]:is([data-ag-cs-composer="on"], [data-ag-cs-effort-slider=
 html[data-ag-cs-style]:is([data-ag-cs-composer="on"], [data-ag-cs-effort-slider="on"]) [data-testid="model-selector-trigger"][data-ag-cs-periodic-open="1"]::before {
   background: var(--ag-cs-hover-wash) !important;
 }
-html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-testid="model-selector-trigger"] > svg:last-child {
+html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-testid="model-selector-trigger"] > svg:not([data-testid="model-selector-icon"]):not([data-icon]) {
   display: none !important;
 }
 /* Neutralize Antigravity's native text-box: trim-both cap alphabetic and my-[calc((1lh-1cap)/2)]
-   so the 24px line-box stays vertically centered instead of pinning text to the top edge. */
+   so the line-box stays vertically centered instead of pinning text to the top edge. */
 html[data-ag-cs-style]:is([data-ag-cs-composer="on"], [data-ag-cs-effort-slider="on"]) [data-testid="model-selector-trigger"] > span {
-  height: 24px !important;
-  line-height: 24px !important;
+  height: 26px !important;
+  line-height: 26px !important;
   text-box: normal !important;
   text-box-trim: none !important;
   margin-top: 0 !important;
   margin-bottom: 0 !important;
 }
+html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-testid="model-selector-trigger"] > span {
+  height: 24px !important;
+  line-height: 24px !important;
+}
+
+/* Hide ONLY the tagged native effort suffix span while the docked Effort pill owns the tier display. */
+html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-effort-docked="1"] [data-ag-cs-effort-dock-hidden="1"] {
+  display: none !important;
+}
 
 /* Hide the redundant "Orchestrator" text prefix while the Orch switch sits beside the model name.
    The host label text node stays untouched; only its font-size is collapsed. */
-html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"] > span {
+html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"] > [data-testid="model-selector-trigger-label"] {
   font-size: 0 !important;
   display: inline-flex !important;
   align-items: center !important;
 }
-html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"] > span > span {
+html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"] > [data-testid="model-selector-trigger-label"] > span {
   font-size: 12.5px !important;
   line-height: 1 !important;
   opacity: 1 !important;
@@ -986,6 +1006,10 @@ html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="cente
   order: 6 !important;
   margin-left: 0;
   padding: 0 7px;
+}
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="centered"] .agy-composer-footer .ag-cs-effort-switch {
+  order: 6 !important;
+  margin-left: 0;
 }
 html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-footer-layout="centered"] .agy-composer-footer > div:nth-child(1) > div.flex > div.flex > div.no-focus-agent-input {
   margin-left: 0 !important;

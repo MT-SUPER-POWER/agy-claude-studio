@@ -3,7 +3,7 @@
   else (globalThis.__agCsRuntimeParts ||= []).push(factory);
 })(function createPeriodicSelector(runtime) {
   const {
-    usageCore, periodicCore, rememberOrchestratorPlanner, readOrchestratorPrefHint,
+    usageCore, periodicCore, effortCore, rememberOrchestratorPlanner, readOrchestratorPrefHint,
     syncOrRestoreOrchestratorPlanner, rememberStandardModel, setTimeout, clearTimeout,
     requestAnimationFrame, getLang, uiText, fmtBucketReset, isDarkTheme, isEffortSliderEnabled,
     syncWindowsTitleBarOverlay, closeContextPopover, syncPassiveQuotaCache, closeEffortPopover,
@@ -253,20 +253,56 @@
     if (modelBtn && modelBtn.hasAttribute('data-ag-cs-orch-compact')) modelBtn.removeAttribute('data-ag-cs-orch-compact');
   }
 
-  function syncOrchCompact(modelBtn, wanted) {
+  function readDirectLabelPrefix(labelSpan) {
+    if (!labelSpan) return '';
+    const nodes = Array.from(labelSpan.childNodes || []);
+    const textNodes = nodes.filter((n) => n && n.nodeType === 3);
+    if (textNodes.length > 0) {
+      return textNodes.map((n) => String(n.textContent || '')).join('');
+    }
+    const full = String(labelSpan.textContent || '');
+    const childText = Array.from(labelSpan.children || [])
+      .map((ch) => String(ch?.textContent || ''))
+      .join('');
+    if (childText && full.endsWith(childText)) {
+      return full.slice(0, full.length - childText.length);
+    }
+    return childText ? '' : full;
+  }
+
+  function hasValidOrchCompactStructure(modelBtn) {
+    if (!modelBtn) return false;
     const labelSpan = modelBtn.querySelector('[data-testid="model-selector-trigger-label"]');
-    if (!wanted || !labelSpan || !labelSpan.querySelector('span')) {
+    if (!labelSpan || labelSpan.parentElement !== modelBtn) return false;
+    const directPrefix = readDirectLabelPrefix(labelSpan).replace(/[:：·•\-–—\s]+/g, ' ').trim();
+    if (!/^(?:orchestrator|编排(?:模式)?|編排(?:模式)?|オーケストレーター|오케스트레이터)$/i.test(directPrefix)) {
+      return false;
+    }
+    const childSpans = Array.from(labelSpan.children || []).filter((ch) => ch && ch.tagName === 'SPAN');
+    return childSpans.some((sp) => {
+      const txt = String(sp.textContent || '').trim();
+      if (!txt) return false;
+      const isEffortOnly = Boolean(
+        effortCore && typeof effortCore.parseEffortBadge === 'function' && effortCore.parseEffortBadge(txt)
+      );
+      return !isEffortOnly;
+    });
+  }
+
+  function syncOrchCompact(modelBtn, wanted) {
+    if (!wanted || !hasValidOrchCompactStructure(modelBtn)) {
       const had = modelBtn.hasAttribute('data-ag-cs-orch-compact');
       clearOrchCompact(modelBtn);
-      if (had) requestAnimationFrame(() => scheduleSync());
+      if (had && typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scheduleSync());
       return;
     }
     if (modelBtn.getAttribute('data-ag-cs-orch-compact') !== '1') {
       modelBtn.setAttribute('data-ag-cs-orch-compact', '1');
-      requestAnimationFrame(() => scheduleSync());
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scheduleSync());
     }
   }
 
+  // Icons adapted from Lucide (https://lucide.dev), ISC License
   const EFFORT_SWITCH_ICON_SVG =
     '<svg class="ag-cs-effort-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>' +
@@ -296,18 +332,43 @@
     return btn;
   }
 
+  function clearDockedEffortHidden(modelBtn) {
+    if (!modelBtn) return;
+    for (const el of modelBtn.querySelectorAll('[data-ag-cs-effort-dock-hidden]')) {
+      el.removeAttribute('data-ag-cs-effort-dock-hidden');
+    }
+  }
+
+  function syncDockedEffortHidden(modelBtn) {
+    if (!modelBtn) return;
+    const targetSpan =
+      typeof runtime.findNativeEffortSuffixSpan === 'function' ? runtime.findNativeEffortSuffixSpan(modelBtn) : null;
+    for (const el of modelBtn.querySelectorAll('[data-ag-cs-effort-dock-hidden]')) {
+      if (el !== targetSpan) el.removeAttribute('data-ag-cs-effort-dock-hidden');
+    }
+    if (targetSpan && targetSpan.getAttribute('data-ag-cs-effort-dock-hidden') !== '1') {
+      targetSpan.setAttribute('data-ag-cs-effort-dock-hidden', '1');
+    }
+  }
+
   function removeEffortSwitch(card, modelBtn) {
     const existing = card ? card.querySelector('.ag-cs-effort-switch') : null;
-    if (existing) {
-      if (runtime.openEffortAnchor === existing && typeof runtime.closeEffortPopover === 'function') runtime.closeEffortPopover();
-      existing.remove();
+    const hadDocked = Boolean(modelBtn && modelBtn.getAttribute?.('data-ag-cs-effort-docked') === '1');
+    if (
+      typeof runtime.closeEffortPopover === 'function' &&
+      runtime.openEffortPop &&
+      ((existing && runtime.openEffortAnchor === existing) ||
+        (hadDocked && modelBtn && runtime.openEffortModelBtn === modelBtn) ||
+        (hadDocked && card && runtime.openEffortCard === card))
+    ) {
+      runtime.closeEffortPopover();
     }
-    const hadDocked = Boolean(modelBtn && modelBtn.hasAttribute && modelBtn.getAttribute('data-ag-cs-effort-docked') === '1');
-    if (modelBtn && modelBtn.hasAttribute && modelBtn.hasAttribute('data-ag-cs-effort-docked')) {
-      modelBtn.removeAttribute('data-ag-cs-effort-docked');
-    }
-    if (hadDocked && typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => scheduleSync());
+    if (existing) existing.remove();
+    if (modelBtn) {
+      clearDockedEffortHidden(modelBtn);
+      if (modelBtn.hasAttribute && modelBtn.hasAttribute('data-ag-cs-effort-docked')) {
+        modelBtn.removeAttribute('data-ag-cs-effort-docked');
+      }
     }
   }
 
@@ -323,26 +384,53 @@
       return;
     }
     const ctx = runtime.resolveModelEffortContext(modelBtn, null);
-    if (!ctx || !ctx.interactive || !Array.isArray(ctx.steps) || ctx.steps.length < 2) {
+    if (
+      !ctx ||
+      !ctx.interactive ||
+      !ctx.hasRealVariants ||
+      !ctx.canCommitSelection ||
+      !Array.isArray(ctx.steps) ||
+      ctx.steps.length < 2
+    ) {
       removeEffortSwitch(card, modelBtn);
       return;
     }
     const step = ctx.steps[ctx.selectedIdx] || ctx.steps[0];
     const lang = getLang();
-    const isZhLang = lang === 'zh-CN' || lang === 'zh-TW' || lang === 'yue';
     const valText = typeof runtime.effortShortLabel === 'function'
       ? runtime.effortShortLabel(step.id, lang, step.display)
       : String(step.display || step.id || '');
 
-    const newlyDocked = modelBtn.getAttribute('data-ag-cs-effort-docked') !== '1';
-    if (newlyDocked) {
+    if (modelBtn.getAttribute('data-ag-cs-effort-docked') !== '1') {
       modelBtn.setAttribute('data-ag-cs-effort-docked', '1');
-      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scheduleSync());
     }
+    // Synchronously strip inline effort badge tags & hide native effort suffix in the same pass.
+    if (typeof runtime.clearInlineEffortBadge === 'function') {
+      runtime.clearInlineEffortBadge(modelBtn, { closeInlinePopover: true });
+    }
+    syncDockedEffortHidden(modelBtn);
 
     const btn = card.querySelector('.ag-cs-effort-switch') || buildEffortSwitchButton();
+    const prevModelBtn = btn._agCsModelBtn || null;
     btn._agCsModelBtn = modelBtn;
     const isLocked = isModelButtonLocked(modelBtn);
+    const isPopForThisCard = Boolean(
+      runtime.openEffortPop &&
+        (runtime.openEffortAnchor === btn ||
+          runtime.openEffortCard === card ||
+          (prevModelBtn && runtime.openEffortModelBtn === prevModelBtn) ||
+          runtime.openEffortModelBtn === modelBtn)
+    );
+    if (isPopForThisCard) {
+      const modelBtnChanged = Boolean(runtime.openEffortModelBtn && runtime.openEffortModelBtn !== modelBtn);
+      const contextChanged = Boolean(
+        runtime.openEffortContextKey && ctx.contextKey && runtime.openEffortContextKey !== ctx.contextKey
+      );
+      const disconnected = Boolean(!modelBtn.isConnected || (runtime.openEffortAnchor && !runtime.openEffortAnchor.isConnected));
+      if (isLocked || modelBtnChanged || contextChanged || disconnected) {
+        if (typeof runtime.closeEffortPopover === 'function') runtime.closeEffortPopover();
+      }
+    }
     if (btn.classList.contains('is-disabled') !== isLocked) btn.classList.toggle('is-disabled', isLocked);
     if (isLocked) {
       if (btn.getAttribute('aria-disabled') !== 'true') btn.setAttribute('aria-disabled', 'true');
@@ -357,8 +445,28 @@
     const isOpen = runtime.openEffortAnchor === btn;
     if (btn.classList.contains('is-open') !== isOpen) btn.classList.toggle('is-open', isOpen);
     const tip = isLocked
-      ? (isZhLang ? '智能体运行中无法调整推理强度' : lang === 'ja' ? 'エージェント実行中は推論レベルを変更できません' : 'Reasoning effort cannot be changed while the agent is running')
-      : (isZhLang ? `推理强度：${valText} — 点击调整` : lang === 'ja' ? `推論レベル：${valText} — クリックで調整` : `Reasoning effort: ${valText} — click to adjust`);
+      ? lang === 'zh-CN'
+        ? '智能体运行中无法调整推理强度'
+        : lang === 'zh-TW'
+        ? '代理執行中無法調整推理強度'
+        : lang === 'yue'
+        ? '代理行緊嗰陣唔可以調整推理強度'
+        : lang === 'ja'
+        ? 'エージェント実行中は推論レベルを変更できません'
+        : lang === 'ko'
+        ? '에이전트 실행 중에는 추론 강도를 변경할 수 없습니다'
+        : 'Reasoning effort cannot be changed while the agent is running'
+      : lang === 'zh-CN'
+        ? `推理强度：${valText} — 点击调整`
+        : lang === 'zh-TW'
+        ? `推理強度：${valText} — 點擊調整`
+        : lang === 'yue'
+        ? `推理強度：${valText} — 撳呢度調整`
+        : lang === 'ja'
+        ? `推論レベル：${valText} — クリックで調整`
+        : lang === 'ko'
+        ? `추론 강도: ${valText} — 클릭하여 조정`
+        : `Reasoning effort: ${valText} — click to adjust`;
     if (btn.getAttribute('title') !== tip) {
       btn.setAttribute('title', tip);
       btn.setAttribute('aria-label', tip);
@@ -435,7 +543,7 @@
     const lang = getLang();
     const isTrad = lang === 'zh-TW' || lang === 'yue';
     const isZh = lang === 'zh-CN' || isTrad;
-    const lblText = lang === 'zh-CN' ? '编排' : isTrad ? '編排' : lang === 'ja' ? '編成' : 'Orch';
+    const lblText = lang === 'zh-CN' ? '编排' : isTrad ? '編排' : lang === 'ja' ? '編成' : lang === 'ko' ? '편성' : 'Orch';
     const lblEl = btn.querySelector('.ag-cs-orch-lbl');
     if (lblEl && lblEl.textContent !== lblText) lblEl.textContent = lblText;
     syncOrchCompact(
@@ -468,6 +576,8 @@
         ? '代理行緊嗰陣唔可以切換編排模式'
         : lang === 'ja'
         ? 'エージェント実行中はオーケストレーターを切り替えられません'
+        : lang === 'ko'
+        ? '에이전트 실행 중에는 오케스트레이터를 전환할 수 없습니다'
         : 'Orchestrator cannot be changed while the agent is running';
     const tip = isLocked
       ? lockedTip

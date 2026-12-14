@@ -11,13 +11,14 @@
     singleRingSvg, dualRingSvg, renderContextPopoverContent, positionPopoverAboveAnchor,
     openContextPopover, fetchActiveConvo, syncCrab, clearTurnBadges, syncTurnBadges,
     hasAnySurroundHudEnabled, syncSurroundHud, closeEffortPopover, getModelFiberProps,
-    stripEffortBadgeSuffix, findModelEffortBadgeSpan, isModelButtonLocked, syncPeriodicTrigger,
+    stripEffortBadgeSuffix, findModelEffortBadgeSpan, clearInlineEffortBadge, isModelButtonLocked, syncPeriodicTrigger,
     syncOrchestratorSwitch, syncEffortSwitch, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
     syncPinRightPane, setAttrIfChanged, removeAttrIfPresent,
     findHomeRoot, isHomeComposer, isHostViewHidden, pickPrimaryComposer,
     requestAnimationFrame, cancelAnimationFrame,
   } = runtime;
 
+  // Icons adapted from Lucide (https://lucide.dev), ISC License
   const STAT_ICON_TURNS = '<svg class="ag-cs-stat-svg is-turns" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
   const STAT_ICON_SPEED = '<svg class="ag-cs-stat-svg is-speed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>';
   const STAT_ICON_TOTAL = '<svg class="ag-cs-stat-svg is-total" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2"/></svg>';
@@ -635,35 +636,36 @@
         syncCompactGuideHint(card, ui);
       }
 
-      // 2. Effort level accent badge inside [data-testid="model-selector-trigger"]
+      // 2. Sync model controls & Effort trigger/badge inside [data-testid="model-selector-trigger"]
       const modelBtn = card.querySelector('[data-testid="model-selector-trigger"]');
+      const isHomeCard = isHomeComposer(card, home);
+      const footer = card.querySelector('.agy-composer-footer') ||
+        (isHomeCard ? card.querySelector('[data-testid="input-box-bottom-toolbar"]') : null);
+      syncPeriodicTrigger(card, footer, modelBtn);
+      syncOrchestratorSwitch(card, footer, modelBtn);
+      if (typeof syncEffortSwitch === 'function') syncEffortSwitch(card, footer, modelBtn);
+      if (
+        runtime.openEffortPop &&
+        (runtime.openEffortCard === card || (modelBtn && runtime.openEffortModelBtn === modelBtn))
+      ) {
+        const lockedNow = Boolean(!modelBtn || !modelBtn.isConnected || isModelButtonLocked(modelBtn));
+        const btnSwapped = Boolean(modelBtn && runtime.openEffortModelBtn && runtime.openEffortModelBtn !== modelBtn);
+        if (lockedNow || btnSwapped) {
+          closeEffortPopover();
+        } else if (modelBtn && runtime.openEffortContextKey && typeof runtime.resolveModelEffortContext === 'function') {
+          const liveCtx = runtime.resolveModelEffortContext(modelBtn, null);
+          if (liveCtx?.contextKey && liveCtx.contextKey !== runtime.openEffortContextKey) {
+            closeEffortPopover();
+          }
+        }
+      }
       if (modelBtn) {
         if (!isEffortSliderEnabled() || modelBtn.getAttribute('data-ag-cs-effort-docked') === '1') {
-          effortCutCache.delete(modelBtn);
-          if (
-            modelBtn._agCsHasEffortTagged ||
-            modelBtn.hasAttribute('data-ag-cs-has-effort') ||
-            modelBtn.style?.getPropertyValue?.('--ag-cs-effort-cut')
-          ) {
-            if (runtime.openEffortPop && runtime.openEffortModelBtn === modelBtn) {
-              closeEffortPopover();
-            }
-            for (const el of modelBtn.querySelectorAll('.ag-cs-effort-badge, [data-ag-cs-effort]')) {
-              if (el.hasAttribute('data-ag-cs-effort')) el.removeAttribute('data-ag-cs-effort');
-              if (el.classList.contains('ag-cs-effort-badge')) el.classList.remove('ag-cs-effort-badge');
-            }
-            if (modelBtn.hasAttribute('data-ag-cs-has-effort')) {
-              modelBtn.removeAttribute('data-ag-cs-has-effort');
-            }
-            if (modelBtn.style?.getPropertyValue?.('--ag-cs-effort-cut')) {
-              modelBtn.style.removeProperty('--ag-cs-effort-cut');
-            }
-            modelBtn._agCsHasEffortTagged = false;
+          if (!isEffortSliderEnabled() && runtime.openEffortPop && runtime.openEffortModelBtn === modelBtn) {
+            closeEffortPopover();
           }
+          clearInlineEffortBadge(modelBtn, { closeInlinePopover: true });
         } else {
-        if (isModelButtonLocked(modelBtn) && runtime.openEffortPop && runtime.openEffortModelBtn === modelBtn) {
-          closeEffortPopover();
-        }
         const sub = findModelEffortBadgeSpan(modelBtn, { preferTagged: false });
         for (const el of modelBtn.querySelectorAll('.ag-cs-effort-badge, [data-ag-cs-effort]')) {
           if (el !== sub) {
@@ -744,12 +746,6 @@
       }
 
       // 3. Inline stats, remaining-usage ring, turn badges & surround HUD (both new conversations & active chats)
-      const isHomeCard = isHomeComposer(card, home);
-      const footer = card.querySelector('.agy-composer-footer') ||
-        (isHomeCard ? card.querySelector('[data-testid="input-box-bottom-toolbar"]') : null);
-      syncPeriodicTrigger(card, footer, modelBtn);
-      syncOrchestratorSwitch(card, footer, modelBtn);
-      if (typeof syncEffortSwitch === 'function') syncEffortSwitch(card, footer, modelBtn);
       const cascadeId = isHomeCard ? '' : resolveCascadeId(inputBox);
       const inConvo = Boolean(cascadeId || card.closest('[data-testid="conversation-view"]'));
       if (card === primaryCard) {

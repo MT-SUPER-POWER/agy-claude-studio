@@ -14,6 +14,8 @@
   let openEffortAnchor = null;
   let openEffortModelBtn = null;
   let openEffortBadgeEl = null;
+  let openEffortCard = null;
+  let openEffortContextKey = '';
   let effortMatrixRaf = 0;
   let codexMotionRaf = 0;
 
@@ -38,22 +40,81 @@
     openEffortAnchor = null;
     openEffortModelBtn = null;
     openEffortBadgeEl = null;
+    openEffortCard = null;
+    openEffortContextKey = '';
   }
 
   // Short tier label for the docked Effort button next to the Orch switch.
   function effortShortLabel(id, lang, fallback) {
-    const zh = lang === 'zh-CN' || lang === 'zh-TW' || lang === 'yue';
-    const map = zh
-      ? { low: '低', medium: '中', high: '高', xhigh: '超高', max: '极限', extra: '超高' }
-      : lang === 'ja'
-      ? { low: '低', medium: '中', high: '高', xhigh: '超高', max: '最大', extra: '超高' }
-      : { low: 'Low', medium: 'Med', high: 'High', xhigh: 'XHigh', max: 'Max', extra: 'Extra' };
+    const map =
+      lang === 'zh-CN'
+        ? { low: '低', medium: '中', high: '高', xhigh: '超高', max: '极限', extra: '超高' }
+        : lang === 'zh-TW' || lang === 'yue'
+        ? { low: '低', medium: '中', high: '高', xhigh: '超高', max: '極限', extra: '超高' }
+        : lang === 'ja'
+        ? { low: '低', medium: '中', high: '高', xhigh: '超高', max: '最大', extra: '超高' }
+        : lang === 'ko'
+        ? { low: '낮음', medium: '중간', high: '높음', xhigh: '최고', max: '최대', extra: '최고' }
+        : { low: 'Low', medium: 'Med', high: 'High', xhigh: 'XHigh', max: 'Max', extra: 'Extra' };
     return map[String(id || '').toLowerCase()] || String(fallback || id || '');
+  }
+
+  function clearInlineEffortBadge(modelBtn, { closeInlinePopover = false } = {}) {
+    if (!modelBtn) return;
+    runtime.effortCutCache?.delete?.(modelBtn);
+    if (
+      closeInlinePopover &&
+      openEffortPop &&
+      openEffortModelBtn === modelBtn &&
+      !(openEffortAnchor && openEffortAnchor.classList?.contains?.('ag-cs-effort-switch'))
+    ) {
+      closeEffortPopover();
+    }
+    for (const el of modelBtn.querySelectorAll('.ag-cs-effort-badge, [data-ag-cs-effort]')) {
+      if (el.hasAttribute('data-ag-cs-effort')) el.removeAttribute('data-ag-cs-effort');
+      if (el.classList.contains('ag-cs-effort-badge')) el.classList.remove('ag-cs-effort-badge');
+    }
+    if (modelBtn.hasAttribute('data-ag-cs-has-effort')) {
+      modelBtn.removeAttribute('data-ag-cs-has-effort');
+    }
+    if (modelBtn.style?.getPropertyValue?.('--ag-cs-effort-cut')) {
+      modelBtn.style.removeProperty('--ag-cs-effort-cut');
+    }
+    modelBtn._agCsHasEffortTagged = false;
+  }
+
+  function findNativeEffortSuffixSpan(modelBtn) {
+    if (!modelBtn) return null;
+    const labelSpan = modelBtn.querySelector('[data-testid="model-selector-trigger-label"]');
+    if (!labelSpan) return null;
+    const spans = Array.from(labelSpan.querySelectorAll('span')).filter((s) => s.childElementCount === 0);
+    for (let i = spans.length - 1; i >= 0; i--) {
+      const parsed =
+        effortCore && typeof effortCore.parseEffortBadge === 'function'
+          ? effortCore.parseEffortBadge(spans[i].textContent)
+          : '';
+      if (parsed) return spans[i];
+    }
+    return null;
   }
 
   function refreshOpenEffortPopover() {
     if (!openEffortPop || !openEffortPop.isConnected) return;
-    if (!isEffortSliderEnabled()) {
+    if (
+      !isEffortSliderEnabled() ||
+      !openEffortAnchor?.isConnected ||
+      (openEffortModelBtn && (!openEffortModelBtn.isConnected || runtime.isModelButtonLocked(openEffortModelBtn)))
+    ) {
+      closeEffortPopover();
+      return;
+    }
+    const nextCtx = resolveModelEffortContext(openEffortModelBtn, openEffortBadgeEl);
+    if (
+      !nextCtx.interactive ||
+      (openEffortAnchor.classList?.contains?.('ag-cs-effort-switch') &&
+        (!nextCtx.hasRealVariants || !nextCtx.canCommitSelection || !Array.isArray(nextCtx.steps) || nextCtx.steps.length < 2)) ||
+      (openEffortContextKey && nextCtx.contextKey && openEffortContextKey !== nextCtx.contextKey)
+    ) {
       closeEffortPopover();
       return;
     }
@@ -140,17 +201,37 @@
           )
         : null;
 
+    const ownerCard = modelBtn?.closest?.('.surface-composer-card') || null;
+    const inputBox = modelBtn?.closest?.('[data-testid="agent-input-box"]') || null;
+    const cascadeId = typeof runtime.resolveCascadeId === 'function' ? runtime.resolveCascadeId(inputBox) || '' : '';
     const effectiveOptions = canSelectOrchPlanner ? fiberProps.orchestratorPlanners : fiberProps?.modelOptions;
     const selectedLabel =
       (canSelectOrchPlanner && activePlanner?.label) ||
       fiberProps?.selectedModel?.label ||
-      getCurrentModelLabel(modelBtn?.closest?.('.surface-composer-card')) ||
+      getCurrentModelLabel(ownerCard) ||
       '';
     const resolved = effortCore.resolveClaudeEffortSteps(effectiveOptions, selectedLabel, badgeEffort);
-    const interactive = !isOrchSelected || (canSelectOrchPlanner && resolved.hasRealVariants);
+    const hasRealVariants = Boolean(resolved.hasRealVariants);
+    const hasSetter = isOrchSelected
+      ? canSelectOrchPlanner
+      : Boolean(fiberProps && typeof fiberProps.setSelectedModel === 'function');
+    const commitableStepCount =
+      hasSetter && hasRealVariants
+        ? resolved.steps.filter((s) => (isOrchSelected ? Boolean(s?.option && s.option.value !== undefined) : Boolean(s?.option))).length
+        : 0;
+    const canCommitSelection = Boolean(hasSetter && hasRealVariants && commitableStepCount >= 2);
+    const interactive = !isOrchSelected || (canSelectOrchPlanner && hasRealVariants);
+    const stepSig = hasRealVariants
+      ? resolved.steps
+          .map((s) => `${s.id}:${String(s.option?.value ?? s.option?.model ?? s.option?.modelId ?? s.option?.label ?? '')}`)
+          .join(',')
+      : '';
+    const contextKey = `${cascadeId}|${isOrchSelected ? 'orch' : 'std'}|${String(resolved.baseName || '').trim().toLowerCase()}|${stepSig}`;
 
     const commitSelection = (opt, effortId, effortDisplay, fullLabel, onHostResolved) => {
-      if (runtime.isModelButtonLocked(modelBtn)) return;
+      if (!modelBtn || !modelBtn.isConnected || runtime.isModelButtonLocked(modelBtn)) return;
+      if (ownerCard && (!ownerCard.isConnected || !runtime.nodeContains(ownerCard, modelBtn))) return;
+      if (openEffortPop && openEffortModelBtn && openEffortModelBtn !== modelBtn) return;
       const hasOrchPlannerSetter = Boolean(canSelectOrchPlanner && opt && opt.value !== undefined);
       const hasRealModelSetter = Boolean(
         hasOrchPlannerSetter || (!isOrchSelected && opt && fiberProps && typeof fiberProps.setSelectedModel === 'function')
@@ -230,6 +311,9 @@
       badgeEffort,
       isOrchSelected,
       interactive,
+      hasRealVariants,
+      canCommitSelection,
+      contextKey,
       baseName: resolved.baseName,
       steps: resolved.steps,
       selectedIdx: resolved.selectedIdx,
@@ -954,6 +1038,12 @@
   function positionEffortPopover(pop, anchor) {
     if (!pop) return;
     let target = anchor && anchor.isConnected ? anchor : null;
+    if (!target && openEffortCard && openEffortCard.isConnected) {
+      target =
+        openEffortCard.querySelector(
+          '.ag-cs-effort-switch, [data-testid="model-selector-trigger"] .ag-cs-effort-badge, [data-testid="model-selector-trigger"]'
+        ) || null;
+    }
     if (!target) {
       target = document.querySelector('[data-testid="model-selector-trigger"] .ag-cs-effort-badge, [data-testid="model-selector-trigger"]');
     }
@@ -976,12 +1066,18 @@
     const anchor = badgeEl || modelBtn;
     if (!anchor) return;
     const resolvedModelBtn = modelBtn || anchor?.closest?.('[data-testid="model-selector-trigger"]') || null;
-    if (runtime.isModelButtonLocked(resolvedModelBtn)) {
+    if (!resolvedModelBtn || !resolvedModelBtn.isConnected || runtime.isModelButtonLocked(resolvedModelBtn)) {
       closeEffortPopover();
       return;
     }
+    const isDockedAnchor = Boolean(anchor.classList && anchor.classList.contains('ag-cs-effort-switch'));
     const preCtx = resolveModelEffortContext(resolvedModelBtn, badgeEl);
-    if (!preCtx.interactive) return;
+    if (
+      !preCtx.interactive ||
+      (isDockedAnchor && (!preCtx.hasRealVariants || !preCtx.canCommitSelection || !Array.isArray(preCtx.steps) || preCtx.steps.length < 2))
+    ) {
+      return;
+    }
     if (openEffortPop && (openEffortAnchor === anchor || (resolvedModelBtn && resolvedModelBtn.contains(openEffortAnchor)))) {
       closeEffortPopover();
       return;
@@ -996,7 +1092,12 @@
     openEffortAnchor = anchor;
     openEffortModelBtn = resolvedModelBtn;
     openEffortBadgeEl = badgeEl || null;
-    if (anchor.classList && anchor.classList.contains('ag-cs-effort-switch')) anchor.classList.add('is-open');
+    openEffortCard =
+      resolvedModelBtn?.closest?.('.surface-composer-card') ||
+      anchor?.closest?.('.surface-composer-card') ||
+      null;
+    openEffortContextKey = preCtx.contextKey || '';
+    if (isDockedAnchor) anchor.classList.add('is-open');
     document.body.appendChild(pop);
     renderEffortPopoverContent(pop, openEffortModelBtn, openEffortBadgeEl);
     positionEffortPopover(pop, anchor);
@@ -1007,10 +1108,12 @@
 
   return {
     closeEffortPopover, refreshOpenEffortPopover, getModelFiberProps, stripEffortBadgeSuffix,
-    findModelEffortBadgeSpan, positionEffortPopover, openEffortPopover,
-    resolveModelEffortContext, effortShortLabel,
+    findModelEffortBadgeSpan, findNativeEffortSuffixSpan, clearInlineEffortBadge,
+    positionEffortPopover, openEffortPopover, resolveModelEffortContext, effortShortLabel,
     get openEffortPop() { return openEffortPop; },
     get openEffortAnchor() { return openEffortAnchor; },
     get openEffortModelBtn() { return openEffortModelBtn; },
+    get openEffortCard() { return openEffortCard; },
+    get openEffortContextKey() { return openEffortContextKey; },
   };
 });

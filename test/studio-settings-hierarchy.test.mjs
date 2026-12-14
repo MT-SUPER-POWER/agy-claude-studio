@@ -328,8 +328,12 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
   assert.equal(q('[data-cluster-parent="effortSliderStyle"]'), null);
   assert.equal(q('[data-row-key="effortDockPill"]'), null);
   assert.equal(q('[data-row-key="effortAccent"]'), null);
-  assert.equal(q('[data-cluster-parent="orchestratorSwitch"]'), null);
-  assert.equal(q('[data-row-key="orchestratorCompactIcon"]'), null);
+  // Cross-page dependency: orchestratorCompactIcon lives in Efficiency and depends on composerRestyle in Appearance,
+  // so turning composerRestyle off keeps it visible and dimmed with a cross-page hint instead of hiding it.
+  const orchCompactRow = q('[data-cluster-parent="orchestratorSwitch"] [data-row-key="orchestratorCompactIcon"]');
+  assert.ok(orchCompactRow, 'cross-page orchestratorCompactIcon stays visible when composerRestyle is off');
+  assert.equal(orchCompactRow.classList.contains('is-dimmed'), true);
+  assert.ok(orchCompactRow.querySelector('.row-desc')?.textContent, 'cross-page dependency hint is rendered');
   assert.equal(q('[data-cluster-parent="hudTopBar"]'), null);
   assert.equal(q('[data-row-key="hudTopBarControls"]'), null);
   assert.equal(q('[data-cluster-parent="thoughtTranslate"]'), null);
@@ -337,6 +341,12 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
   assert.ok(q('[data-row-key="composerRestyle"]'));
   assert.ok(q('[data-row-key="hudTopBar"]'));
   assert.ok(q('[data-row-key="thoughtTranslate"]'));
+
+  // Turning same-page parent orchestratorSwitch OFF collapses orchestratorCompactIcon cleanly
+  await ctx.saveMany({ orchestratorSwitch: false }, 'orchestratorSwitch');
+  await flush();
+  assert.equal(q('[data-cluster-parent="orchestratorSwitch"]'), null);
+  assert.equal(q('[data-row-key="orchestratorCompactIcon"]'), null);
 });
 
 test('inlineStats & compactEnhance collapsible summaries stay collapsed by default, preserve expansion across child saves, and reset on parent OFF', async () => {

@@ -200,7 +200,7 @@
       if (!itemDef) return null;
       const [labelText, rawDescText, options] = itemDef;
       const crossDepHint =
-        (key === 'footerLayout' || key === 'ringOrder') && cfg?.composerRestyle === false
+        (key === 'footerLayout' || key === 'ringOrder' || key === 'orchestratorCompactIcon') && cfg?.composerRestyle === false
           ? t.subCluster?.requiresComposerRestyle || ''
           : '';
       const descText = crossDepHint || rawDescText;
