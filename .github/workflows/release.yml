@@ -360,7 +360,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
-            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping Homebrew Tap sync."
+            echo "::warning::HOMEBREW_TAP_TOKEN secret not configured; skipping Homebrew Tap sync."
             exit 0
           fi
           DMG_SHA="$(awk -v file="$MAC_FILE" '$2 == file { print $1 }' release-assets/SHA256SUMS.txt | head -n 1)"
@@ -388,7 +388,17 @@ jobs:
 
             livecheck do
               url :url
-              strategy :github_latest
+              regex(/^v?(\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?)$/i)
+              strategy :github_releases do |json, regex|
+                json.filter_map do |release|
+                  next if release["draft"]
+
+                  match = release["tag_name"]&.match(regex)
+                  next if match.blank?
+
+                  match[1]
+                end
+              end
             end
 
             app "Claude Studio Installer.app"
