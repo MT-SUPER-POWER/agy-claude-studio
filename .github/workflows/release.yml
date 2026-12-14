@@ -242,9 +242,11 @@ jobs:
           if [ "${IS_PRERELEASE:-false}" = "true" ]; then
             INSTALL_SH_CMD="curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash -s -- --version ${TAG}"
             GEMINI_RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${TAG}"
+            BREW_CASK_NAME="claude-studio@beta"
           else
             INSTALL_SH_CMD="curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash"
             GEMINI_RELEASE_URL="https://github.com/${{ github.repository }}/releases/latest"
+            BREW_CASK_NAME="claude-studio"
           fi
 
           cat >> release-notes.md <<EOF
@@ -261,7 +263,7 @@ jobs:
             > 首次打开若提示「Apple 无法验证 / 未能检查恶意软件」：在弹窗点 **Done（完成）** → 打开 **系统设置 → 隐私与安全性** 点击 **仍要打开（Open Anyway）**；或执行 \`xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"\` 后打开。
           - **macOS Homebrew 安装（一行命令安装到「应用程序」）**：
             \`\`\`bash
-            brew install --cask ${REPO_OWNER_LOWER}/tap/claude-studio
+            brew install --cask ${REPO_OWNER_LOWER}/tap/${BREW_CASK_NAME}
             \`\`\`
           EOF
           else
@@ -289,7 +291,7 @@ jobs:
           - **macOS 1-Click Installer (Universal arm64 + x86_64)**: Download \`${MAC_FILE}\`, drag \`Claude Studio Installer.app\` to Applications, and open it. If Gatekeeper blocks first launch, click **Done** -> **System Settings -> Privacy & Security -> Open Anyway**, or run \`xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"\`.
           - **macOS Homebrew Cask (installs to Applications in one command)**:
             \`\`\`bash
-            brew install --cask ${REPO_OWNER_LOWER}/tap/claude-studio
+            brew install --cask ${REPO_OWNER_LOWER}/tap/${BREW_CASK_NAME}
             \`\`\`
           EOF
           else
@@ -354,6 +356,7 @@ jobs:
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           MAC_FILE: ${{ needs.build-and-test.outputs.macos_file }}
           REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
@@ -368,27 +371,30 @@ jobs:
             echo "::warning::Could not find SHA256 for $MAC_FILE; skipping Homebrew Tap sync."
             exit 0
           fi
+          if [ "${IS_PRERELEASE:-false}" = "true" ]; then
+            CASK_TOKEN="claude-studio@beta"
+            DISPLAY_NAME="Claude Studio Installer (Beta)"
+            CONFLICT_CASK="claude-studio"
+          else
+            CASK_TOKEN="claude-studio"
+            DISPLAY_NAME="Claude Studio Installer"
+            CONFLICT_CASK="claude-studio@beta"
+          fi
+          CASK_REL_PATH="Casks/${CASK_TOKEN}.rb"
           TAP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TAP_DIR"' EXIT
           git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${OWNER}/homebrew-tap.git" "$TAP_DIR"
           mkdir -p "$TAP_DIR/Casks"
-          DMG_SHA="$DMG_SHA" node --input-type=module - "$TAP_DIR/Casks/claude-studio.rb" "$VERSION" "$REPO" "$MAC_FILE" <<'NODE'
+          DMG_SHA="$DMG_SHA" node --input-type=module - "$TAP_DIR/${CASK_REL_PATH}" "$VERSION" "$REPO" "$MAC_FILE" "$CASK_TOKEN" "$DISPLAY_NAME" "$CONFLICT_CASK" "${IS_PRERELEASE:-false}" <<'NODE'
           import fs from 'node:fs';
-          const [, , outFile, ver, repo, macFile] = process.argv;
+          const [, , outFile, ver, repo, macFile, caskToken, displayName, conflictCask, isPrereleaseFlag] = process.argv;
           const sha = process.env.DMG_SHA;
           const urlExpr = macFile.replace(ver, '#{version}');
-          const rb = `cask "claude-studio" do
-            version "${ver}"
-            sha256 "${sha}"
-
-            url "https://github.com/${repo}/releases/download/v#{version}/${urlExpr}"
-            name "Claude Studio Installer"
-            desc "Native UI aesthetics and productivity plugin installer for Google Antigravity"
-            homepage "https://github.com/${repo}"
-
-            livecheck do
+          const isPrerelease = isPrereleaseFlag === 'true';
+          const livecheckBlock = (isPrerelease
+            ? `            livecheck do
               url :url
-              regex(/^v?(\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?)$/i)
+              regex(/^v?(\\d+(?:\\.\\d+)+(?:-[0-9A-Za-z.-]+)?)$/i)
               strategy :github_releases do |json, regex|
                 json.filter_map do |release|
                   next if release["draft"]
@@ -399,7 +405,23 @@ jobs:
                   match[1]
                 end
               end
-            end
+            end`
+            : `            livecheck do
+              url :url
+              strategy :github_latest
+            end`).replace(/^          /gm, '');
+          const rb = `cask "${caskToken}" do
+            version "${ver}"
+            sha256 "${sha}"
+
+            url "https://github.com/${repo}/releases/download/v#{version}/${urlExpr}"
+            name "${displayName}"
+            desc "Native UI aesthetics and productivity plugin installer for Google Antigravity"
+            homepage "https://github.com/${repo}"
+
+          ${livecheckBlock}
+
+            conflicts_with cask: "${conflictCask}"
 
             app "Claude Studio Installer.app"
 
@@ -415,11 +437,11 @@ jobs:
           NODE
           cd "$TAP_DIR"
           if git diff --quiet && [ -z "$(git status --porcelain)" ]; then
-            echo "Homebrew Tap cask is already up to date for v${VERSION}."
+            echo "Homebrew Tap cask ${CASK_TOKEN} is already up to date for v${VERSION}."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/claude-studio.rb
-          git commit -m "chore: bump claude-studio to v${VERSION}"
+          git add "$CASK_REL_PATH"
+          git commit -m "chore: bump ${CASK_TOKEN} to v${VERSION}"
           git push origin HEAD
