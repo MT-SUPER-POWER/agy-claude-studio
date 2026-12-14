@@ -7,28 +7,142 @@
     return require('./cdp').RUNTIME_PARTS.filter(file => file.startsWith('runtime/')).map(file => require('./' + file));
   }
 
+  const RENDERER_DEFAULTS = /*__AG_CS_RENDERER_DEFAULTS__*/ null;
   const STORAGE_SETTINGS_KEY = 'agClaudeStyle.settings.v1';
   const STORAGE_FILE_CFG_KEY = 'agClaudeStyle.lastFileConfig.v1';
+  const TOOLBAR_PLUGIN_ICONS_KEY = 'agCsToolbarPluginIconsV1';
+  const TOOLBAR_SIDECAR_ID_RE = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/;
+  const NON_LOCAL_SETTINGS = new Set([
+    '_d',
+    'binding',
+    'codeHash',
+    'pollIntervalMs',
+    'pinnedPluginIcons',
+    'i18nOptOutSelectors',
+    'periodicOverride',
+    'i18nPackOverride',
+    'i18nPackHash',
+  ]);
+
+  function filterLocalSettings(obj) {
+    const out = {};
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+    for (const key of Object.keys(obj)) {
+      if (!NON_LOCAL_SETTINGS.has(key)) out[key] = obj[key];
+    }
+    return out;
+  }
+
+  function retainPinnedIcons(previousIcons, pins) {
+    const result = {};
+    if (!previousIcons || typeof previousIcons !== 'object') return result;
+    for (const id of pins) {
+      if (
+        typeof id === 'string' &&
+        Object.hasOwn(previousIcons, id) &&
+        typeof previousIcons[id] === 'string'
+      ) {
+        result[id] = previousIcons[id];
+      }
+    }
+    return result;
+  }
+
+  function decodeRendererDelta(previous, wire, expectedHash) {
+    if (!RENDERER_DEFAULTS) return null;
+    if (
+      !wire ||
+      typeof wire !== 'object' ||
+      Array.isArray(wire) ||
+      wire._d !== 1 ||
+      !expectedHash ||
+      wire.codeHash !== expectedHash
+    ) {
+      return null;
+    }
+
+    const next = {};
+    for (const [key, defaultValue] of Object.entries(RENDERER_DEFAULTS)) {
+      const value =
+        Object.hasOwn(wire, key) && wire[key] !== undefined
+          ? wire[key]
+          : defaultValue;
+      next[key] = Array.isArray(value) ? [...value] : value;
+    }
+
+    next.binding = previous?.binding;
+    next.codeHash = expectedHash;
+
+    next.i18nOptOutSelectors = Array.isArray(wire.i18nOptOutSelectors)
+      ? [...wire.i18nOptOutSelectors]
+      : [];
+    next.periodicOverride = wire.periodicOverride || null;
+    next.i18nPackOverride = wire.i18nPackOverride || null;
+    next.i18nPackHash =
+      next.i18nPackOverride && typeof wire.i18nPackHash === 'string'
+        ? wire.i18nPackHash
+        : '';
+
+    if (next.compactPreset !== 'custom') {
+      next.compactCustomText = '';
+    }
+
+    const pins = next.pinnedToolbarPlugins;
+    if (!Array.isArray(pins) || pins.length === 0) {
+      next.pinnedPluginIcons = {};
+    } else {
+      next.pinnedPluginIcons = retainPinnedIcons(previous?.pinnedPluginIcons, pins);
+    }
+
+    return next;
+  }
+
+  function clearPersistedToolbarPluginIconsIfEmpty(effectiveCfg) {
+    const raw = Array.isArray(effectiveCfg?.pinnedToolbarPlugins) ? effectiveCfg.pinnedToolbarPlugins : [];
+    const hasAny = raw.some((item) => {
+      const s = typeof item === 'string' ? item.trim().replace(/\/+$/, '') : '';
+      return Boolean(
+        s &&
+          s.length <= 120 &&
+          TOOLBAR_SIDECAR_ID_RE.test(s) &&
+          !s.split('/').some((seg) => !seg || seg === '.' || seg === '..')
+      );
+    });
+    if (hasAny) return;
+    try {
+      if (localStorage.getItem(TOOLBAR_PLUGIN_ICONS_KEY) === null) return;
+      if (typeof localStorage.removeItem === 'function') {
+        localStorage.removeItem(TOOLBAR_PLUGIN_ICONS_KEY);
+      } else {
+        localStorage.setItem(TOOLBAR_PLUGIN_ICONS_KEY, '{}');
+      }
+    } catch {}
+  }
 
   function loadSettings(base) {
+    const finalize = (result) => {
+      if (result.compactPreset !== 'custom') result.compactCustomText = '';
+      return result;
+    };
     try {
-      const cleanBase = { ...base };
-      delete cleanBase.binding;
-      delete cleanBase.pollIntervalMs;
-      delete cleanBase.codeHash;
-      delete cleanBase.pinnedPluginIcons;
+      const cleanBase = filterLocalSettings(base);
       const baseJson = JSON.stringify(cleanBase);
       const prevBaseJson = localStorage.getItem(STORAGE_FILE_CFG_KEY);
       let saved = {};
       try {
         const rawSaved = JSON.parse(localStorage.getItem(STORAGE_SETTINGS_KEY) || '{}');
-        if (rawSaved && typeof rawSaved === 'object') saved = rawSaved;
+        if (rawSaved && typeof rawSaved === 'object' && !Array.isArray(rawSaved)) {
+          saved = filterLocalSettings(rawSaved);
+        }
       } catch {}
       if (prevBaseJson && prevBaseJson !== baseJson) {
         // 3-way diff merge: only keys modified externally in config.json override saved UI state.
         let prevBase = {};
         try {
-          prevBase = JSON.parse(prevBaseJson) || {};
+          const parsedPrev = JSON.parse(prevBaseJson);
+          if (parsedPrev && typeof parsedPrev === 'object' && !Array.isArray(parsedPrev)) {
+            prevBase = filterLocalSettings(parsedPrev);
+          }
         } catch {}
         const sameConfigVal = (a, b) => {
           if (a === b) return true;
@@ -51,14 +165,20 @@
             merged[key] = cleanBase[key];
           }
         }
-        localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
-        localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(merged));
-        return { ...base, ...merged };
+        try {
+          localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
+          localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(merged));
+        } catch {}
+        return finalize({ ...base, ...merged });
       }
-      if (!prevBaseJson) localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
-      return { ...base, ...saved };
+      if (!prevBaseJson) {
+        try {
+          localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
+        } catch {}
+      }
+      return finalize({ ...base, ...saved });
     } catch {
-      return { ...base };
+      return finalize({ ...base });
     }
   }
 
@@ -176,10 +296,32 @@
     return nodes.length;
   }
 
-  function mount(initialConfig) {
+  function mount(bootstrapConfig, overrideConfig) {
+    let initialConfig = bootstrapConfig;
+    const hash = bootstrapConfig?.codeHash || '';
+    if (
+      overrideConfig &&
+      typeof overrideConfig === 'object' &&
+      !Array.isArray(overrideConfig) &&
+      hash &&
+      overrideConfig.codeHash === hash
+    ) {
+      if (overrideConfig._d === 1) {
+        const decoded = decodeRendererDelta(bootstrapConfig, overrideConfig, hash);
+        if (decoded) initialConfig = decoded;
+      } else if (!Object.hasOwn(overrideConfig, '_d')) {
+        initialConfig = {
+          ...bootstrapConfig,
+          ...overrideConfig,
+          binding: bootstrapConfig.binding,
+          codeHash: hash,
+        };
+      }
+    }
+
     const sidecarCore = globalThis.__agCsSidecarCore;
     if (sidecarCore && typeof location !== 'undefined' && sidecarCore.isSidecarLocation(location)) {
-      return sidecarCore.mountSidecar(initialConfig);
+      return sidecarCore.mountSidecar(initialConfig, decodeRendererDelta);
     }
 
     const VERSION = 2;
@@ -236,7 +378,7 @@
     let cfg = loadSettings(base);
     let active = null;
     let disposed = false;
-    const controller = { version: VERSION, codeHash: CODE_HASH, refreshConfig, destroy };
+    const controller = { version: VERSION, codeHash: CODE_HASH, refreshConfig, refreshDelta, destroy };
 
     function detachActiveRuntime() {
       if (!active) return;
@@ -257,6 +399,7 @@
 
     function reconcile() {
       if (isAllFeaturesDisabled(cfg)) {
+        clearPersistedToolbarPluginIconsIfEmpty(cfg);
         detachActiveRuntime();
       } else if (!active) {
         // A fresh generation isolates delayed host promises and feature caches from reactivation.
@@ -269,13 +412,32 @@
       }
     }
 
+    function refreshDelta(wire) {
+      if (disposed) return false;
+      const rebuilt = decodeRendererDelta(base, wire, CODE_HASH);
+      if (!rebuilt) return false;
+      base = rebuilt;
+      cfg = loadSettings(base);
+      reconcile();
+      return true;
+    }
+
     function refreshConfig(next) {
       if (disposed) return;
       if (next && typeof next === 'object') {
+        if (Object.hasOwn(next, '_d')) {
+          return refreshDelta(next);
+        }
         base = { ...base, ...next };
         cfg = loadSettings(base);
       } else {
-        try { cfg = { ...cfg, ...JSON.parse(localStorage.getItem(STORAGE_SETTINGS_KEY) || '{}') }; } catch {}
+        try {
+          const rawSaved = JSON.parse(localStorage.getItem(STORAGE_SETTINGS_KEY) || '{}');
+          if (rawSaved && typeof rawSaved === 'object' && !Array.isArray(rawSaved)) {
+            cfg = { ...cfg, ...filterLocalSettings(rawSaved) };
+          }
+        } catch {}
+        if (cfg.compactPreset !== 'custom') cfg.compactCustomText = '';
       }
       reconcile();
     }
@@ -289,6 +451,7 @@
 
     window.__agClaudeStudio = controller;
     if (isAllFeaturesDisabled(cfg)) {
+      clearPersistedToolbarPluginIconsIfEmpty(cfg);
       try { globalThis[Symbol.for('ag-cs.pdf-measure-guard')]?.(); } catch {}
       clearRuntimeDom();
     } else reconcile();
@@ -337,7 +500,7 @@
     detachAllConvoSyncIframes, teardownPinnedStudioDock, syncAllStudioIframesHostFocus,
     ensureHostThemeObserver,
     teardownHostThemeObserver, onWindowHostThemeMessage, invalidateHostSidecarPluginsCache,
-    getPinnedToolbarPlugins, hydrateToolbarPluginIcons, togglePinnedSidecarPlugin,
+    getPinnedToolbarPlugins, hydrateToolbarPluginIcons, reconcileToolbarPluginIcons, togglePinnedSidecarPlugin,
     toggleToolbarPluginPin, syncPluginsSubmenuPinButtons, findActiveTitlebarToolbar,
     teardownToolbarPinnedPlugins, syncToolbarPinnedPlugins, setPinnedDockCollapsed,
     syncLeftSidebar, teardownLeftSidebar, onEmptyProjectClick,
@@ -1810,7 +1973,7 @@
     if (cfg.homeLayout !== 'studio') runtime.cancelHomeUsageWork?.();
     if (cfg.usageStatsEnabled === false) runtime.cancelNativeQuotaRefresh();
     refreshFileMenus(previous);
-    hydrateToolbarPluginIcons(cfg.pinnedPluginIcons);
+    reconcileToolbarPluginIcons(cfg.pinnedPluginIcons);
     if (!lifecycleStarted) return;
     if (typeof syncPollTimer === 'function') syncPollTimer();
     runtime.syncWindowUnreadConfig?.();

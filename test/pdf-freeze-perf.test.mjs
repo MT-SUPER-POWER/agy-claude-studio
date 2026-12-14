@@ -56,19 +56,25 @@ function runInjectInSandbox({ location, isSubFrame = false, throwingDoc = true }
   return { res, listeners };
 }
 
-function runConfigScriptInSandbox({ location, isSubFrame = false, expectedHash = 'abc123' }) {
+function runConfigScriptInSandbox({ location, isSubFrame = false, expectedHash = 'abc123', legacyControllerOnly = false }) {
   const cfgExpr = cdp.buildConfigScriptExpression(cdp.DEFAULT_CONFIG, expectedHash);
   const topWin = isSubFrame ? {} : null;
   let refreshCalls = 0;
-  const win = {
-    __agClaudeStudio: {
-      codeHash: expectedHash,
-      refreshConfig: () => {
-        refreshCalls += 1;
-      },
-      getState: () => ({ ok: true }),
+  let legacyRefreshCalls = 0;
+  const controller = {
+    codeHash: expectedHash,
+    refreshConfig: () => {
+      legacyRefreshCalls += 1;
     },
+    getState: () => ({ ok: true }),
   };
+  if (!legacyControllerOnly) {
+    controller.refreshDelta = () => {
+      refreshCalls += 1;
+      return true;
+    };
+  }
+  const win = { __agClaudeStudio: controller };
   win.top = isSubFrame ? topWin : win;
   const sandbox = {
     location,
@@ -79,7 +85,7 @@ function runConfigScriptInSandbox({ location, isSubFrame = false, expectedHash =
   };
   sandbox.globalThis = sandbox;
   const res = vm.runInNewContext(cfgExpr, sandbox);
-  return { res, refreshCalls, overrideCfg: sandbox.__agCsOverrideConfig };
+  return { res, refreshCalls, legacyRefreshCalls, overrideCfg: sandbox.__agCsOverrideConfig };
 }
 
 test('buildInjectExpression and buildConfigScriptExpression share identical early-skip guard without touching DOM or writing config', () => {
@@ -122,8 +128,13 @@ test('buildInjectExpression and buildConfigScriptExpression share identical earl
 
     const cfg = runConfigScriptInSandbox(tc);
     assert.equal(cfg.res?.status, 'refreshed', `config: ${tc.name} must pass early guard and refresh`);
-    assert.equal(cfg.refreshCalls, 1, `config: ${tc.name} must invoke refreshConfig()`);
-    assert.ok(cfg.overrideCfg && typeof cfg.overrideCfg === 'object', `config: ${tc.name} must write __agCsOverrideConfig`);
+    assert.equal(cfg.refreshCalls, 1, `config: ${tc.name} must invoke refreshDelta()`);
+    assert.equal(cfg.legacyRefreshCalls, 0, `config: ${tc.name} must not fall back to legacy refreshConfig()`);
+    assert.ok(cfg.overrideCfg && typeof cfg.overrideCfg === 'object' && cfg.overrideCfg._d === 1, `config: ${tc.name} must write __agCsOverrideConfig`);
+
+    const legacy = runConfigScriptInSandbox({ ...tc, legacyControllerOnly: true });
+    assert.equal(legacy.res, undefined, `config: ${tc.name} legacy controller without refreshDelta must trigger full fallback`);
+    assert.equal(legacy.legacyRefreshCalls, 0, `config: ${tc.name} legacy refreshConfig must not be invoked with _d:1 delta`);
   }
 });
 

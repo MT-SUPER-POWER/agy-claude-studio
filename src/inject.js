@@ -357,8 +357,11 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false }
       .catch(() => {});
     entry.bootstrapScriptId = null;
   }
+  const registeredBootstrap = configExpr
+    ? `(()=>{const __agCsWaitForConfig=true;return ${expr}})()`
+    : expr;
   const { identifier: bootstrapId } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
-    source: expr,
+    source: registeredBootstrap,
   });
   entry.bootstrapScriptId = bootstrapId;
   if (configExpr) {
