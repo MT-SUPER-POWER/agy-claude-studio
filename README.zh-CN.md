@@ -114,9 +114,16 @@ flowchart LR
 
 在 [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) 下载 `Claude-Studio-v<version>-Windows-x64.exe` 双击运行：自动部署并启用原生插件、清理旧版遗留守护、生成带 `--remote-debugging-port=0` 的快捷方式，并支持在 Windows「设置 → 应用」干净卸载。
 
-### macOS 一键安装器（Universal `.dmg`）
+### macOS 一键安装器（Universal `.dmg` / Homebrew）
 
-在 [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) 下载 `Claude-Studio-v<version>-macOS-Universal.dmg`（支持 Apple Silicon 与 Intel）挂载后运行 `Claude Studio Installer.app`：自动部署并启用原生插件、清理旧版 LaunchAgent、保留 `plugin_data` 个人配置，并在「应用程序」与桌面生成带 `--remote-debugging-port=0` 参数的启动入口。
+- **Homebrew Cask（推荐，自动跳过首次隔离弹窗）**：
+  ```bash
+  brew install --cask --no-quarantine mt-super-power/tap/claude-studio
+  ```
+- **下载 `.dmg` 手动打开**：在 [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) 下载 `Claude-Studio-v<version>-macOS-Universal.dmg`（支持 Apple Silicon 与 Intel），挂载后将 `Claude Studio Installer.app` 拖入「应用程序」运行。
+  > **首次打开说明**：开源构建仅附带 ad-hoc 签名（未向 Apple 付费公证）。若浏览器下载后弹出 Gatekeeper 提示，请点 **Done（完成）** → **系统设置 → 隐私与安全性** 点击 **仍要打开（Open Anyway）**，或执行 `xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"`。
+
+安装器会自动部署并启用原生插件、清理旧版 LaunchAgent、保留 `plugin_data` 个人配置，并在「应用程序」与桌面生成带 `--remote-debugging-port=0` 参数的启动入口。
 
 ### macOS / Linux 一键脚本（CLI）
 
