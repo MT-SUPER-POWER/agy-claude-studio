@@ -21,6 +21,7 @@ const ALL_OFF_CONFIG = Object.freeze({
   homeLayout: 'off',
   stepTimelineStyle: 'off',
   mascot: 'off',
+  workingDots: false,
   logoInk: 'host',
   pinRightPane: 'off',
   effortSliderStyle: 'off',

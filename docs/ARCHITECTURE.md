@@ -134,7 +134,7 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 | 输入框布局 / 用量 HUD / 上下文检查 | `runtime/composer-layout.js`, `runtime/composer-hud.js`, `runtime/context-inspector.js`, `usage-core.js` | `styles/composer.css`, `styles/token-hud.css` | `workspace-inspector.mjs`, `workspace-git.mjs` | `ui/styles/inspector.css`, `ui/scripts/inspector.js` |
 | 思考强度滑块 / 打字光标 / 底栏 | `runtime/effort.js`, `runtime/caret-and-footer.js`, `effort-core.js` | `styles/effort-and-caret.css` | — | — |
 | 元素周期表模型选择器 | `runtime/periodic-selector.js`, `periodic-core.js`, `periodic-sync.js` | `styles/periodic-selector.css` | `sync-apis.mjs` | `ui/scripts/settings-options.js` |
-| 像素小螃蟹 Clawd / 徽章 / 对话美化 | `runtime/mascot-and-badges.js`, `mascot-core.js`, `crab-assets.js` | `styles/mascot-and-conversation.css` | — | — |
+| 像素小螃蟹 Clawd / 语义圆点 / 徽章 / 对话美化 | `runtime/mascot-and-badges.js`, `mascot-core.js`, `crab-assets.js`, `corner-dots-core.js` | `styles/mascot-and-conversation.css` | — | — |
 | 5 语种全局汉化 / 翻译保护 | `runtime/page-translation.js`, `i18n-core.js`, `i18n-locales.js`, `i18n-sync.js` | — | `sync-apis.mjs` | `ui/scripts/localization.js` |
 | 思考链 AI 翻译 | `runtime/thought-translation.js`, `ai-translate-core.js` | `styles/thought-translation.css` | `integrations.mjs` | `ui/styles/translation.css`, `ui/scripts/translation.js` |
 | 额度感知与自动重试 / 流式步骤 / 对话分叉 | `runtime/quota-retry.js`, `quota-retry-core.js`, `runtime/stream-steps.js`, `stream-steps-core.js`, `fork-core.js` | `styles/quota.css`, `styles/stream-steps-and-fork.css` | `live-tasks.mjs` | `ui/styles/activity.css`, `ui/scripts/live-tasks.js` |
@@ -165,6 +165,7 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 - `src/ripple-core.js` — 首页字符波纹海网格与动画计算。
 - `src/mascot-core.js` — 像素小螃蟹 Clawd 情绪与交互状态机。
 - `src/crab-assets.js` — Clawd 像素帧与内嵌 SVG 资源。
+- `src/corner-dots-core.js` — Claude 六态语义圆点纯数学模型、seam→hub 状态机与 Antigravity 运行步骤映射（改编自 sentacraft/corner-dots，MIT 协议）。
 - `src/effort-core.js` — 思考强度档位解析与滑块映射。
 - `src/periodic-core.js` — Gemini 4 元素周期表模型元数据、分组与同步提示词。
 - `src/periodic-sync.js` — 元素周期表模型清单远程拉取与合并。

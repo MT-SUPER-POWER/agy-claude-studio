@@ -153,6 +153,7 @@ const DEFAULT_CONFIG = {
   stepTimelineStyle: 'card',
   workedForSummary: true,
   mascot: 'crab',
+  workingDots: true,
   logoInk: 'accent',
   pinRightPane: 'studio',
   usageStatsEnabled: true,
@@ -223,6 +224,7 @@ const CONFIG_VALIDATORS = {
   stepTimelineStyle: ['guide', 'card', 'off'],
   workedForSummary: 'boolean',
   mascot: ['crab', 'off'],
+  workingDots: 'boolean',
   logoInk: ['accent', 'foreground', 'host'],
   pinRightPane: ['off', 'studio'],
   usageStatsEnabled: 'boolean',
@@ -378,7 +380,7 @@ function isAllFeaturesDisabled(cfg) {
       'sidebarRestyle', 'sidebarCompact', 'compactEnhance', 'periodicSelector', 'orchestratorSwitch',
       'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu',
       'conversationFork', 'toolbarPluginPin', 'geminiLoader', 'quotaAutoRetry',
-      'thoughtTranslate'].every(key => cfg[key] === false);
+      'thoughtTranslate', 'workingDots'].every(key => cfg[key] === false);
 }
 
 function sanitizeConfig(raw) {
@@ -456,9 +458,11 @@ function sanitizeConfig(raw) {
     Number.isInteger(out.configSchemaVersion) && out.configSchemaVersion >= 1
       ? out.configSchemaVersion
       : CURRENT_CONFIG_SCHEMA_VERSION;
-  if (raw.smartRenameMenu === undefined &&
-      isAllFeaturesDisabled({ ...out, smartRenameMenu: false })) {
-    out.smartRenameMenu = false;
+  const dormantDefaults = {};
+  if (raw.smartRenameMenu === undefined) dormantDefaults.smartRenameMenu = false;
+  if (raw.workingDots === undefined) dormantDefaults.workingDots = false;
+  if (Object.keys(dormantDefaults).length > 0 && isAllFeaturesDisabled({ ...out, ...dormantDefaults })) {
+    Object.assign(out, dormantDefaults);
   }
   return out;
 }
@@ -473,7 +477,9 @@ function upgradePersistedConfig(raw) {
       ? raw.configSchemaVersion
       : 1;
   const config = sanitizeConfig(raw);
-  let migrated = raw?.smartRenameMenu === undefined && config.smartRenameMenu === false;
+  let migrated =
+    (raw?.smartRenameMenu === undefined && config.smartRenameMenu === false) ||
+    (raw?.workingDots === undefined && config.workingDots === false);
   if (prevSchema < 2) {
     // Schema v2: independent 3-column Claude Studio dock no longer blocks browser/files/terminal,
     // so enable pinRightPane ('studio') once when upgrading from v1 configs.
@@ -1607,6 +1613,7 @@ const RUNTIME_PARTS = [
   'ripple-core.js',
   'mascot-core.js',
   'crab-assets.js',
+  'corner-dots-core.js',
   'effort-core.js',
   'periodic-core.js',
   'quota-retry-core.js',
@@ -2078,6 +2085,7 @@ const REMOVE_EXPRESSION = `(() => {
   delete globalThis.__agCsUiMain;
   delete globalThis.__agCsCrabAssets;
   delete globalThis.__agCsMascotCore;
+  delete globalThis.__agCsCornerDotsCore;
   delete globalThis.__agCsRippleCore;
   delete globalThis.__agCsUsageCore;
   delete globalThis.__agCsEffortCore;
