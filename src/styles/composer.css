@@ -785,7 +785,7 @@ html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-test
   border-radius: 7px;
 }
 /* Icons adapted from Lucide (https://lucide.dev), ISC License */
-html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"]::after {
+html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"]::after {
   content: "";
   order: -1;
   flex-shrink: 0;

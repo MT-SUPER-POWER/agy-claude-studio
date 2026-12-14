@@ -146,6 +146,22 @@
     }
   }
 
+  function pruneDisconnectedSeasonalTargets() {
+    if (observedSeasonalTargets.size) {
+      for (const el of observedSeasonalTargets) {
+        if (!el || !el.isConnected) {
+          try { seasonalResizeObserver?.unobserve?.(el); } catch {}
+          observedSeasonalTargets.delete(el);
+        }
+      }
+    }
+    if (pendingSeasonalCards.size) {
+      for (const card of pendingSeasonalCards) {
+        if (!card || !card.isConnected) pendingSeasonalCards.delete(card);
+      }
+    }
+  }
+
   function teardownSeasonalOverlays() {
     if (seasonalResizeRaf && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(seasonalResizeRaf);
@@ -600,6 +616,7 @@
   }
 
   function syncComposers(home = findHomeRoot()) {
+    pruneDisconnectedSeasonalTargets();
     if (runtime.cfg.compactEnhance === false && runtime.compactGuideHintsMounted) teardownCompactGuideHints();
     const cards = Array.from(document.querySelectorAll('[data-testid="agent-input-box"] .surface-composer-card'));
     const lang = getLang();

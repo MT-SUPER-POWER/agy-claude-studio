@@ -1565,3 +1565,68 @@ test('P2-02 drag cancel: pointercancel and lostpointercapture flush deferred sty
     }
   }
 });
+
+test('orchestratorCompactIcon accepts all official Orchestrator locale prefixes with single-planner span and rejects Standard mode', () => {
+  const localesDir = path.join(ROOT, 'locales');
+  const localePrefixes = ['zh-CN', 'zh-TW', 'yue', 'ja'].map((lang) => {
+    const pack = JSON.parse(fs.readFileSync(path.join(localesDir, `${lang}.json`), 'utf8'));
+    const translated = pack?.dict?.Orchestrator;
+    assert.ok(translated, `${lang}.json must define Orchestrator translation`);
+    return { lang, prefix: translated };
+  });
+  localePrefixes.push({ lang: 'en', prefix: 'Orchestrator' });
+
+  for (const { lang, prefix } of localePrefixes) {
+    const h = createPolishHarness({
+      orchestratorSelected: true,
+      realV240Dom: true,
+      labelPrefix: prefix,
+    });
+    h.effortSpan.textContent = ' Gemini 4 Neon High';
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        orchestratorSwitch: true,
+        orchestratorCompactIcon: true,
+        effortSliderStyle: 'chatgpt',
+        effortDockPill: true,
+      }), h.sandbox);
+
+      assert.equal(
+        h.modelBtn.getAttribute('data-ag-cs-orch-compact'),
+        '1',
+        `[${lang}] Orchestrator single-planner-span DOM ("${prefix}") must enable data-ag-cs-orch-compact`
+      );
+      assert.equal(
+        h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'),
+        null,
+        `[${lang}] combined planner span must NOT be hidden by data-ag-cs-effort-dock-hidden`
+      );
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // Standard mode ("Gemini 4 Neon" + <span> High</span>) must stay rejected
+  const hStd = createPolishHarness({
+    orchestratorSelected: true,
+    realV240Dom: true,
+    labelPrefix: 'Gemini 4 Neon',
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), hStd.sandbox);
+    assert.equal(
+      hStd.modelBtn.getAttribute('data-ag-cs-orch-compact'),
+      null,
+      'Standard-mode model label must still be rejected by hasValidOrchCompactStructure'
+    );
+  } finally {
+    hStd.cleanup();
+  }
+});

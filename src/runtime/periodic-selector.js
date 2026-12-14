@@ -275,7 +275,7 @@
     const labelSpan = modelBtn.querySelector('[data-testid="model-selector-trigger-label"]');
     if (!labelSpan || labelSpan.parentElement !== modelBtn) return false;
     const directPrefix = readDirectLabelPrefix(labelSpan).replace(/[:：·•\-–—\s]+/g, ' ').trim();
-    if (!/^(?:orchestrator|编排(?:模式)?|編排(?:模式)?|オーケストレーター|오케스트레이터)$/i.test(directPrefix)) {
+    if (!/^(?:orchestrator|编排(?:器|模式)?|編排(?:器|模式)?|オーケストレーター|오케스트레이터)$/i.test(directPrefix)) {
       return false;
     }
     const childSpans = Array.from(labelSpan.children || []).filter((ch) => ch && ch.tagName === 'SPAN');
