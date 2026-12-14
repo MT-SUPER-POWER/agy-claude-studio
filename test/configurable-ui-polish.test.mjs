@@ -361,11 +361,14 @@ function createPolishHarness({
   body.appendChild(appRoot);
 
   const scheduledTimeoutDelays = [];
+  const winListeners = new Map();
   const sandbox = {
     window: null,
     document: doc,
     location: { protocol: 'http:', hostname: '127.0.0.1', pathname: '/', search: '', href: 'http://127.0.0.1:3000/' },
     localStorage: { _m: new Map(), getItem(k) { return this._m.get(k) ?? null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
+    addEventListener: (t, fn) => { if (!winListeners.has(t)) winListeners.set(t, new Set()); winListeners.get(t).add(fn); },
+    removeEventListener: (t, fn) => winListeners.get(t)?.delete(fn),
     getComputedStyle: () => ({ display: 'flex', visibility: 'visible', opacity: '1', backgroundColor: 'rgb(255,255,255)' }),
     MutationObserver: class { observe() {} disconnect() {} },
     IntersectionObserver: class { observe() {} disconnect() {} },
@@ -415,6 +418,11 @@ function createPolishHarness({
     dispatchDoc(type, ev = {}) {
       const eventObj = { type, stopPropagation() {}, stopImmediatePropagation() {}, preventDefault() {}, ...ev };
       for (const fn of [...(docListeners.get(type) || [])]) fn(eventObj);
+      return eventObj;
+    },
+    dispatchWin(type, ev = {}) {
+      const eventObj = { type, ...ev };
+      for (const fn of [...(winListeners.get(type) || [])]) fn(eventObj);
       return eventObj;
     },
     setModelState({ options, selected, planners, plannerSelected }) {
@@ -886,7 +894,7 @@ test('orchestratorCompactIcon rejects non-Orchestrator label structure (Gemini 4
   }
 });
 
-test('hudPolish preserves narrow-width @container rules, centered effort order, cacheTtlHint compatibility, real heatPct tooltip, and 6-locale strings (including yue/ko)', async () => {
+test('hudPolish preserves narrow-width @container rules, centered effort order, cacheTtlHint compatibility, real heatPct tooltip, and 5-locale strings (including yue)', async () => {
   const composerCss = fs.readFileSync(path.join(ROOT, 'src', 'styles', 'composer.css'), 'utf8');
 
   // CSS contracts: low-specificity :where() for polish spans, cacheTtl SVG currentColor, centered effort order, dock-hidden hide rule, scoped orch-compact, non-icon SVG hide
@@ -895,7 +903,7 @@ test('hudPolish preserves narrow-width @container rules, centered effort order, 
   assert.match(composerCss, /\[data-ag-cs-footer-layout="centered"\] \.agy-composer-footer \.ag-cs-effort-switch\s*\{\s*order:\s*6\s*!important;/);
   assert.match(composerCss, /\[data-testid="model-selector-trigger"\]\[data-ag-cs-effort-docked="1"\] \[data-ag-cs-effort-dock-hidden="1"\]\s*\{\s*display:\s*none\s*!important;/);
   assert.match(composerCss, /\[data-ag-cs-orch-compact="1"\] > \[data-testid="model-selector-trigger-label"\]/);
-  assert.match(composerCss, /\[data-testid="model-selector-trigger"\] > svg:not\(\[data-testid="model-selector-icon"\]\):not\(\[data-icon\]\)/);
+  assert.match(composerCss, /\[data-testid="model-selector-trigger"\] > svg:not\(\[data-testid="model-selector-icon"\]\)\s*\{/);
 
   // Real heatPct (0%/1%/5% vs 8% min visual bar width) + cacheTtlHint + yue/zh-TW/ko locale check
   const warnEpochMs = Date.now() - 4 * 60 * 1000; // 4m ago => warn
@@ -1002,4 +1010,261 @@ test('FRAME_EARLY_SKIP_GUARD_JS rejects query-value smuggling (?next=?extensionV
   assert.equal(runGuard('http://127.0.0.1/?foo=1&extensionVariant=2', true), false, 'allows real &extensionVariant=');
   assert.equal(runGuard('http://[::1]:3000/?extensionView=1', true), false, 'allows IPv6 loopback [::1]');
   assert.equal(runGuard('http://localhost/c/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', true), false, 'allows conversation /c/<uuid> subframe');
+});
+
+test('P1-01 race: stale open slider (ChatGPT, Claude, and Orchestrator) refuses to call host setters after Fiber switches model before next sync', () => {
+  const carbonOpts = [
+    { label: 'Gemini 4 Carbon (Low)', model: 'MODEL_CARBON_LOW', value: 'c1' },
+    { label: 'Gemini 4 Carbon (High)', model: 'MODEL_CARBON_HIGH', value: 'c2' },
+  ];
+
+  // Standard ChatGPT & Claude styles: Neon -> Carbon in Fiber without refreshConfig(), then press Home on open slider
+  for (const style of ['chatgpt', 'claude']) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill);
+      pill.dispatch('click');
+      const pop = h.body.querySelector('.ag-cs-effort-popover');
+      assert.ok(pop);
+      const track = pop.querySelector('[role="slider"]');
+      assert.ok(track);
+
+      // Mutate Fiber to Carbon WITHOUT calling refreshConfig() or runSync()
+      h.setModelState({ options: carbonOpts, selected: carbonOpts[1] });
+      track.dispatch('keydown', { key: 'Home' });
+
+      assert.equal(h.setModelCalls.length, 0, `${style} must NOT invoke stale setSelectedModel after Fiber switched model`);
+      assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, `${style} must close drifted popover immediately`);
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // Orchestrator -> standard Carbon without refreshConfig(), then press Home
+  const hOrch = createPolishHarness({ orchestratorSelected: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), hOrch.sandbox);
+    const pill = hOrch.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill);
+    pill.dispatch('click');
+    const track = hOrch.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+    assert.ok(track);
+
+    hOrch.setModelState({ options: carbonOpts, selected: carbonOpts[1] });
+    track.dispatch('keydown', { key: 'Home' });
+
+    assert.equal(hOrch.selectPlannerCalls.length, 0, 'Orchestrator slider must NOT invoke stale orchestratorPick.select after leaving Orchestrator');
+    assert.equal(hOrch.setModelCalls.length, 0, 'must NOT invoke setSelectedModel after leaving Orchestrator');
+    assert.equal(hOrch.body.querySelector('.ag-cs-effort-popover'), null, 'drifted Orchestrator popover closes immediately');
+  } finally {
+    hOrch.cleanup();
+  }
+});
+
+test('P2-01: commit followed immediately by Escape cancels pending RAF and leaves zero .is-open residue on docked pill', async () => {
+  const h = createPolishHarness({ realV240Dom: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), h.sandbox);
+    const pill = h.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill);
+    pill.dispatch('click');
+    const track = h.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+    assert.ok(track);
+
+    track.dispatch('keydown', { key: 'Home' });
+    assert.equal(h.setModelCalls.length, 1, 'valid commit invokes setSelectedModel');
+    assert.equal(h.setModelCalls[0].value, 'm1');
+
+    h.dispatchDoc('keydown', { key: 'Escape' });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, 'popover removed after Escape');
+    assert.equal(pill.classList.contains('is-open'), false, 'docked pill must not retain .is-open after post-commit Escape');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('P2-02: plan-locked options and valueless Orchestrator planners are filtered out before mounting or committing', () => {
+  // Plan-locked Low + valid High => only 1 selectable tier => pill must NOT mount
+  const hLocked = createPolishHarness({
+    realV240Dom: true,
+    modelOptions: [
+      { label: 'Gemini 4 Neon (Low)', model: 'MODEL_NEON_LOW', value: 'l', isPlanLocked: true },
+      { label: 'Gemini 4 Neon (High)', model: 'MODEL_NEON_HIGH', value: 'h' },
+    ],
+    selectedModelIndex: 1,
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), hLocked.sandbox);
+    assert.equal(hLocked.footer.querySelector('.ag-cs-effort-switch'), null, 'plan-locked tier must not count toward real variants');
+  } finally {
+    hLocked.cleanup();
+  }
+
+  // Orchestrator planner with missing value on Low + valid Medium/High => Low omitted from slider, Home selects Medium (p_med)
+  const hValueless = createPolishHarness({
+    orchestratorSelected: true,
+    orchestratorPlanners: [
+      { label: 'Gemini 4 Neon (Low)', modelId: 'MODEL_NEON_LOW' },
+      { label: 'Gemini 4 Neon (Medium)', modelId: 'MODEL_NEON_MED', value: 'p_med' },
+      { label: 'Gemini 4 Neon (High)', modelId: 'MODEL_NEON_HIGH', value: 'p_high' },
+    ],
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), hValueless.sandbox);
+    const pill = hValueless.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill, 'two valid planner tiers still mount pill');
+    pill.dispatch('click');
+    const track = hValueless.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+    assert.equal(track.getAttribute('aria-valuemax'), '1', 'valueless Low tier is excluded leaving 2 steps (0..1)');
+    track.dispatch('keydown', { key: 'Home' });
+    assert.equal(hValueless.selectPlannerCalls.length, 1, 'Home commits first valid planner tier');
+    assert.equal(hValueless.selectPlannerCalls[0], 'p_med');
+  } finally {
+    hValueless.cleanup();
+  }
+});
+
+test('P2-03: same-family external tier change (High -> Low) syncs open ChatGPT and Claude slider aria-valuenow', () => {
+  for (const style of ['chatgpt', 'claude']) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      pill.dispatch('click');
+      const track = () => h.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+      assert.equal(track().getAttribute('aria-valuenow'), '2', `${style} starts at High (index 2)`);
+
+      // External switch to Low within the exact same model family
+      const lowOpt = h.modelBtn.__reactFiber$test.memoizedProps.modelOptions[0];
+      h.setModelState({ selected: lowOpt });
+      h.effortSpan.textContent = ' Low';
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'), `${style} popover stays open on same-family external tier update`);
+      assert.equal(pill.getAttribute('data-ag-cs-effort-tier'), 'low');
+      assert.equal(track().getAttribute('aria-valuenow'), '0', `${style} open slider aria-valuenow syncs to Low (index 0)`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('P2-04: multi-card resize when original card disconnects closes popover cleanly without jumping to Card 2 or throwing', () => {
+  const h = createPolishHarness({ realV240Dom: true });
+  // Add a second composer card in the document
+  const inputBox2 = h.makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+  const card2 = h.makeEl('div', { className: 'surface-composer-card' });
+  const footer2 = h.makeEl('div', { className: 'agy-composer-footer' });
+  const modelBtn2 = h.makeEl('button', { attrs: { 'data-testid': 'model-selector-trigger' } });
+  modelBtn2.getBoundingClientRect = () => ({ left: 500, top: 600, right: 680, bottom: 624, width: 180, height: 24 });
+  footer2.appendChild(modelBtn2);
+  card2.appendChild(footer2);
+  inputBox2.appendChild(card2);
+  h.body.appendChild(inputBox2);
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), h.sandbox);
+    const pill = h.footer.querySelector('.ag-cs-effort-switch');
+    pill.dispatch('click');
+    assert.ok(h.body.querySelector('.ag-cs-effort-popover'));
+
+    // Disconnect original card, then trigger window resize
+    h.inputBox.removeChild(h.card);
+    assert.doesNotThrow(() => h.dispatchWin('resize'));
+    assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, 'popover closes instead of jumping to Card 2 on resize');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('P2-05: non-trailing or tier-mismatched native span (<span> Max</span><span>Pro</span> under High) is NOT hidden', () => {
+  const h = createPolishHarness({ realV240Dom: true, noEffortSpan: true });
+  const maxSpan = h.makeEl('span', { text: ' Max' });
+  const proSpan = h.makeEl('span', { text: 'Pro' });
+  h.labelOuter.appendChild(maxSpan);
+  h.labelOuter.appendChild(proSpan);
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), h.sandbox);
+    assert.ok(h.footer.querySelector('.ag-cs-effort-switch'));
+    assert.equal(maxSpan.getAttribute('data-ag-cs-effort-dock-hidden'), null, 'mid-label Max span must NOT be hidden');
+    assert.equal(proSpan.getAttribute('data-ag-cs-effort-dock-hidden'), null, 'non-effort trailing Pro span must NOT be hidden');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('P2-07: yue Minimal tier uses localized short label (not English) and LICENSE includes Lucide ISC notice', () => {
+  const h = createPolishHarness({
+    realV240Dom: true,
+    modelOptions: [
+      { label: 'Gemini 4 Neon (Minimal)', model: 'MODEL_NEON_MIN', value: 'm_min' },
+      { label: 'Gemini 4 Neon (High)', model: 'MODEL_NEON_HIGH', value: 'm_high' },
+    ],
+    selectedModelIndex: 0,
+  });
+  h.effortSpan.textContent = ' Minimal';
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      language: 'yue',
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), h.sandbox);
+    const pill = h.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill);
+    assert.equal(pill.querySelector('.ag-cs-effort-switch-val')?.textContent, '極簡', 'yue Minimal tier renders localized short label');
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), '1', 'matching trailing Minimal suffix is hidden');
+  } finally {
+    h.cleanup();
+  }
+
+  const licenseText = fs.readFileSync(path.join(ROOT, 'LICENSE'), 'utf8');
+  assert.match(licenseText, /Lucide Icons[\s\S]*ISC License[\s\S]*Cole Bemis/);
+  const ctxInspectorSrc = fs.readFileSync(path.join(ROOT, 'src', 'runtime', 'context-inspector.js'), 'utf8');
+  assert.match(ctxInspectorSrc, /Icons adapted from Lucide \(https:\/\/lucide\.dev\), ISC License/);
 });

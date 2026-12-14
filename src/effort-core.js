@@ -187,7 +187,18 @@
     const optionByEffort = new Map();
     if (Array.isArray(modelOptions)) {
       for (const opt of modelOptions) {
-        if (!opt || opt.disabled) continue;
+        if (
+          !opt ||
+          opt.disabled === true ||
+          opt.isUpgrade === true ||
+          opt.upgradeOnly === true ||
+          opt.isPlanLocked === true ||
+          opt.kind === 'upgrade' ||
+          opt.kind === 'upsell' ||
+          opt.kind === 'plan_locked'
+        ) {
+          continue;
+        }
         const p = parseModelLabelEffort(opt.label);
         if (p.effort && p.base.toLowerCase() === baseName.toLowerCase() && !optionByEffort.has(p.effort)) {
           optionByEffort.set(p.effort, opt);

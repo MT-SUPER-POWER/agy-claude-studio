@@ -648,15 +648,12 @@
         runtime.openEffortPop &&
         (runtime.openEffortCard === card || (modelBtn && runtime.openEffortModelBtn === modelBtn))
       ) {
-        const lockedNow = Boolean(!modelBtn || !modelBtn.isConnected || isModelButtonLocked(modelBtn));
-        const btnSwapped = Boolean(modelBtn && runtime.openEffortModelBtn && runtime.openEffortModelBtn !== modelBtn);
-        if (lockedNow || btnSwapped) {
-          closeEffortPopover();
-        } else if (modelBtn && runtime.openEffortContextKey && typeof runtime.resolveModelEffortContext === 'function') {
-          const liveCtx = runtime.resolveModelEffortContext(modelBtn, null);
-          if (liveCtx?.contextKey && liveCtx.contextKey !== runtime.openEffortContextKey) {
-            closeEffortPopover();
-          }
+        if (typeof runtime.syncOpenEffortPopoverFromLive === 'function') {
+          runtime.syncOpenEffortPopoverFromLive(modelBtn, null);
+        } else {
+          const lockedNow = Boolean(!modelBtn || !modelBtn.isConnected || isModelButtonLocked(modelBtn));
+          const btnSwapped = Boolean(modelBtn && runtime.openEffortModelBtn && runtime.openEffortModelBtn !== modelBtn);
+          if (lockedNow || btnSwapped) closeEffortPopover();
         }
       }
       if (modelBtn) {

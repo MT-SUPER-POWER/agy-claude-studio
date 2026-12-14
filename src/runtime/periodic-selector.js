@@ -339,10 +339,12 @@
     }
   }
 
-  function syncDockedEffortHidden(modelBtn) {
+  function syncDockedEffortHidden(modelBtn, expectedTierKey = '') {
     if (!modelBtn) return;
     const targetSpan =
-      typeof runtime.findNativeEffortSuffixSpan === 'function' ? runtime.findNativeEffortSuffixSpan(modelBtn) : null;
+      typeof runtime.findNativeEffortSuffixSpan === 'function'
+        ? runtime.findNativeEffortSuffixSpan(modelBtn, expectedTierKey)
+        : null;
     for (const el of modelBtn.querySelectorAll('[data-ag-cs-effort-dock-hidden]')) {
       if (el !== targetSpan) el.removeAttribute('data-ag-cs-effort-dock-hidden');
     }
@@ -408,7 +410,7 @@
     if (typeof runtime.clearInlineEffortBadge === 'function') {
       runtime.clearInlineEffortBadge(modelBtn, { closeInlinePopover: true });
     }
-    syncDockedEffortHidden(modelBtn);
+    syncDockedEffortHidden(modelBtn, step.id);
 
     const btn = card.querySelector('.ag-cs-effort-switch') || buildEffortSwitchButton();
     const prevModelBtn = btn._agCsModelBtn || null;
@@ -422,13 +424,17 @@
           runtime.openEffortModelBtn === modelBtn)
     );
     if (isPopForThisCard) {
-      const modelBtnChanged = Boolean(runtime.openEffortModelBtn && runtime.openEffortModelBtn !== modelBtn);
-      const contextChanged = Boolean(
-        runtime.openEffortContextKey && ctx.contextKey && runtime.openEffortContextKey !== ctx.contextKey
-      );
-      const disconnected = Boolean(!modelBtn.isConnected || (runtime.openEffortAnchor && !runtime.openEffortAnchor.isConnected));
-      if (isLocked || modelBtnChanged || contextChanged || disconnected) {
-        if (typeof runtime.closeEffortPopover === 'function') runtime.closeEffortPopover();
+      if (typeof runtime.syncOpenEffortPopoverFromLive === 'function') {
+        runtime.syncOpenEffortPopoverFromLive(modelBtn, ctx);
+      } else {
+        const modelBtnChanged = Boolean(runtime.openEffortModelBtn && runtime.openEffortModelBtn !== modelBtn);
+        const contextChanged = Boolean(
+          runtime.openEffortContextKey && ctx.contextKey && runtime.openEffortContextKey !== ctx.contextKey
+        );
+        const disconnected = Boolean(!modelBtn.isConnected || (runtime.openEffortAnchor && !runtime.openEffortAnchor.isConnected));
+        if (isLocked || modelBtnChanged || contextChanged || disconnected) {
+          if (typeof runtime.closeEffortPopover === 'function') runtime.closeEffortPopover();
+        }
       }
     }
     if (btn.classList.contains('is-disabled') !== isLocked) btn.classList.toggle('is-disabled', isLocked);
@@ -442,7 +448,7 @@
     if (staleLbl) staleLbl.remove();
     const valEl = btn.querySelector('.ag-cs-effort-switch-val');
     if (valEl && valEl.textContent !== valText) valEl.textContent = valText;
-    const isOpen = runtime.openEffortAnchor === btn;
+    const isOpen = Boolean(runtime.openEffortPop && runtime.openEffortPop.isConnected && runtime.openEffortAnchor === btn);
     if (btn.classList.contains('is-open') !== isOpen) btn.classList.toggle('is-open', isOpen);
     const tip = isLocked
       ? lang === 'zh-CN'

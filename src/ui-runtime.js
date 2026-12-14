@@ -1258,7 +1258,7 @@
     }
     if (runtime.openEffortPop && runtime.openEffortPop.isConnected) {
       positionEffortPopover(runtime.openEffortPop, runtime.openEffortAnchor || runtime.openEffortModelBtn);
-      if (typeof runtime.openEffortPop._syncEffortKnob === 'function') {
+      if (runtime.openEffortPop && runtime.openEffortPop.isConnected && typeof runtime.openEffortPop._syncEffortKnob === 'function') {
         runtime.openEffortPop._syncEffortKnob(true);
       }
     }
