@@ -149,6 +149,7 @@ async function injectOnce({ log: outLog = log } = {}) {
     const session = await cdpApi.CdpSession.connect(page.webSocketDebuggerUrl);
     try {
       if (!enabled()) break;
+      await session.evaluate('delete globalThis.__agCsOverrideConfig').catch(() => {});
       const res = await session.evaluate(expr);
       if (res && res.status === 'skipped-non-host') {
         skipped += 1;
@@ -329,7 +330,9 @@ async function removePageScripts(entry) {
   await entry.session.evaluate(cdpApi.REMOVE_EXPRESSION).catch(() => {});
 }
 
-async function writePageScripts(entry, { expr, configExpr, refreshOnly = false } = {}) {
+async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, buildFreshExpr = null } = {}) {
+  const wrapRegisteredBootstrap = (source) => `(()=>{const __agCsWaitForConfig=true;return ${source}})()`;
+
   if (refreshOnly && configExpr && entry.bootstrapScriptId) {
     if (entry.configScriptId) {
       await entry.session
@@ -337,12 +340,16 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false }
         .catch(() => {});
       entry.configScriptId = null;
     }
-    const { identifier } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
-      source: configExpr,
-    });
-    entry.configScriptId = identifier;
-    const fastRes = await entry.session.evaluate(configExpr).catch(() => null);
-    if (fastRes && fastRes.status === 'refreshed') return fastRes;
+    try {
+      const { identifier } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: configExpr,
+      });
+      entry.configScriptId = identifier;
+      const fastRes = await entry.session.evaluate(configExpr);
+      if (fastRes && fastRes.status === 'refreshed') return fastRes;
+    } catch {
+      // Fall through to full bootstrap recovery below.
+    }
   }
 
   if (entry.configScriptId) {
@@ -357,23 +364,71 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false }
       .catch(() => {});
     entry.bootstrapScriptId = null;
   }
-  const registeredBootstrap = configExpr
-    ? `(()=>{const __agCsWaitForConfig=true;return ${expr}})()`
-    : expr;
-  const { identifier: bootstrapId } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
-    source: registeredBootstrap,
-  });
-  entry.bootstrapScriptId = bootstrapId;
-  if (configExpr) {
-    const { identifier: cfgId } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
-      source: configExpr,
+
+  let effectiveExpr = expr;
+  let bootstrapWasFresh = !refreshOnly;
+  const registerBootstrap = async (source) => {
+    if (entry.bootstrapScriptId) {
+      await entry.session
+        .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.bootstrapScriptId })
+        .catch(() => {});
+      entry.bootstrapScriptId = null;
+    }
+    const { identifier } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: wrapRegisteredBootstrap(source),
     });
-    entry.configScriptId = cfgId;
-    // Apply latest config override before evaluating (possibly cached) full bootstrap expr.
-    await entry.session.evaluate(configExpr).catch(() => null);
+    entry.bootstrapScriptId = identifier;
+  };
+
+  await registerBootstrap(effectiveExpr);
+
+  if (configExpr) {
+    let configErr = null;
+    try {
+      const { identifier: cfgId } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: configExpr,
+      });
+      entry.configScriptId = cfgId;
+      // Apply latest config override before evaluating (possibly cached) full bootstrap expr.
+      await entry.session.evaluate(configExpr);
+    } catch (err) {
+      configErr = err;
+    }
+
+    if (configErr) {
+      if (entry.configScriptId) {
+        await entry.session
+          .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.configScriptId })
+          .catch(() => {});
+        entry.configScriptId = null;
+      }
+      if (!bootstrapWasFresh) {
+        if (typeof buildFreshExpr === 'function') {
+          effectiveExpr = buildFreshExpr();
+          bootstrapWasFresh = true;
+          await registerBootstrap(effectiveExpr);
+        } else {
+          await entry.session.evaluate('delete globalThis.__agCsOverrideConfig').catch(() => {});
+          return {
+            status: 'error',
+            error: configErr && configErr.message ? configErr.message : String(configErr),
+          };
+        }
+      }
+      try {
+        await entry.session.evaluate('delete globalThis.__agCsOverrideConfig');
+      } catch (clearErr) {
+        return {
+          status: 'error',
+          error: clearErr && clearErr.message ? clearErr.message : String(clearErr),
+        };
+      }
+      return await entry.session.evaluate(effectiveExpr);
+    }
   }
+
   if (configExpr === '') await entry.session.evaluate('delete globalThis.__agCsOverrideConfig');
-  return await entry.session.evaluate(expr);
+  return await entry.session.evaluate(effectiveExpr);
 }
 
 async function watch({
@@ -467,7 +522,16 @@ async function watch({
   }
 
   async function apply(entry, opts = {}) {
-    return applyPageScripts(entry, { expr, configExpr, enabled, refreshOnly: opts.refreshOnly });
+    return applyPageScripts(entry, {
+      expr,
+      configExpr,
+      enabled,
+      refreshOnly: opts.refreshOnly,
+      buildFreshExpr: () => {
+        expr = cdpApi.buildInjectExpression(currentConfig);
+        return expr;
+      },
+    });
   }
 
   async function attach(page) {

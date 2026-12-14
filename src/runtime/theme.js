@@ -361,9 +361,18 @@
 
   let lastThemeKey = '';
   let lastAppliedLang = '';
-  let lastAppliedI18nPackHash = '';
-  let lastAppliedI18nPackPresent = false;
+  let lastAppliedI18nPackKey = 'none';
   let lastTranslationDepth = 'full';
+
+  function computeI18nPackKey(pack, hash) {
+    if (!pack) return 'none';
+    if (typeof hash === 'string' && hash) return 'h:' + hash;
+    try {
+      return 'raw:' + JSON.stringify(pack);
+    } catch {
+      return 'raw:';
+    }
+  }
 
   function refreshOpenContextPopover() {
     if (!runtime.openPopover || !runtime.openPopover.isConnected) return;
@@ -828,19 +837,17 @@
       runtime.cfg.i18nPackOverride && typeof runtime.cfg.i18nPackOverride === 'object' && typeof runtime.cfg.i18nPackOverride.lang === 'string'
         ? runtime.cfg.i18nPackOverride
         : null;
-    const nextPackPresent = Boolean(nextPackOverride);
     const nextPackHash = nextPackOverride && typeof runtime.cfg.i18nPackHash === 'string' ? runtime.cfg.i18nPackHash : '';
+    const nextPackKey = computeI18nPackKey(nextPackOverride, nextPackHash);
     const prevLang = lastAppliedLang;
-    const prevPackHash = lastAppliedI18nPackHash;
-    const prevPackPresent = lastAppliedI18nPackPresent;
-    const packChanged = nextPackHash !== prevPackHash || nextPackPresent !== prevPackPresent;
+    const prevPackKey = lastAppliedI18nPackKey;
+    const packChanged = nextPackKey !== prevPackKey;
     activeI18nPackOverride = nextPackOverride;
     const depth = runtime.cfg.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
     if (lang !== prevLang || packChanged || depth !== lastTranslationDepth) {
       lastTranslationDepth = depth;
       lastAppliedLang = lang;
-      lastAppliedI18nPackHash = nextPackHash;
-      lastAppliedI18nPackPresent = nextPackPresent;
+      lastAppliedI18nPackKey = nextPackKey;
       if (typeof window !== 'undefined' && window.__agI18n && typeof window.__agI18n.revert === 'function') {
         try {
           window.__agI18n.revert();

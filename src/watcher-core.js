@@ -170,7 +170,16 @@ async function startWatchController(options = {}) {
   }
 
   async function apply(entry, { refreshOnly = false } = {}) {
-    return await applyPageScripts(entry, { expr, configExpr, refreshOnly, enabled: () => !stopped && enabled() });
+    return await applyPageScripts(entry, {
+      expr,
+      configExpr,
+      refreshOnly,
+      enabled: () => !stopped && enabled(),
+      buildFreshExpr: () => {
+        expr = require('./cdp').buildInjectExpression(currentConfig);
+        return expr;
+      },
+    });
   }
 
   async function attach(page) {

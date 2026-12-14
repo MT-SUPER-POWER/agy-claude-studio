@@ -944,7 +944,8 @@ test('rename toggle and moderate custom settings stay within delta budget, and o
     async evaluate(source) { calls.push(source); },
   } };
   await injectMod.applyPageScripts(entry, { expr, configExpr, refreshOnly: true });
-  assert.deepEqual(calls, ['stale', 'old', expr, 'delete globalThis.__agCsOverrideConfig', expr]);
+  const wrappedOversizedBoot = `(()=>{const __agCsWaitForConfig=true;return ${expr}})()`;
+  assert.deepEqual(calls, ['stale', 'old', wrappedOversizedBoot, 'delete globalThis.__agCsOverrideConfig', expr]);
   assert.ok(expr.includes(oversized.compactCustomText));
 });
 
