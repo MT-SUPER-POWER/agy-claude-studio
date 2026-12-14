@@ -93,7 +93,7 @@ See [Architecture & Module Map](docs/ARCHITECTURE.md) for the complete zero-buil
 | Host integrity | Pure in-memory injection; installation files are never modified, and disabling all switches or the plugin restores stock Antigravity immediately |
 | Native OS menus | The sidebar conversation right-click menu is drawn by native OS APIs (Win32 / NSMenu) outside the DOM and cannot be localized via CDP |
 | Privacy & network | Push tokens and API keys stay locally in `plugin_data` and are never injected into web views; thought & marketplace translation run on demand with zero telemetry |
-| Cross-platform | Windows ships a 1-click GUI installer; macOS / Linux use the 1-line script and universal plugin ZIP (maintainer has no Mac hardware, so macOS relies on the universal package) |
+| Cross-platform | Windows ships a 1-click `.exe` GUI installer; macOS ships a Universal `.dmg` GUI installer (`arm64` + `x86_64`) plus `install.sh`; Linux uses `install.sh` and universal plugin ZIP |
 
 ## Quick start
 
@@ -113,7 +113,11 @@ Once enabled, ask Gemini *"Walk me through 30s Claude Studio setup"*, *"Help me 
 
 Download and run `Claude-Studio-v<version>-Windows-x64.exe` from [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases). It installs and enables the native plugin, cleans up legacy watchers, creates shortcuts with `--remote-debugging-port=0`, and integrates cleanly with Windows Settings → Installed Apps.
 
-### macOS / Linux One-Line Script
+### macOS 1-Click Installer (Universal `.dmg`)
+
+Download and mount `Claude-Studio-v<version>-macOS-Universal.dmg` (Apple Silicon + Intel) from [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) and open `Claude Studio Installer.app`. It installs and enables the native plugin, cleans up legacy LaunchAgents, preserves `plugin_data`, and creates an `Antigravity (Claude Studio).app` launcher with `--remote-debugging-port=0`.
+
+### macOS / Linux One-Line Script (CLI)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/install.sh | bash
@@ -172,8 +176,9 @@ The full list of configuration keys, local data isolation details, and Clawd int
 ```bash
 npm test                 # Run full unit & gate test suite (Node.js >= 22, zero deps)
 npm run test:gates       # Run repository hygiene, link, and architecture gates
-npm run watch            # Hot-reloading watcher for local development
-npm run build:installer  # Build the Windows single-file installer
+npm run watch                  # Hot-reloading watcher for local development
+npm run build:installer        # Build the Windows single-file installer
+npm run build:installer:macos  # Build the macOS Universal (.dmg) GUI installer
 ```
 
 Contributions are welcome — please base and target pull requests against `dev`. See [Contributing](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).

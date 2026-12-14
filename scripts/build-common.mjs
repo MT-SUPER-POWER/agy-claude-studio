@@ -25,6 +25,7 @@ function getArtifactNames(version = cdp.PLUGIN_VERSION) {
   return {
     version: cleanVersion,
     windowsInstaller: `Claude-Studio-v${cleanVersion}-Windows-x64.exe`,
+    macosInstaller: `Claude-Studio-v${cleanVersion}-macOS-Universal.dmg`,
     pluginZip: `Claude-Studio-v${cleanVersion}-plugin.zip`,
   };
 }

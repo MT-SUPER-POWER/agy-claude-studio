@@ -3,7 +3,7 @@ import { readdirSync } from 'node:fs';
 import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '../..');
-const slow = new Set(['installer.test.mjs', 'cdp-watcher.test.mjs', 'upgrade-cleanup.test.mjs']);
+const slow = new Set(['installer.test.mjs', 'macos-installer.test.mjs', 'cdp-watcher.test.mjs', 'upgrade-cleanup.test.mjs']);
 
 function suites(dir) {
   return readdirSync(path.join(root, dir))

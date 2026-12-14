@@ -94,7 +94,7 @@ flowchart LR
 | 宿主文件安全 | 全程内存注入，不修改 Antigravity 安装目录；关闭所有开关或停用插件即刻无损恢复原生界面 |
 | 系统原生菜单 | 左侧会话列表右键菜单由操作系统原生 API 绘制，不在网页 DOM 树中，无法通过无损注入汉化 |
 | 隐私与联网 | 推送密钥与 API Key 仅存在本地 `plugin_data`，不注入页面；思考与市场翻译默认按需触发，无后台遥测 |
-| 跨平台支持 | Windows 提供一键图形安装器；macOS / Linux 提供一键脚本与通用插件包（维护者无 Mac 真机，以通用包为主） |
+| 跨平台支持 | Windows 提供 `.exe` 一键图形安装器；macOS 提供 Universal `.dmg` 原生图形安装器（Apple Silicon + Intel）与 `install.sh`；Linux 提供一键脚本与通用插件包 |
 
 ## 快速开始
 
@@ -114,7 +114,11 @@ flowchart LR
 
 在 [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) 下载 `Claude-Studio-v<version>-Windows-x64.exe` 双击运行：自动部署并启用原生插件、清理旧版遗留守护、生成带 `--remote-debugging-port=0` 的快捷方式，并支持在 Windows「设置 → 应用」干净卸载。
 
-### macOS / Linux 一键脚本
+### macOS 一键安装器（Universal `.dmg`）
+
+在 [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) 下载 `Claude-Studio-v<version>-macOS-Universal.dmg`（支持 Apple Silicon 与 Intel）挂载后运行 `Claude Studio Installer.app`：自动部署并启用原生插件、清理旧版 LaunchAgent、保留 `plugin_data` 个人配置，并在「应用程序」与桌面生成带 `--remote-debugging-port=0` 参数的启动入口。
+
+### macOS / Linux 一键脚本（CLI）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/install.sh | bash
@@ -173,8 +177,9 @@ curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/ins
 ```bash
 npm test                 # 运行全部单元测试与门禁（Node.js >= 22，零依赖）
 npm run test:gates       # 运行仓库卫生、链接与架构门禁
-npm run watch            # 本地热重载守护（修改代码/配置自动生效）
-npm run build:installer  # 构建 Windows 单文件安装器
+npm run watch                  # 本地热重载守护（修改代码/配置自动生效）
+npm run build:installer        # 构建 Windows 单文件安装器
+npm run build:installer:macos  # 构建 macOS Universal (.dmg) 图形安装器
 ```
 
 欢迎参与贡献！提交 PR 请基于并提向 `dev` 分支，规范见 [贡献指南](CONTRIBUTING.md) 与 [AGENTS.md](AGENTS.md)。

@@ -13,7 +13,7 @@ Claude Studio 采用**零构建、零外部 npm 运行时依赖**架构（Node.j
 1. **宿主守护与 CDP 注入链路**：Antigravity 原生 MCP 宿主（`plugin/mcp-host.js`）维持单实例守护，由 `src/cdp.js` 按清单实时拼接渲染层 JS / CSS 并通过本地 CDP 注入 Antigravity 渲染进程。
 2. **Sidecar 三栏控制室链路**：`sidecars/studio/main.mjs` 注册 HTTP API 并通过 `sidecars/studio/server/html-bundle.mjs` 将 `ui/` 碎片动态拼接为单次响应 HTML 提供给 `sidecar_sdk`。首帧只注入经过白名单验证的配色名，运行时宿主主题由窗口桥接同步；对话检查器绑定可确认的前台会话，不以后台运行状态代替选择。配置变更写入 `plugin_data` 后经 `cdp-bridge.mjs` 触发渲染进程热刷新。
 3. **升级兼容过渡链路**：已运行中的旧版 `main.mjs` 在插件热更新后、宿主重启前仍直接读取 `sidecars/studio/index.html`，该文件作为零 JS 静态双语重启过渡页兜底，重启后由新版 `main.mjs` 恢复完整控制室。
-4. **外围扩展链路**：Stop Hook 手机推送与自动整理（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与 Windows C# 5 安装器（`installer/`）。
+4. **外围扩展链路**：Stop Hook 手机推送与自动整理（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与桌面图形安装器（`installer/`：Windows C# 5 与 macOS Swift + AppKit）。
 
 ```mermaid
 flowchart TD
@@ -55,7 +55,7 @@ flowchart TD
         Rename["renameConversation"]
         Skills["skills/studio-* (内置技能)"]
         Locales["locales/*.json (多语种词库)"]
-        Installer["installer/ (Windows C# 5 安装器)"]
+        Installer["installer/ (Windows C# 5 / macOS Swift 安装器)"]
     end
 
     MCP --> Watcher --> CDP
@@ -96,11 +96,11 @@ flowchart TD
 
 设置面板在进入或重新聚焦时重读私有配置，保留未保存的文案。在线升级期间，旧脚本清单或缺失的后端路由只影响智能重命名设置。配置迁移复用渲染层的全关判断，避免新菜单唤醒原本休眠的窗口。工具栏图标由完整注入和 Dock 缓存提供。轻量刷新脚本达到 3072 字符时，两种 watcher 都改用最新配置完整注入，避免截断用户设置。
 
-### Windows 离线安装器与发布版本
+### 离线图形安装器（Windows & macOS）与发布版本
 
-发布标签校验三处版本声明：`package.json`、`plugin.json` 和 `src/cdp.js` 的 `PLUGIN_VERSION`。构建时，`scripts/build-installer.mjs` 把选定版本写入 ZIP 根目录的 `manifest.json`，再以资源名 `AGY_PAYLOAD.zip` 嵌入安装器；与通用插件 ZIP 不同，该资源内没有插件目录前缀。
+发布标签校验三处版本声明：`package.json`、`plugin.json` 和 `src/cdp.js` 的 `PLUGIN_VERSION`。构建时，`scripts/build-installer.mjs`（Windows）与 `scripts/build-macos-installer.mjs`（macOS Universal `.dmg`）复用 `scripts/build-common.mjs`，把选定版本写入 ZIP 根目录的 `manifest.json`，以 `AGY_PAYLOAD.zip` 嵌入安装器；与通用插件 ZIP 不同，该资源内没有插件目录前缀。
 
-`installer/setup/Program.cs` 在解包前即可读取内嵌版本，供安装界面、状态查询和卸载注册项使用；`installer/common/CdpClient.cs` 使用同一规则读取清单中的版本。C# 外壳不随插件版本修改。安装器只部署插件并清理旧版守护进程，运行时守护由 `plugin/mcp-host.js` 管理。
+Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`）与 macOS 原生 Swift + AppKit 外壳（`installer/macos/CdpClient.swift`、`installer/macos/InstallerCore.swift`、`installer/macos/InstallerUI.swift`、`installer/macos/main.swift`）均在解包前动态读取内嵌 `manifest.json` 版本，源码本身不写死版本号；安装器仅部署插件、清理旧版守护/LaunchAgent 并创建携带 `--remote-debugging-port=0` 的启动入口，运行时守护由 `plugin/mcp-host.js` 托管。
 
 ### 零构建拼接清单（权威加载顺序）
 
@@ -109,7 +109,7 @@ flowchart TD
 - 渲染层 JS 清单：`src/cdp.js` → `RUNTIME_PARTS`
 - 渲染层 CSS 清单：`src/cdp.js` → `STYLE_PARTS`
 - Studio 模板与前端清单：`sidecars/studio/server/html-bundle.mjs` → `STUDIO_TEMPLATE_PATH`、`STUDIO_STYLE_PARTS`、`STUDIO_SCRIPT_PARTS`
-- 构建与热同步白名单：`scripts/build-installer.mjs`（自动复用 `RUNTIME_PARTS`、`STYLE_PARTS` 并递归收集 `sidecars/studio/`）
+- 构建与热同步白名单：`scripts/build-installer.mjs`、`scripts/build-macos-installer.mjs`、`scripts/build-common.mjs`（自动复用 `RUNTIME_PARTS`、`STYLE_PARTS` 并递归收集 `sidecars/studio/`）
 - 维护者离线词条检查：`scripts/extract-ui-strings.mjs --bundle <本地包.js>` 只读扫描明确指定的 React JS 包，与简体中文词库及现有匹配规则比较；不执行包代码、不联网，输出待人工核对的 JSON 或 Markdown。它不是安装包运行时资源。
 
 ---
