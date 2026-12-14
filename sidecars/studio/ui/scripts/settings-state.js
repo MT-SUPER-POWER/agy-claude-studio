@@ -10,6 +10,7 @@
       'hudTopBarQuotaLabel',
       'hudBottomBar',
       'hudRimProgress',
+      'hudPolish',
     ]);
 
     const SUB_ROW_KEYS = new Set();
@@ -124,7 +125,7 @@
         id: 'appearance',
         iconKey: 'appearance',
         titleKey: 'grpAppearance',
-        keys: ['glassEffect', 'sidebarGlassOpacity', 'composerRestyle', 'placeholderStyle', 'sidebarRestyle', 'sidebarPolish', 'sidebarEmptyCollapse', 'logoInk', 'periodicSelector', 'effortSliderStyle', 'effortAccent'],
+        keys: ['glassEffect', 'sidebarGlassOpacity', 'composerRestyle', 'placeholderStyle', 'sidebarRestyle', 'sidebarPolish', 'sidebarEmptyCollapse', 'logoInk', 'periodicSelector', 'effortSliderStyle', 'effortDockPill', 'effortAccent'],
         subgroups: [
           { beforeKey: 'glassEffect', titleKey: 'subSurfaceSkin' },
           { beforeKey: 'periodicSelector', titleKey: 'subModelWidgets' },
@@ -140,7 +141,7 @@
         id: 'efficiency',
         iconKey: 'efficiency',
         titleKey: 'grpEfficiency',
-        keys: ['compactChatLayout', 'stepTimelineStyle', 'workedForSummary', 'orchestratorSwitch', 'toolbarPluginPin', 'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu', 'windowUnreadBadge', 'conversationFork', 'quotaAutoRetry', 'compactEnhance', 'compactPreset', 'smartRenameMenu'],
+        keys: ['compactChatLayout', 'stepTimelineStyle', 'workedForSummary', 'orchestratorSwitch', 'orchestratorCompactIcon', 'toolbarPluginPin', 'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu', 'windowUnreadBadge', 'conversationFork', 'quotaAutoRetry', 'compactEnhance', 'compactPreset', 'smartRenameMenu'],
         subgroups: [
           { beforeKey: 'compactChatLayout', titleKey: 'subReadingClarity' },
           { beforeKey: 'orchestratorSwitch', titleKey: 'subWorkflowTools' },
@@ -156,7 +157,7 @@
         id: 'telemetry',
         iconKey: 'telemetry',
         titleKey: 'grpTelemetry',
-        keys: ['usageStatsEnabled', 'inlineStats', 'ringMode', 'quotaRingStyle', 'nativeContextRing', 'turnBadges', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress'],
+        keys: ['usageStatsEnabled', 'inlineStats', 'ringMode', 'quotaRingStyle', 'nativeContextRing', 'turnBadges', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish'],
       },
       {
         id: 'thought',

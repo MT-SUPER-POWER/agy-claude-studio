@@ -166,7 +166,9 @@ const DEFAULT_CONFIG = {
   hudTopBarQuotaLabel: 'window',
   hudBottomBar: false,
   hudRimProgress: false,
+  hudPolish: false,
   effortSliderStyle: 'chatgpt',
+  effortDockPill: false,
   effortAccent: true,
   smoothCaret: true,
   sidebarRestyle: true,
@@ -180,6 +182,7 @@ const DEFAULT_CONFIG = {
   compactCustomText: '',
   periodicSelector: true,
   orchestratorSwitch: true,
+  orchestratorCompactIcon: false,
   pluginPageTranslate: true,
   fileLinkContextMenu: true,
   imageContextMenu: true,
@@ -229,7 +232,9 @@ const CONFIG_VALIDATORS = {
   hudTopBarQuotaLabel: ['window', 'reset'],
   hudBottomBar: 'boolean',
   hudRimProgress: 'boolean',
+  hudPolish: 'boolean',
   effortSliderStyle: ['claude', 'chatgpt', 'off'],
+  effortDockPill: 'boolean',
   effortAccent: 'boolean',
   smoothCaret: 'boolean',
   sidebarRestyle: 'boolean',
@@ -242,6 +247,7 @@ const CONFIG_VALIDATORS = {
   compactPreset: ['empty', 'clean', 'dev', 'continue', 'handoff', 'ai', 'custom'],
   periodicSelector: 'boolean',
   orchestratorSwitch: 'boolean',
+  orchestratorCompactIcon: 'boolean',
   pluginPageTranslate: 'boolean',
   fileLinkContextMenu: 'boolean',
   imageContextMenu: 'boolean',
@@ -1686,7 +1692,7 @@ function readPinnedPluginIcons(pinnedSidecarIds, opts = {}) {
   return out;
 }
 
-const FRAME_EARLY_SKIP_GUARD_JS = `const _agSkip=(()=>{const l=globalThis.location,p=(l?.protocol||'').toLowerCase();if(!p)return 0;if(/^(about|blob|data|chrome(-extension)?|devtools|vscode-webview|agy-favicon):$/.test(p))return 1;let u,sf=0;if(l.href)try{u=new URL(l.href)}catch{}const pn=l.pathname||u?.pathname||'';try{const w=globalThis.window;sf=!!w?.top&&w.top!=w}catch{sf=1}if(p=='plugin:')return!/^swarm--/i.test(l.hostname||l.host||u?.hostname||'')&&!/^plugin:\\/\\/swarm--/i.test(l.href||'');if(/^(vscode-)?file:$/.test(p))return sf||/\\.pdf$/i.test(pn);if(/^https?:$/.test(p)){if(!sf)return 0;const hs=(l.hostname||u?.hostname||'').toLowerCase();return!/^(127\\.0\\.0\\.1|localhost|::1|\\[::1\\])$/.test(hs)||!(/(^\\?|&)extension(View|Variant)(=|&|$)/i.test(u?.search||l.search||'')||/\\/c\\/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(\\/|$)/i.test(pn))}return 0})();`;
+const FRAME_EARLY_SKIP_GUARD_JS = `const _agSkip=(()=>{const g=globalThis,l=g.location,p=(l?.protocol||'').toLowerCase();if(!p)return 0;if(/^(about|blob|data|chrome(-extension)?|devtools|vscode-webview|agy-favicon):$/.test(p))return 1;let u,sf=0;try{u=l.href&&new URL(l.href)}catch{}try{const w=g.window;sf=!!w?.top&&w.top!=w}catch{sf=1}if(p=='plugin:')return!/^swarm--/i.test(l.hostname||l.host||u?.hostname||'')&&!/^plugin:\\/\\/swarm--/i.test(l.href||'');const pn=l.pathname||u?.pathname||'';if(/^(vscode-)?file:$/.test(p))return sf||/\\.pdf$/i.test(pn);return /^https?:$/.test(p)&&sf?!/^(127\\.0\\.0\\.1|localhost|\\[?::1\\]?)$/i.test(l.hostname||u?.hostname||'')||!(/[?&]extension(View|Variant)(=|&|$)/i.test(u?.search||l.search||'')||/\\/c\\/[\\da-f]{8}(-[\\da-f]{4}){3}-[\\da-f]{12}(\\/|$)/i.test(pn)):0})();`;
 
 // Only renderer switches and precomputed display overrides may cross the CDP boundary.
 // In particular, never serialize credentials, endpoints, or prompts from ai-translate.json.
@@ -1865,6 +1871,7 @@ function buildConfigScriptExpression(customConfig, expectedCodeHash) {
   delete payload.autoRelaunchWithCdp;
   delete payload.exitOnHostClose;
   delete payload.receivePrerelease;
+  if (payload.pollIntervalMs === DEFAULT_CONFIG.pollIntervalMs) delete payload.pollIntervalMs;
   if (payload.compactPreset !== 'custom') delete payload.compactCustomText;
   payload.i18nOptOutSelectors = Array.isArray(extraOptOut) ? extraOptOut : [];
   payload.periodicOverride = periodicOverride || null;

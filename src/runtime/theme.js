@@ -363,6 +363,7 @@
   let lastAppliedLang = '';
   let lastAppliedI18nPackHash = '';
   let lastTranslationDepth = 'full';
+  let lastHudPolishAttr = '';
 
   function refreshOpenContextPopover() {
     if (!runtime.openPopover || !runtime.openPopover.isConnected) return;
@@ -792,6 +793,13 @@
     setHtmlAttr('data-ag-cs-effort-slider', nextEffortEnabled ? 'on' : 'off');
     setHtmlAttr('data-ag-cs-effort-accent', runtime.cfg.effortAccent === false ? 'off' : 'on');
     setHtmlAttr('data-ag-cs-periodic', runtime.cfg.periodicSelector === false ? 'off' : 'on');
+    setHtmlAttr('data-ag-cs-orch-icon', runtime.cfg.orchestratorSwitch !== false && runtime.cfg.orchestratorCompactIcon === true ? 'on' : 'off');
+    const nextHudPolishAttr = isUsageStatsEnabled() && runtime.cfg.hudPolish === true ? 'on' : 'off';
+    setHtmlAttr('data-ag-cs-hud-polish', nextHudPolishAttr);
+    if (lastHudPolishAttr && lastHudPolishAttr !== nextHudPolishAttr) {
+      refreshOpenContextPopover();
+    }
+    lastHudPolishAttr = nextHudPolishAttr;
     setHtmlAttr('data-ag-cs-lang', lang);
     const isCjk = i18nCore && typeof i18nCore.isCjkLanguage === 'function' ? i18nCore.isCjkLanguage(lang) : isZh();
     if (isCjk) setHtmlAttr('data-ag-cs-cjk', '1');

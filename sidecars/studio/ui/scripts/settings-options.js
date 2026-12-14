@@ -20,7 +20,9 @@
     const ATTACHED_SUB_KEYS = new Set([
       'sidebarGlassOpacity',
       'placeholderStyle',
+      'effortDockPill',
       'effortAccent',
+      'orchestratorCompactIcon',
       'compactPreset',
       'ringMode',
       'quotaRingStyle',
@@ -34,7 +36,9 @@
     function isRowCollapsedByParent(key, cfg) {
       if (key === 'sidebarGlassOpacity') return cfg?.glassEffect === false;
       if (key === 'placeholderStyle') return cfg?.composerRestyle === false;
+      if (key === 'effortDockPill') return cfg?.effortSliderStyle === 'off' || cfg?.composerRestyle === false;
       if (key === 'effortAccent') return cfg?.effortSliderStyle !== 'claude';
+      if (key === 'orchestratorCompactIcon') return cfg?.orchestratorSwitch === false || cfg?.composerRestyle === false;
       if (key === 'compactPreset') return cfg?.compactEnhance === false;
       if (key === 'pluginPageTranslate') return cfg?.language === 'en';
       if (HUD_CHILD_KEYS.has(key) && !isUsageStatsOn(cfg)) return true;
@@ -57,6 +61,8 @@
     function isRowDimmed(key, cfg) {
       if (key === 'sidebarGlassOpacity' && cfg?.glassEffect === false) return true;
       if (key === 'placeholderStyle' && cfg?.composerRestyle === false) return true;
+      if (key === 'effortDockPill' && (cfg?.effortSliderStyle === 'off' || cfg?.composerRestyle === false)) return true;
+      if (key === 'orchestratorCompactIcon' && (cfg?.orchestratorSwitch === false || cfg?.composerRestyle === false)) return true;
       if (key === 'homeRipple' && cfg?.homeLayout === 'off') return true;
       if (key === 'pluginPageTranslate' && cfg?.language === 'en') return true;
       if (key === 'effortAccent' && cfg.effortSliderStyle !== 'claude') return true;

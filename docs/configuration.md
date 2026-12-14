@@ -83,7 +83,9 @@ Each run sends a short conversation digest and title instructions to Hydrogen (`
 | `conversationFork` | `boolean` | `true` | 消息级会话分支按钮与侧栏分支标记（宿主原生启用时自动退让） / Message-level conversation forking & badges |
 | `periodicSelector` | `boolean` | `true` | Gemini 4 元素周期表模型选择器 / Gemini 4 Periodic Table model picker |
 | `orchestratorSwitch` | `boolean` | `true` | 底栏编排模式（Orchestrator）快捷开关 / Composer Orchestrator quick switch |
+| `orchestratorCompactIcon` | `boolean` | `false` | *(需开启编排开关)* 底栏折叠编排前缀文字并显示线性轨道图标 / Compact Orchestrator label with orbit icon |
 | `effortSliderStyle` | `'chatgpt'` \| `'claude'` \| `'off'` | `'chatgpt'` | 60fps 思考强度滑块（星云 / 5 行像素点阵 / 保留原生） / Effort slider style (`'off'` keeps native) |
+| `effortDockPill` | `boolean` | `false` | *(需开启滑块与输入框重排)* 将思考等级停靠为独立胶囊，保持原生模型名干净 / Dock reasoning effort as a separate pill |
 | `effortAccent` | `boolean` | `true` | 思考强度滑块色阶高亮 / Effort slider accent color scale |
 | `compactEnhance` | `boolean` | `true` | `/compact` 与 `/btw` 增强开关 / Enable `/compact` presets & `/btw` token swaps |
 | `compactPreset` | `'empty'` \| `'clean'` \| `'dev'` \| `'continue'` \| `'handoff'` \| `'ai'` \| `'custom'` | `'clean'` | `/compact` 默认预设指令（`'ai'` 先由当前模型生成定制方案并由确认卡片触发 `/compact`，会额外消耗一轮对话 Token；其余直接填入输入框，不自动发送） / Default `/compact` preset (`'ai'` drafts a tailored plan with the active model first, using an extra turn of tokens) |
@@ -117,6 +119,7 @@ Each run sends a short conversation digest and title instructions to Hydrogen (`
 | `hudTopBarQuotaLabel` | `'window'` \| `'reset'` | `'window'` | 顶部配额标签显示周期或重置倒计时（如 `12% 2h12m`）；没有未来重置时间时保留原标签。 / Show the quota window or time until reset in the top HUD. Keep the usual label if no future reset is known. |
 | `hudBottomBar` | `boolean` | `false` | *(需开启总开关)* 底部统计条 / Bottom HUD bar |
 | `hudRimProgress` | `boolean` | `false` | *(需开启总开关)* 顶部环绕进度细条 / Top rim progress bar |
+| `hudPolish` | `boolean` | `false` | *(需开启总开关)* 线性图标底栏统计、轮次热力条与 75% 压缩刻度 / Linear icons, turn cost hairline & 75% /compact tick |
 
 ### 4. 翻译、更新与运行时 / Translation, Updates & Runtime
 
