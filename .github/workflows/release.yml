@@ -115,6 +115,7 @@ jobs:
       version: ${{ needs.prepare.outputs.version }}
       artifact_retention_days: 14
       build_windows: ${{ needs.prepare.outputs.prerelease != 'true' }}
+      build_macos: ${{ needs.prepare.outputs.prerelease != 'true' }}
 
   release:
     name: Publish GitHub Release
@@ -135,6 +136,14 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Download macOS release artifact
+        if: ${{ needs.prepare.outputs.prerelease != 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: 'macos-universal'
+          path: release-assets
+          merge-multiple: true
+
       - name: Download cross-platform plugin ZIP
         uses: actions/download-artifact@v4
         with:
@@ -146,6 +155,7 @@ jobs:
         env:
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           WIN_FILE: ${{ needs.build-and-test.outputs.windows_file }}
+          MAC_FILE: ${{ needs.build-and-test.outputs.macos_file }}
           PLUGIN_ZIP: ${{ needs.build-and-test.outputs.plugin_zip_file }}
         run: |
           set -euo pipefail
@@ -156,8 +166,9 @@ jobs:
             sha256sum "$PLUGIN_ZIP" > SHA256SUMS.txt
           else
             test -f "$WIN_FILE" || { echo "::error::Missing Windows artifact: $WIN_FILE"; exit 1; }
-            ls -lh "$WIN_FILE" "$PLUGIN_ZIP"
-            sha256sum "$WIN_FILE" "$PLUGIN_ZIP" > SHA256SUMS.txt
+            test -f "$MAC_FILE" || { echo "::error::Missing macOS artifact: $MAC_FILE"; exit 1; }
+            ls -lh "$WIN_FILE" "$MAC_FILE" "$PLUGIN_ZIP"
+            sha256sum "$WIN_FILE" "$MAC_FILE" "$PLUGIN_ZIP" > SHA256SUMS.txt
           fi
           cat SHA256SUMS.txt
 
@@ -166,6 +177,7 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           WIN_FILE: ${{ needs.build-and-test.outputs.windows_file }}
+          MAC_FILE: ${{ needs.build-and-test.outputs.macos_file }}
           PLUGIN_ZIP: ${{ needs.build-and-test.outputs.plugin_zip_file }}
         run: |
           set -euo pipefail
@@ -233,6 +245,7 @@ jobs:
             cat >> release-notes.md <<EOF
           - **已安装原生插件的用户**：直接在 Antigravity 右侧 **Claude Studio** 面板顶栏点击「升级」即可原地无损更新（完整保留个人配置、推送凭据与自定义脚本）。
           - **Windows 一键安装器（推荐）**：下载 \`${WIN_FILE}\` 双击运行，自动部署并启用原生插件、清理旧版遗留守护进程（保留全部个人数据），并创建带定制图标的桌面与开始菜单启动入口。
+          - **macOS 一键安装器（推荐 Apple Silicon & Intel）**：下载 \`${MAC_FILE}\` 挂载后打开 \`Claude Studio Installer.app\`，自动部署并启用原生插件、清理旧版 LaunchAgent（保留全部个人数据），并在「应用程序」与桌面生成携带调试参数的启动入口。
           EOF
           fi
           cat >> release-notes.md <<EOF
@@ -256,6 +269,7 @@ jobs:
             cat >> release-notes.md <<EOF
           - **Existing Native Plugin Users**: Click **Upgrade** in the Claude Studio sidecar header to update cleanly in place while preserving all personal settings, credentials, and custom scripts.
           - **Windows 1-Click Installer (Recommended)**: Download and run \`${WIN_FILE}\` (standalone, no Node.js required).
+          - **macOS 1-Click Installer (Recommended, Universal arm64 + x86_64)**: Download and mount \`${MAC_FILE}\`, then open \`Claude Studio Installer.app\`.
           EOF
           fi
           cat >> release-notes.md <<EOF

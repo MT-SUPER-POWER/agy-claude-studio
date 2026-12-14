@@ -18,6 +18,11 @@ on:
         required: false
         type: boolean
         default: true
+      build_macos:
+        description: 'Build and test macOS Universal installer (.dmg)'
+        required: false
+        type: boolean
+        default: true
     outputs:
       version:
         description: 'Resolved build version (without leading v)'
@@ -25,6 +30,9 @@ on:
       windows_file:
         description: 'Unified Windows x64 installer filename'
         value: ${{ jobs.test-linux.outputs.windows_file }}
+      macos_file:
+        description: 'Unified macOS Universal installer filename'
+        value: ${{ jobs.test-linux.outputs.macos_file }}
       plugin_zip_file:
         description: 'Cross-platform native plugin ZIP filename'
         value: ${{ jobs.test-linux.outputs.plugin_zip_file }}
@@ -40,6 +48,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       windows_file: ${{ steps.meta.outputs.windows_file }}
+      macos_file: ${{ steps.meta.outputs.macos_file }}
       plugin_zip_file: ${{ steps.meta.outputs.plugin_zip_file }}
     steps:
       - name: Checkout repository
@@ -65,12 +74,14 @@ jobs:
             const names = getArtifactNames(ver);
             console.log('VERSION=' + JSON.stringify(names.version));
             console.log('WIN_FILE=' + JSON.stringify(names.windowsInstaller));
+            console.log('MAC_FILE=' + JSON.stringify(names.macosInstaller));
             console.log('PLUGIN_ZIP=' + JSON.stringify(names.pluginZip));
           ")"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "windows_file=$WIN_FILE" >> "$GITHUB_OUTPUT"
+          echo "macos_file=$MAC_FILE" >> "$GITHUB_OUTPUT"
           echo "plugin_zip_file=$PLUGIN_ZIP" >> "$GITHUB_OUTPUT"
-          echo "Resolved build version=$VERSION windows_file=$WIN_FILE plugin_zip_file=$PLUGIN_ZIP"
+          echo "Resolved build version=$VERSION windows_file=$WIN_FILE macos_file=$MAC_FILE plugin_zip_file=$PLUGIN_ZIP"
 
       - name: Run test suite
         run: npm test
@@ -147,5 +158,50 @@ jobs:
         with:
           name: windows-x64
           path: dist/${{ needs.test-linux.outputs.windows_file }}
+          retention-days: ${{ inputs.artifact_retention_days }}
+
+  build-macos:
+    name: Test & Build macOS Universal Installer
+    needs: test-linux
+    if: ${{ inputs.build_macos }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run test suite (including macOS installer E2E)
+        run: npm test
+
+      - name: Build macOS Universal installer (.dmg)
+        env:
+          BUILD_VERSION: ${{ needs.test-linux.outputs.version }}
+          ARTIFACT_FILE: ${{ needs.test-linux.outputs.macos_file }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          outPath="dist/$ARTIFACT_FILE"
+          node scripts/build-macos-installer.mjs --version "$BUILD_VERSION" --out "$outPath"
+          test -f "$outPath" || { echo "::error::$outPath was not generated"; exit 1; }
+          HASH=$(shasum -a 256 "$outPath" | awk '{print $1}')
+          SIZE=$(ls -lh "$outPath" | awk '{print $5}')
+          echo "Built $ARTIFACT_FILE ($SIZE, sha256=$HASH)"
+          {
+            echo "### macOS Universal Artifact"
+            echo "- File: \`$ARTIFACT_FILE\`"
+            echo "- Size: $SIZE"
+            echo "- SHA256: \`$HASH\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist/${{ needs.test-linux.outputs.macos_file }}
           retention-days: ${{ inputs.artifact_retention_days }}
           if-no-files-found: error
