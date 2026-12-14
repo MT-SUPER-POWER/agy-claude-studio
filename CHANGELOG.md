@@ -2,6 +2,54 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.5.2-beta.3] - 2026-12-14
+
+> [中文](#v252-beta3-更新亮点) · [English](#whats-new-in-v252-beta3)
+
+### v2.5.2-beta.3 更新亮点
+
+`v2.5.2-beta.3` 在 `v2.5.2-beta.2` 的基础上新增 Claude 六态语义圆点工作指示器（`workingDots`）与 macOS Dock CDP 启动器支持，同时同步近期上游 `dev` 架构优化与 CDP 多端口自动恢复修复。
+
+#### 新功能
+
+- **Claude 六态语义圆点动画（`workingDots`）**：在对话实时状态行（如「已思考」「正在读取」等）新增 6 态语义圆点动画（思考 `think`、读取 `read`、搜索 `search`、写入 `write`、执行 `code`、通用 `default`，基于 MIT 开源项目 `sentacraft/corner-dots` 适配）；与像素小螃蟹 Clawd 独立共存，支持在「基础设置」中随时开关，空闲及隐藏标签页下零 rAF 开销，关闭即完全还原宿主原生样式。
+- **macOS 安装器 Dock 启动器替换与卸载还原**：macOS 一键安装器新增将 Dock 中 Antigravity 图标替换为带 CDP 调试端口的启动器，并在卸载时自动还原原图标配置。
+
+#### 优化与同步
+
+- **同步上游 `dev` 体验与架构更新**：合并上游 `RendererConfigDeltaV1` 默认基线增量刷新协议、思考档位胶囊与编排器紧凑图标打磨（PR #41）、底栏布局 / 单环轮播配额 / 5 分钟缓存 TTL 提示（PR #37），以及分叉对话历史用量去重（PR #35）。
+- **macOS 安装文档修正**：补充 macOS Gatekeeper 首次打开指引，并移除 Homebrew 5+ 已废弃的 `--no-quarantine` 参数。
+
+#### 问题修复
+
+- **CDP 宿主端口隔离、多端口监听与自动重拉**：隔离宿主调试端口、支持同时监听多个 CDP 端口，并在桌面端未带调试端口启动时自动重拉恢复注入。
+- **中文编排器紧凑前缀与季节观察器清理**：修复中文界面编排器紧凑前缀匹配，并清理已脱离文档的季节特效观察器。
+
+---
+
+### What's New in v2.5.2-beta.3
+
+`v2.5.2-beta.3` builds on `v2.5.2-beta.2` with the Claude 6-state semantic working dots indicator (`workingDots`), macOS Dock CDP launcher integration, recent `upstream/dev` architecture/UI updates, and CDP multi-port auto-relaunch fixes.
+
+#### New Features
+
+- **Claude 6-State Semantic Working Dots (`workingDots`)**: Adds a 6-state semantic dot animation (`think`, `read`, `search`, `write`, `code`, `default`, adapted from MIT-licensed `sentacraft/corner-dots`) on live conversation status rows (such as thinking and reading indicators). It coexists independently with the pixel crab Clawd, toggles cleanly in Basic Settings, uses zero rAF loops when idle or hidden, and cleanly restores native host styling when disabled.
+- **macOS Installer Dock Launcher Replacement & Uninstall Restore**: The macOS 1-click installer now replaces the Antigravity Dock entry with a CDP-enabled launcher and automatically restores the original Dock item on uninstall.
+
+#### Improvements & Upstream Sync
+
+- **Upstream `dev` Architecture & UI Sync**: Integrates the `RendererConfigDeltaV1` default-baseline incremental refresh protocol, effort dock pill and orchestrator compact icon refinements (PR #41), footer layout / single-ring quota cycling / 5m cache TTL hint options (PR #37), and forked conversation usage deduplication (PR #35).
+- **macOS Install Docs Updates**: Adds macOS Gatekeeper first-launch guidance and removes the deprecated `--no-quarantine` flag for Homebrew 5+.
+
+#### Bug Fixes
+
+- **CDP Host Port Isolation, Multi-Port Watching & Auto-Relaunch**: Isolates host debugging ports, monitors multiple CDP ports concurrently, and automatically relaunches desktop windows when started without CDP enabled.
+- **Chinese Orchestrator Compact Prefix & Seasonal Observer Cleanup**: Fixes compact prefix matching for the Chinese Orchestrator UI and prunes detached seasonal DOM observers.
+
+**Full Changelog**: https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.5.2-beta.2...v2.5.2-beta.3
+
+---
+
 ## [v2.5.1] - 2026-12-08
 
 > [中文](#v251-更新亮点) · [English](#whats-new-in-v251)
