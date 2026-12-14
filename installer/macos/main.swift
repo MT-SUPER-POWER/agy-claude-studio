@@ -22,6 +22,12 @@ func parseArgs(_ args: [String]) -> InstallerOptions {
         case "--desktop-shortcut":
             opts.desktopShortcut = true
             opts.noDesktopShortcut = false
+        case "--no-dock-replace":
+            opts.noDockReplace = true
+            opts.replaceDockIcon = false
+        case "--replace-dock-icon":
+            opts.replaceDockIcon = true
+            opts.noDockReplace = false
         case "--install-dir":
             if i + 1 < args.count {
                 i += 1
@@ -80,6 +86,7 @@ func printUsage() {
       --cdp-port <port>         Override CDP port for live teardown/probe
       --no-autostart            Skip creating Antigravity (Claude Studio).app launchers
       --no-desktop-shortcut     Skip creating Desktop launcher bundle
+      --no-dock-replace         Skip replacing the Antigravity Dock tile with the launcher
       --no-kill-legacy          Skip legacy LaunchAgent cleanup
       --out <path>              Also write JSON result to file
       -h, --help                Show help

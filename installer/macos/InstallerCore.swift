@@ -9,6 +9,8 @@ struct InstallerOptions {
     var noKillLegacy = false
     var desktopShortcut = true
     var noDesktopShortcut = false
+    var replaceDockIcon = true
+    var noDockReplace = false
     var installDir: String?
     var antigravityApp: String?
     var cdpPort: Int?
@@ -42,6 +44,8 @@ struct OperationResult: Encodable {
     var pluginDataDir = ""
     var launcherAppPath: String?
     var desktopLauncherAppPath: String?
+    var dockUpdated = false
+    var dockAction: String?
     var antigravityApp: String?
     var antigravityVersion: String?
     var antigravityRunning = false
@@ -627,7 +631,7 @@ enum InstallerCore {
           APP_PATH="/Applications/Antigravity.app"
         fi
         PORT_FILE="$HOME/Library/Application Support/Antigravity/DevToolsActivePort"
-        if pgrep -x "Antigravity" >/dev/null 2>&1; then
+        if pgrep -ax "Antigravity" >/dev/null 2>&1; then
           NEED_RESTART=1
           if [ -f "$PORT_FILE" ]; then
             PORT="$(head -n 1 "$PORT_FILE" | tr -d '[:space:]')"
@@ -636,13 +640,22 @@ enum InstallerCore {
             fi
           fi
           if [ "$NEED_RESTART" -eq 1 ]; then
-            osascript -e 'tell application "Antigravity" to quit' >/dev/null 2>&1 || true
+            pkill -TERM -ax "Antigravity" >/dev/null 2>&1 || true
             i=0
-            while [ $i -lt 25 ] && pgrep -x "Antigravity" >/dev/null 2>&1; do
+            while [ $i -lt 30 ] && pgrep -ax "Antigravity" >/dev/null 2>&1; do
               sleep 0.2
               i=$((i + 1))
             done
+            if pgrep -ax "Antigravity" >/dev/null 2>&1; then
+              pkill -KILL -ax "Antigravity" >/dev/null 2>&1 || true
+              i=0
+              while [ $i -lt 10 ] && pgrep -ax "Antigravity" >/dev/null 2>&1; do
+                sleep 0.2
+                i=$((i + 1))
+              done
+            fi
             rm -f "$PORT_FILE"
+            sleep 0.25
           fi
         fi
         exec /usr/bin/open -a "$APP_PATH" --args --remote-debugging-port=0 "$@"
@@ -679,6 +692,301 @@ enum InstallerCore {
         if testSystemRoot() == nil {
             _ = runProcess("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", launcherAppPath], captureData: false)
         }
+    }
+
+    private struct DockRestoreState: Codable {
+        var originalAppPath: String
+        var replacedInPlace: Bool
+    }
+
+    static func dockPlistPath() -> String {
+        return ((userHomeDir() as NSString)
+            .appendingPathComponent("Library/Preferences") as NSString)
+            .appendingPathComponent("com.apple.dock.plist")
+    }
+
+    static func dockRestoreStatePath() -> String {
+        return (pluginDataDir() as NSString).appendingPathComponent("dock-restore.json")
+    }
+
+    private static func readDockPlist() -> [String: Any]? {
+        let fm = FileManager.default
+        if testSystemRoot() != nil {
+            let path = dockPlistPath()
+            guard fm.fileExists(atPath: path), let data = fm.contents(atPath: path) else {
+                return nil
+            }
+            return (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
+        }
+
+        let exported = runProcess("/usr/bin/defaults", ["export", "com.apple.dock", "-"], captureData: true)
+        if exported.exitCode == 0,
+           let data = exported.stdoutData,
+           !data.isEmpty,
+           let parsed = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
+        {
+            return parsed
+        }
+
+        let path = dockPlistPath()
+        guard fm.fileExists(atPath: path), let data = fm.contents(atPath: path) else {
+            return nil
+        }
+        return (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
+    }
+
+    private static func writeDockPlist(_ plist: [String: Any]) -> Bool {
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0) else {
+            return false
+        }
+        let fm = FileManager.default
+        if testSystemRoot() != nil {
+            let path = dockPlistPath()
+            let parent = (path as NSString).deletingLastPathComponent
+            try? fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+            do {
+                try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        let tmpUrl = fm.temporaryDirectory.appendingPathComponent("agy-cs-dock-\(UUID().uuidString).plist")
+        defer { try? fm.removeItem(at: tmpUrl) }
+        do {
+            try data.write(to: tmpUrl, options: .atomic)
+        } catch {
+            return false
+        }
+        let imp = runProcess("/usr/bin/defaults", ["import", "com.apple.dock", tmpUrl.path], captureData: false)
+        guard imp.exitCode == 0 else {
+            return false
+        }
+        _ = runProcess("/usr/bin/killall", ["Dock"], captureData: false)
+        return true
+    }
+
+    private static func dockEntryBundleId(_ item: [String: Any]) -> String {
+        guard let tileData = item["tile-data"] as? [String: Any],
+              let bundleId = tileData["bundle-identifier"] as? String
+        else {
+            return ""
+        }
+        return bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func dockEntryPath(_ item: [String: Any]) -> String {
+        guard let tileData = item["tile-data"] as? [String: Any],
+              let fileData = tileData["file-data"] as? [String: Any],
+              let raw = fileData["_CFURLString"] as? String,
+              !raw.isEmpty
+        else {
+            return ""
+        }
+        let decoded = URL(string: raw)?.path ?? raw
+        let trimmed = decoded.count > 1 && decoded.hasSuffix("/") ? String(decoded.dropLast()) : decoded
+        return (trimmed as NSString).standardizingPath
+    }
+
+    private static func isStockAntigravityDockEntry(_ item: [String: Any], targetAppPath: String) -> Bool {
+        let bundleId = dockEntryBundleId(item).lowercased()
+        if bundleId == "com.google.antigravity-ide" || bundleId.contains("antigravity-ide") {
+            return false
+        }
+        if bundleId == antigravityBundleId.lowercased() {
+            return true
+        }
+        if bundleId.isEmpty {
+            let entryPath = dockEntryPath(item)
+            let normalizedTarget = (targetAppPath as NSString).standardizingPath
+            let base = (entryPath as NSString).lastPathComponent.lowercased()
+            return (!normalizedTarget.isEmpty && entryPath == normalizedTarget) || base == "antigravity.app"
+        }
+        return false
+    }
+
+    private static func isStudioLauncherDockEntry(_ item: [String: Any], launcherPath: String) -> Bool {
+        let bundleId = dockEntryBundleId(item).lowercased()
+        if bundleId == launcherBundleId.lowercased() {
+            return true
+        }
+        let entryPath = dockEntryPath(item)
+        let normalizedLauncher = (launcherPath as NSString).standardizingPath
+        let base = (entryPath as NSString).lastPathComponent.lowercased()
+        return (!normalizedLauncher.isEmpty && entryPath == normalizedLauncher) || base == launcherBundleName.lowercased()
+    }
+
+    private static func makeDockAppTile(
+        appPath: String,
+        bundleId: String,
+        label: String,
+        existingItem: [String: Any]?
+    ) -> [String: Any] {
+        var item = existingItem ?? [:]
+        item["tile-type"] = "file-tile"
+
+        var tileData = (item["tile-data"] as? [String: Any]) ?? [:]
+        tileData.removeValue(forKey: "book")
+        tileData.removeValue(forKey: "file-mod-date")
+        tileData.removeValue(forKey: "parent-mod-date")
+        tileData["bundle-identifier"] = bundleId
+        tileData["dock-extra"] = false
+        tileData["file-label"] = label
+        tileData["file-type"] = 41
+        tileData["is-beta"] = false
+
+        let appUrl = URL(fileURLWithPath: appPath, isDirectory: true)
+        tileData["file-data"] = [
+            "_CFURLString": appUrl.absoluteString,
+            "_CFURLStringType": 15,
+        ]
+        if FileManager.default.fileExists(atPath: appPath),
+           let bookmark = try? appUrl.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        {
+            tileData["book"] = bookmark
+        }
+
+        item["tile-data"] = tileData
+        return item
+    }
+
+    private static func saveDockRestoreState(_ state: DockRestoreState) {
+        let path = dockRestoreStatePath()
+        let parent = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(state) {
+            try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
+    }
+
+    private static func loadDockRestoreState() -> DockRestoreState? {
+        let path = dockRestoreStatePath()
+        guard let data = FileManager.default.contents(atPath: path) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(DockRestoreState.self, from: data)
+    }
+
+    private static func removeDockRestoreState() {
+        let path = dockRestoreStatePath()
+        if FileManager.default.fileExists(atPath: path) {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    static func syncDockLauncherOnInstall(
+        launcherPath: String,
+        antigravityApp: String,
+        log: (String) -> Void
+    ) -> (Bool, String) {
+        guard var plist = readDockPlist() else {
+            return (false, "unchanged")
+        }
+        var apps = plist["persistent-apps"] as? [[String: Any]] ?? []
+
+        if let existingIdx = apps.firstIndex(where: { isStudioLauncherDockEntry($0, launcherPath: launcherPath) }) {
+            apps[existingIdx] = makeDockAppTile(
+                appPath: launcherPath,
+                bundleId: launcherBundleId,
+                label: "Antigravity (Claude Studio)",
+                existingItem: apps[existingIdx]
+            )
+            plist["persistent-apps"] = apps
+            if writeDockPlist(plist) {
+                log("已更新 Dock 栏 Claude Studio 启动入口")
+                return (true, "updated")
+            }
+            return (false, "unchanged")
+        }
+
+        if let stockIdx = apps.firstIndex(where: { isStockAntigravityDockEntry($0, targetAppPath: antigravityApp) }) {
+            let origPath = dockEntryPath(apps[stockIdx])
+            let savedOriginal = origPath.isEmpty ? antigravityApp : origPath
+            saveDockRestoreState(DockRestoreState(originalAppPath: savedOriginal, replacedInPlace: true))
+            apps[stockIdx] = makeDockAppTile(
+                appPath: launcherPath,
+                bundleId: launcherBundleId,
+                label: "Antigravity (Claude Studio)",
+                existingItem: apps[stockIdx]
+            )
+            plist["persistent-apps"] = apps
+            if writeDockPlist(plist) {
+                log("已将 Dock 栏原版 Antigravity 图标替换为 Claude Studio 启动入口（卸载时可原位还原）")
+                return (true, "replaced")
+            }
+            return (false, "unchanged")
+        }
+
+        saveDockRestoreState(DockRestoreState(originalAppPath: antigravityApp, replacedInPlace: false))
+        apps.append(
+            makeDockAppTile(
+                appPath: launcherPath,
+                bundleId: launcherBundleId,
+                label: "Antigravity (Claude Studio)",
+                existingItem: nil
+            )
+        )
+        plist["persistent-apps"] = apps
+        if writeDockPlist(plist) {
+            log("已将 Claude Studio 启动入口固定至 Dock 栏（零重启直接启用）")
+            return (true, "added")
+        }
+        return (false, "unchanged")
+    }
+
+    static func restoreDockLauncherOnUninstall(log: (String) -> Void) -> (Bool, String) {
+        let launcherPath = applicationsLauncherPath()
+        let restoreState = loadDockRestoreState()
+        guard var plist = readDockPlist() else {
+            removeDockRestoreState()
+            return (false, "unchanged")
+        }
+        var apps = plist["persistent-apps"] as? [[String: Any]] ?? []
+        let launcherIndices = apps.indices.filter { isStudioLauncherDockEntry(apps[$0], launcherPath: launcherPath) }
+        guard !launcherIndices.isEmpty else {
+            removeDockRestoreState()
+            return (false, "unchanged")
+        }
+
+        let candidatePath = restoreState?.originalAppPath.isEmpty == false
+            ? restoreState!.originalAppPath
+            : "/Applications/Antigravity.app"
+        let hasStockElsewhere = apps.contains { isStockAntigravityDockEntry($0, targetAppPath: candidatePath) }
+        let shouldRestoreInPlace = (restoreState?.replacedInPlace == true)
+            && !hasStockElsewhere
+            && FileManager.default.fileExists(atPath: candidatePath)
+
+        if shouldRestoreInPlace {
+            let firstIdx = launcherIndices[0]
+            apps[firstIdx] = makeDockAppTile(
+                appPath: candidatePath,
+                bundleId: antigravityBundleId,
+                label: "Antigravity",
+                existingItem: apps[firstIdx]
+            )
+            for idx in launcherIndices.dropFirst().reversed() {
+                apps.remove(at: idx)
+            }
+            plist["persistent-apps"] = apps
+            if writeDockPlist(plist) {
+                removeDockRestoreState()
+                log("已将 Dock 栏图标原位还原为原版 Antigravity")
+                return (true, "restored")
+            }
+            return (false, "unchanged")
+        }
+
+        for idx in launcherIndices.reversed() {
+            apps.remove(at: idx)
+        }
+        plist["persistent-apps"] = apps
+        if writeDockPlist(plist) {
+            removeDockRestoreState()
+            log("已从 Dock 栏移除 Claude Studio 启动入口")
+            return (true, "removed")
+        }
+        return (false, "unchanged")
     }
 
     static func launchAntigravityWithCdp(appPath: String, overrideCdpPort: Int? = nil) {
@@ -803,7 +1111,18 @@ enum InstallerCore {
                     let deskLauncher = desktopLauncherPath()
                     try createDirectAntigravityLauncher(at: deskLauncher, antigravityApp: ag.appPath, iconIcnsPath: iconPath)
                     result.desktopLauncherAppPath = deskLauncher
-                    report(94, "已创建桌面启动入口 (Gemini × Clawd): \(deskLauncher)")
+                    report(93, "已创建桌面启动入口 (Gemini × Clawd): \(deskLauncher)")
+                }
+
+                if opts.replaceDockIcon && !opts.noDockReplace {
+                    let (dockOk, dockAct) = syncDockLauncherOnInstall(
+                        launcherPath: appsLauncher,
+                        antigravityApp: ag.appPath
+                    ) { report(96, $0) }
+                    result.dockUpdated = dockOk
+                    result.dockAction = dockAct
+                } else {
+                    report(96, "已按参数跳过 Dock 图标替换 (--no-dock-replace)")
                 }
             } else if opts.noAutostart {
                 report(88, "已按参数跳过启动器创建 (--no-autostart)")
@@ -893,6 +1212,10 @@ enum InstallerCore {
 
         let cleanedLa = cleanupLegacyLaunchAgents { report(70, $0) }
         result.cleanedLegacyItems.append(contentsOf: cleanedLa)
+
+        let (dockOk, dockAct) = restoreDockLauncherOnUninstall { report(73, $0) }
+        result.dockUpdated = dockOk
+        result.dockAction = dockAct
 
         let fm = FileManager.default
         for launcher in [applicationsLauncherPath(), desktopLauncherPath()] {

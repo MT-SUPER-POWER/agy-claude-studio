@@ -167,6 +167,7 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
     private let envBanner = CardBoxView()
     private let envBannerLabel = NSTextField(labelWithString: "")
     private let shortcutCheck = NSButton(checkboxWithTitle: "在「应用程序」与桌面创建「Antigravity (Claude Studio)」启动图标 (Gemini × Clawd)", target: nil, action: nil)
+    private let dockCheck = NSButton(checkboxWithTitle: "将 Dock 栏中的 Antigravity 图标替换为 Claude Studio 启动入口（零重启，卸载时自动还原）", target: nil, action: nil)
 
     private let statusDot = NSView()
     private let statusHeadline = NSTextField(labelWithString: "")
@@ -187,7 +188,7 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
         self.activeInstallDir = ((rawDir as NSString).expandingTildeInPath as NSString).standardizingPath
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 604),
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 628),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -219,18 +220,18 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
     }
 
     private func buildLayout(window: NSWindow) {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 604))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 628))
         root.wantsLayer = true
         root.layer?.backgroundColor = ClaudePalette.bgIvory.cgColor
         window.contentView = root
 
-        // Header (y: 520..604)
-        let headerDivider = NSView(frame: NSRect(x: 0, y: 520, width: 640, height: 1))
+        // Header (y: 544..628)
+        let headerDivider = NSView(frame: NSRect(x: 0, y: 544, width: 640, height: 1))
         headerDivider.wantsLayer = true
         headerDivider.layer?.backgroundColor = ClaudePalette.headerLine.cgColor
         root.addSubview(headerDivider)
 
-        let iconCard = CardBoxView(frame: NSRect(x: 22, y: 539, width: 46, height: 46))
+        let iconCard = CardBoxView(frame: NSRect(x: 22, y: 563, width: 46, height: 46))
         iconCard.cornerRadius = 11
         root.addSubview(iconCard)
         if let iconPath = InstallerCore.locateAppIconIcns(), let img = NSImage(contentsOfFile: iconPath) {
@@ -241,12 +242,12 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
         }
 
         let titleLabel = NSTextField(labelWithString: "Claude Studio")
-        titleLabel.frame = NSRect(x: 80, y: 558, width: 146, height: 26)
+        titleLabel.frame = NSRect(x: 80, y: 582, width: 146, height: 26)
         titleLabel.font = NSFont.systemFont(ofSize: 19, weight: .bold)
         titleLabel.textColor = ClaudePalette.inkPrimary
         root.addSubview(titleLabel)
 
-        let verPill = CardBoxView(frame: NSRect(x: 222, y: 560, width: 102, height: 22))
+        let verPill = CardBoxView(frame: NSRect(x: 222, y: 584, width: 102, height: 22))
         verPill.fillColor = ClaudePalette.pillBg
         verPill.borderColor = ClaudePalette.pillBorder
         verPill.cornerRadius = 11
@@ -259,28 +260,28 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
         root.addSubview(verPill)
 
         let subtitleLabel = NSTextField(labelWithString: "Antigravity 原生界面插件 · 自动清理旧版守护并保留个人配置")
-        subtitleLabel.frame = NSRect(x: 80, y: 536, width: 520, height: 18)
+        subtitleLabel.frame = NSRect(x: 80, y: 560, width: 520, height: 18)
         subtitleLabel.font = NSFont.systemFont(ofSize: 12)
         subtitleLabel.textColor = ClaudePalette.inkSecondary
         root.addSubview(subtitleLabel)
 
-        // Card 1: Antigravity path + legacy check + launcher toggle (y: 382..506)
-        let card1 = CardBoxView(frame: NSRect(x: 22, y: 382, width: 596, height: 124))
+        // Card 1: Antigravity path + legacy check + launcher toggles (y: 382..530)
+        let card1 = CardBoxView(frame: NSRect(x: 22, y: 382, width: 596, height: 148))
         root.addSubview(card1)
 
         let pathTitle = NSTextField(labelWithString: "Antigravity 客户端路径")
         pathTitle.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
         pathTitle.textColor = ClaudePalette.inkPrimary
-        pathTitle.frame = NSRect(x: 16, y: 94, width: 180, height: 18)
+        pathTitle.frame = NSRect(x: 16, y: 118, width: 180, height: 18)
         card1.addSubview(pathTitle)
 
         let pathHint = NSTextField(labelWithString: "用于创建带 --remote-debugging-port=0 参数的启动入口")
         pathHint.font = NSFont.systemFont(ofSize: 11)
         pathHint.textColor = ClaudePalette.inkMuted
-        pathHint.frame = NSRect(x: 166, y: 94, width: 410, height: 16)
+        pathHint.frame = NSRect(x: 166, y: 118, width: 410, height: 16)
         card1.addSubview(pathHint)
 
-        appPathField.frame = NSRect(x: 16, y: 60, width: 486, height: 26)
+        appPathField.frame = NSRect(x: 16, y: 84, width: 486, height: 26)
         appPathField.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
         appPathField.textColor = ClaudePalette.inkPrimary
         appPathField.backgroundColor = ClaudePalette.bgIvory
@@ -288,22 +289,27 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
         appPathField.bezelStyle = .roundedBezel
         card1.addSubview(appPathField)
 
-        browseBtn.frame = NSRect(x: 510, y: 59, width: 70, height: 28)
+        browseBtn.frame = NSRect(x: 510, y: 83, width: 70, height: 28)
         browseBtn.target = self
         browseBtn.action = #selector(onBrowseApp)
         card1.addSubview(browseBtn)
 
-        envBanner.frame = NSRect(x: 16, y: 29, width: 564, height: 24)
+        envBanner.frame = NSRect(x: 16, y: 53, width: 564, height: 24)
         envBanner.cornerRadius = 6
         envBannerLabel.frame = NSRect(x: 10, y: 4, width: 544, height: 16)
         envBannerLabel.font = NSFont.systemFont(ofSize: 11.5)
         envBanner.addSubview(envBannerLabel)
         card1.addSubview(envBanner)
 
-        shortcutCheck.frame = NSRect(x: 14, y: 5, width: 566, height: 20)
+        shortcutCheck.frame = NSRect(x: 14, y: 28, width: 566, height: 20)
         shortcutCheck.font = NSFont.systemFont(ofSize: 11.5)
         shortcutCheck.state = (opts.desktopShortcut && !opts.noDesktopShortcut) ? .on : .off
         card1.addSubview(shortcutCheck)
+
+        dockCheck.frame = NSRect(x: 14, y: 6, width: 566, height: 20)
+        dockCheck.font = NSFont.systemFont(ofSize: 11.5)
+        dockCheck.state = (opts.replaceDockIcon && !opts.noDockReplace && !opts.noAutostart) ? .on : .off
+        card1.addSubview(dockCheck)
 
         // Card 2: Status & Progress (y: 230..368)
         let card2 = CardBoxView(frame: NSRect(x: 22, y: 230, width: 596, height: 138))
@@ -471,6 +477,8 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
         }
         runOpts.desktopShortcut = (shortcutCheck.state == .on)
         runOpts.noDesktopShortcut = (shortcutCheck.state != .on)
+        runOpts.replaceDockIcon = (dockCheck.state == .on)
+        runOpts.noDockReplace = (dockCheck.state != .on)
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -524,7 +532,7 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
         guard !busy else { return }
         let alert = NSAlert()
         alert.messageText = "卸载 Claude Studio 原生插件？"
-        alert.informativeText = "将关闭宿主插件开关、删除插件目录并清理桌面/应用启动图标。\n\n您的个人配置 (plugin_data) 与自定义脚本将完整保留。"
+        alert.informativeText = "将关闭宿主插件开关、删除插件目录，还原 Dock 栏原版 Antigravity 图标并清理启动入口。\n\n您的个人配置 (plugin_data) 与自定义脚本将完整保留。"
         alert.addButton(withTitle: "确认卸载")
         alert.addButton(withTitle: "取消")
         if alert.runModal() != .alertFirstButtonReturn { return }
