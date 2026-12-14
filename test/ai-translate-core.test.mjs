@@ -754,10 +754,72 @@ test('thought auto-translate queue does not permanently blacklist temporarily co
 });
 
 test('thoughtTranslate runtime and watcher bridge enforce thoughtTranslate switch without prerelease gate and keep strict host origin', async () => {
-  const hotExprOn = cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, receivePrerelease: false, thoughtTranslate: true }, 'h1');
-  const hotExprOff = cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, receivePrerelease: false, thoughtTranslate: false }, 'h1');
-  assert.ok(hotExprOn.includes('"thoughtTranslate":true'), 'hot config must preserve thoughtTranslate=true');
-  assert.ok(hotExprOff.includes('"thoughtTranslate":false'), 'hot config must preserve thoughtTranslate=false');
+  const parseDelta = (expr) => {
+    const m = expr.match(/const c=(\{[\s\S]*?\}),h=c\.codeHash/);
+    assert.ok(m, 'hot config must serialize delta payload');
+    return JSON.parse(m[1]);
+  };
+  const realHash = cdp.computeHash(cdp.readRuntimeBundle());
+  const hotExprOn = cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, receivePrerelease: false, thoughtTranslate: true }, realHash);
+  const hotExprOff = cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, receivePrerelease: false, thoughtTranslate: false }, realHash);
+  const onPayload = parseDelta(hotExprOn);
+  const offPayload = parseDelta(hotExprOff);
+  assert.equal(onPayload._d, 1);
+  assert.equal(Object.hasOwn(onPayload, 'thoughtTranslate'), false, 'default thoughtTranslate=true must be omitted from delta');
+  assert.equal(offPayload.thoughtTranslate, false, 'non-default thoughtTranslate=false must be emitted in delta');
+
+  // Verify false -> true recovery in live VM runtime
+  const htmlEl = {
+    attributes: new Map(),
+    setAttribute(k, v) { this.attributes.set(k, String(v)); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+    hasAttribute(k) { return this.attributes.has(k); },
+    removeAttribute(k) { this.attributes.delete(k); },
+    appendChild() {},
+    querySelectorAll: () => [],
+  };
+  const ls = new Map();
+  const sb = {
+    window: null, globalThis: null,
+    document: {
+      documentElement: htmlEl,
+      head: { appendChild() {}, lastElementChild: null },
+      body: { appendChild() {}, querySelectorAll: () => [] },
+      readyState: 'complete', hidden: false,
+      getElementById: () => null,
+      createElement: () => ({
+        tagName: 'DIV', id: '', textContent: '', style: {},
+        classList: { add() {}, remove() {}, contains: () => false },
+        setAttribute() {}, getAttribute: () => null, removeAttribute() {},
+        appendChild() {}, addEventListener() {}, removeEventListener() {},
+        querySelectorAll: () => [], querySelector: () => null, remove() {},
+      }),
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {},
+    },
+    navigator: { language: 'en-US' }, location: { pathname: '/' },
+    localStorage: {
+      getItem: (k) => (ls.has(k) ? ls.get(k) : null),
+      setItem: (k, v) => ls.set(k, String(v)),
+      removeItem: (k) => ls.delete(k),
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    performance: { now: () => Date.now() },
+    Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl,
+  };
+  sb.window = sb;
+  sb.globalThis = sb;
+  vm.runInNewContext(cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, thoughtTranslate: false, pinnedToolbarPlugins: [] }), sb);
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.thoughtTranslate, false);
+  const recRes = vm.runInNewContext(hotExprOn, sb);
+  assert.equal(recRes?.status, 'refreshed');
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.thoughtTranslate, true);
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, sb);
 
   const runtimeSrc = cdp.readRuntimeBundle();
   assert.match(runtimeSrc, /function isThoughtTranslateEnabled\(\)\s*\{\s*return runtime\.cfg\.thoughtTranslate !== false;/);

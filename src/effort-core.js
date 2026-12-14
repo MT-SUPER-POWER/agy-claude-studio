@@ -136,6 +136,20 @@
       .trim();
   }
 
+  function parseEffortBadge(text) {
+    const raw = stripContextWindowSuffix(text).replace(/\s+/g, ' ').trim();
+    if (!raw) return '';
+    const unwrapped = raw.replace(/^\((.+)\)$/, '$1').trim();
+    const m = unwrapped.match(
+      /^(none|off|minimal|light|low|med(?:ium)?|high|extra\s+high|extra|xhigh|max|ultra)(?:\s+thinking)?$/i
+    );
+    if (!m) return '';
+    const tok = m[1].toLowerCase().replace(/\s+/g, ' ');
+    if (tok === 'med') return 'medium';
+    if (tok === 'extra' || tok === 'extra high') return 'xhigh';
+    return tok;
+  }
+
   function parseModelLabelEffort(label) {
     const raw = stripContextWindowSuffix(label);
     const m = raw.match(
@@ -173,7 +187,18 @@
     const optionByEffort = new Map();
     if (Array.isArray(modelOptions)) {
       for (const opt of modelOptions) {
-        if (!opt || opt.disabled) continue;
+        if (
+          !opt ||
+          opt.disabled === true ||
+          opt.isUpgrade === true ||
+          opt.upgradeOnly === true ||
+          opt.isPlanLocked === true ||
+          opt.kind === 'upgrade' ||
+          opt.kind === 'upsell' ||
+          opt.kind === 'plan_locked'
+        ) {
+          continue;
+        }
         const p = parseModelLabelEffort(opt.label);
         if (p.effort && p.base.toLowerCase() === baseName.toLowerCase() && !optionByEffort.has(p.effort)) {
           optionByEffort.set(p.effort, opt);
@@ -698,6 +723,7 @@
     DETENT,
     DRAG_THRESHOLD_PX,
     stripContextWindowSuffix,
+    parseEffortBadge,
     parseModelLabelEffort,
     orderEffortSteps,
     resolveClaudeEffortSteps,

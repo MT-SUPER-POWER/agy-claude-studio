@@ -617,8 +617,18 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
   assert.equal(api.isRowCollapsedByParent('effortAccent', { effortSliderStyle: 'codex' }), true);
   assert.equal(api.isRowCollapsedByParent('effortAccent', { effortSliderStyle: 'claude' }), false);
   assert.equal(api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: false }), true);
-  assert.equal(api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: false, orchestratorSwitch: true }), true);
+  assert.equal(
+    api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: false, orchestratorSwitch: true }),
+    false,
+    'cross-tab orchestratorCompactIcon stays visible when only composerRestyle is off'
+  );
+  assert.equal(
+    api.isRowDimmed('orchestratorCompactIcon', { composerRestyle: false, orchestratorSwitch: true }),
+    true,
+    'cross-tab orchestratorCompactIcon is dimmed when composerRestyle is off'
+  );
   assert.equal(api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: true }), false);
+  assert.equal(api.isRowDimmed('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: true }), false);
   assert.equal(api.isRowCollapsedByParent('hudPolish', { usageStatsEnabled: false }), true);
   assert.equal(api.isRowCollapsedByParent('hudPolish', { usageStatsEnabled: true }), false);
   assert.equal(api.isRowCollapsedByParent('compactPreset', { compactEnhance: false }), true);
@@ -945,7 +955,7 @@ test('all-off owns no resources; the same controller can wake and sleep repeated
       for (const fn of storeSubs) fn(); // queues a debounce that must not survive detach
       ctl.refreshConfig(off);
       assertIdle();
-      assert.deepEqual(Object.keys(ctl).sort(), ['codeHash', 'destroy', 'refreshConfig', 'version']);
+      assert.deepEqual(Object.keys(ctl).sort(), ['codeHash', 'destroy', 'refreshConfig', 'refreshDelta', 'version']);
     }
     ctl.destroy();
     ctl.refreshConfig({ palette: 'claude' });
@@ -975,7 +985,7 @@ test('dormancy classification accounts for every default and config validator', 
   const disabled = vm.runInNewContext(`(${RUNTIME.slice(a, b)})`);
   const passive = ['configSchemaVersion', 'pollIntervalMs', 'autoRelaunchWithCdp', 'exitOnHostClose',
     'sidebarGlassOpacity', 'homeRipple', 'placeholderStyle', 'effortDockPill', 'effortAccent',
-    'inlineStats', 'ringMode', 'quotaRingStyle', 'nativeContextRing', 'turnBadges', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish',
+    'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish',
     'orchestratorCompactIcon', 'compactPreset', 'compactCustomText',
     'pluginPageTranslate', 'translationDepth', 'i18nIgnoreSelectors', 'pinnedToolbarPlugins', 'receivePrerelease',
     'thoughtAutoTranslate', 'thoughtAutoExpand'];

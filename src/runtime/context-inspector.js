@@ -14,7 +14,7 @@
     refreshQuotaManually, getRingTelemetryForCard, fillCompactCommand, scheduleSync,
   } = runtime;
 
-  // Lucide-style inline icons (stroke = currentColor) replacing OS emoji in the HUD turn/tool lists.
+  // Icons adapted from Lucide (https://lucide.dev), ISC License
   const TB_ICON_ATTRS = 'class="ag-cs-tb-ico %CLS%" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
   const ICON_TOOL_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-tool')}><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>`;
   const ICON_SPEED_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-speed')}><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>`;
@@ -113,12 +113,18 @@
 
     const pctOf = (v) => Math.max(0, Math.min(100, (v / totalW) * 100)).toFixed(2);
     const polishedHud = runtime.cfg.hudPolish === true;
-    const isZhLang = String(lang || '').startsWith('zh');
-    const compactTickTip = isZhLang
-      ? '75% 建议手动 /compact 区间（在自动压缩前主动收口更稳）'
-      : lang === 'ja'
-      ? '75% 手動 /compact 推奨ライン（自動圧縮前の整理に最適）'
-      : '75% recommended /compact zone (compact before auto-summarization to keep key constraints)';
+    const compactTickTip =
+      lang === 'zh-CN'
+        ? '75% 建议手动 /compact 区间（在自动压缩前主动收口更稳）'
+        : lang === 'zh-TW'
+        ? '75% 建議手動 /compact 區間（在自動壓縮前主動收口更穩）'
+        : lang === 'yue'
+        ? '75% 建議手動 /compact 區間（喺自動壓縮之前主動收口更穩陣）'
+        : lang === 'ja'
+        ? '75% 手動 /compact 推奨ライン（自動圧縮前の整理に最適）'
+        : lang === 'ko'
+        ? '75% 수동 /compact 권장 구간 (자동 압축 전에 정리하면 안전합니다)'
+        : '75% recommended /compact zone (compact before auto-summarization to keep key constraints)';
     const turnCount = Array.isArray(data?.turnDetails) ? data.turnDetails.length : data?.turns || 0;
     const toolCount = (Array.isArray(data?.toolBreakdown) ? data.toolBreakdown.length : 0) + Number(data?.subagentCount || 0);
 
@@ -226,8 +232,18 @@
               const fillable = polishedHud && r.id !== 'rem' && r.id !== 'draft';
               const rowPct = Math.max(0, Math.min(100, (r.val / totalW) * 100));
               const usedShare = ring.usedTokens > 0 ? r.val / ring.usedTokens : 0;
+              const domTagLabel =
+                lang === 'zh-CN'
+                  ? '主占比'
+                  : lang === 'zh-TW' || lang === 'yue'
+                  ? '主佔比'
+                  : lang === 'ja'
+                  ? '主力'
+                  : lang === 'ko'
+                  ? '주력'
+                  : 'Top';
               const domTag = fillable && ring.usedTokens >= 15000 && usedShare >= 0.45
-                ? `<span class="ag-cs-ctx-dom-tag">${escapeHtml(isZhLang ? '主占比' : lang === 'ja' ? '主力' : 'Top')}</span>`
+                ? `<span class="ag-cs-ctx-dom-tag">${escapeHtml(domTagLabel)}</span>`
                 : '';
               const fillStyle = fillable ? ` style="--ag-cs-row-pct:${rowPct.toFixed(1)}%;--ag-cs-row-color:${r.color}"` : '';
               return `
