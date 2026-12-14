@@ -212,52 +212,80 @@
     }
   }
 
+  function flushPendingEffortRefresh(pop) {
+    if (!pop?._agCsPendingRefresh || openEffortPop !== pop || !pop.isConnected) {
+      return false;
+    }
+    pop._agCsPendingRefresh = false;
+    refreshOpenEffortPopover();
+    return true;
+  }
+
   const FIBER_ROOT_CAP = 1024;
   function ownData(obj, key) {
     return obj && Object.getOwnPropertyDescriptor(obj, key)?.value;
   }
 
-  function resolveCommittedModelFiber(modelBtn) {
+  function isChildOfFiber(parent, child) {
+    if (!parent || !child) return false;
+    const firstChild = ownData(parent, 'child');
+    if (firstChild === undefined) return true;
+    for (let s = firstChild, h = 0; s && h < 4096; s = ownData(s, 'sibling'), h++) {
+      if (s === child) return true;
+    }
+    return false;
+  }
+
+  function resolveCommittedModelFiberChain(modelBtn) {
     if (!modelBtn) return null;
     const fk = Object.keys(modelBtn).find((k) => k.startsWith('__reactFiber$'));
     const fiber = fk && ownData(modelBtn, fk);
     if (!fiber) return null;
-    const isCommittedBranch = (start, requireRoot) => {
+    const findCommittedChain = (start, requireRoot) => {
       const sn = ownData(start, 'stateNode');
-      if (sn !== undefined && sn !== modelBtn) return false;
-      for (let f = start, d = 0; f && d < FIBER_ROOT_CAP; d++) {
+      if (sn !== undefined && sn !== modelBtn) return null;
+      const visited = new Set();
+      const walk = (f, depth) => {
+        if (!f || depth >= FIBER_ROOT_CAP || visited.has(f)) return null;
+        visited.add(f);
         if (ownData(f, 'tag') === 3) {
-          return ownData(ownData(f, 'stateNode'), 'current') === f;
+          return ownData(ownData(f, 'stateNode'), 'current') === f ? [f] : null;
         }
         const parent = ownData(f, 'return');
-        if (!parent) return !requireRoot;
-        const firstChild = ownData(parent, 'child');
-        if (firstChild !== undefined) {
-          let linked = false;
-          for (let s = firstChild, h = 0; s && h < 4096; s = ownData(s, 'sibling'), h++) {
-            if (s === f) {
-              linked = true;
-              break;
-            }
-          }
-          if (!linked) return false;
+        if (!parent) return requireRoot ? null : [f];
+        const parentAlt = ownData(parent, 'alternate');
+        // Follow bailed-out shared subtrees: React may clone an ancestor (parent -> parentAlt)
+        // and reuse unchanged children (parentAlt.child === sharedChild while sharedChild.return === parent).
+        if (
+          parentAlt &&
+          parentAlt !== parent &&
+          ownData(parentAlt, 'child') !== undefined &&
+          isChildOfFiber(parentAlt, f)
+        ) {
+          const altTail = walk(parentAlt, depth + 1);
+          if (altTail) return [f, ...altTail];
         }
-        f = parent;
-      }
-      return false;
+        if (isChildOfFiber(parent, f)) {
+          const tail = walk(parent, depth + 1);
+          if (tail) return [f, ...tail];
+        }
+        return null;
+      };
+      return walk(start, 0);
     };
     const alt = ownData(fiber, 'alternate');
-    if (!alt) return isCommittedBranch(fiber, false) ? fiber : null;
-    const first = isCommittedBranch(fiber, true);
-    const second = isCommittedBranch(alt, true);
-    if (first === second) return null;
-    return second ? alt : fiber;
+    if (!alt) return findCommittedChain(fiber, false);
+    const first = findCommittedChain(fiber, true);
+    const second = findCommittedChain(alt, true);
+    if (Boolean(first) === Boolean(second)) return null;
+    return second || first;
   }
 
   function getModelFiberProps(modelBtn) {
-    const startFiber = resolveCommittedModelFiber(modelBtn);
-    for (let cur = startFiber, d = 0; cur && d < 35; cur = ownData(cur, 'return'), d++) {
-      const mp = ownData(cur, 'memoizedProps');
+    const chain = resolveCommittedModelFiberChain(modelBtn);
+    if (!chain) return null;
+    for (let i = 0; i < chain.length && i < 35; i++) {
+      const mp = ownData(chain[i], 'memoizedProps');
       if (mp && Array.isArray(mp.modelOptions) && typeof mp.setSelectedModel === 'function') {
         return mp;
       }
@@ -968,17 +996,16 @@
         const isCommit = !ev || ev.type === 'pointerup';
         if (!isCommit) {
           dragMetrics = null;
+          if (flushPendingEffortRefresh(pop)) return;
           setTarget(effortCore.codexPctFromIndex(currentIdx, count), currentIdx, false);
+          if (openEffortPop === pop && openEffortModelBtn) syncOpenEffortPopoverFromLive(openEffortModelBtn, null);
           return;
         }
         const pct = pctFromClientX(ev.clientX);
         const idx = effortCore.codexIndexFromPct(pct, count);
         dragMetrics = null;
         setTarget(effortCore.codexPctFromIndex(idx, count), idx, true);
-        if (pop._agCsPendingRefresh && openEffortPop === pop && pop.isConnected) {
-          pop._agCsPendingRefresh = false;
-          refreshOpenEffortPopover();
-        }
+        flushPendingEffortRefresh(pop);
       };
 
       track.addEventListener('pointerup', finishPointer);
@@ -1292,7 +1319,9 @@
           if (!isCommit) {
             claudeDragRect = null;
             claudeDragTrackW = 0;
+            if (flushPendingEffortRefresh(pop)) return;
             updateVisual(currentIdx / maxIdx, currentIdx, false);
+            if (openEffortPop === pop && openEffortModelBtn) syncOpenEffortPopoverFromLive(openEffortModelBtn, null);
             return;
           }
           const { nearest } = resolvePointer(ev.clientX, false);
@@ -1301,10 +1330,7 @@
           const finalIdx = wasDragging && !hadPendingMove ? lastIdx : nearest;
           lastPointerCommitAt = performance.now();
           updateVisual(finalIdx / maxIdx, finalIdx, true);
-          if (pop._agCsPendingRefresh && openEffortPop === pop && pop.isConnected) {
-            pop._agCsPendingRefresh = false;
-            refreshOpenEffortPopover();
-          }
+          flushPendingEffortRefresh(pop);
         };
         track.addEventListener('pointerup', finishDrag);
         track.addEventListener('pointercancel', finishDrag);

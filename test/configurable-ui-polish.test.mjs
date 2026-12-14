@@ -1452,3 +1452,116 @@ test('P2-02 drag preservation: refreshConfig preserves slider DOM node identity 
     }
   }
 });
+
+test('P2-01 shared bailed-out Fiber subtree: unrelated HostRoot flip preserves Effort pill, Orchestrator switch, and open popover', () => {
+  for (const withModelAlternate of [false, true]) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      const modelProps = h.modelBtn.__reactFiber$test.memoizedProps;
+      const rootContainer = { current: null };
+
+      const hostRootA = { tag: 3, stateNode: rootContainer, return: null, child: null, alternate: null };
+      const hostRootB = { tag: 3, stateNode: rootContainer, return: null, child: null, alternate: hostRootA };
+      hostRootA.alternate = hostRootB;
+
+      const parentA = { tag: 0, memoizedProps: {}, return: hostRootA, child: null, alternate: null };
+      const parentB = { tag: 0, memoizedProps: {}, return: hostRootB, child: null, alternate: parentA };
+      parentA.alternate = parentB;
+      hostRootA.child = parentA;
+      hostRootB.child = parentB;
+
+      // Shared bailed-out subtree: both parentA.child and parentB.child point to sharedChild,
+      // while sharedChild.return still points to parentA (classic React bailout).
+      const sharedChild = { tag: 0, memoizedProps: modelProps, return: parentA, child: null };
+      const modelFiber = { tag: 5, stateNode: h.modelBtn, memoizedProps: {}, return: sharedChild, alternate: null };
+      if (withModelAlternate) {
+        const staleAlt = { tag: 5, stateNode: h.modelBtn, memoizedProps: {}, return: null, alternate: modelFiber };
+        modelFiber.alternate = staleAlt;
+      }
+      sharedChild.child = modelFiber;
+      parentA.child = sharedChild;
+      parentB.child = sharedChild;
+
+      rootContainer.current = hostRootA;
+      h.modelBtn.__reactFiber$test = modelFiber;
+
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        orchestratorSwitch: true,
+        effortSliderStyle: 'chatgpt',
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      const orch = h.footer.querySelector('.ag-cs-orch-switch');
+      assert.ok(pill, `Effort pill mounts initially (alt=${withModelAlternate})`);
+      assert.ok(orch, `Orchestrator switch mounts initially (alt=${withModelAlternate})`);
+      pill.dispatch('click');
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'));
+
+      // Unrelated React render flips HostRoot A -> HostRoot B while bailing out sharedChild
+      rootContainer.current = hostRootB;
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+
+      assert.ok(h.footer.querySelector('.ag-cs-effort-switch'), `Effort pill survives shared-subtree HostRoot flip (alt=${withModelAlternate})`);
+      assert.ok(h.footer.querySelector('.ag-cs-orch-switch'), `Orchestrator switch survives shared-subtree HostRoot flip (alt=${withModelAlternate})`);
+      const pop = h.body.querySelector('.ag-cs-effort-popover');
+      assert.ok(pop, `open Effort popover survives shared-subtree HostRoot flip (alt=${withModelAlternate})`);
+
+      // Slider submission still succeeds on the shared live subtree
+      pop.querySelector('[role="slider"]').dispatch('keydown', { key: 'Home' });
+      assert.equal(h.setModelCalls.length, 1, `valid commit succeeds on shared subtree (alt=${withModelAlternate})`);
+      assert.equal(h.setModelCalls[0].value, 'm1');
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('P2-02 drag cancel: pointercancel and lostpointercapture flush deferred style switch with zero setter calls', () => {
+  const transitions = [
+    { from: 'chatgpt', to: 'claude', cancelEvent: 'pointercancel' },
+    { from: 'chatgpt', to: 'claude', cancelEvent: 'lostpointercapture' },
+    { from: 'claude', to: 'chatgpt', cancelEvent: 'pointercancel' },
+    { from: 'claude', to: 'chatgpt', cancelEvent: 'lostpointercapture' },
+  ];
+
+  for (const { from, to, cancelEvent } of transitions) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: from,
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill);
+      pill.dispatch('click');
+      const pop = h.body.querySelector('.ag-cs-effort-popover');
+      assert.ok(pop);
+      assert.equal(pop.getAttribute('data-effort-style'), from);
+
+      const slider = pop.querySelector('[role="slider"]');
+      slider.dispatch('pointerdown', { button: 0, clientX: 120, pointerId: 1 });
+      slider.dispatch('pointermove', { clientX: 165, pointerId: 1 });
+      assert.equal(pop._isEffortDragging(), true);
+
+      // Structural style change mid-drag is deferred
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortSliderStyle: to });
+      assert.equal(pop.getAttribute('data-effort-style'), from, `${from}->${to} style switch deferred during drag`);
+      assert.equal(pop._agCsPendingRefresh, true);
+
+      // Cancel drag via pointercancel / lostpointercapture => flushes deferred refresh with 0 setter calls
+      slider.dispatch(cancelEvent, { clientX: 165, pointerId: 1 });
+      assert.equal(pop.getAttribute('data-effort-style'), to, `${from}->${to} flushed on ${cancelEvent}`);
+      assert.equal(pop._agCsPendingRefresh, false);
+      assert.equal(h.setModelCalls.length, 0, `${cancelEvent} must not invoke setSelectedModel`);
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'), 'popover remains open in updated style');
+    } finally {
+      h.cleanup();
+    }
+  }
+});
