@@ -57,20 +57,34 @@ test('native host theme survives an iframe replacement and yields to a fresh hos
   assert.deepEqual([...storage.values()], ['light']);
 });
 
-test('automatic appearance is applied before preload and uses the same family after a system change', () => {
+test('automatic appearance follows cached/observed host theme with OS fallback and restores manual mode', () => {
   for (const family of ['claude', 'obsidian']) {
     const fixed = family + '-dark';
-    const { attrs, context } = loadBeforePreload(fixed, { scheme: 'light', follow: true });
+    // Cached host scheme in sessionStorage wins over opposite OS scheme on first paint
+    const cachedStorage = new Map([['agCsStudioHostScheme', 'light']]);
+    const cached = loadBeforePreload(fixed, { scheme: 'dark', storage: cachedStorage, follow: true });
+    assert.equal(cached.attrs.get('data-palette'), family);
+    assert.equal(cached.attrs.get('data-theme'), 'light');
+
+    // Without cached host scheme, first paint falls back to OS prefers-color-scheme
+    const storage = new Map();
+    const { attrs, context } = loadBeforePreload(fixed, { scheme: 'light', storage, follow: true });
     assert.equal(attrs.get('data-palette'), family);
     assert.equal(attrs.get('data-theme'), 'light');
+
+    // Fresh host signal updates palette, theme, and sessionStorage regardless of OS scheme
     vm.runInContext(themeScript + '\nsyncHostThemeAttr("#202020")', context);
-    assert.equal(attrs.get('data-palette'), family);
+    assert.equal(attrs.get('data-palette'), fixed);
+    assert.equal(attrs.get('data-theme'), 'dark');
+    assert.equal(storage.get('agCsStudioHostScheme'), 'dark');
+
     context.currentConfig = { palette: fixed, paletteFollowSystem: true };
     context.window.matchMedia = q => ({ matches: q.includes('dark') });
     vm.runInContext('syncHostThemeAttr("#ffffff")', context);
-    assert.equal(attrs.get('data-palette'), fixed);
-    assert.equal(attrs.get('data-theme'), 'dark');
-    context.window.matchMedia = () => ({ matches: false });
+    assert.equal(attrs.get('data-palette'), family);
+    assert.equal(attrs.get('data-theme'), 'light');
+    assert.equal(storage.get('agCsStudioHostScheme'), 'light');
+
     context.currentConfig.paletteFollowSystem = false;
     vm.runInContext('syncHostThemeAttr()', context);
     assert.equal(attrs.get('data-palette'), fixed, 'remember manual dark when follow is turned off');

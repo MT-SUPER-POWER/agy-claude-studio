@@ -11,18 +11,22 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 const cdp = require('../src/cdp.js');
 
-test('system appearance keeps the selected palette, restores manual mode, and leaves no listeners', t => {
-  const { win: w, timers } = createPaletteWindow();
+test('system appearance follows Antigravity host theme with OS fallback, restores manual mode, and leaves no listeners', t => {
+  const { win: w, body, observers, timers } = createPaletteWindow();
   const frames = [];
   w.requestAnimationFrame = fn => frames.push(fn);
   const listeners = new Set();
   const dark = {
-    matches: false,
+    matches: true,
     addEventListener: (type, fn) => { if (type === 'change') listeners.add(fn); },
     removeEventListener: (type, fn) => { if (type === 'change') listeners.delete(fn); },
   };
   w.matchMedia = query => query === '(prefers-color-scheme: dark)' ? dark : { matches: false };
   const palette = () => w.document.documentElement.getAttribute('data-ag-cs-palette');
+  const flushObs = () => {
+    for (const obs of observers) obs.cb?.([]);
+    for (const run of frames.splice(0)) run();
+  };
   const cfg = { ...cdp.DEFAULT_CONFIG, palette: 'claude-dark', mascot: 'off' };
   t.after(() => {
     w.__agClaudeStudio?.destroy();
@@ -33,18 +37,37 @@ test('system appearance keeps the selected palette, restores manual mode, and le
   assert.equal(vm.runInNewContext(cdp.buildInjectExpression(cfg), w).status, 'ok');
   assert.equal(palette(), 'claude-dark');
   assert.equal(listeners.size, 0);
+
+  // Host theme-light takes precedence over OS dark when paletteFollowSystem is true
   const auto = { ...cfg, paletteFollowSystem: true };
   w.__agClaudeStudio.refreshConfig(auto);
   assert.equal(palette(), 'claude');
   assert.equal(listeners.size, 1);
-  dark.matches = true;
-  for (const fn of listeners) fn({ matches: true });
-  for (const run of frames.splice(0)) run();
+
+  // Switching Antigravity host class to theme-dark updates the effective palette via observer
+  body.className = 'theme-dark';
+  flushObs();
   assert.equal(palette(), 'claude-dark');
+
   w.__agClaudeStudio.refreshConfig({ ...auto, palette: 'obsidian' });
   assert.equal(palette(), 'obsidian-dark');
   assert.equal(w.__agClaudeStudio.getState().cfg.palette, 'obsidian');
   assert.equal(listeners.size, 1);
+
+  body.className = 'theme-light';
+  flushObs();
+  assert.equal(palette(), 'obsidian');
+
+  // Without an explicit host theme class, system appearance falls back to OS prefers-color-scheme
+  body.className = '';
+  dark.matches = false;
+  w.__agClaudeStudio.refreshConfig({ ...auto, palette: 'obsidian' });
+  assert.equal(palette(), 'obsidian');
+  dark.matches = true;
+  for (const fn of listeners) fn({ matches: true });
+  for (const run of frames.splice(0)) run();
+  assert.equal(palette(), 'obsidian-dark');
+
   w.__agClaudeStudio.refreshConfig({ ...cfg, palette: 'obsidian' });
   assert.equal(palette(), 'obsidian');
   assert.equal(listeners.size, 0);
@@ -295,6 +318,7 @@ function createPaletteWindow() {
 
   const storage = new Map();
   const timers = new Set();
+  const observers = [];
   const doc = {
     documentElement: html,
     head,
@@ -326,7 +350,11 @@ function createPaletteWindow() {
     removeEventListener() {},
     requestAnimationFrame: () => 1,
     cancelAnimationFrame: () => {},
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; observers.push(this); }
+      observe() {}
+      disconnect() {}
+    },
     ResizeObserver: class { observe() {} disconnect() {} },
     HTMLElement: Object,
     Element: Object,
@@ -343,7 +371,7 @@ function createPaletteWindow() {
   };
   win.window = win;
   win.globalThis = win;
-  return { win, html, body, modelBtn, effortSpan, timers };
+  return { win, html, body, modelBtn, effortSpan, observers, timers };
 }
 
 test('ui-runtime treats claude-dark and obsidian-dark as dark theme even under body.theme-light', async () => {

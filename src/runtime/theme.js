@@ -63,10 +63,30 @@
     }
   }
 
+  function readExplicitHostTheme() {
+    const b = document.body?.classList;
+    const h = document.documentElement?.classList;
+    if (b?.contains('theme-light') || b?.contains('light-theme') || b?.contains('light')) return 'light';
+    if (b?.contains('theme-dark') || b?.contains('dark') || b?.contains('dark-theme')) return 'dark';
+    if (h?.contains('theme-light') || h?.contains('light-theme') || h?.contains('light')) return 'light';
+    if (h?.contains('theme-dark') || h?.contains('dark') || h?.contains('dark-theme')) return 'dark';
+    const bTheme = String(document.body?.getAttribute?.('data-theme') || '').trim().toLowerCase();
+    if (bTheme === 'light' || bTheme === 'dark') return bTheme;
+    const hTheme = String(document.documentElement?.getAttribute?.('data-theme') || '').trim().toLowerCase();
+    if (hTheme === 'light' || hTheme === 'dark') return hTheme;
+    return '';
+  }
+
   function getEffectivePalette() {
     const palette = normalizePaletteId(runtime.cfg?.palette);
-    if (!systemPaletteQuery || palette === 'host' || runtime.cfg?.paletteFollowSystem !== true) return palette;
-    return palette.replace(/-dark$/, '') + (systemPaletteQuery.matches ? '-dark' : '');
+    if (palette === 'host' || runtime.cfg?.paletteFollowSystem !== true) return palette;
+    const hostTheme = readExplicitHostTheme();
+    const isDark = hostTheme
+      ? hostTheme === 'dark'
+      : systemPaletteQuery
+        ? systemPaletteQuery.matches
+        : typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    return palette.replace(/-dark$/, '') + (isDark ? '-dark' : '');
   }
 
   function getPaletteDisplayName(val, lang) {
@@ -358,13 +378,7 @@
   }
 
   function detectHostTheme() {
-    const b = document.body?.classList;
-    const h = document.documentElement?.classList;
-    if (b?.contains('theme-light') || b?.contains('light-theme') || b?.contains('light')) return 'light';
-    if (b?.contains('theme-dark') || b?.contains('dark') || b?.contains('dark-theme')) return 'dark';
-    if (h?.contains('theme-light') || h?.contains('light-theme') || h?.contains('light')) return 'light';
-    if (h?.contains('theme-dark') || h?.contains('dark') || h?.contains('dark-theme')) return 'dark';
-    return 'dark';
+    return readExplicitHostTheme() || 'dark';
   }
 
   function isDarkTheme() {

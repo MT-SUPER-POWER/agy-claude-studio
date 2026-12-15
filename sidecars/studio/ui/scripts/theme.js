@@ -78,6 +78,33 @@
       return palette === 'claude' || palette === 'obsidian';
     }
 
+    function resolveFollowedHostScheme(overrideBg) {
+      if (lastHostThemeHint === 'light' || lastHostThemeHint === 'dark') {
+        return { scheme: lastHostThemeHint, observed: true };
+      }
+      const injectedBg = readInjectedBackgroundVar();
+      for (const cand of [overrideBg, injectedBg, lastHostThemeBg]) {
+        const lum = parseColorLuminance(cand);
+        if (lum !== null) {
+          return { scheme: lum < 140 ? 'dark' : 'light', observed: true };
+        }
+      }
+      const bCls = document.body?.className || '';
+      const hCls = document.documentElement?.className || '';
+      if (/\btheme-light\b|\blight-theme\b/i.test(bCls + ' ' + hCls)) return { scheme: 'light', observed: true };
+      if (/\btheme-dark\b|\bdark-theme\b/i.test(bCls + ' ' + hCls)) return { scheme: 'dark', observed: true };
+      if (cachedHostScheme === 'light' || cachedHostScheme === 'dark') {
+        return { scheme: cachedHostScheme, observed: false };
+      }
+      if (typeof window.matchMedia === 'function') {
+        return {
+          scheme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+          observed: false,
+        };
+      }
+      return { scheme: 'dark', observed: false };
+    }
+
     function syncHostThemeAttr(overrideBg) {
       if (typeof overrideBg === 'string' && overrideBg.trim()) {
         lastHostThemeBg = overrideBg.trim();
@@ -86,8 +113,10 @@
       const follow = currentConfig?.palette
         ? currentConfig.paletteFollowSystem === true
         : document.documentElement.getAttribute?.('data-initial-follow-system') === '1';
-      if (follow && palette !== 'host' && typeof window.matchMedia === 'function') {
-        palette = palette.replace(/-dark$/, '') + (window.matchMedia('(prefers-color-scheme: dark)').matches ? '-dark' : '');
+      if (follow && palette !== 'host') {
+        const resolved = resolveFollowedHostScheme(overrideBg);
+        if (resolved.observed) applyObservedHostScheme(resolved.scheme);
+        palette = palette.replace(/-dark$/, '') + (resolved.scheme === 'dark' ? '-dark' : '');
       }
       try {
         if (isExplicitDarkPalette(palette)) {
