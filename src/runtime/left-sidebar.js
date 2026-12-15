@@ -34,6 +34,8 @@
   let maximizeGen = 0;
   let exitAuxTimer = null;
   let exitAuxGen = 0;
+  let openChatGen = 0;
+  let openChatPending = false;
   let chatSessionActive = false;
   let collapsedLeftOnEnter = false;
   let maximizedOnEnter = false;
@@ -45,9 +47,15 @@
       collapsedLeftOnEnter ||
       maximizedOnEnter ||
       openedAuxOnEnter ||
+      openChatPending ||
       maximizeTimer !== null ||
       exitAuxTimer !== null
     );
+  }
+
+  function invalidateOpenChatOp() {
+    openChatGen += 1;
+    openChatPending = false;
   }
 
   function resetChatSessionState() {
@@ -55,6 +63,21 @@
     collapsedLeftOnEnter = false;
     maximizedOnEnter = false;
     openedAuxOnEnter = false;
+  }
+
+  function reconcileChatSessionState() {
+    if (collapsedLeftOnEnter && isLeftSidebarOpen()) {
+      collapsedLeftOnEnter = false;
+    }
+    if (
+      chatSessionActive &&
+      !openChatPending &&
+      maximizeTimer === null &&
+      !isHostAuxMaximized() &&
+      !isChatBrowserActive()
+    ) {
+      resetChatSessionState();
+    }
   }
 
   function chatTipText() {
@@ -507,6 +530,7 @@
 
   function exitChatMode() {
     if (runtime.destroyed) return false;
+    invalidateOpenChatOp();
     clearMaximizeRetry();
     clearExitAuxRetry();
     let acted = false;
@@ -551,6 +575,8 @@
   }
 
   function restoreChatSessionOnDisableOrTeardown({ isTeardown = false } = {}) {
+    reconcileChatSessionState();
+    invalidateOpenChatOp();
     clearMaximizeRetry();
     const hadSession = chatSessionActive || collapsedLeftOnEnter || maximizedOnEnter || openedAuxOnEnter;
     if (!hadSession) {
@@ -605,18 +631,21 @@
 
   function tryClickNativeMaximize(gen, attemptIndex) {
     if (gen !== maximizeGen || runtime.destroyed || !runtime.cfg.sidebarExtensionsSection) return;
-    if (isHostAuxMaximized()) {
+    const chatActive = isChatBrowserActive();
+    if (isHostAuxMaximized() && chatActive) {
       runtime.scheduleSync?.();
       return;
     }
-    const maxBtn = document.querySelector('[data-testid="toggle-maximize-pane"]');
-    if (maxBtn && typeof maxBtn.click === 'function' && !maxBtn.disabled) {
-      try {
-        maxBtn.click();
-        maximizedOnEnter = true;
-      } catch {}
-      runtime.scheduleSync?.();
-      return;
+    if (chatActive && !isHostAuxMaximized()) {
+      const maxBtn = document.querySelector('[data-testid="toggle-maximize-pane"]');
+      if (maxBtn && typeof maxBtn.click === 'function' && !maxBtn.disabled) {
+        try {
+          maxBtn.click();
+          maximizedOnEnter = true;
+        } catch {}
+        runtime.scheduleSync?.();
+        return;
+      }
     }
     const nextIdx = attemptIndex + 1;
     if (nextIdx < MAXIMIZE_RETRY_DELAYS.length) {
@@ -624,12 +653,18 @@
         maximizeTimer = null;
         tryClickNativeMaximize(gen, nextIdx);
       }, MAXIMIZE_RETRY_DELAYS[nextIdx]);
+      return;
+    }
+    if (!chatActive) {
+      const restored = restoreLeftSidebarAfterChat();
+      resetChatSessionState();
+      if (restored) runtime.scheduleSync?.();
     }
   }
 
   function scheduleNativeMaximize() {
     clearMaximizeRetry();
-    if (isHostAuxMaximized()) return;
+    if (isHostAuxMaximized() && isChatBrowserActive()) return;
     const gen = maximizeGen;
     maximizeTimer = setTimeout(() => {
       maximizeTimer = null;
@@ -710,9 +745,20 @@
     return false;
   }
 
+  function enterChatSessionAfterOpen({ wasAuxClosed = false } = {}) {
+    if (runtime.destroyed || !runtime.cfg.sidebarExtensionsSection) return false;
+    chatSessionActive = true;
+    if (wasAuxClosed) openedAuxOnEnter = true;
+    collapseLeftSidebarForChat();
+    scheduleNativeMaximize();
+    runtime.scheduleSync?.();
+    return true;
+  }
+
   function openNativeBrowserChat() {
     if (runtime.destroyed || !runtime.cfg.sidebarExtensionsSection) return false;
     clearExitAuxRetry();
+    invalidateOpenChatOp();
     // Clicking Chat again while already in maximized Gemini Chat toggles back cleanly.
     if (isHostAuxMaximized() && isChatBrowserActive()) {
       return exitChatMode();
@@ -745,13 +791,35 @@
       const wasAuxClosed = Boolean(auxBefore && auxBefore.getAttribute('data-aux-pane-open') === 'false');
       try {
         const opened = opener(GEMINI_CHAT_URL);
-        if (opened !== false) {
-          chatSessionActive = true;
-          if (wasAuxClosed) openedAuxOnEnter = true;
-          collapseLeftSidebarForChat();
-          scheduleNativeMaximize();
-          runtime.scheduleSync?.();
+        if (opened && typeof opened.then === 'function') {
+          const gen = openChatGen;
+          openChatPending = true;
+          opened.then(
+            res => {
+              if (gen !== openChatGen) return;
+              openChatPending = false;
+              if (runtime.destroyed || !runtime.cfg.sidebarExtensionsSection) return;
+              if (res === false) {
+                restoreLeftSidebarAfterChat();
+                resetChatSessionState();
+                openExternalUrl(GEMINI_CHAT_URL);
+                return;
+              }
+              enterChatSessionAfterOpen({ wasAuxClosed });
+            },
+            () => {
+              if (gen !== openChatGen) return;
+              openChatPending = false;
+              if (runtime.destroyed || !runtime.cfg.sidebarExtensionsSection) return;
+              restoreLeftSidebarAfterChat();
+              resetChatSessionState();
+              openExternalUrl(GEMINI_CHAT_URL);
+            }
+          );
           return true;
+        }
+        if (opened !== false) {
+          return enterChatSessionAfterOpen({ wasAuxClosed });
         }
       } catch {}
     }
@@ -820,6 +888,7 @@
   }
 
   function syncSection(left) {
+    reconcileChatSessionState();
     if (!runtime.cfg.sidebarExtensionsSection) {
       removeSectionNode();
       restoreChatSessionOnDisableOrTeardown({ isTeardown: false });

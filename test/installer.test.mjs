@@ -405,6 +405,10 @@ test('Windows C# sources define native plugin installer contract and stay strict
   assert.ok(csSetup.includes('SetHostPluginEnabled'));
   assert.ok(csSetup.includes('ValidateStudioInstallTarget'));
   assert.ok(csSetup.includes('ValidateStudioUninstallTarget'));
+  const uninstall = csSetup.slice(csSetup.indexOf('string installDir = ValidateStudioUninstallTarget'));
+  assert.match(uninstall, /Directory\.Delete\(installDir, true\)[\s\S]*bool dirStillExists[\s\S]*if \(failures.Count == 0 && !opts.NoAutostart\)[\s\S]*DeleteSubKeyTree\(UninstallRegSubKey/);
+  const atomic = csSetup.slice(csSetup.indexOf('private static void WriteHostConfigAtomic'), csSetup.indexOf('private static HostPluginStateSnapshot CaptureHostPluginState'));
+  assert.match(atomic, /try\s*\{\s*File\.WriteAllText[\s\S]*File\.Move[\s\S]*finally\s*\{\s*try \{ File\.Delete\(tmpPath\)/);
   assert.ok(csSetup.includes('GetFinalPathNameByHandleW'));
 
   const csFiles = listCsFiles(path.join(ROOT_DIR, 'installer'));
@@ -1104,6 +1108,21 @@ test(
         setTimeout(resolve, 2000);
       });
       lockHolder = null;
+
+      assert.equal(fs.existsSync(path.join(customStudioDir, 'plugin.json')), false);
+      const unrelated = path.join(customStudioDir, 'unrelated.txt');
+      fs.writeFileSync(unrelated, 'keep');
+      const retryOut = path.join(workDir, 'out-retry.json');
+      await assert.rejects(runExe(installerExe,
+        ['--uninstall', '--silent', '--no-autostart', '--install-dir', customStudioDir, '--cdp-port', '1', '--out', retryOut],
+        20000, testEnv));
+      assert.equal(fs.readFileSync(unrelated, 'utf8'), 'keep');
+      fs.unlinkSync(unrelated);
+      await runExe(installerExe,
+        ['--uninstall', '--silent', '--no-autostart', '--install-dir', customStudioDir, '--cdp-port', '1', '--out', retryOut],
+        20000, testEnv);
+      assert.equal(JSON.parse(fs.readFileSync(retryOut, 'utf8')).ok, true);
+      assert.equal(fs.existsSync(customStudioDir), false);
 
       // Re-install so plugin.json exists cleanly, then verify uninstall with corrupted host config reports ok:false
       await runExe(

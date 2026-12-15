@@ -547,17 +547,24 @@ function applyScriptProxyEnv(
 function scriptChildEnv(dataDir, { baseEnv = process.env, platform = process.platform, readSystemProxy = readWindowsSystemProxy } = {}) {
   const env = { ...baseEnv };
   for (const key of Object.keys(env)) {
-    if (key.toUpperCase().startsWith('ANTIGRAVITY_SIDECAR_')) delete env[key];
+    if (/^ANTIGRAVITY_(?:SIDECAR_|AUTH_|CSRF_TOKEN$)/i.test(key)) delete env[key];
   }
   applyScriptProxyEnv(env, { platform, readSystemProxy });
   return { ...env, PLUGIN_DATA: dataDir, AGY_CLAUDE_STUDIO_DATA_DIR: dataDir };
 }
 
-function clipTail(bufs, maxBytes = MAX_OUTPUT_BYTES) {
+function clipTail(bufs, maxBytes = MAX_OUTPUT_BYTES, redact = (s) => s) {
   const full = Buffer.concat(bufs);
-  if (full.length <= maxBytes) return { text: full.toString('utf8'), truncated: false };
+  const redacted = redact(full.toString('utf8'));
+  const redactedBuf = Buffer.from(redacted, 'utf8');
+  if (full.length <= maxBytes && redactedBuf.length <= maxBytes) {
+    return { text: redacted, truncated: false };
+  }
+  const tailBuf = redactedBuf.length > maxBytes
+    ? redactedBuf.subarray(redactedBuf.length - maxBytes)
+    : redactedBuf;
   return {
-    text: '…[truncated]\n' + full.subarray(full.length - maxBytes).toString('utf8'),
+    text: '…[truncated]\n' + tailBuf.toString('utf8'),
     truncated: true,
   };
 }
@@ -611,6 +618,11 @@ function runCustomScript(dataDir, id, options = {}) {
   const startedAt = Date.now();
 
   return new Promise((resolveRun) => {
+    const secrets = Object.entries(process.env)
+      .filter(([key, value]) => /^ANTIGRAVITY_(?:SIDECAR_TOKEN$|CSRF_TOKEN$|AUTH_)/i.test(key) && typeof value === 'string' && value.length > 0)
+      .map(([, value]) => value)
+      .sort((a, b) => b.length - a.length);
+    const redact = (text) => secrets.reduce((s, secret) => s.replaceAll(secret, '[REDACTED]'), text);
     const outChunks = [];
     const errChunks = [];
     let outBytes = 0;
@@ -632,7 +644,7 @@ function runCustomScript(dataDir, id, options = {}) {
       resolveRun({
         ok: false,
         error: 'spawn_failed',
-        message: err?.message || String(err),
+        message: redact(err?.message || String(err)),
       });
       return;
     }
@@ -671,12 +683,13 @@ function runCustomScript(dataDir, id, options = {}) {
       settled = true;
       clearTimeout(timer);
       const durationMs = Date.now() - startedAt;
-      const outRes = clipTail(outChunks);
-      const errRes = clipTail(errChunks);
-      const stderrText = spawnErr ? `${errRes.text}\n${spawnErr.message || spawnErr}`.trim() : errRes.text;
+      const outRes = clipTail(outChunks, MAX_OUTPUT_BYTES, redact);
+      const errRes = clipTail(errChunks, MAX_OUTPUT_BYTES, redact);
+      const stdoutText = outRes.text;
+      const stderrText = redact(spawnErr ? `${errRes.text}\n${spawnErr.message || spawnErr}`.trim() : errRes.text);
       const code = typeof exitCode === 'number' ? exitCode : -1;
       const ok = !timedOut && !spawnErr && code === 0;
-      const summary = buildSummaryLine(outRes.text, stderrText, code, timedOut);
+      const summary = buildSummaryLine(stdoutText, stderrText, code, timedOut);
 
       // Persist latest run stats back into scripts.json
       const freshList = readScriptsConfig(dataDir);
@@ -701,7 +714,7 @@ function runCustomScript(dataDir, id, options = {}) {
         exitCode: code,
         timedOut,
         durationMs,
-        stdout: outRes.text,
+        stdout: stdoutText,
         stderr: stderrText,
         truncated: outRes.truncated || errRes.truncated,
         summary,

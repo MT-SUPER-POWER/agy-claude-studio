@@ -548,7 +548,7 @@
       }
       let callTs = null;
       for (let k = 0; k < sIndices.length; k++) {
-        const hit = stepTimeByRealIdx.get(sIndices[k]) || stepTime.get(sIndices[k]);
+        const hit = stepTimeByRealIdx.get(sIndices[k]) || (stepOffset === 0 ? stepTime.get(sIndices[k]) : null);
         if (hit) {
           callTs = hit;
           break;

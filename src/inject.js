@@ -75,7 +75,7 @@ function log(...args) {
 }
 
 function shortTitle(page) {
-  const t = page.title || page.url;
+  const t = page.title || page.url || page.id || 'unknown';
   return t.length > 60 ? t.slice(0, 57) + '...' : t;
 }
 
@@ -148,8 +148,9 @@ async function injectOnce({ log: outLog = log, cdp = cdpApi } = {}) {
   let failed = 0;
   let lastError = null;
   for (const page of pages) {
-    const session = await cdp.CdpSession.connect(page.webSocketDebuggerUrl);
+    let session;
     try {
+      session = await cdp.CdpSession.connect(page.webSocketDebuggerUrl);
       if (!enabled()) break;
       await session.evaluate('delete globalThis.__agCsOverrideConfig');
       const res = await session.evaluate(expr);
@@ -170,11 +171,11 @@ async function injectOnce({ log: outLog = log, cdp = cdpApi } = {}) {
       lastError = err;
       outLog(`[!] ${shortTitle(page)} 注入失败: ${err?.message || err}`);
     } finally {
-      session.close();
+      session?.close();
     }
   }
-  if (failed > 0 && injected === 0 && skipped === 0 && lastError) {
-    throw lastError;
+  if (failed > 0 && injected === 0) {
+    throw lastError || new Error('inject_failed');
   }
   return failed > 0 ? { port, injected, skipped, failed } : { port, injected, skipped };
 }
@@ -858,6 +859,7 @@ async function watch({
     reloadTimer = setTimeout(async () => {
       let refreshOnly = false;
       try {
+        delete require.cache[require.resolve('./usage-core.js')];
         delete require.cache[require.resolve('./cdp')];
         cdpApi = require('./cdp');
         currentConfig = cdpApi.readConfig();

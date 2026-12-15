@@ -845,16 +845,66 @@
     return String(str || '').replace(/[\u200B\uFEFF\u00A0]/g, ' ').replace(/\s+/g, ' ').trim();
   }
 
-  const recentFilledCompactPlans = new Set();
+  const recentFilledCompactByEditor = new WeakMap();
 
-  function rememberFilledCompactPlan(text) {
-    const norm = normalizeComposerWhitespace(text);
-    if (!norm) return;
-    recentFilledCompactPlans.add(norm);
-    if (recentFilledCompactPlans.size > 12) {
-      const oldest = recentFilledCompactPlans.values().next().value;
-      if (oldest) recentFilledCompactPlans.delete(oldest);
+  function resolveEditorConvoId(ed) {
+    if (!ed) return '';
+    try {
+      return resolveElementConversationId(ed) || '';
+    } catch {
+      return '';
     }
+  }
+
+  function rememberFilledCompactPlan(ed, text, { hasCompactChip = true, convoId = '' } = {}) {
+    if (!ed || typeof ed !== 'object') return;
+    const norm = normalizeComposerWhitespace(text);
+    if (!norm) {
+      recentFilledCompactByEditor.delete(ed);
+      return;
+    }
+    recentFilledCompactByEditor.set(ed, {
+      convoId: convoId || resolveEditorConvoId(ed),
+      text: norm,
+      hasCompactChip: Boolean(hasCompactChip),
+    });
+  }
+
+  function getRecentFilledCompactForEditor(ed) {
+    if (!ed || typeof ed !== 'object') return null;
+    const rec = recentFilledCompactByEditor.get(ed);
+    if (!rec) return null;
+    const curConvoId = resolveEditorConvoId(ed);
+    if (rec.convoId && curConvoId && !sameCascadeId(rec.convoId, curConvoId)) {
+      recentFilledCompactByEditor.delete(ed);
+      return null;
+    }
+    if ((rec.convoId && !curConvoId) || (!rec.convoId && curConvoId)) {
+      recentFilledCompactByEditor.delete(ed);
+      return null;
+    }
+    return rec;
+  }
+
+  function isEditorRecentCompactPlan(ed, normText, { hasCompactChip = true } = {}) {
+    if (!normText) return false;
+    const rec = getRecentFilledCompactForEditor(ed);
+    if (!rec) return false;
+    return rec.hasCompactChip === Boolean(hasCompactChip) && rec.text === normText;
+  }
+
+  function getKnownAiCompactDirectiveTexts() {
+    const out = new Set();
+    const add = (val) => {
+      const norm = normalizeComposerWhitespace(val);
+      if (norm) out.add(norm);
+    };
+    const curUi = uiText(getLang());
+    for (const ui of [curUi, uiText('en')]) {
+      if (!ui) continue;
+      add(ui.compactPresetAi || 'Do not call any tools or edit files. Based on this conversation, tailor a /compact directive for me: first summarize in 2–3 brief lines what to drop and what active context to keep, then output the final compaction prompt verbatim inside a fenced code block tagged `compact-prompt` (omit any leading `/compact` prefix, keep it around 120–240 words, and end with: "After compaction, briefly confirm and wait for instructions; do not auto-start work or treat re-attached prior screenshots/attachments as new requests.").');
+    }
+    return out;
   }
 
   function getKnownCompactPresetTexts() {
@@ -866,7 +916,6 @@
     const curUi = uiText(getLang());
     add(resolveCompactPresetText(curUi));
     add(runtime.cfg?.compactCustomText);
-    for (const saved of recentFilledCompactPlans) out.add(saved);
     for (const ui of [curUi, uiText('en')]) {
       if (!ui) continue;
       add(ui.compactPresetClean || 'Drop verbose tool I/O, full logs, finished-task trial-and-error and process chatter, and processed image/video details (keep conclusions only; for active unfinished tasks, extract key visual/content points into text first). Keep core business/architecture context, finalized decisions, user preferences, rejected options with reasons, key constraints, open questions, and TODOs. After compaction, briefly confirm and wait for instructions; do not auto-start work or treat re-attached prior screenshots/attachments as new requests.');
@@ -1159,13 +1208,18 @@
       return { state: 'draft', cmd: '', hasLexical: doc.hasLexical };
     }
     if (doc.isEmpty) {
+      if (ed && typeof ed === 'object') recentFilledCompactByEditor.delete(ed);
       return { state: 'empty', cmd: '', hasLexical: doc.hasLexical };
     }
     if (!doc.hasExtraNodes && doc.slashCount === 1 && doc.slashAtStart) {
       if (doc.bodyText === '') {
         return { state: 'standalone_slash', cmd: doc.slashCmd, hasPreset: false, hasLexical: doc.hasLexical };
       }
-      if (doc.slashCmd === 'compact' && getKnownCompactPresetTexts().has(doc.bodyText)) {
+      if (
+        doc.slashCmd === 'compact' &&
+        (getKnownCompactPresetTexts().has(doc.bodyText) ||
+          isEditorRecentCompactPlan(ed, doc.bodyText, { hasCompactChip: true }))
+      ) {
         return { state: 'standalone_slash', cmd: 'compact', hasPreset: true, hasLexical: doc.hasLexical };
       }
     }
@@ -2594,7 +2648,11 @@
         const tid = setTimeout(() => {
           op.timers.delete(tid);
           if (op.settled) return;
-          fn();
+          try {
+            fn();
+          } catch {
+            if (!op.settled) op.finish({ ok: false, reason: 'error' });
+          }
         }, delayMs);
         op.timers.add(tid);
         return tid;
@@ -2604,7 +2662,11 @@
         const rid = requestAnimationFrame(() => {
           op.rafs.delete(rid);
           if (op.settled) return;
-          fn();
+          try {
+            fn();
+          } catch {
+            if (!op.settled) op.finish({ ok: false, reason: 'error' });
+          }
         });
         op.rafs.add(rid);
         return rid;
@@ -2758,6 +2820,7 @@
       notify({ ok: false, reason: 'no_editor' });
       return false;
     }
+    let op = null;
     try {
       const ui = uiText(getLang());
       const hasCustomOverride = typeof opts?.customPrompt === 'string';
@@ -2778,8 +2841,15 @@
           ed.focus();
           return true;
         }
+        const aiDocState = inspectComposerDocument(ed);
         const slashState = classifyComposerSlashState(ed);
-        if (slashState.state === 'draft' && !getKnownCompactPresetTexts().has(curNorm)) {
+        const isKnownPlainAiDirective =
+          !aiDocState.isComposing &&
+          !aiDocState.hasExtraNodes &&
+          aiDocState.slashCount === 0 &&
+          (getKnownAiCompactDirectiveTexts().has(curNorm) ||
+            isEditorRecentCompactPlan(ed, curNorm, { hasCompactChip: false }));
+        if (slashState.state === 'draft' && !isKnownPlainAiDirective) {
           try {
             ed.focus?.();
           } catch {}
@@ -2788,14 +2858,17 @@
         if (slashState.state !== 'empty') {
           clearComposerEditor(ed);
         }
-        return insertPlainTextIntoComposer(ed, aiText);
+        const insertedAi = insertPlainTextIntoComposer(ed, aiText);
+        if (insertedAi) {
+          rememberFilledCompactPlan(ed, aiText, { hasCompactChip: false, convoId: ownerCtx?.ownerCid || '' });
+        }
+        return insertedAi;
       }
 
       const requireCompactEnhance = Boolean(hasCustomOverride || autoSubmit || opts?.ownerEntry);
-      const op = createCompactOp(ed, opts?.ownerEntry || null, opts?.onResult, { requireCompactEnhance });
+      op = createCompactOp(ed, opts?.ownerEntry || null, opts?.onResult, { requireCompactEnhance });
       const presetText = hasCustomOverride ? normalizeCompactPlanPrompt(opts.customPrompt) : resolveCompactPresetText(ui);
       const normPresetText = normalizeComposerWhitespace(presetText);
-      if (hasCustomOverride && presetText) rememberFilledCompactPlan(presetText);
       const convoIsRunning = Boolean(hasActiveComposerRunning(scopedBox) || resolveCardConvoData(card)?.isRunning);
       if (autoSubmit && convoIsRunning) {
         op.finish({ ok: false, reason: 'busy' });
@@ -2819,9 +2892,16 @@
         return true;
       };
 
+      const recordFilledPlanIfPresent = () => {
+        if (presetText) {
+          rememberFilledCompactPlan(ed, presetText, { hasCompactChip: true, convoId: ownerCtx?.ownerCid || '' });
+        }
+      };
+
       const finishAfterInsert = () => {
         if (!guardAlive()) return;
         if (!autoSubmit) {
+          recordFilledPlanIfPresent();
           op.finish({ ok: true, action: 'filled' });
           return;
         }
@@ -2843,6 +2923,7 @@
             if (!guardAlive()) return;
             try {
               sendBtn.click();
+              recentFilledCompactByEditor.delete(ed);
               op.finish({ ok: true, action: 'sent' });
               return;
             } catch {}
@@ -2850,6 +2931,7 @@
           if (sIdx < submitDelays.length) {
             op.scheduleTimeout(trySubmit, submitDelays[sIdx++]);
           } else if (check.status === 'ready') {
+            recordFilledPlanIfPresent();
             op.finish({ ok: false, reason: 'send_fallback' });
           } else {
             op.finish({ ok: false, reason: 'insert_failed' });
@@ -2869,9 +2951,17 @@
         docState.slashCount === 1 &&
         docState.slashCmd === 'compact' &&
         docState.slashAtStart;
+      const isKnownPlainAiDirective =
+        !docState.isComposing &&
+        !docState.hasExtraNodes &&
+        docState.slashCount === 0 &&
+        (getKnownAiCompactDirectiveTexts().has(curNorm) ||
+          isEditorRecentCompactPlan(ed, curNorm, { hasCompactChip: false }));
       const isKnownCompactText =
-        knownPresets.has(curNorm) ||
-        (hasOnlyCompactSlash && knownPresets.has(docState.bodyText));
+        isKnownPlainAiDirective ||
+        (hasOnlyCompactSlash &&
+          (knownPresets.has(docState.bodyText) ||
+            isEditorRecentCompactPlan(ed, docState.bodyText, { hasCompactChip: true })));
       const alreadyHasSamePlan =
         hasOnlyCompactSlash &&
         Boolean(normPresetText) &&
@@ -2973,7 +3063,8 @@
       op.scheduleTimeout(runAttempt, delays[step++]);
       return true;
     } catch {
-      notify({ ok: false, reason: 'error' });
+      if (op && !op.settled) op.finish({ ok: false, reason: 'error' });
+      else notify({ ok: false, reason: 'error' });
       return false;
     }
   }

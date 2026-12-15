@@ -1760,3 +1760,80 @@ test('concurrent loadLiveTasks during idle poll + wakeup hint keeps 800ms fresh 
   const steadyTimerId = vm.runInContext('chatPollTimer', ctx);
   assert.equal(activeTimers.get(steadyTimerId)?.delay, 20000, 'after confirm settles idle, returns to steady 20s poll');
 });
+
+test('custom scripts strip host credentials and redact both streams and persisted summary', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-script-redact-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tokens = { ANTIGRAVITY_CSRF_TOKEN: 'mock.csrf$123', ANTIGRAVITY_SIDECAR_TOKEN: 'mock.sidecar$456' };
+  const filename = require.resolve('../src/scripts-core.js');
+  const localRequire = createRequire(filename);
+  const runner = {};
+  let childEnv;
+  function spawn(cmd, args, options) {
+    childEnv = options.env;
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+    queueMicrotask(() => {
+      for (const stream of [child.stdout, child.stderr]) {
+        stream.emit('data', 'mock.');
+        stream.emit('data', 'csrf$123 mock.sidecar$456');
+      }
+      child.emit('close', 0);
+    });
+    return child;
+  }
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    module: runner, Buffer, setTimeout, clearTimeout,
+    process: { env: tokens, platform: 'linux', execPath: process.execPath, cwd: () => dir },
+    require: id => id === 'node:child_process' ? { spawn } : localRequire(id),
+  });
+  const env = scriptsCore.scriptChildEnv(dir, { platform: 'linux', baseEnv: {
+    antigravity_csrf_token: 'secret', Antigravity_Auth_Key: 'secret', PATH: 'bin', NODE_OPTIONS: '--no-warnings',
+  } });
+  assert.equal(env.antigravity_csrf_token, undefined);
+  assert.equal(env.Antigravity_Auth_Key, undefined);
+  assert.equal(env.PATH, 'bin');
+  assert.equal(env.NODE_OPTIONS, '--no-warnings');
+  const scriptPath = path.join(dir, 'echo.mjs');
+  fs.writeFileSync(scriptPath, '');
+  const { script } = scriptsCore.upsertCustomScript(dir, { name: 'echo', scriptPath });
+  const result = await runner.exports.runCustomScript(dir, script.id);
+  for (const key of Object.keys(tokens)) assert.equal(childEnv[key], undefined);
+  assert.equal(result.ok, true);
+  for (const text of [result.stdout, result.stderr, result.summary, scriptsCore.readScriptsConfig(dir)[0].lastSummary]) {
+    assert.ok(text.includes('[REDACTED] [REDACTED]'));
+    for (const token of Object.values(tokens)) assert.ok(!text.includes(token));
+  }
+});
+
+test('custom scripts redact short tokens and secrets crossing the 16 KiB truncation boundary before clipping', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-script-boundary-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tokens = { ANTIGRAVITY_CSRF_TOKEN: 'fake-123456789', ANTIGRAVITY_SIDECAR_TOKEN: 'tok' };
+  const filename = require.resolve('../src/scripts-core.js');
+  const localRequire = createRequire(filename);
+  const runner = {};
+  function spawn() {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+    queueMicrotask(() => {
+      // Place fake-123456789 right across the 16 KiB tail boundary (16384 bytes from end)
+      const tailPad = 'x'.repeat(16384 - 12);
+      child.stdout.emit('data', 'prefix-' + tokens.ANTIGRAVITY_CSRF_TOKEN + tailPad);
+      child.stderr.emit('data', 'short:' + tokens.ANTIGRAVITY_SIDECAR_TOKEN);
+      child.emit('close', 0);
+    });
+    return child;
+  }
+  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    module: runner, Buffer, setTimeout, clearTimeout,
+    process: { env: tokens, platform: 'linux', execPath: process.execPath, cwd: () => dir },
+    require: id => id === 'node:child_process' ? { spawn } : localRequire(id),
+  });
+  const scriptPath = path.join(dir, 'boundary.mjs');
+  fs.writeFileSync(scriptPath, '');
+  const { script } = scriptsCore.upsertCustomScript(dir, { name: 'boundary', scriptPath });
+  const result = await runner.exports.runCustomScript(dir, script.id);
+  assert.equal(result.ok, true);
+  assert.ok(!result.stdout.includes('123456789'), 'no partial fragment of boundary-crossing secret leaks');
+  assert.ok(!result.stderr.includes('short:tok'), 'short host token is redacted');
+  assert.ok(result.stderr.includes('short:[REDACTED]'));
+});

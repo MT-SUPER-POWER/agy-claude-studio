@@ -22,6 +22,7 @@ function refreshConfigModulesIfChanged() {
   try {
     const nextMtime = statSync(CDP_MODULE_PATH).mtimeMs;
     if (nextMtime && nextMtime !== cdpLoadedMtimeMs) {
+      delete require.cache[require.resolve('../../../src/usage-core.js')];
       delete require.cache[CDP_MODULE_PATH];
       delete require.cache[INJECT_MODULE_PATH];
       cdp = require(CDP_MODULE_PATH);
