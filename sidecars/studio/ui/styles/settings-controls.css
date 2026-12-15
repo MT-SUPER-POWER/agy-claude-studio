@@ -295,6 +295,66 @@
       outline: 2px solid var(--brand-accent);
       outline-offset: -1px;
     }
+    /* Theme and brightness are independent. Give short sidebars their own
+       layout so none of the three names needs an ellipsis. */
+    [data-cluster-parent="palette"] {
+      container: palette / inline-size;
+    }
+    [data-cluster-parent="palette"] > .row-desc {
+      padding: 3px 0 4px;
+    }
+    [data-row-key="palette"] .sub-seg-control button.sub-seg-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 30px;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+    [data-seg-key="palette"]::before {
+      content: "";
+      width: 12px;
+      height: 12px;
+      flex: none;
+      border-radius: 50%;
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 18%, transparent);
+      background: linear-gradient(135deg, var(--muted-fg) 50%, var(--bg) 50%);
+    }
+    [data-seg-key="palette"][data-seg-val="claude"]::before {
+      background: linear-gradient(135deg, #e08261 50%, #fbede4 50%);
+    }
+    [data-seg-key="palette"][data-seg-val="obsidian"]::before {
+      background: linear-gradient(135deg, #5779ce 50%, #dee8ff 50%);
+    }
+    @container palette (min-width: 252px) {
+      [data-row-key="paletteMode"].row.is-stacked {
+        flex-direction: row;
+        align-items: center;
+      }
+      [data-row-key="paletteMode"] .sub-seg-control {
+        width: 148px;
+      }
+    }
+    @container palette (max-width: 254px) {
+      [data-row-key="palette"] .sub-seg-control button.sub-seg-btn {
+        flex-direction: column;
+        gap: 3px;
+        padding: 5px 1px;
+        font-size: 11px;
+      }
+    }
+    @container palette (max-width: 178px) {
+      [data-row-key="palette"] .sub-seg-control {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      [data-row-key="palette"] .sub-seg-control button.sub-seg-btn {
+        flex-direction: row;
+        justify-content: flex-start;
+        gap: 8px;
+        padding: 4px 8px;
+      }
+    }
     /* Context Menu 2x2 Compact Switch Grid */
     .ctx-menu-grid {
       display: grid;

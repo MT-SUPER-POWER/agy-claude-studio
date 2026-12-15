@@ -5,11 +5,55 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { createPassiveQuotaSandbox } from './helpers/passive-quota-sandbox.mjs';
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 const cdp = require('../src/cdp.js');
+
+test('system appearance keeps the selected palette, restores manual mode, and leaves no listeners', async t => {
+  const env = createPassiveQuotaSandbox({});
+  const w = env.sandbox;
+  const listeners = new Set();
+  const dark = {
+    matches: false,
+    addEventListener: (type, fn) => { if (type === 'change') listeners.add(fn); },
+    removeEventListener: (type, fn) => { if (type === 'change') listeners.delete(fn); },
+  };
+  w.matchMedia = query => query === '(prefers-color-scheme: dark)' ? dark : { matches: false };
+  const palette = () => w.document.documentElement.getAttribute('data-ag-cs-palette');
+  const cfg = { ...cdp.DEFAULT_CONFIG, palette: 'claude-dark', mascot: 'off', quotaAutoWarmup: false };
+  t.after(() => { w.__agClaudeStudio?.destroy(); env.cleanup(); });
+  assert.equal(cdp.sanitizeConfig({ paletteFollowSystem: 'yes' }).paletteFollowSystem, false);
+  assert.equal(cdp.validateConfigSetting('paletteFollowSystem', true), true);
+  assert.equal(vm.runInNewContext(cdp.buildInjectExpression(cfg), w).status, 'ok');
+  assert.equal(palette(), 'claude-dark');
+  assert.equal(listeners.size, 0);
+  const auto = { ...cfg, paletteFollowSystem: true };
+  w.__agClaudeStudio.refreshConfig(auto);
+  assert.equal(palette(), 'claude');
+  assert.equal(listeners.size, 1);
+  dark.matches = true;
+  for (const fn of listeners) fn({ matches: true });
+  const deadline = Date.now() + 2000;
+  while (palette() !== 'claude-dark' && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+  assert.equal(palette(), 'claude-dark');
+  w.__agClaudeStudio.refreshConfig({ ...auto, palette: 'obsidian' });
+  assert.equal(palette(), 'obsidian-dark');
+  assert.equal(w.__agClaudeStudio.getState().cfg.palette, 'obsidian');
+  assert.equal(listeners.size, 1);
+  w.__agClaudeStudio.refreshConfig({ ...cfg, palette: 'obsidian' });
+  assert.equal(palette(), 'obsidian');
+  assert.equal(listeners.size, 0);
+  w.__agClaudeStudio.refreshConfig({ ...auto, palette: 'host' });
+  assert.equal(palette(), 'host');
+  assert.equal(listeners.size, 0);
+  w.__agClaudeStudio.refreshConfig(auto);
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, w);
+  assert.equal(listeners.size, 0);
+  assert.equal(palette(), null);
+});
 
 test('CONFIG_VALIDATORS and sanitizeConfig accept explicit dark palettes while staying backward compatible', () => {
   assert.deepEqual(cdp.CONFIG_VALIDATORS.palette, [
@@ -360,21 +404,25 @@ test('ui-runtime treats claude-dark and obsidian-dark as dark theme even under b
   }
 });
 
-test('Studio sidecar HTML exposes all 5 palettes in all 5 locales and syncs data-theme="dark" for explicit dark palettes', () => {
+test('Studio separates theme families and appearance in all locales and respects fixed dark palettes', () => {
   const html = readStudioHtml();
 
   // Verify PALETTE_OPTS across all 5 languages
   const optsMatch = html.match(/const PALETTE_OPTS = (\{[\s\S]*?\n\s*\});/);
   assert.ok(optsMatch, 'PALETTE_OPTS block exists');
   const paletteOpts = vm.runInNewContext(`(${optsMatch[1]})`);
-  const expectedIds = ['obsidian', 'obsidian-dark', 'claude', 'claude-dark', 'host'];
+  const expectedIds = ['claude', 'obsidian', 'host'];
+  const texts = vm.runInNewContext(html.slice(html.indexOf('const PALETTE_OPTS ='),
+    html.indexOf('const ALL_SETTINGS_GROUP_IDS =')) + '\nTEXTS');
   for (const lang of ['zh-CN', 'zh-TW', 'yue', 'en', 'ja']) {
     assert.ok(Array.isArray(paletteOpts[lang]), `PALETTE_OPTS includes ${lang}`);
     assert.deepEqual(
       Array.from(paletteOpts[lang], ([id]) => id),
       expectedIds,
-      `PALETTE_OPTS[${lang}] has all 5 palette options`
+      `PALETTE_OPTS[${lang}] contains themes only`
     );
+    assert.deepEqual(Array.from(texts[lang].items.paletteMode[2], ([id]) => id), ['light', 'dark']);
+    assert.ok(texts[lang].items.paletteFollowSystem[0]);
   }
 
   // Verify Studio CSS defines explicit light & dark variables and overrides inline body colors

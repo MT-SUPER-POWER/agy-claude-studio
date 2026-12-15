@@ -135,11 +135,14 @@ async function startStudioSidecar() {
   } catch {}
   const { Response, SidecarApp } = await import('sidecar_sdk');
   const app = new SidecarApp();
-  app.page('/', () => new Response(readStudioHtml(cdp.readConfig().palette), {
-    status: 200,
-    contentType: 'text/html; charset=utf-8',
-    headers: NO_STORE_HEADERS,
-  }));
+  app.page('/', () => {
+    const { palette, paletteFollowSystem } = cdp.readConfig();
+    return new Response(readStudioHtml(palette, paletteFollowSystem), {
+      status: 200,
+      contentType: 'text/html; charset=utf-8',
+      headers: NO_STORE_HEADERS,
+    });
+  });
   registerStudioApis(app, Response);
   void recoverSmartRenameTemps().catch(() => {});
 

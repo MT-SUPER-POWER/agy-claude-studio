@@ -3,6 +3,7 @@
   "language": "zh-CN",
   "translationDepth": "full",
   "palette": "claude",
+  "paletteFollowSystem": false,
   "glassEffect": true,
   "sidebarGlassOpacity": 100,
   "homeLayout": "studio",

@@ -51,8 +51,22 @@
     return 'obsidian';
   }
 
+  let systemPaletteQuery = null;
+  function syncSystemPaletteListener() {
+    const enabled = !destroyed && runtime.cfg?.paletteFollowSystem === true && runtime.cfg.palette !== 'host';
+    if (enabled && !systemPaletteQuery && typeof window.matchMedia === 'function') {
+      systemPaletteQuery = window.matchMedia('(prefers-color-scheme: dark)');
+      systemPaletteQuery?.addEventListener?.('change', scheduleSync);
+    } else if (!enabled && systemPaletteQuery) {
+      systemPaletteQuery.removeEventListener?.('change', scheduleSync);
+      systemPaletteQuery = null;
+    }
+  }
+
   function getEffectivePalette() {
-    return normalizePaletteId(runtime.cfg && runtime.cfg.palette);
+    const palette = normalizePaletteId(runtime.cfg?.palette);
+    if (!systemPaletteQuery || palette === 'host' || runtime.cfg?.paletteFollowSystem !== true) return palette;
+    return palette.replace(/-dark$/, '') + (systemPaletteQuery.matches ? '-dark' : '');
   }
 
   function getPaletteDisplayName(val, lang) {
@@ -734,6 +748,7 @@
       const has = typeof html.hasAttribute === 'function' ? html.hasAttribute(name) : html.getAttribute(name) !== null;
       if (has) html.removeAttribute(name);
     };
+    syncSystemPaletteListener();
     applyPeriodicOverride(runtime.cfg.periodicOverride || null);
     const palette = getEffectivePalette();
     const lang = getLang();
@@ -902,7 +917,7 @@
     cancelAnimationFrame, snapshotWaiters, saveSetting, getLang, uiText, fmtBucketReset,
     detectHostTheme, isDarkTheme, cleanupLegacyAuroraArtifacts, effortCutCache,
     invalidateEffortCutCache, cancelPendingEffortBadgeRaf, isEffortSliderEnabled,
-    syncWindowsTitleBarOverlay, onWindowFocusTitleBar, applyRootAttrs,
+    syncWindowsTitleBarOverlay, onWindowFocusTitleBar, applyRootAttrs, syncSystemPaletteListener,
     get lastStandardModelMeta() { return lastStandardModelMeta; },
     get destroyed() { return destroyed; },
     set destroyed(value) { destroyed = value; },

@@ -11,7 +11,7 @@
 Claude Studio 采用**零构建、零外部 npm 运行时依赖**架构（Node.js `>= 22`），核心分为四条协作链路：
 
 1. **宿主守护与 CDP 注入链路**：Antigravity 原生 MCP 宿主（`plugin/mcp-host.js`）维持单实例守护，由 `src/cdp.js` 按清单实时拼接渲染层 JS / CSS 并通过本地 CDP 注入 Antigravity 渲染进程。
-2. **Sidecar 三栏控制室链路**：`sidecars/studio/main.mjs` 注册 HTTP API 并通过 `sidecars/studio/server/html-bundle.mjs` 将 `ui/` 碎片动态拼接为单次响应 HTML 提供给 `sidecar_sdk`。首帧只注入经过白名单验证的配色名，运行时宿主主题由窗口桥接同步；对话检查器绑定可确认的前台会话，不以后台运行状态代替选择。配置变更写入 `plugin_data` 后经 `cdp-bridge.mjs` 触发渲染进程热刷新。
+2. **Sidecar 三栏控制室链路**：`sidecars/studio/main.mjs` 注册 HTTP API 并通过 `sidecars/studio/server/html-bundle.mjs` 将 `ui/` 碎片动态拼接为单次响应 HTML 提供给 `sidecar_sdk`。首帧只注入经过白名单验证的配色名和系统明暗跟随标志，原生主题由窗口桥接同步；对话检查器绑定可确认的前台会话，不以后台运行状态代替选择。配置变更写入 `plugin_data` 后经 `cdp-bridge.mjs` 触发渲染进程热刷新。
 3. **升级兼容过渡链路**：已运行中的旧版 `main.mjs` 在插件热更新后、宿主重启前仍直接读取 `sidecars/studio/index.html`，该文件作为零 JS 静态双语重启过渡页兜底，重启后由新版 `main.mjs` 恢复完整控制室。
 4. **外围扩展链路**：Stop Hook 手机推送与自动整理（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与桌面图形安装器（`installer/`：Windows C# 5 与 macOS Swift + AppKit）。
 
@@ -99,11 +99,13 @@ flowchart TD
 
 设置面板在进入或重新聚焦时重读私有配置，保留未保存的文案。在线升级期间，旧脚本清单或缺失的后端路由只影响智能重命名设置。配置迁移复用渲染层的全关判断，避免新菜单唤醒原本休眠的窗口。工具栏图标由完整注入和 Dock 缓存提供。轻量刷新脚本达到 3072 UTF-8 字节时，两种 watcher 都改用最新配置完整注入，避免截断用户设置。
 
-### 配额 HUD
+### 配额 HUD 与主题
 
 输入区先读宿主 `modelQuotaApi` 和 `userStatus`。开启 `quotaAutoWarmup` 后，主输入区按当前模型检查五小时和周额度。缺少有效双窗或账号额度发生变化时，先复用原生指示器，再尝试输入区 React Context 中的 `core.cloudCodeService` 和兼容的选择器客户端。服务尚未挂载时等下一次输入区同步，只有实际查询失败才累计退避。切换账号、关闭功能或卸载会取消等待并丢弃迟到的结果。
 
 两个 Node watcher 都通过 `quotaCache` 接收请求 ID，校验主文档、执行上下文与配置后才读写私有数据目录。快照按账号标识摘要分组，最多保留 8 个账号，最长有效期为 6 小时，遇到更早的额度重置点即失效。只保存额度和判断变化所需的字段。没有可写的私有目录或 watcher 时，降级到当前来源的 `localStorage`。这个流程独立于首页用量统计。
+
+主题选择保留原有 `palette` 值。主窗口与控制室按 `paletteFollowSystem` 解析系统明暗，切换时不回写固定配色。控制室首帧只接收允许的配色名和跟随开关。原生模式继续由 Antigravity 提供配色。
 
 ### 渲染层配置差量刷新协议 (`RendererConfigDeltaV1`)
 
@@ -189,7 +191,7 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 
 按 `cdp.RUNTIME_PARTS` 加载顺序：
 
-- `src/runtime/theme.js` — 主题调色板切换、宿主亮暗态同步与主题变量绑定。
+- `src/runtime/theme.js` — 主题调色板、可选系统明暗监听、宿主亮暗态同步与主题变量绑定。
 - `src/runtime/host-and-home.js` — 宿主顶栏/壳层适配、首页用量看板与字符波纹海挂载。
 - `src/runtime/composer-hud.js` — 输入区用量双环 HUD 与快捷操作胶囊，按模型和账号管理配额预热、主动刷新与快照恢复。关闭自动预热后仅被动读取或由用户显式触发原生查询。
 - `src/runtime/context-inspector.js` — 对话上下文检查器浮层与 `/compact` / `/btw` 交互协同。
@@ -264,7 +266,7 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
   - `sidecars/studio/ui/scripts/localization.js` — 控制室多语种 UI 文案字典与切换。
   - `sidecars/studio/ui/scripts/settings-state.js` — 配置状态缓存、默认值与脏状态跟踪。
   - `sidecars/studio/ui/scripts/tabs.js` — 三栏主 Tab 切换与面板显隐管理。
-  - `sidecars/studio/ui/scripts/theme.js` — 控制室跟随宿主主题切换与渲染。
+  - `sidecars/studio/ui/scripts/theme.js` — 控制室固定配色、跟随系统明暗与宿主原生模式的切换和渲染。
   - `sidecars/studio/ui/scripts/notifications.js` — 毛玻璃胶囊 Toast 提示与友好项名映射。
   - `sidecars/studio/ui/scripts/smart-rename.js` — 自动整理时机控件与 SDK 认证的手动请求接收端。
   - `sidecars/studio/ui/scripts/update-and-chrome.js` — 顶栏检查更新、自更新进度与重启引导。

@@ -82,7 +82,13 @@
       if (typeof overrideBg === 'string' && overrideBg.trim()) {
         lastHostThemeBg = overrideBg.trim();
       }
-      const palette = currentConfig?.palette || document.documentElement.getAttribute?.('data-initial-palette') || '';
+      let palette = currentConfig?.palette || document.documentElement.getAttribute?.('data-initial-palette') || '';
+      const follow = currentConfig?.palette
+        ? currentConfig.paletteFollowSystem === true
+        : document.documentElement.getAttribute?.('data-initial-follow-system') === '1';
+      if (follow && palette !== 'host' && typeof window.matchMedia === 'function') {
+        palette = palette.replace(/-dark$/, '') + (window.matchMedia('(prefers-color-scheme: dark)').matches ? '-dark' : '');
+      }
       try {
         if (isExplicitDarkPalette(palette)) {
           document.documentElement.setAttribute('data-palette', palette);

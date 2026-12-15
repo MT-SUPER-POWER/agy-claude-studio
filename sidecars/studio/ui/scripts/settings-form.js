@@ -68,7 +68,7 @@
       return btn;
     }
 
-    function buildSubSegControl(key, options, currentVal, ariaLabel, { disabled = false } = {}) {
+    function buildSubSegControl(key, options, currentVal, ariaLabel, { disabled = false, onSelect = null } = {}) {
       const wrap = document.createElement('div');
       wrap.className = 'sub-seg-control' + (options.length === 3 ? ' is-3col' : '');
       wrap.setAttribute('role', 'group');
@@ -87,6 +87,7 @@
         btn.addEventListener('click', () => {
           if (disabled || btn.disabled) return;
           const latestCfg = typeof getEffectiveConfig === 'function' ? getEffectiveConfig() : currentConfig;
+          if (onSelect) return onSelect(val, latestCfg);
           if ((latestCfg?.[key] ?? currentVal) === val) return;
           void saveOne(key, val);
         });
@@ -179,6 +180,8 @@
     }
 
     function getSelectCurrentValue(key, cfg) {
+      if (key === 'palette') return paletteFamily(cfg.palette);
+      if (key === 'paletteMode') return paletteMode(cfg.palette);
       if (key === 'compactPreset') return cfg.compactPreset || 'clean';
       if (key === 'stepTimelineStyle') return cfg.stepTimelineStyle || 'card';
       if (key === 'footerLayout') return cfg.footerLayout === 'centered' ? 'centered' : 'compact';
@@ -241,7 +244,7 @@
         row.appendChild(buildDepthControl(options, cfg.translationDepth || 'full', labelText));
       } else if (segmented && Array.isArray(options)) {
         row.classList.add('is-stacked');
-        row.appendChild(buildSubSegControl(key, options, getSelectCurrentValue(key, cfg), labelText, { disabled: dimmed }));
+        row.appendChild(buildSubSegControl(key, options, getSelectCurrentValue(key, cfg), labelText, { disabled: dimmed, onSelect }));
       } else if (!options) {
         const customOnChange = key === 'sidebarExtensionsSection'
           ? (cb) => {
@@ -255,6 +258,7 @@
           : null;
         row.appendChild(buildSwitchControl(key, isSwitchChecked(key, cfg, statsOn), dimmed, {
           small: smallSwitch,
+          ariaLabel: labelText,
           onChange: customOnChange,
         }));
       } else {
@@ -281,6 +285,42 @@
         row.appendChild(sel);
       }
       return row;
+    }
+
+    // Keep the existing fixed palette IDs in config. Following the system never
+    // overwrites the user's manual appearance, even while changing families.
+    function buildPaletteControls(cfg, t, statsOn) {
+      const cluster = createClusterWrapper('palette');
+      const native = cfg.palette === 'host';
+      const selectPalette = (family, mode, current) => {
+        const next = family !== 'host' && mode === 'dark' ? family + '-dark' : family;
+        if (next !== current) void saveOne('palette', next);
+      };
+      cluster.appendChild(buildStandardRow('palette', cfg, t, statsOn, {
+        segmented: true, hideDesc: true,
+        onSelect: (family, latest) => {
+          const mode = latest.palette === 'host' ? document.documentElement.getAttribute('data-theme') : paletteMode(latest.palette);
+          selectPalette(family, mode, latest.palette);
+        },
+      }));
+      if (native) {
+        const hint = document.createElement('div');
+        hint.className = 'row-desc';
+        hint.textContent = t.items.palette[1];
+        cluster.appendChild(hint);
+      } else {
+        cluster.appendChild(buildStandardRow('paletteFollowSystem', cfg, t, statsOn, { attached: true }));
+        if (!cfg.paletteFollowSystem) {
+          cluster.appendChild(buildStandardRow('paletteMode', cfg, t, statsOn, {
+            attached: true, segmented: true,
+            onSelect: (mode, latest) => {
+              if (latest.palette === 'host' || latest.paletteFollowSystem) return;
+              selectPalette(paletteFamily(latest.palette), mode, latest.palette);
+            },
+          }));
+        }
+      }
+      return cluster;
     }
 
     let activeRiskModalTrigger = null;
@@ -1021,6 +1061,11 @@
             } else {
               body.appendChild(mainRow);
             }
+            continue;
+          }
+
+          if (key === 'palette') {
+            body.appendChild(buildPaletteControls(cfg, t, statsOn));
             continue;
           }
 
