@@ -2,6 +2,42 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.5.2-beta.4] - 2026-12-15
+
+> [中文](#v252-beta4-更新亮点) · [English](#whats-new-in-v252-beta4)
+
+### v2.5.2-beta.4 更新亮点
+
+`v2.5.2-beta.4` 在 `v2.5.2-beta.3` 的基础上新增双环配额自动预热与跨重启快照持久化（`quotaAutoWarmup`），并同步上游 `dev`（`85a7d79`）关于 `workingDots` 休眠与预发布审计的修复。
+
+#### 新功能
+
+- **双环配额自动预热与持久化（`quotaAutoWarmup`，默认开启）**：冷启动缺少 5h / 7d 双窗缓存时，自动静默预热一次（优先复用原生上下文指示器，在首页 / Turn 0 或未启用原生指示器时自动回退单次查询，零后台定时轮询）；被动捕获原生「查看用量」得到的双窗数据并留存（不再因 ~60s RTK Query 驱逐掉回单圈），同时跨重启持久化至 `localStorage`，在账号切换、桶重置或配额漂移时自动失效或重刷新；关闭开关后完全恢复严格被动行为。
+
+#### 优化与同步
+
+- **同步上游 `dev`（`85a7d79`）**：合入 PR #43 `workingDots` 休眠状态、空闲拉取、步骤行图标与作用域分类加固，以及预发布审计 P1/P2 修复（Dock、`/compact`、智能重命名提示、本地脚本、用量统计、注入器与安装器）。
+- **Homebrew Cask 通道拆分**：CI 发布流程拆分为稳定版 `claude-studio` 与测试版 `claude-studio@beta` 通道。
+
+---
+
+### What's New in v2.5.2-beta.4
+
+`v2.5.2-beta.4` adds dual-ring quota cold-start auto-warmup and cross-restart snapshot persistence (`quotaAutoWarmup`), and syncs `upstream/dev` (`85a7d79`) PR #43 `workingDots` hardening and pre-release audit fixes.
+
+#### New Features
+
+- **Dual-Ring Quota Auto-Warmup & Persistence (`quotaAutoWarmup`, enabled by default)**: When 5h / 7d dual-window cache is absent on cold start, performs a one-shot silent warmup (preferring the quiet native context indicator, with a one-shot RPC fallback on Home / Turn 0 or when the native indicator is hidden, with zero background polling timers). Passively captures dual-window readings from native "View Usage" so ~60s RTK Query eviction no longer drops back to a single ring, and persists snapshots across restarts in `localStorage` with automatic invalidation on account switch, bucket reset, or quota drift. Turning the toggle off restores strict passive behavior.
+
+#### Improvements & Upstream Sync
+
+- **Upstream `dev` Sync (`85a7d79`)**: Integrates PR #43 `workingDots` dormancy, idle fetch, step-row icon scoping, and classifier hardening alongside pre-release audit P1/P2 fixes across dock, `/compact`, smart-rename notice, scripts, usage, inject, and installer.
+- **Homebrew Cask Channel Split**: Splits CI release publishing into `claude-studio` (stable) and `claude-studio@beta` (pre-release) channels.
+
+**Full Changelog**: https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.5.2-beta.3...v2.5.2-beta.4
+
+---
+
 ## [v2.5.2-beta.3] - 2026-12-14
 
 > [中文](#v252-beta3-更新亮点) · [English](#whats-new-in-v252-beta3)
