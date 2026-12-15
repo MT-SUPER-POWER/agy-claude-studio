@@ -628,6 +628,7 @@
     currentPrimaryCard = primaryCard;
     let activeInfoForCrab = null;
     let cascadeIdForCrab = '';
+    let deferredWorkingDotsFetch = null;
 
     for (const card of cards) {
       const inputBox = card.closest('[data-testid="agent-input-box"]');
@@ -783,13 +784,15 @@
           if (runtime.openPopover) closeContextPopover();
           const cachedForCrab = inConvo && cascadeId ? activeTrajCache.get(cascadeId)?.data || null : null;
           if (card === primaryCard) activeInfoForCrab = cachedForCrab;
-          if ((runtime.cfg.mascot === 'crab' || runtime.cfg.workingDots !== false) && inConvo && cascadeId && card === primaryCard) {
+          if (runtime.cfg.mascot === 'crab' && inConvo && cascadeId && card === primaryCard) {
             fetchActiveConvo(cascadeId, false, card).then((fresh) => {
               if (!runtime.destroyed && card === currentPrimaryCard && fresh && fresh !== cachedForCrab && isCardStillInCascade(card, cascadeId)) {
                 syncCrab(card, fresh, cascadeId);
                 syncWorkingDots(card, fresh, cascadeId);
               }
             });
+          } else if (runtime.cfg.workingDots !== false && inConvo && cascadeId && card === primaryCard) {
+            deferredWorkingDotsFetch = { card, cascadeId, cached: cachedForCrab };
           }
         }
         syncSeasonalOverlays(card);
@@ -834,6 +837,24 @@
     cleanupUsageMonitorFooterSplit();
     syncCrab(primaryCard, activeInfoForCrab, cascadeIdForCrab);
     syncWorkingDots(primaryCard, activeInfoForCrab, cascadeIdForCrab);
+    if (
+      deferredWorkingDotsFetch &&
+      runtime.workingDotsState?.host &&
+      runtime.workingDotsState.host.isConnected !== false
+    ) {
+      const { card: dotsCard, cascadeId: dotsCascadeId, cached: cachedForDots } = deferredWorkingDotsFetch;
+      fetchActiveConvo(dotsCascadeId, false, dotsCard).then((fresh) => {
+        if (
+          !runtime.destroyed &&
+          dotsCard === currentPrimaryCard &&
+          fresh &&
+          fresh !== cachedForDots &&
+          isCardStillInCascade(dotsCard, dotsCascadeId)
+        ) {
+          syncWorkingDots(dotsCard, fresh, dotsCascadeId);
+        }
+      });
+    }
     syncSmoothCaret(false);
   }
 

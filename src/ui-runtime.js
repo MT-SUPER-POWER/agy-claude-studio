@@ -173,11 +173,16 @@
           return false;
         };
         const merged = { ...saved };
-        // An added default must not wake a previously dormant renderer-local profile.
-        if (prevBase.smartRenameMenu === undefined && saved.smartRenameMenu === undefined &&
-            !isAllFeaturesDisabled(prevBase) && isAllFeaturesDisabled({ ...prevBase, ...saved })) {
-          prevBase.smartRenameMenu = true;
-          merged.smartRenameMenu = false;
+        // Added default-on keys must not wake a previously dormant renderer-local profile.
+        const addedDormantKeys = ['smartRenameMenu', 'workingDots'].filter(
+          (k) => prevBase[k] === undefined && saved[k] === undefined && cleanBase[k] === true
+        );
+        if (addedDormantKeys.length > 0 && !isAllFeaturesDisabled(prevBase) &&
+            isAllFeaturesDisabled({ ...prevBase, ...saved })) {
+          for (const k of addedDormantKeys) {
+            prevBase[k] = true;
+            merged[k] = false;
+          }
         }
         for (const key of Object.keys(cleanBase)) {
           if (!sameConfigVal(prevBase[key], cleanBase[key])) {
@@ -213,11 +218,12 @@
       cfg.compactChatLayout !== true && cfg.windowUnreadBadge !== true &&
       cfg.sidebarPolish !== true && cfg.sidebarEmptyCollapse !== true &&
       cfg.sidebarExtensionsSection !== true && cfg.smartRenameMenu !== true &&
+      cfg.workingDots !== true &&
       ['glassEffect', 'composerRestyle', 'workedForSummary', 'usageStatsEnabled', 'smoothCaret',
         'sidebarRestyle', 'sidebarCompact', 'compactEnhance', 'periodicSelector', 'orchestratorSwitch',
         'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu',
         'conversationFork', 'toolbarPluginPin', 'geminiLoader', 'quotaAutoRetry',
-        'thoughtTranslate', 'workingDots'].every(key => cfg[key] === false);
+        'thoughtTranslate'].every(key => cfg[key] === false);
   }
 
   // Self-contained: cdp.js embeds this same sweep when no live controller survives.
@@ -1392,10 +1398,13 @@
       }
     }
     if (cfg.workingDots !== false) {
+      const activeDotsHost = runtime.workingDotsState?.host;
       if (
         targetEl.classList?.contains?.('animate-shimmer-text') ||
         targetEl.getAttribute?.('data-ag-cs-working-dots-host') === '1' ||
-        targetEl.parentElement?.getAttribute?.('data-ag-cs-working-dots-host') === '1'
+        targetEl.parentElement?.getAttribute?.('data-ag-cs-working-dots-host') === '1' ||
+        (activeDotsHost && (activeDotsHost === targetEl || activeDotsHost.contains?.(targetEl))) ||
+        targetEl.closest?.('[data-ag-cs-working-dots-host="1"]')
       ) {
         return true;
       }

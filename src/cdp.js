@@ -376,11 +376,12 @@ function isAllFeaturesDisabled(cfg) {
     cfg.compactChatLayout !== true && cfg.windowUnreadBadge !== true &&
     cfg.sidebarPolish !== true && cfg.sidebarEmptyCollapse !== true &&
     cfg.sidebarExtensionsSection !== true && cfg.smartRenameMenu !== true &&
+    cfg.workingDots !== true &&
     ['glassEffect', 'composerRestyle', 'workedForSummary', 'usageStatsEnabled', 'smoothCaret',
       'sidebarRestyle', 'sidebarCompact', 'compactEnhance', 'periodicSelector', 'orchestratorSwitch',
       'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu',
       'conversationFork', 'toolbarPluginPin', 'geminiLoader', 'quotaAutoRetry',
-      'thoughtTranslate', 'workingDots'].every(key => cfg[key] === false);
+      'thoughtTranslate'].every(key => cfg[key] === false);
 }
 
 function sanitizeConfig(raw) {

@@ -453,37 +453,73 @@
     return null;
   }
 
+  const ACTION_LEAD_RE = /^(?:(?:currently|now|still|agent\s+is)\s+|(?:正在|準備|准备|繼續|继续|正準備|正准备|已)\s*)/i;
+  const COMPACTING_TEXT_RE =
+    /^(?:(?:currently|now|still)\s+)?compacting\b|^(?:正在|準備|准备|已)?(?:压缩|壓縮)(?:緊|中|会话|會話|对话|對話|上下文)?|^コンパクト|^(?:컨텍스트\s*)?압축/i;
+
+  function isCompactingText(text) {
+    const s = typeof text === 'string' ? text.trim() : '';
+    return Boolean(s && COMPACTING_TEXT_RE.test(s));
+  }
+
   function classifyTextToDotState(text) {
     const s = typeof text === 'string' ? text.trim() : '';
     if (!s) return null;
-    if (/^(?:thinking|thought|已思考|正在思考|思考中|諗緊|諗咗|思考)/i.test(s) || /\bthinking\b/i.test(s)) {
+    if (isCompactingText(s)) return 'default';
+    const lead = s.replace(ACTION_LEAD_RE, '').trim();
+    if (!lead) return null;
+
+    if (/^(?:thinking\b|thought\b|reasoning\b|planning\b|思考|諗緊|諗咗|推論|推理|考え中|생각)/i.test(lead)) {
       return 'think';
     }
-    if (/\b(?:compacting|working|loading|connecting)\b|压缩|壓縮|工作中|加载|載入/i.test(s)) {
+    if (
+      /^(?:compacting\b|working\b|loading\b|connecting\b|waiting\b|preparing\b|starting\b|initializing\b|压缩|壓縮|工作中|处理中|處理中|加载|載入|连接|連接|等待|準備中|准备中|做緊|載緊|コンパクト|処理中|読み込み中|작업\s*중|압축)/i.test(
+        lead
+      )
+    ) {
       return 'default';
     }
-    if (/\b(?:search\w*|grep\w*|find\w*|list\w*|explor\w*|lookup|brows\w*|fetch\w*|query\w*)\b|搜索|查找|搜寻|搜尋|检索|探索|列出|获取|検索/i.test(s)) {
+    if (
+      /^(?:search(?:ing|ed)?\b|grep(?:ping|ped)?\b|find(?:ing)?\b|found\b|list(?:ing|ed)?\b|explor(?:ing|ed)\b|look(?:ing)?\s+up\b|brows(?:ing|ed)\b|fetch(?:ing|ed)?\b|query(?:ing|ed)?\b|locat(?:ing|ed)\b|scan(?:ning|ned)?\b|搜索|查找|搜寻|搜尋|检索|檢索|探索|列出|获取|獲取|搵緊|搵咗|搜緊|瀏覽|浏览|検索|探し|검색|찾는)/i.test(
+        lead
+      )
+    ) {
       return 'search';
     }
-    if (/\b(?:read\w*|view\w*|inspect\w*|analyz\w*|check\w*|open\w*)\b|读取|讀取|查看|检查|檢視|检视|分析|閱讀|読み込み/i.test(s)) {
+    if (
+      /^(?:read(?:ing)?\b|view(?:ing|ed)?\b|inspect(?:ing|ed)?\b|analyz(?:ing|ed)\b|analys(?:ing|ed)\b|check(?:ing|ed)?\b|open(?:ing|ed)?\b|review(?:ing|ed)?\b|examining\b|读取|讀取|查看|检查|檢查|檢視|检视|分析|閱讀|阅读|讀緊|睇緊|讀咗|睇咗|読み込み|読んで|確認|읽는|읽기|확인)/i.test(
+        lead
+      )
+    ) {
       return 'read';
     }
-    if (/\b(?:writ\w*|edit\w*|updat\w*|creat\w*|generat\w*|draft\w*|compos\w*|implement\w*|refactor\w*|sav(?:e|ing)\w*|fix\w*|add\w*)\b|写入|寫入|编写|編寫|编辑|編輯|修改|更新|创建|建立|生成|撰写|重构|修复|修復|編集|作成/i.test(s)) {
+    if (
+      /^(?:writ(?:ing|e|ten)\b|wrote\b|edit(?:ing|ed)?\b|updat(?:ing|ed)\b|creat(?:ing|ed)\b|generat(?:ing|ed)\b|draft(?:ing|ed)?\b|compos(?:ing|ed)\b|implement(?:ing|ed)?\b|refactor(?:ing|ed)?\b|sav(?:ing|ed)\b|fix(?:ing|ed)?\b|add(?:ing|ed)?\b|modif(?:ying|ied)\b|patch(?:ing|ed)?\b|replac(?:ing|ed)\b|delet(?:ing|ed)\b|remov(?:ing|ed)\b|写入|寫入|编写|編寫|编辑|編輯|修改|更新|创建|建立|生成|撰写|撰寫|重构|重構|修复|修復|改緊|寫緊|改咗|寫咗|編集|作成|修正|작성|수정|편집)/i.test(
+        lead
+      )
+    ) {
       return 'write';
     }
-    if (/\b(?:run\w*|exec\w*|test\w*|build\w*|compil\w*|command\w*|terminal|shell|install\w*|deploy\w*|verif\w*|debug\w*)\b|运行|運行|执行|執行|测试|測試|构建|構建|编译|命令|终端|验证|検証|コマンド|実行/i.test(s)) {
+    if (
+      /^(?:run(?:ning)?\b|ran\b|exec(?:uting|uted)?\b|test(?:ing|ed)?\b|build(?:ing)?\b|built\b|compil(?:ing|ed)\b|install(?:ing|ed)?\b|deploy(?:ing|ed)?\b|verif(?:ying|ied)\b|debug(?:ging|ged)?\b|command\b|terminal\b|shell\b|invok(?:ing|ed)?\b|运行|運行|执行|執行|测试|測試|构建|構建|编译|編譯|命令|终端|終端|验证|驗證|调试|調試|行緊|跑緊|行咗|コマンド|実行|ビルド|テスト|실행|테스트|빌드)/i.test(
+        lead
+      )
+    ) {
       return 'code';
     }
     return null;
   }
 
   function resolveWorkingDotState({ activeInfo, shimmerText, hostTestId } = {}) {
-    const textState = classifyTextToDotState(shimmerText);
-    if (hostTestId === 'thinking-collapsible-trigger' || textState === 'think') {
+    if (hostTestId === 'thinking-collapsible-trigger') {
       return 'think';
+    }
+    if (isCompactingText(shimmerText)) {
+      return 'default';
     }
     const stepState = classifyStepToDotState(activeInfo?.activeStep);
     if (stepState) return stepState;
+    const textState = classifyTextToDotState(shimmerText);
     if (textState) return textState;
     if (activeInfo?.isThinking) return 'think';
     return 'default';

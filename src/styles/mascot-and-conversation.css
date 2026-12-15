@@ -97,7 +97,7 @@ html[data-ag-cs-style="1"] [data-ag-cs-takeover="1"] {
   }
 }
 
-html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-ag-cs-working-dots-host="1"]:not(button) {
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-ag-cs-working-dots-host="1"]:not(button):not(.flex):not(.inline-flex) {
   display: inline-flex;
   align-items: center;
 }
@@ -106,6 +106,7 @@ html[data-ag-cs-style][data-ag-cs-working-dots="on"] .ag-cs-working-dots {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  align-self: center;
   width: 22px;
   height: 22px;
   flex-shrink: 0;

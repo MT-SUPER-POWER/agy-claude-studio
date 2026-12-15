@@ -360,8 +360,10 @@
   // ── Claude Semantic Working Dots (Live Conversation Status Row) ────────
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const DOTS_HIDDEN_ANCESTOR_SEL = '[hidden], [inert], [aria-hidden="true"], [data-visible="false"], .hidden';
-  const DOTS_FORBIDDEN_HOST_SEL =
-    '[data-testid="conversation-view"], [data-step-rows="true"], [data-testid="agent-response"], [data-testid="planner-response-text"], .select-text, .prose, .markdown-body, ol, ul, li, pre, code';
+  const DOTS_FORBIDDEN_SELF_SEL =
+    '[data-testid="conversation-view"], [data-step-rows="true"], [data-testid="agent-response"], [data-step-index]';
+  const DOTS_FORBIDDEN_ANCESTOR_SEL =
+    '[data-testid="planner-response-text"], .planner-response-text, [data-testid="user-input-step"], [data-testid="agent-input-box"], [data-testid="step-plan-chip"], .select-text, .prose, .markdown-body, ol, ul, li, pre, code';
 
   let workingDotsState = {
     root: null,
@@ -390,14 +392,85 @@
   function isForbiddenDotsHost(el, view) {
     if (!el || el === view || el === document.body || el === document.documentElement) return true;
     if (runtime.isOwnPluginNode(el)) return true;
-    if (typeof el.matches === 'function' && el.matches(DOTS_FORBIDDEN_HOST_SEL)) return true;
+    if (typeof el.matches === 'function' && el.matches(DOTS_FORBIDDEN_SELF_SEL)) return true;
+    if (typeof el.closest === 'function') {
+      if (el.closest(DOTS_FORBIDDEN_ANCESTOR_SEL)) return true;
+      const stepEl = el.closest('[data-step-index]');
+      const agentShell = el.closest('[data-testid="agent-response"]');
+      if (stepEl && agentShell && typeof stepEl.contains === 'function' && stepEl.contains(agentShell)) {
+        return true;
+      }
+    }
     return false;
   }
 
-  function findWorkingDotsHost(activeCard) {
-    const view =
-      (activeCard && typeof activeCard.closest === 'function' && activeCard.closest('[data-testid="conversation-view"]')) ||
-      (typeof document.querySelector === 'function' ? document.querySelector('[data-testid="conversation-view"]') : null);
+  function resolveWorkingDotsView(activeCard, cascadeId = '') {
+    const isUsableView = (v, inSubagent = false) => {
+      if (!v || v.isConnected === false || isNodeHiddenForDots(v) || runtime.isOwnPluginNode(v)) return false;
+      if (!inSubagent && typeof v.closest === 'function' && v.closest('[data-testid="subagent-tab-conversation"]')) {
+        return false;
+      }
+      return true;
+    };
+    const inSubagentCard = Boolean(
+      activeCard && typeof activeCard.closest === 'function' && activeCard.closest('[data-testid="subagent-tab-conversation"]')
+    );
+
+    if (activeCard && typeof activeCard.closest === 'function') {
+      const ownView = activeCard.closest('[data-testid="conversation-view"]');
+      if (ownView) {
+        return isUsableView(ownView, inSubagentCard) ? ownView : null;
+      }
+      if (
+        (typeof runtime.isHomeComposer === 'function' && runtime.isHomeComposer(activeCard)) ||
+        activeCard.closest('.agy-home, [data-testid="home-greeting"]')
+      ) {
+        return null;
+      }
+    }
+
+    if (cascadeId && typeof document.querySelectorAll === 'function') {
+      const views = document.querySelectorAll('[data-testid="conversation-view"]');
+      for (let i = 0; i < views.length; i += 1) {
+        const v = views[i];
+        if (!isUsableView(v, inSubagentCard)) continue;
+        const viewCid = typeof v.getAttribute === 'function' ? v.getAttribute('data-cascade-id') || '' : '';
+        if (viewCid && (typeof sameCascadeId === 'function' ? sameCascadeId(viewCid, cascadeId) : viewCid === cascadeId)) {
+          return v;
+        }
+      }
+    }
+
+    if (activeCard && typeof activeCard.closest === 'function') {
+      const pane = activeCard.closest('.agy-sheet, main');
+      if (pane && typeof pane.querySelectorAll === 'function') {
+        const views = pane.querySelectorAll('[data-testid="conversation-view"]');
+        for (let i = 0; i < views.length; i += 1) {
+          if (isUsableView(views[i], inSubagentCard)) return views[i];
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function findStepHeaderHostForShimmer(shimmer) {
+    if (!shimmer || typeof shimmer.closest !== 'function') return null;
+    const stepEl = shimmer.closest('[data-step-index]');
+    if (!stepEl) return null;
+    const iconRow = shimmer.closest('[data-ag-cs-step-icon]');
+    if (iconRow && iconRow !== stepEl && iconRow.closest?.('[data-step-index]') === stepEl) {
+      return iconRow;
+    }
+    const groupRow = shimmer.closest('.group.flex.items-center, .group.flex');
+    if (groupRow && groupRow !== stepEl && groupRow.closest?.('[data-step-index]') === stepEl) {
+      return groupRow;
+    }
+    return null;
+  }
+
+  function findWorkingDotsHost(activeCard, cascadeId = '') {
+    const view = resolveWorkingDotsView(activeCard, cascadeId);
     if (!view || isNodeHiddenForDots(view) || typeof view.querySelectorAll !== 'function') return null;
 
     const inSubagent = Boolean(
@@ -414,14 +487,15 @@
     const shimmers = view.querySelectorAll('.animate-shimmer-text');
     for (let i = shimmers.length - 1; i >= 0; i -= 1) {
       const shimmer = shimmers[i];
-      if (!inScope(shimmer)) continue;
+      if (!inScope(shimmer) || isForbiddenDotsHost(shimmer, view)) continue;
       const host =
         (typeof shimmer.closest === 'function' &&
           shimmer.closest(
             'button[data-testid="tool-group-collapsible"], button[data-testid="thinking-collapsible-trigger"], [data-testid="agent-loading"]'
           )) ||
+        findStepHeaderHostForShimmer(shimmer) ||
         shimmer.parentElement;
-      if (host && !isForbiddenDotsHost(host, view)) {
+      if (host && inScope(host) && !isForbiddenDotsHost(host, view)) {
         return {
           host,
           shimmerText: String(shimmer.textContent || '').trim(),
@@ -511,7 +585,16 @@
     if (workingDotsState.rafId !== null || typeof requestAnimationFrame !== 'function') return;
     workingDotsState.lastTs = dotsNowMs();
     const tick = (ts) => {
-      if (runtime.destroyed || !workingDotsState.root || !workingDotsState.engine || document.hidden || motionReduced()) {
+      if (
+        runtime.destroyed ||
+        !workingDotsState.root ||
+        !workingDotsState.engine ||
+        !workingDotsState.host ||
+        workingDotsState.root.isConnected === false ||
+        workingDotsState.host.isConnected === false ||
+        document.hidden ||
+        motionReduced()
+      ) {
         workingDotsState.rafId = null;
         return;
       }
@@ -525,16 +608,37 @@
     workingDotsState.rafId = requestAnimationFrame(tick);
   }
 
+  function isWorkingDotsHostStillAlive(host) {
+    if (!host || host.isConnected === false || isNodeHiddenForDots(host)) return false;
+    if (typeof host.getAttribute === 'function' && host.getAttribute('data-testid') === 'agent-loading') {
+      return true;
+    }
+    if (host.classList?.contains?.('animate-shimmer-text')) return true;
+    if (typeof host.querySelectorAll === 'function') {
+      const shimmers = host.querySelectorAll('.animate-shimmer-text');
+      for (let i = 0; i < shimmers.length; i += 1) {
+        const s = shimmers[i];
+        if (!isNodeHiddenForDots(s) && !runtime.isOwnPluginNode(s)) return true;
+      }
+    } else if (typeof host.querySelector === 'function') {
+      return Boolean(host.querySelector('.animate-shimmer-text'));
+    }
+    return false;
+  }
+
   function syncWorkingDotsVisibility() {
     if (document.hidden) {
       stopWorkingDotsLoop();
-    } else if (
-      !runtime.destroyed &&
-      runtime.cfg.workingDots !== false &&
-      workingDotsState.root &&
-      workingDotsState.host &&
-      workingDotsState.host.isConnected !== false
-    ) {
+    } else if (!runtime.destroyed && runtime.cfg.workingDots !== false && workingDotsState.root) {
+      if (
+        !workingDotsState.host ||
+        workingDotsState.root.isConnected === false ||
+        workingDotsState.root.parentElement !== workingDotsState.host ||
+        !isWorkingDotsHostStillAlive(workingDotsState.host)
+      ) {
+        unmountWorkingDots();
+        return;
+      }
       startWorkingDotsLoop();
     }
   }
@@ -575,7 +679,7 @@
       if (hasMountedWorkingDots || workingDotsState.root || workingDotsState.rafId !== null) unmountWorkingDots();
       return;
     }
-    const target = findWorkingDotsHost(activeCard);
+    const target = findWorkingDotsHost(activeCard, cascadeId);
     if (!target) {
       if (hasMountedWorkingDots || workingDotsState.root || workingDotsState.rafId !== null) unmountWorkingDots();
       return;

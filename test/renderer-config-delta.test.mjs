@@ -1304,10 +1304,14 @@ test('D31–D40: 3-way localStorage merge, NON_LOCAL_SETTINGS isolation, resilie
     }
   }
 
-  // D39: Legacy all-disabled profile without smartRenameMenu remains dormant on delta refresh
-  {
-    const { smartRenameMenu: _drop1, ...legacyAllOff } = ALL_OFF_CONFIG;
-    const { smartRenameMenu: _drop2, ...legacyBase } = cdp.RENDERER_DEFAULTS;
+  // D39: Legacy all-disabled profile without smartRenameMenu / workingDots remains dormant until explicitly woken
+  for (const droppedKeys of [['smartRenameMenu'], ['workingDots'], ['smartRenameMenu', 'workingDots']]) {
+    const legacyAllOff = { ...ALL_OFF_CONFIG };
+    const legacyBase = { ...cdp.RENDERER_DEFAULTS };
+    for (const key of droppedKeys) {
+      delete legacyAllOff[key];
+      delete legacyBase[key];
+    }
     const dom = createMiniDomSandbox({
       localStorageSeed: {
         'agClaudeStyle.lastFileConfig.v1': JSON.stringify(legacyBase),
@@ -1316,7 +1320,21 @@ test('D31–D40: 3-way localStorage merge, NON_LOCAL_SETTINGS isolation, resilie
     });
     try {
       dom.run(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG));
-      assert.equal(dom.sandbox.__agClaudeStudio.getState, undefined, 'D39: legacy dormant profile must not wake up');
+      assert.equal(
+        dom.sandbox.__agClaudeStudio.getState,
+        undefined,
+        `D39 (${droppedKeys.join('+')}): legacy dormant profile must not wake up`
+      );
+      if (droppedKeys.includes('workingDots')) {
+        dom.sandbox.__agClaudeStudio.refreshConfig({ workingDots: false });
+        assert.equal(dom.sandbox.__agClaudeStudio.getState, undefined, 'D39: explicit workingDots=false stays dormant');
+        dom.sandbox.__agClaudeStudio.refreshConfig({ workingDots: true });
+        assert.equal(
+          dom.sandbox.__agClaudeStudio.getState?.().cfg?.workingDots,
+          true,
+          'D39: explicit workingDots=true wakes dormant profile cleanly'
+        );
+      }
     } finally {
       dom.cleanup();
     }
