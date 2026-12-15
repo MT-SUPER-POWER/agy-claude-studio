@@ -41,6 +41,7 @@ test('passive quota reads live v2.37.0 modelQuotaApi.queries and userStatus with
         usageStatsEnabled: true,
         inlineStats: true,
         ringMode: 'quota',
+        quotaAutoWarmup: false,
         hudBottomBar: true,
       }),
       env.sandbox,
@@ -77,6 +78,7 @@ test('passive quota reads live v2.37.0 modelQuotaApi.queries and userStatus with
       usageStatsEnabled: true,
       inlineStats: true,
       ringMode: 'quota-used',
+      quotaAutoWarmup: false,
       hudBottomBar: true,
     });
     await new Promise((r) => setTimeout(r, 40));
@@ -185,7 +187,7 @@ test('both refresh buttons share one native activation, a verified cache result 
   };
 
   const cfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', mascot: 'off',
-    usageStatsEnabled: true, inlineStats: true, ringMode: 'quota', hudBottomBar: true };
+    usageStatsEnabled: true, inlineStats: true, ringMode: 'quota', quotaAutoWarmup: false, hudBottomBar: true };
   assert.equal(vm.runInNewContext(cdp.buildInjectExpression(cfg), env.sandbox).status, 'ok');
   const ring = () => env.footer.querySelector('.ag-cs-context-ring');
   await waitUntil(() => ring()?.textContent.includes('82%'), 'initial passive userStatus');
@@ -240,7 +242,7 @@ test('refresh in an active composer without its indicator shows local guidance a
   let unrelatedClicks = 0;
   other.click = () => { unrelatedClicks++; };
   env.body.appendChild(other); // outside the card owning the Studio inspector
-  const cfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', mascot: 'off', usageStatsEnabled: true, inlineStats: true };
+  const cfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', mascot: 'off', usageStatsEnabled: true, inlineStats: true, quotaAutoWarmup: false };
   vm.runInNewContext(cdp.buildInjectExpression(cfg), env.sandbox);
   const ring = () => env.footer.querySelector('.ag-cs-context-ring');
   await waitUntil(() => ring()?.textContent.includes('82%'), 'mounted');
@@ -332,6 +334,7 @@ test('cold userStatus groups shared-pool models without a Weekly mislabel', asyn
         usageStatsEnabled: true,
         inlineStats: true,
         ringMode: 'quota',
+        quotaAutoWarmup: false,
         hudBottomBar: true,
       }),
       env.sandbox,
@@ -375,7 +378,7 @@ function quotaHarness(t) {
   const user = { userId: 'A', cascadeModelConfigData: { clientModelConfigs: [model(82)] } };
   let state = { userStatus: { userStatus: user }, modelQuotaApi: { queries: {} } };
   const store = { getState: () => state, subscribe: cb => { subscribers.add(cb); return () => subscribers.delete(cb); } };
-  const runtime = { usageCore, getLang: () => 'en', ensureHooks: () => ({ store }),
+  const runtime = { usageCore, cfg: { quotaAutoWarmup: false }, getLang: () => 'en', ensureHooks: () => ({ store }),
     setTimeout: (cb, ms) => { const id = Symbol(); timers.set(id, { cb, ms }); return id; },
     clearTimeout: id => timers.delete(id) };
   const hud = factory(runtime);

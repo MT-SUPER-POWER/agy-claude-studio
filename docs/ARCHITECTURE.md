@@ -182,7 +182,7 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 
 - `src/runtime/theme.js` — 主题调色板切换、宿主亮暗态同步与主题变量绑定。
 - `src/runtime/host-and-home.js` — 宿主顶栏/壳层适配、首页用量看板与字符波纹海挂载。
-- `src/runtime/composer-hud.js` — 输入区上下文用量双环 HUD 与快捷操作胶囊。仅显式刷新时点击当前输入框的宿主指示器；宿主挂载面板并更新 Redux，Studio 被动重绘并限时保留有效双窗，不主动调用配额 RPC。
+- `src/runtime/composer-hud.js` — 输入区上下文用量双环 HUD 与快捷操作胶囊。支持可选 `quotaAutoWarmup`（默认开启：冷启动缺双窗时优先静默触发宿主指示器、不可用时回退单次查询预热，被动留存并跨重启持久化有效双窗快照，无后台定时轮询；关闭时回到严格被动，仅显式刷新触发宿主指示器）。
 - `src/runtime/context-inspector.js` — 对话上下文检查器浮层与 `/compact` / `/btw` 交互协同。
 - `src/runtime/mascot-and-badges.js` — 像素小螃蟹 Clawd 渲染、协作模式徽章与对话装饰。
 - `src/runtime/effort.js` — 思考强度滑块与宿主原生选项同步；通过 `resolveModelEffortContext()` 导出真实多档位/可提交判定与稳定 `contextKey`，供行内徽章与停靠胶囊共享并维护弹窗生命周期。

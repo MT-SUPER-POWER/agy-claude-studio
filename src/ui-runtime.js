@@ -1696,7 +1696,7 @@
     cancelSideQuestionRestore();
     teardownQuotaAutoRetry();
     clearQuotaFeedback();
-    runtime.cancelNativeQuotaRefresh?.();
+    runtime.resetQuotaWarmupState?.();
     runtime.cachedQuotaData = null;
     runtime.quotaFetchPromise = null;
     runtime.lastManualQuotaRefreshAt = 0;
@@ -2033,6 +2033,9 @@
     cfg = next;
     if (cfg.homeLayout !== 'studio') runtime.cancelHomeUsageWork?.();
     if (cfg.usageStatsEnabled === false) runtime.cancelNativeQuotaRefresh();
+    if (cfg.quotaAutoWarmup === false && previous.quotaAutoWarmup !== false) {
+      runtime.resetQuotaWarmupState?.({ clearPersisted: true });
+    }
     refreshFileMenus(previous);
     reconcileToolbarPluginIcons(cfg.pinnedPluginIcons);
     if (!lifecycleStarted) return;

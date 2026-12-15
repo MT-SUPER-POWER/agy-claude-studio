@@ -153,7 +153,7 @@ test('passive cache updates both HUDs and the open quota tab; toggling and remov
     { label: 'Gemini 3 Flash', quotaInfo: { remainingFraction: 0.6 } },
   ] } } };
   const env = createPassiveQuotaSandbox({ initialStoreState: state, modelLabel });
-  const cfg = { ...cdp.DEFAULT_CONFIG, mascot: 'off', language: 'zh-CN', hudBottomBar: true };
+  const cfg = { ...cdp.DEFAULT_CONFIG, mascot: 'off', language: 'zh-CN', hudBottomBar: true, quotaAutoWarmup: false };
   const pill = () => env.card.querySelector('.ag-cs-hud-quota-pill');
   const ring = () => env.footer.querySelector('.ag-cs-context-ring');
   const pop = () => env.body.querySelector('.ag-cs-ctx-popover');
@@ -473,7 +473,7 @@ test('top quota reset label self-heals when leading percentage text node is remo
 
 test('fallback labels and hover text use only the bucket responsible for the effective percentage', async () => {
   const env = createPassiveQuotaSandbox({ initialStoreState: {} });
-  const cfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', mascot: 'off', hudTopBarQuotaLabel: 'reset' };
+  const cfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', mascot: 'off', hudTopBarQuotaLabel: 'reset', quotaAutoWarmup: false };
   const pill = () => env.card.querySelector('.ag-cs-hud-quota-pill');
   const afterHours = hours => ({ seconds: env.sandbox.Date.now() / 1000 + hours * 3600 });
   const weekly = bucket('weekly', 100, { disabled: true, resetTime: afterHours(2) });
@@ -513,7 +513,7 @@ test('reset mode never assigns a weekly window to a userStatus fallback pool', a
   const env = createPassiveQuotaSandbox({ initialStoreState: state(null), modelLabel });
   const pill = () => env.card.querySelector('.ag-cs-hud-quota-pill');
   try {
-    const cfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', mascot: 'off', hudTopBarQuotaLabel: 'reset' };
+    const cfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', mascot: 'off', hudTopBarQuotaLabel: 'reset', quotaAutoWarmup: false };
     assert.equal(vm.runInNewContext(cdp.buildInjectExpression(cfg), env.sandbox).status, 'ok');
     await waitFor(() => pill()?.textContent === '当前配额 60%', 'fallback without a deadline');
     const now = env.sandbox.Date.now() / 1000;
@@ -536,7 +536,7 @@ for (const [name, disabled] of [
   test(`fallback keeps the model reset time when ${name}`, async () => {
     const modelLabel = 'Gemini 4 Neon (High)';
     const env = createPassiveQuotaSandbox({ initialStoreState: {}, modelLabel });
-    const cfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', mascot: 'off' };
+    const cfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', mascot: 'off', quotaAutoWarmup: false };
     const pill = () => env.card.querySelector('.ag-cs-hud-quota-pill');
     const floating = () => env.body.querySelector('.ag-cs-quota-floating-tip');
     const now = env.sandbox.Date.now() / 1000;

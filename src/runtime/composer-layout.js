@@ -6,7 +6,7 @@
     usageCore, periodicCore, isUsageStatsEnabled, getLang, uiText, effortCutCache,
     isEffortSliderEnabled, sameCascadeId, resolveCascadeId, activeTrajCache,
     getKnownMaxContextForCard, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
-    formatCompactK, syncPassiveQuotaCache, resolveEffectiveRingMode, isQuotaRingMode,
+    formatCompactK, syncPassiveQuotaCache, maybeAutoWarmupDualQuota, resolveEffectiveRingMode, isQuotaRingMode,
     getRingTelemetryForCard, teardownCompactGuideHints, syncCompactGuideHint, ringDasharray,
     singleRingSvg, dualRingSvg, renderContextPopoverContent, positionPopoverAboveAnchor,
     openContextPopover, fetchActiveConvo, syncCrab, syncWorkingDots, clearTurnBadges, syncTurnBadges,
@@ -806,6 +806,9 @@
 
       syncPassiveQuotaCache();
       commitComposerHud(card, footer, baseData, { isPrimary, turnBadgeData: cached });
+      if (isPrimary && typeof maybeAutoWarmupDualQuota === 'function') {
+        maybeAutoWarmupDualQuota(card, cascadeId);
+      }
       syncSeasonalOverlays(card);
 
       if (inConvo && cascadeId) {

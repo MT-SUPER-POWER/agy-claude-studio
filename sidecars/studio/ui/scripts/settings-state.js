@@ -5,6 +5,7 @@
       'ringMode',
       'quotaCycleMode',
       'quotaRingStyle',
+      'quotaAutoWarmup',
       'nativeContextRing',
       'ringOrder',
       'turnBadges',
@@ -161,7 +162,7 @@
         id: 'telemetry',
         iconKey: 'telemetry',
         titleKey: 'grpTelemetry',
-        keys: ['usageStatsEnabled', 'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish'],
+        keys: ['usageStatsEnabled', 'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'quotaAutoWarmup', 'nativeContextRing', 'ringOrder', 'turnBadges', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish'],
       },
       {
         id: 'thought',

@@ -26,10 +26,17 @@
   const expandedHudGroups = new Set();
   const QUOTA_MANUAL_REFRESH_COOLDOWN_MS =
     Number(usageCore?.QUOTA_MANUAL_REFRESH_COOLDOWN_MS) || 180000;
+  const QUOTA_AUTO_WARMUP_COOLDOWN_MS = QUOTA_MANUAL_REFRESH_COOLDOWN_MS;
+  const QUOTA_SNAPSHOT_RETAIN_TTL_MS = 6 * 3600 * 1000;
+  const STORAGE_QUOTA_SNAPSHOT_KEY = 'ag_cs_dual_quota_snapshot_v1';
   let cachedQuotaData = null;
   let quotaFetchPromise = null;
+  let quotaWarmupPromise = null;
+  let quotaWarmupGen = 0;
   let lastManualQuotaRefreshAt = 0;
-  let manualQuotaSnapshot = null; // last verified native result, retained briefly across RTK eviction
+  let lastAutoQuotaWarmupAt = 0;
+  let manualQuotaSnapshot = null; // retained dual-window result (passive, warmup, persisted, or manual)
+  let persistedQuotaLoaded = false;
   let cancelNativeQuotaRequest = null;
   let quotaCacheSource = 'none'; // 'modelQuotaApi' | 'userStatus' | 'manual' | 'none'
   let quotaCacheUpdatedAt = 0;
@@ -295,6 +302,168 @@
     return m > 0 ? (s > 0 ? `${m}m ${s}s` : `${m}m`) : `${s}s`;
   }
 
+  function isQuotaAutoWarmupEnabled() {
+    return runtime.cfg?.quotaAutoWarmup !== false;
+  }
+
+  function sanitizeRawQuotaForStorage(raw) {
+    const rawGroups = raw?.response?.groups || raw?.groups;
+    if (!Array.isArray(rawGroups)) return null;
+    const groups = rawGroups.map((g) => ({
+      displayName: String(g?.displayName || ''),
+      name: String(g?.name || ''),
+      description: String(g?.description || ''),
+      buckets: Array.isArray(g?.buckets)
+        ? g.buckets.map((b) => {
+            const sec = Math.floor(usageCore.tsSec(b?.resetTime));
+            const out = {
+              bucketId: String(b?.bucketId || ''),
+              displayName: String(b?.displayName || ''),
+              window: String(b?.window || ''),
+              disabled: Boolean(b?.disabled),
+              description: String(b?.description || ''),
+              resetTime: sec > 0 ? { seconds: sec } : null,
+            };
+            if (typeof b?.remainingPct === 'number' && Number.isFinite(b.remainingPct)) {
+              out.remainingPct = b.remainingPct;
+            }
+            if (b?.remaining?.case === 'remainingFraction' && Number.isFinite(Number(b.remaining.value))) {
+              out.remaining = { case: 'remainingFraction', value: Number(b.remaining.value) };
+            }
+            return out;
+          })
+        : [],
+    }));
+    return { groups, isInitialized: true };
+  }
+
+  function buildUserStatusQuotaSig(userStatusObj) {
+    const configs = userStatusObj?.cascadeModelConfigData?.clientModelConfigs;
+    if (!Array.isArray(configs) || configs.length === 0) return '';
+    const entries = [];
+    for (const m of configs) {
+      if (!m || m.disabled || typeof m.quotaInfo?.remainingFraction !== 'number' || !Number.isFinite(m.quotaInfo.remainingFraction)) {
+        continue;
+      }
+      const id = String(m.modelId || m.label || '').trim().toLowerCase();
+      entries.push(`${id}:${Math.round(Number(m.quotaInfo.remainingFraction) * 1000)}`);
+    }
+    if (entries.length === 0) return '';
+    entries.sort();
+    return entries.join('|');
+  }
+
+  function validateRawQuotaHit(raw, fetchedAt) {
+    if (!raw || typeof raw !== 'object' || typeof usageCore?.extractHostQuotaCache !== 'function') return null;
+    const hit = usageCore.extractHostQuotaCache({
+      modelQuotaApi: {
+        queries: {
+          all: {
+            status: 'fulfilled',
+            endpointName: 'getModelQuota',
+            fulfilledTimeStamp: Number(fetchedAt) || Date.now(),
+            data: raw,
+          },
+        },
+      },
+    });
+    return hit && hit.source === 'modelQuotaApi' && hit.raw ? hit : null;
+  }
+
+  function clearPersistedQuotaSnapshot() {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      if (typeof localStorage.removeItem === 'function') {
+        localStorage.removeItem(STORAGE_QUOTA_SNAPSHOT_KEY);
+      } else if (typeof localStorage.setItem === 'function') {
+        localStorage.setItem(STORAGE_QUOTA_SNAPSHOT_KEY, '');
+      }
+    } catch {}
+  }
+
+  function savePersistedQuotaSnapshot(snapshot) {
+    if (
+      !isQuotaAutoWarmupEnabled() ||
+      !snapshot?.raw ||
+      !Array.isArray(snapshot.dualPools) ||
+      snapshot.dualPools.length === 0 ||
+      typeof localStorage === 'undefined' ||
+      typeof localStorage.setItem !== 'function'
+    ) {
+      return;
+    }
+    const cleanRaw = sanitizeRawQuotaForStorage(snapshot.raw);
+    if (!cleanRaw) return;
+    try {
+      localStorage.setItem(
+        STORAGE_QUOTA_SNAPSHOT_KEY,
+        JSON.stringify({
+          v: 1,
+          principal: String(snapshot.principal || ''),
+          fetchedAt: Number(snapshot.fetchedAt || Date.now()),
+          expiresAt: Number(snapshot.expiresAt || 0),
+          dualPools: snapshot.dualPools,
+          userStatusSig: String(snapshot.userStatusSig || ''),
+          raw: cleanRaw,
+        })
+      );
+    } catch {}
+  }
+
+  function loadPersistedQuotaSnapshot(store, userStatusObj) {
+    if (
+      !isQuotaAutoWarmupEnabled() ||
+      typeof localStorage === 'undefined' ||
+      typeof localStorage.getItem !== 'function'
+    ) {
+      return null;
+    }
+    try {
+      const rawJson = localStorage.getItem(STORAGE_QUOTA_SNAPSHOT_KEY);
+      if (!rawJson) return null;
+      const saved = JSON.parse(rawJson);
+      const now = Date.now();
+      if (
+        !saved ||
+        saved.v !== 1 ||
+        !Number.isFinite(saved.fetchedAt) ||
+        !Number.isFinite(saved.expiresAt) ||
+        now >= saved.expiresAt ||
+        !Array.isArray(saved.dualPools) ||
+        saved.dualPools.length === 0
+      ) {
+        return null;
+      }
+      const principal = userStatusObj?.userId || userStatusObj?.email || '';
+      if (principal && saved.principal && principal !== saved.principal) {
+        return null;
+      }
+      const hit = validateRawQuotaHit(saved.raw, saved.fetchedAt);
+      if (!hit || !Array.isArray(hit.dualPools) || hit.dualPools.length === 0) return null;
+      const groups = hit.raw.response?.groups || hit.raw.groups || [];
+      for (const group of groups) {
+        for (const bucket of group?.buckets || []) {
+          if (bucket?.disabled) continue;
+          const resetAt = usageCore.tsSec(bucket?.resetTime) * 1000;
+          if (resetAt > 0 && now >= resetAt) return null;
+        }
+      }
+      return {
+        raw: hit.raw,
+        dualPools: hit.dualPools,
+        fetchedAt: saved.fetchedAt,
+        expiresAt: saved.expiresAt,
+        store,
+        principal: principal || String(saved.principal || ''),
+        origin: 'persisted',
+        userStatusSig: String(saved.userStatusSig || ''),
+        drifted: false,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   // Strictly passive quota reader: reads Antigravity host Redux cache (`modelQuotaApi.queries`
   // or `userStatus.cascadeModelConfigData.clientModelConfigs`) with zero RPC calls or timers.
   function syncPassiveQuotaCache(forceRecompute = false) {
@@ -324,10 +493,45 @@
         ? usageCore.extractHostQuotaCache(st)
         : { raw: null, source: 'none', updatedAt: 0, readFailed: false, cacheKey: '' };
 
+    const autoWarmup = isQuotaAutoWarmupEnabled();
     const principal = userStatusObj?.userId || userStatusObj?.email || '';
-    if (manualQuotaSnapshot && (manualQuotaSnapshot.store !== store ||
-        manualQuotaSnapshot.principal !== principal || Date.now() >= manualQuotaSnapshot.expiresAt)) {
-      manualQuotaSnapshot = null;
+    const curUserStatusSig = buildUserStatusQuotaSig(userStatusObj);
+
+    if (autoWarmup && !manualQuotaSnapshot && !persistedQuotaLoaded) {
+      persistedQuotaLoaded = true;
+      const loaded = loadPersistedQuotaSnapshot(store, userStatusObj);
+      if (loaded) manualQuotaSnapshot = loaded;
+    }
+
+    if (manualQuotaSnapshot) {
+      const storeMismatch = autoWarmup
+        ? Boolean(manualQuotaSnapshot.store && store && manualQuotaSnapshot.store !== store)
+        : manualQuotaSnapshot.store !== store;
+      const principalMismatch = autoWarmup
+        ? Boolean(manualQuotaSnapshot.principal && principal && manualQuotaSnapshot.principal !== principal)
+        : manualQuotaSnapshot.principal !== principal;
+      if (storeMismatch || principalMismatch || Date.now() >= manualQuotaSnapshot.expiresAt) {
+        if (principalMismatch) clearPersistedQuotaSnapshot();
+        manualQuotaSnapshot = null;
+      } else if (autoWarmup) {
+        if (!manualQuotaSnapshot.store && store) manualQuotaSnapshot.store = store;
+        if (!manualQuotaSnapshot.principal && principal) manualQuotaSnapshot.principal = principal;
+      }
+    }
+
+    const isFulfilledApi =
+      hostCache.source === 'modelQuotaApi' &&
+      st?.modelQuotaApi?.queries?.[hostCache.cacheKey]?.status === 'fulfilled';
+    if (autoWarmup && isFulfilledApi && Array.isArray(hostCache.dualPools) && hostCache.dualPools.length > 0) {
+      const shouldCapture =
+        !manualQuotaSnapshot ||
+        (hostCache.updatedAt >= manualQuotaSnapshot.fetchedAt &&
+          coversSnapshot(hostCache, manualQuotaSnapshot) &&
+          (hostCache.raw !== manualQuotaSnapshot.raw || hostCache.updatedAt !== manualQuotaSnapshot.fetchedAt));
+      if (shouldCapture) {
+        manualQuotaSnapshot = makeQuotaSnapshot(hostCache, store, userStatusObj, 'passive');
+        savePersistedQuotaSnapshot(manualQuotaSnapshot);
+      }
     }
 
     // Redux replaces clientModelConfigs after ordinary turns. Its identity is
@@ -339,14 +543,21 @@
       const snapshot = manualQuotaSnapshot;
       const currentApi = hostCache.source === 'modelQuotaApi' &&
         hostCache.updatedAt >= snapshot.fetchedAt && coversSnapshot(hostCache, snapshot) &&
-        (hostCache.raw === snapshot.raw || st?.modelQuotaApi?.queries?.[hostCache.cacheKey]?.status === 'fulfilled');
+        (hostCache.raw === snapshot.raw || isFulfilledApi);
       if (!currentApi) {
         chosenRaw = snapshot.raw;
-        chosenSource = 'manual';
+        chosenSource = snapshot.origin === 'passive' || snapshot.origin === 'persisted' ? 'modelQuotaApi' : 'manual';
         chosenUpdatedAt = snapshot.fetchedAt;
+        if (autoWarmup && curUserStatusSig && snapshot.userStatusSig && curUserStatusSig !== snapshot.userStatusSig) {
+          snapshot.drifted = true;
+        }
       } else if (hostCache.raw !== snapshot.raw || hostCache.updatedAt !== snapshot.fetchedAt) {
         // Don't resurrect the older reading if the newer RTK entry is evicted.
-        manualQuotaSnapshot = makeQuotaSnapshot(hostCache, store, userStatusObj);
+        const nextOrigin = snapshot.origin === 'passive' || snapshot.origin === 'persisted' ? 'passive' : 'manual';
+        manualQuotaSnapshot = makeQuotaSnapshot(hostCache, store, userStatusObj, nextOrigin);
+        if (autoWarmup && manualQuotaSnapshot.dualPools.length > 0) {
+          savePersistedQuotaSnapshot(manualQuotaSnapshot);
+        }
       }
     }
 
@@ -398,17 +609,26 @@
     return { data: cachedQuotaData, changed };
   }
 
-  function makeQuotaSnapshot(hit, store, userStatus) {
-    let expiresAt = hit.updatedAt + QUOTA_MANUAL_REFRESH_COOLDOWN_MS;
+  function makeQuotaSnapshot(hit, store, userStatus, origin = 'manual') {
+    const ttlMs = isQuotaAutoWarmupEnabled() ? QUOTA_SNAPSHOT_RETAIN_TTL_MS : QUOTA_MANUAL_REFRESH_COOLDOWN_MS;
+    const baseTs = Number(hit.updatedAt) > 0 ? Number(hit.updatedAt) : Date.now();
+    let expiresAt = baseTs + ttlMs;
     for (const group of hit.raw.response?.groups || hit.raw.groups) {
       for (const bucket of group.buckets) {
         const resetAt = !bucket.disabled && usageCore.tsSec(bucket.resetTime) * 1000;
-        if (resetAt > hit.updatedAt) expiresAt = Math.min(expiresAt, resetAt);
+        if (resetAt > baseTs) expiresAt = Math.min(expiresAt, resetAt);
       }
     }
     return {
-      raw: hit.raw, dualPools: hit.dualPools, fetchedAt: hit.updatedAt, expiresAt,
-      store, principal: userStatus?.userId || userStatus?.email || '',
+      raw: hit.raw,
+      dualPools: Array.isArray(hit.dualPools) ? hit.dualPools : [],
+      fetchedAt: baseTs,
+      expiresAt,
+      store,
+      principal: userStatus?.userId || userStatus?.email || '',
+      origin,
+      userStatusSig: buildUserStatusQuotaSig(userStatus),
+      drifted: false,
     };
   }
 
@@ -455,32 +675,46 @@
   }
 
   function cancelNativeQuotaRefresh() {
+    quotaWarmupGen += 1;
+    quotaWarmupPromise = null;
     cancelNativeQuotaRequest?.();
     runtime.clearQuietNativePanel?.();
   }
 
-  // Only this explicit gesture opens the host panel. RTK owns both the request
-  // and its cache; Studio observes a new fulfillment without dispatching an RPC.
-  async function refreshQuotaManually(card, data, cascadeId) {
-    syncPassiveQuotaCache();
-    if (quotaFetchPromise) return quotaFetchPromise;
-    const result = status => ({ status, ok: status === 'refreshed', data: cachedQuotaData, ...getQuotaManualCooldown() });
-    const startedAt = Date.now();
-    if (getQuotaManualCooldown(startedAt).inCooldown) return result('cooldown');
+  function resetQuotaWarmupState({ clearPersisted = false } = {}) {
+    cancelNativeQuotaRefresh();
+    lastAutoQuotaWarmupAt = 0;
+    persistedQuotaLoaded = false;
+    if (clearPersisted) {
+      clearPersistedQuotaSnapshot();
+      if (manualQuotaSnapshot && manualQuotaSnapshot.origin !== 'manual') {
+        manualQuotaSnapshot = null;
+      }
+      syncPassiveQuotaCache(true);
+    }
+  }
 
+  async function triggerQuietNativeQuotaPanel(
+    card,
+    data,
+    cascadeId,
+    { origin = 'manual', markManualCooldown = true, timeoutMs = 4000 } = {}
+  ) {
+    if (quotaFetchPromise) return quotaFetchPromise;
+    const startedAt = Date.now();
     const indicator = ownedComposerChild(card, '[data-testid="context-usage-indicator"]');
-    if (!indicator) return result(!cascadeId || !(data?.turns > 0) ? 'after-turn' : 'enable-indicator');
+    if (!indicator) return { status: !cascadeId || !(data?.turns > 0) ? 'after-turn' : 'enable-indicator' };
     const trigger = nativeRingTrigger(indicator);
     const wasOpen = nativePanelOpen(trigger, indicator);
-    if (wasOpen) return result('panel-open');
+    if (wasOpen) return { status: 'panel-open' };
     if (wasOpen === null || typeof trigger.click !== 'function' || trigger.disabled ||
-        trigger.getAttribute('aria-disabled') === 'true') return result('unavailable');
+        trigger.getAttribute('aria-disabled') === 'true') return { status: 'unavailable' };
 
     const store = ensureHooks(true)?.store || findHostReduxStore();
-    if (typeof store?.subscribe !== 'function' || typeof store.getState !== 'function') return result('unavailable');
+    if (typeof store?.subscribe !== 'function' || typeof store.getState !== 'function') return { status: 'unavailable' };
     let before;
     try { before = store.getState()?.modelQuotaApi?.queries; }
-    catch { return result('unavailable'); }
+    catch { return { status: 'unavailable' }; }
 
     let resolve;
     const promise = new Promise(r => { resolve = r; });
@@ -525,7 +759,7 @@
       try { closeOwned(); } catch {}
       cancelNativeQuotaRequest = null;
       quotaFetchPromise = null;
-      resolve(result(status));
+      resolve({ status });
     };
     const check = () => {
       if (done || runtime.destroyed) return;
@@ -540,7 +774,10 @@
         // A partial native update can't downgrade a fresh dual-window snapshot.
         const prior = manualQuotaSnapshot;
         if (prior && Date.now() < prior.expiresAt && !coversSnapshot(hit, prior)) return;
-        manualQuotaSnapshot = makeQuotaSnapshot(hit, store, usageCore.unwrapUserStatus(state));
+        manualQuotaSnapshot = makeQuotaSnapshot(hit, store, usageCore.unwrapUserStatus(state), origin);
+        if (isQuotaAutoWarmupEnabled() && manualQuotaSnapshot.dualPools.length > 0) {
+          savePersistedQuotaSnapshot(manualQuotaSnapshot);
+        }
         syncPassiveQuotaCache(true);
         // React may still be committing the very click that published the cache.
         Promise.resolve().then(() => finish('refreshed'));
@@ -550,18 +787,159 @@
     try {
       unsubscribe = store.subscribe(check);
       for (const name of gestureEvents) trigger.addEventListener(name, onTakeover, true);
-      deadline = setTimeout(() => finish('unavailable'), 4000);
+      deadline = setTimeout(() => finish('unavailable'), timeoutMs);
       // Give the mounted panel a chance to start its effect, but don't leave it
       // over the Studio inspector for the duration of the network request.
       closeTimer = setTimeout(() => { try { closeOwned(); } catch {} }, 48);
       ownsPanel = true;
       endQuiet = runtime.beginQuietNativePanel?.(indicator, onTakeover);
-      lastManualQuotaRefreshAt = startedAt;
+      if (markManualCooldown) lastManualQuotaRefreshAt = startedAt;
       trigger.click();
       runtime.syncQuietPanels?.();
       check();
     } catch { finish('unavailable'); }
     return promise;
+  }
+
+  async function fetchQuotaViaRpcFallback(store, { origin = 'warmup' } = {}) {
+    if (runtime.destroyed) return false;
+    const h = ensureHooks(true);
+    if (!h || typeof h.svc?.retrieveUserQuotaSummary !== 'function') return false;
+    try {
+      const raw = await h.svc.retrieveUserQuotaSummary({});
+      if (runtime.destroyed) return false;
+      const fetchedAt = Date.now();
+      const hit = validateRawQuotaHit(raw, fetchedAt);
+      if (!hit) return false;
+      let st = null;
+      try {
+        st = (store || h.store || findHostReduxStore())?.getState?.() || null;
+      } catch {
+        st = null;
+      }
+      const userStatusObj = typeof usageCore.unwrapUserStatus === 'function'
+        ? usageCore.unwrapUserStatus(st)
+        : st?.userStatus?.userStatus || st?.userStatus || null;
+      const prior = manualQuotaSnapshot;
+      if (prior && Date.now() < prior.expiresAt && !coversSnapshot(hit, prior)) return false;
+      manualQuotaSnapshot = makeQuotaSnapshot(hit, store || h.store || findHostReduxStore(), userStatusObj, origin);
+      if (isQuotaAutoWarmupEnabled() && manualQuotaSnapshot.dualPools.length > 0) {
+        savePersistedQuotaSnapshot(manualQuotaSnapshot);
+      }
+      syncPassiveQuotaCache(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function refreshQuotaUIAfterUpdate(card, cascadeId) {
+    if (runtime.destroyed) return;
+    runtime.scheduleSync?.();
+    if (openPopover && openPopover.isConnected) {
+      const targetCard = openPopoverAnchor?.closest?.('.surface-composer-card') || card;
+      const latest = (cascadeId && activeTrajCache.get(cascadeId)?.data) || openPopover._agCsRenderedData || resolveCardConvoData(targetCard, null);
+      if (typeof runtime.renderContextPopoverContent === 'function') {
+        runtime.renderContextPopoverContent(openPopover, latest, openPopoverCascadeId || cascadeId);
+      }
+      if (openPopoverAnchor && openPopoverAnchor.isConnected && typeof runtime.positionPopoverAboveAnchor === 'function') {
+        runtime.positionPopoverAboveAnchor(openPopover, openPopoverAnchor);
+      }
+    }
+    if (runtime.openPsDrawer && runtime.openPsDrawer.isConnected && typeof runtime.openPsDrawer._agCsRefreshContent === 'function') {
+      runtime.openPsDrawer._agCsRefreshContent();
+    }
+  }
+
+  // Event-driven one-shot cold-start warmup (zero background polling timers).
+  function maybeAutoWarmupDualQuota(card, cascadeId = '') {
+    if (runtime.destroyed || !isQuotaAutoWarmupEnabled()) return null;
+    const statsOn = typeof runtime.isUsageStatsEnabled === 'function'
+      ? runtime.isUsageStatsEnabled()
+      : runtime.cfg?.usageStatsEnabled !== false;
+    if (!statsOn) return null;
+
+    const ringMode = resolveEffectiveRingMode(runtime.cfg?.ringMode);
+    const wantDualRing =
+      isQuotaRingMode(ringMode) &&
+      runtime.cfg?.quotaRingStyle !== 'single' &&
+      (!runtime.cfg?.quotaCycleMode || runtime.cfg.quotaCycleMode === 'auto');
+    const wantTopQuota = runtime.cfg?.hudTopBar !== false && runtime.cfg?.hudTopBarQuota !== false;
+    const wantBottomQuota = runtime.cfg?.hudBottomBar === true;
+    if (!wantDualRing && !wantTopQuota && !wantBottomQuota) return null;
+
+    if (quotaFetchPromise || quotaWarmupPromise) return quotaWarmupPromise || quotaFetchPromise;
+    const now = Date.now();
+    if (lastAutoQuotaWarmupAt > 0 && now - lastAutoQuotaWarmupAt < QUOTA_AUTO_WARMUP_COOLDOWN_MS) {
+      return null;
+    }
+
+    syncPassiveQuotaCache();
+    const hasFulfilledApi = quotaCacheSource === 'modelQuotaApi';
+    const hasDual = Boolean(cachedQuotaData?.groups?.some((g) => usageCore.computeDualQuotaRings(g).isDual));
+    const needsRefreshForDrift = Boolean(manualQuotaSnapshot?.drifted);
+    if ((hasDual || hasFulfilledApi) && !needsRefreshForDrift) return null;
+
+    const gen = ++quotaWarmupGen;
+    lastAutoQuotaWarmupAt = now;
+    const run = (async () => {
+      const nativeRes = await triggerQuietNativeQuotaPanel(card, null, cascadeId, {
+        origin: 'warmup',
+        markManualCooldown: false,
+        timeoutMs: 2500,
+      });
+      if (runtime.destroyed || quotaWarmupGen !== gen) return false;
+      let ok = nativeRes?.status === 'refreshed';
+      if (!ok && nativeRes?.status !== 'panel-open' && nativeRes?.status !== 'aborted') {
+        const store = ensureHooks(true)?.store || findHostReduxStore();
+        ok = await fetchQuotaViaRpcFallback(store, { origin: 'warmup' });
+      }
+      if (ok && !runtime.destroyed && quotaWarmupGen === gen) {
+        syncPassiveQuotaCache(true);
+        refreshQuotaUIAfterUpdate(card, cascadeId);
+      }
+      return ok;
+    })().finally(() => {
+      if (quotaWarmupGen === gen) quotaWarmupPromise = null;
+    });
+    quotaWarmupPromise = run;
+    return run;
+  }
+
+  // Only this explicit gesture opens the host panel. RTK owns both the request
+  // and its cache; Studio observes a new fulfillment without dispatching an RPC.
+  // When quotaAutoWarmup is enabled and the native indicator is unavailable (e.g.
+  // Home / Turn 0 or disabled indicator), falls back to a one-shot RPC query.
+  async function refreshQuotaManually(card, data, cascadeId) {
+    syncPassiveQuotaCache();
+    if (quotaFetchPromise) return quotaFetchPromise;
+    const result = status => ({ status, ok: status === 'refreshed', data: cachedQuotaData, ...getQuotaManualCooldown() });
+    if (quotaWarmupPromise) {
+      await quotaWarmupPromise;
+      syncPassiveQuotaCache(true);
+    }
+    const startedAt = Date.now();
+    if (getQuotaManualCooldown(startedAt).inCooldown) return result('cooldown');
+
+    const nativeRes = await triggerQuietNativeQuotaPanel(card, data, cascadeId, {
+      origin: 'manual',
+      markManualCooldown: true,
+      timeoutMs: 4000,
+    });
+    if (
+      nativeRes.status !== 'refreshed' &&
+      nativeRes.status !== 'panel-open' &&
+      nativeRes.status !== 'aborted' &&
+      isQuotaAutoWarmupEnabled()
+    ) {
+      const store = ensureHooks(true)?.store || findHostReduxStore();
+      const rpcOk = await fetchQuotaViaRpcFallback(store, { origin: 'manual' });
+      if (rpcOk) {
+        lastManualQuotaRefreshAt = startedAt;
+        return result('refreshed');
+      }
+    }
+    return result(nativeRes.status);
   }
 
   function getActiveQuotaForInfo(data, card) {
@@ -3361,7 +3739,7 @@
     getKnownMaxContextForCard, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
     formatCompactK, escapeHtml, getCurrentModelLabel, clearQuotaFeedback, setQuotaFeedback,
     getQuotaManualCooldown, formatQuotaCooldownWait, syncPassiveQuotaCache, fmtBucketResetCompact,
-    nativeRingTrigger, nativeTriggerExpanded, cancelNativeQuotaRefresh, refreshQuotaManually, resolveEffectiveRingMode, isQuotaRingMode, getRingTelemetryForCard,
+    nativeRingTrigger, nativeTriggerExpanded, cancelNativeQuotaRefresh, resetQuotaWarmupState, maybeAutoWarmupDualQuota, refreshQuotaManually, resolveEffectiveRingMode, isQuotaRingMode, getRingTelemetryForCard,
     teardownCompactGuideHints, syncCompactGuideHint, fillBtwCommand, findHostReduxStore,
     findVisibleConversationView, foregroundConversationId, resolveActiveConversationIdForHost, getSideQuestionsState,
     cancelSideQuestionRestore, openSideQuestion, fillCompactCommand,
