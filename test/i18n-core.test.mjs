@@ -840,7 +840,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const cloudPack = {
       schemaVersion: 1,
       lang: 'zh-CN',
-      agyVersion: '2.39.0',
+      agyVersion: '2.40.1',
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { s: '秒', m: '分钟', h: '小时', d: '天', day: '天', hour: '小时', joiner: '' },
@@ -856,7 +856,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const packSha = crypto.createHash('sha256').update(packText, 'utf8').digest('hex');
     const mockManifest = {
       schemaVersion: 1,
-      agyVersion: '2.39.0',
+      agyVersion: '2.40.1',
       updatedAt: '2099-01-01',
       locales: { 'zh-CN': { file: 'zh-CN.json', sha256: packSha } },
     };
@@ -877,7 +877,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     });
     assert.equal(syncRes.ok, true);
     assert.equal(syncRes.source, 'cloud');
-    assert.equal(syncRes.agyVersion, '2.39.0');
+    assert.equal(syncRes.agyVersion, '2.40.1');
     assert.equal(syncRes.dictCount, 2);
 
     const statusCloud = i18nSync.getLocalePackStatus('zh-CN', dataDir);
@@ -961,7 +961,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
       lang: 'zh-CN',
       label: '简体中文',
       bundled: true,
-      agyVersion: '2.39.0',
+      agyVersion: '2.40.1',
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { sec: '秒' },
@@ -974,7 +974,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
     const newPackSha = crypto.createHash('sha256').update(newPackText, 'utf8').digest('hex');
     const newerManifest = {
       schemaVersion: 1,
-      agyVersion: '2.39.0',
+      agyVersion: '2.40.1',
       updatedAt: '2099-01-01',
       locales: {
         ...bundledManifest.locales,
@@ -1756,6 +1756,60 @@ test('AGY v2.39.0 sweep translates local Fork, API Keys, Settings Search, Redesi
     assert.equal(forkFolder.textContent, 'Fork in Current Folder');
     assert.equal(standalone.textContent, 'Standalone');
     assert.equal(searchInput.getAttribute('placeholder'), 'Search settings');
+    translator.destroy();
+  } finally {
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+  }
+});
+
+test('AGY v2.40.1 sweep translates browser tab mute, scroll to top, seasonal touches, snooze, banked resets, subagent counts, and reverts cleanly', () => {
+  const { doc, body, makeEl, NodeFilter, MutationObserver } = createMiniDom();
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = MutationObserver;
+  try {
+    const muteTab = makeEl('button', { text: 'Mute Tab' });
+    const unmuteTab = makeEl('button', { text: 'Unmute Tab' });
+    const scrollTop = makeEl('button', { text: 'Scroll to Top' });
+    const seasonal = makeEl('div', { text: 'Seasonal touches' });
+    const banked = makeEl('div', { text: 'Banked Resets' });
+    const subagents = makeEl('span', { text: 'Started 3 subagents' });
+    const subCount = makeEl('span', { text: '2 subagents' });
+    const delSide = makeEl('span', { text: 'Delete side question: Why?' });
+    body.append(muteTab, unmuteTab, scrollTop, seasonal, banked, subagents, subCount, delSide);
+
+    const translator = i18nCore.createDomTranslator(i18nLocales.resolveLocaleBundle);
+    translator.setLanguage('zh-CN', doc);
+    assert.equal(muteTab.textContent, '静音标签页');
+    assert.equal(unmuteTab.textContent, '取消静音标签页');
+    assert.equal(scrollTop.textContent, '滚动到顶部');
+    assert.equal(seasonal.textContent, '季节彩蛋');
+    assert.equal(banked.textContent, '已存重置次数');
+    assert.equal(subagents.textContent, '已启动 3 个子智能体');
+    assert.equal(subCount.textContent, '2 个子智能体');
+    assert.equal(delSide.textContent, '删除旁支提问：Why?');
+
+    translator.setLanguage('zh-TW', doc);
+    assert.equal(muteTab.textContent, '將分頁靜音');
+    assert.equal(scrollTop.textContent, '捲動至頂部');
+    assert.equal(subagents.textContent, '已啟動 3 個子代理');
+
+    translator.setLanguage('yue', doc);
+    assert.equal(muteTab.textContent, '靜音分頁');
+    assert.equal(scrollTop.textContent, '碌到最頂');
+    assert.equal(subagents.textContent, '已經開咗 3 個子代理');
+
+    translator.setLanguage('ja', doc);
+    assert.equal(muteTab.textContent, 'タブをミュート');
+    assert.equal(scrollTop.textContent, '一番上へスクロール');
+    assert.equal(subagents.textContent, '3 件のサブエージェントを開始しました');
+
+    translator.setLanguage('en', doc);
+    assert.equal(muteTab.textContent, 'Mute Tab');
+    assert.equal(scrollTop.textContent, 'Scroll to Top');
+    assert.equal(subagents.textContent, 'Started 3 subagents');
     translator.destroy();
   } finally {
     globalThis.NodeFilter = prevNF;

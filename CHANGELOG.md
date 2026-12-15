@@ -2,6 +2,98 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.6.0-beta.1] - 2026-12-15
+
+> [中文](#v260-beta1-更新亮点) · [English](#whats-new-in-v260-beta1)
+
+### v2.6.0-beta.1 更新亮点
+
+`v2.6.0-beta.1` 基于上游 `v2.6.0`（`d82ce5f`）正式版同步并合入双环配额自动预热与 Antigravity v2.38+ Fiber hook 冷启动修复，版本基线切换为 `2.6.0` 系列。
+
+#### 优化与同步
+
+- **同步上游 `v2.6.0`（`d82ce5f`）Antigravity `v2.40.1` 词库与贡献鸣谢**：合入 4 语种离线词库更新（共 2,534 条、186 条规则，覆盖本地分支、Gemini API Keys、5 小时限额、内置浏览器标签静音、回到顶部、季节彩蛋、延后对话、已存重置次数、权限规则与多子代理动态计数）及 README 贡献者列表更新。
+- **包含 `v2.5.2-beta.5` 双环配额冷启动与 Fiber hook 修复**：保留双环自动预热与跨重启快照持久化（`quotaAutoWarmup`）、Antigravity v2.38+ `findQuotaSummaryFetcher(card)` 祖先 Fiber hook 定位与 `retrieveUserQuotaSummary(Boolean(forceRefresh))` 调用，以及前 2 次冷启动失败的 3 秒短退避重试。
+
+---
+
+### What's New in v2.6.0-beta.1
+
+`v2.6.0-beta.1` rebases onto upstream `v2.6.0` (`d82ce5f`) and bundles dual-ring quota auto-warmup alongside the Antigravity v2.38+ Fiber-hook cold-start fix, advancing the fork stream to the `2.6.0` series.
+
+#### Improvements & Fixes
+
+- **Sync Upstream `v2.6.0` (`d82ce5f`) Antigravity `v2.40.1` Locale Packs & Contributor Credits**: Integrates the 4-language offline locale pack update (2,534 entries, 186 rules covering local Fork, Gemini API Keys, 5-hour quotas, browser tab mute, scroll to top, seasonal touches, snooze, banked resets, permissions, and subagent counts) and updated contributor credits.
+- **Includes `v2.5.2-beta.5` Dual-Ring Quota Warmup & Fiber-Hook Fix**: Retains `quotaAutoWarmup` snapshot persistence, Antigravity v2.38+ `findQuotaSummaryFetcher(card)` ancestor Fiber traversal with `retrieveUserQuotaSummary(Boolean(forceRefresh))`, and the 3-second short backoff on the first two failed cold-start warmup attempts.
+
+**Full Changelog**: https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.5.2-beta.4...v2.6.0-beta.1
+
+---
+
+## [v2.6.0 (Upstream)] - 2026-12-15
+
+> [中文](#v260-更新亮点) · [English](#whats-new-in-v260)
+
+### v2.6.0 更新亮点
+
+`v2.6.0` 是一次覆盖动效美学、AI 效率工作流、输入框定制与底层可靠性的大版本更新：新增 Claude 六态语义圆点运行动效（[#43](https://github.com/eosglyph/agy-claude-studio/pull/43)）、Hydrogen 驱动的 AI 对话智能重命名（[#39](https://github.com/eosglyph/agy-claude-studio/pull/39)）、AI 定制 `/compact` 压缩方案确认卡片、独立思考强度胶囊与紧凑编排图标（[#41](https://github.com/eosglyph/agy-claude-studio/pull/41)）、底栏排布 / 单双环 / 5 分钟缓存保鲜提示（[#37](https://github.com/eosglyph/agy-claude-studio/pull/37)）以及实验室「侧栏 Chat（Gemini）」入口；同步修复分叉会话用量重复统计（[#34](https://github.com/eosglyph/agy-claude-studio/issues/34), [#35](https://github.com/eosglyph/agy-claude-studio/pull/35)）、Antigravity `v2.40.0` 模型选择器对齐（[#40](https://github.com/eosglyph/agy-claude-studio/pull/40)）与多项 Windows 安装器及安全加固项。
+
+#### 新功能
+
+- **Claude 六态语义圆点动效（[#43](https://github.com/eosglyph/agy-claude-studio/pull/43)）**：对话运行状态行新增 6 态几何圆点动画（思考、读文件、搜索、编辑/终端、压缩上下文、默认运行），与像素小螃蟹独立共存并支持在设置中一键开关（感谢 [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) 贡献 [#43](https://github.com/eosglyph/agy-claude-studio/pull/43)）。
+- **AI 对话智能重命名（[#39](https://github.com/eosglyph/agy-claude-studio/pull/39)）**：左侧栏对话 `⋮` 菜单新增「AI 重命名」，由宿主内置 Hydrogen 模型生成简洁标题，支持动宾 / 主题 / 英文精简及自定义要求，并提供默认关闭的首轮/次轮自动整理开关（感谢 [@Purfeather](https://github.com/Purfeather) 贡献 [#39](https://github.com/eosglyph/agy-claude-studio/pull/39)）。
+- **AI 定制 `/compact` 预设与交互确认卡片**：`/compact` 新增「AI 定制」预设，可先结合当前上下文生成可编辑的压缩方案卡片，提供「按此方案压缩」与「仅填入」双按钮，并具备运行态与未发送草稿保护。
+- **独立思考强度胶囊、紧凑编排图标与 HUD 视觉打磨（[#41](https://github.com/eosglyph/agy-claude-studio/pull/41)）**：底栏支持将思考强度独立为快捷胶囊切换、在编排模式下以紧凑轨道图标替代长前缀，并新增可选的 HUD 精致样式（感谢 [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) 贡献 [#41](https://github.com/MT-SUPER-POWER)）。
+- **底栏排布、配额环选项与 5 分钟缓存保鲜提示（[#37](https://github.com/eosglyph/agy-claude-studio/pull/37)）**：支持底栏居中排布、单环 / 双环样式与左右顺序切换、仅看 5h 或周额度周期，以及提示词缓存 5 分钟保鲜倒计时提示（感谢 [@NoFires](https://github.com/NoFires) 贡献 [#37](https://github.com/eosglyph/agy-claude-studio/pull/37)）。
+- **实验室「侧栏 Chat（Gemini）」与最大化常驻右栏**：在实验室（带 3 项勾选知情确认）新增左侧栏原生 `Chat` 入口，进入全宽 Gemini 网页对话时自动收起左栏并保留最右侧 Claude Studio 独立常驻栏，支持一键退出并恢复布局。
+
+#### 优化与调整
+
+- **季节雪花 / 冰霜贴合输入框与小螃蟹雪脊抬升（[#36](https://github.com/eosglyph/agy-claude-studio/pull/36)）**：原生季节积雪与冰霜特效现自动贴合带顶部/底部 HUD 的 Claude 输入框边界，小螃蟹在顶部积雪出现时自动抬升稳踩雪脊（感谢 [@NoFires](https://github.com/NoFires) 贡献 [#36](https://github.com/eosglyph/agy-claude-studio/pull/36)）。
+- **配置热刷新瘦身提速**：升级为默认基线差量刷新协议，常规偏好切换推送体积缩减至约 1.1 KB 并保持多窗口即时同步。
+- **同步 Antigravity `v2.40.1` 词库与模型兜底规格**：补齐本地分支、Gemini API Keys、5 小时限额、内置浏览器标签静音、回到顶部、季节彩蛋、延后对话、已存重置次数、权限规则与多子代理动态计数等 4 语种离线词条（共 2,534 条、186 条规则），同步更新周期表内置模型规格，并增强更新日志抓取重试与自定义脚本的 Windows 系统代理自动兜底。
+
+#### 问题修复
+
+- **修复分叉会话首页用量重复统计（[#34](https://github.com/eosglyph/agy-claude-studio/issues/34), [#35](https://github.com/eosglyph/agy-claude-studio/pull/35)）**：分叉对话现仅计入分叉后自身新增用量，不再把继承自父会话的历史 Token 重复计入首页汇总，同时修正切片轨迹索引偏差与云端同步记录保护（感谢 [@ycb678](https://github.com/ycb678) 贡献 [#35](https://github.com/eosglyph/agy-claude-studio/pull/35)）。
+- **修复 Antigravity `v2.40.0` 模型选择器文字偏上错位（[#40](https://github.com/eosglyph/agy-claude-studio/pull/40)）**：抵消新版宿主字框裁剪样式，恢复底栏模型名称垂直居中对齐（感谢 [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) 贡献 [#40](https://github.com/eosglyph/agy-claude-studio/pull/40)）。
+- **修复常驻 Dock 跨会话触发 AI 重命名失败与草稿保护边界**：修复默认三栏常驻 Dock 下切换会话或处于首页时点 AI 重命名误报「请先打开 Studio 面板」的问题；隔离 `/compact` 方案跨会话草稿保护与异常清理，并补齐手动重命名确认后的标题防覆盖复核。
+- **加固自定义脚本凭据隔离与多窗口注入稳定性**：自定义脚本不再继承宿主 CSRF/认证环境变量并在输出截断前完成脱敏；单窗口失联不再阻断其余窗口注入，且升级检查正确识别核心用量模块改动需要重启。
+- **加固 Windows 安装器升级与卸载安全性**：补全目录归属校验、符号链接/联接预检、宿主配置失败回滚与自定义目录部分卸载失败后保留入口直接重试，完整保护个人配置与上游插件目录。
+
+---
+
+### What's New in v2.6.0
+
+`v2.6.0` is a major update covering status motion, AI productivity workflows, composer customization, and runtime reliability: Claude 6-state semantic working dots ([#43](https://github.com/eosglyph/agy-claude-studio/pull/43)), Hydrogen-powered AI smart conversation rename ([#39](https://github.com/eosglyph/agy-claude-studio/pull/39)), AI-tailored `/compact` plan cards, docked effort pill & compact orchestrator icon ([#41](https://github.com/eosglyph/agy-claude-studio/pull/41)), flexible footer layout / ring styles / 5-minute cache TTL hint ([#37](https://github.com/eosglyph/agy-claude-studio/pull/37)), and a Labs sidebar Chat entry—alongside fork usage deduplication ([#34](https://github.com/eosglyph/agy-claude-studio/issues/34), [#35](https://github.com/eosglyph/agy-claude-studio/pull/35)), Antigravity `v2.40.0` model-label alignment ([#40](https://github.com/eosglyph/agy-claude-studio/pull/40)), and installer & security hardening.
+
+#### New Features
+
+- **Claude 6-State Semantic Working Dots ([#43](https://github.com/eosglyph/agy-claude-studio/pull/43))**: Displays 6-state geometric dot animations on active step rows (thinking, file read, search, code/terminal, compacting, default), toggleable independently of the Clawd mascot (thanks to [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) in [#43](https://github.com/eosglyph/agy-claude-studio/pull/43)).
+- **AI Smart Conversation Rename ([#39](https://github.com/eosglyph/agy-claude-studio/pull/39))**: Adds **AI Rename** to sidebar conversation menus using Antigravity's built-in Hydrogen model with style presets, custom instructions, and opt-in turn-1 / turn-2 auto-rename (thanks to [@Purfeather](https://github.com/Purfeather) in [#39](https://github.com/eosglyph/agy-claude-studio/pull/39)).
+- **AI-Tailored `/compact` Preset & Interactive Plan Card**: Adds an **AI** `/compact` preset that drafts an editable compaction plan card with **Compact with this plan** and **Fill only** actions, guarded against running turns and unsent drafts.
+- **Docked Effort Pill, Compact Orchestrator Icon & HUD Polish ([#41](https://github.com/eosglyph/agy-claude-studio/pull/41))**: Adds an opt-in standalone effort switcher pill, a compact orbit icon replacing the verbose Orchestrator prefix in the composer bar, and optional HUD visual polish (thanks to [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) in [#41](https://github.com/MT-SUPER-POWER) ).
+- **Footer Layout, Quota Ring Modes & 5m Cache TTL Hint ([#37](https://github.com/eosglyph/agy-claude-studio/pull/37))**: Adds centered footer layout, single-ring / dual-ring & left-right order options, 5h-only or weekly-only quota display, and a 5-minute prompt-cache freshness hint (thanks to [@NoFires](https://github.com/NoFires) in [#37](https://github.com/NoFires) ).
+- **Labs Sidebar Chat (Gemini) & Persistent Maximized Dock**: Adds an opt-in sidebar `Chat` entry (gated by a 3-check consent dialog) that opens full-width Gemini web chat while auto-collapsing the left sidebar, keeping the persistent Claude Studio dock visible, and offering a one-click exit button.
+
+#### Improvements
+
+- **Seasonal Snow/Frost Composer Alignment & Crab Clearance ([#36](https://github.com/eosglyph/agy-claude-studio/pull/36))**: Aligns native seasonal snow and frost overlays accurately around the restyled composer and HUD bars, lifting Clawd cleanly onto the snow crest when present (thanks to [@NoFires](https://github.com/NoFires) in [#36](https://github.com/NoFires)).
+- **Delta Config Hot-Refresh Protocol**: Switched live preference refreshes to a default-baseline delta protocol (~1.1 KB typical payload) for faster, consistent multi-window config updates.
+- **Antigravity `v2.40.1` Locale Sync & Proxy Resilience**: Synced 4-language offline locale packs to `v2.40.1` (2,534 entries, 186 rules) covering local Fork, Gemini API Keys, 5-hour quotas, browser tab mute, scroll to top, seasonal touches, snooze, banked resets, permissions, and subagent count rules; updated periodic-table fallback specs and hardened changelog retries plus automatic Windows system-proxy fallback for custom scripts.
+
+#### Bug Fixes
+
+- **Fix Double-Counted Fork Usage on Home ([#34](https://github.com/eosglyph/agy-claude-studio/issues/34), [#35](https://github.com/eosglyph/agy-claude-studio/pull/35))**: Forked conversations now count only post-fork calls in Home rollups without duplicating inherited parent tokens, alongside slice-index and cloud-record freshness fixes (thanks to [@ycb678](https://github.com/ycb678) in [#35](https://github.com/eosglyph/agy-claude-studio/pull/35)).
+- **Fix Antigravity `v2.40.0` Model Selector Vertical Shift ([#40](https://github.com/eosglyph/agy-claude-studio/pull/40))**: Neutralizes host `text-box` trim on the model trigger label to restore vertical centering (thanks to [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) in [#40](https://github.com/eosglyph/agy-claude-studio/pull/40)).
+- **Fix Docked AI Rename Detection & Cross-Session Draft Guards**: Fixed AI Rename timing out with a false "open Studio panel" warning when Studio is docked across conversations or on Home; scoped `/compact` plan tracking per editor to protect unsent drafts and re-checked manual title edits after confirmation.
+- **Harden Custom Script Credential Isolation & Multi-Window Injection**: Stripped host CSRF/auth environment variables from custom scripts with pre-truncation redaction; isolated per-window CDP connect errors and aligned restart detection for backend usage updates.
+- **Harden Windows Installer Upgrade & Uninstall Safety**: Added ownership verification, junction/symlink pre-checks, host-config rollback on failure, and retryable uninstall after locked custom directories while preserving user data and upstream plugin directories.
+
+**Full Changelog**: https://github.com/eosglyph/agy-claude-studio/compare/v2.5.1...v2.6.0
+
+---
+
 ## [v2.5.2-beta.5] - 2026-12-15
 
 > [中文](#v252-beta5-更新亮点) · [English](#whats-new-in-v252-beta5)

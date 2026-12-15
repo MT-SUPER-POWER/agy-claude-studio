@@ -204,3 +204,7 @@ npm run build:installer:macos  # 构建 macOS Universal (.dmg) 图形安装器
   - [@M1nt-Ch0c0](https://github.com/M1nt-Ch0c0) — 配额冷启动同池合并展示与手动快照保护（[#18](https://github.com/eosglyph/agy-claude-studio/pull/18)）
   - [@M47E1](https://github.com/M47E1) — 5h / 7d 双窗口同心圆环配额 HUD 与顶栏重置倒计时（[#25](https://github.com/eosglyph/agy-claude-studio/pull/25)、[#32](https://github.com/eosglyph/agy-claude-studio/pull/32)）
   - [@Illusion53](https://github.com/Illusion53) — 长对话小螃蟹运行态兜底、首页用量持久化与手动增量同步历史（[#30](https://github.com/eosglyph/agy-claude-studio/pull/30)、[#31](https://github.com/eosglyph/agy-claude-studio/pull/31)）
+  - [@ycb678](https://github.com/ycb678) — 分叉会话继承用量去重（[#35](https://github.com/eosglyph/agy-claude-studio/pull/35)）
+  - [@NoFires](https://github.com/NoFires) — 季节积雪/冰霜对齐与小螃蟹雪脊抬升、底栏排布 / 单双环与 5 分钟缓存保鲜提示（[#36](https://github.com/eosglyph/agy-claude-studio/pull/36)、[#37](https://github.com/eosglyph/agy-claude-studio/pull/37)）
+  - [@Purfeather](https://github.com/Purfeather) — Hydrogen 驱动 AI 对话智能重命名（[#39](https://github.com/eosglyph/agy-claude-studio/pull/39)）
+  - [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) — Antigravity `v2.40.0` 模型选择器对齐、独立思考胶囊 / 紧凑编排图标 / HUD 打磨与 Claude 六态语义圆点动画（[#40](https://github.com/eosglyph/agy-claude-studio/pull/40)、[#41](https://github.com/eosglyph/agy-claude-studio/pull/41)、[#43](https://github.com/eosglyph/agy-claude-studio/pull/43)）
