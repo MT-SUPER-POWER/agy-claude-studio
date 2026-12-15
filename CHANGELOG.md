@@ -2,6 +2,30 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.6.0-beta.2] - 2026-12-15
+
+> [中文](#v260-beta2-更新亮点) · [English](#whats-new-in-v260-beta2)
+
+### v2.6.0-beta.2 更新亮点
+
+- **配额双环可在启动时自动刷新**。开启自动预热后，插件会检查当前账号和模型的 5 小时与每周配额，按需查询缺失的数据。宿主服务尚未就绪时，插件会在后续同步时重试。仅提供单个配额窗口的模型仍显示单环。
+- **新窗口可恢复配额快照**。插件按账号在本地保存双环快照，最多保留 6 小时，若配额提前重置则随之过期。关闭自动预热会停止自动查询并清除当前账号的快照。
+- **主题与外观分开设置**。基础设置改用两个原生下拉框。先选 Claude 或黑曜石，再从「外观」选择跟随系统、浅色或深色。选择原生主题时，明暗由 Antigravity 控制。
+- **紧凑模式下的模型名称显示更完整**。修复英文字符下沿被裁切的问题，保留原有字号、按钮高度和长文本省略效果。
+
+---
+
+### What's New in v2.6.0-beta.2
+
+- **Quota rings.** With automatic warmup enabled, Studio checks the selected account and model for five-hour and weekly quotas at startup. It fetches missing data and retries on a later sync if the host service is still loading. Models with one quota window keep a single ring.
+- **Cross-window restore.** Studio stores quota snapshots locally by account until the next reset or six hours, whichever comes first. Turning off warmup stops automatic queries and clears the current account’s snapshot.
+- **Theme and appearance.** Basic Settings now uses two native dropdowns. Choose Claude or Obsidian under Theme, then System, Light or Dark under Appearance. Antigravity controls the Native theme.
+- **Model labels.** The compact model selector now leaves room for descenders while preserving the font size, button height and horizontal ellipsis.
+
+[完整变更 / Full changelog](https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.6.0-beta.1...v2.6.0-beta.2)
+
+---
+
 ## [v2.6.0-beta.1] - 2026-12-15
 
 > [中文](#v260-beta1-更新亮点) · [English](#whats-new-in-v260-beta1)
