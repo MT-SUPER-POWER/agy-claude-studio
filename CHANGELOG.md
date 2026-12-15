@@ -2,6 +2,28 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.6.0-beta.3] - 2026-12-16
+
+> [中文](#v260-beta3-更新亮点) · [English](#whats-new-in-v260-beta3)
+
+### v2.6.0-beta.3 更新亮点
+
+- **主题「跟随系统」同步 Antigravity 明暗**。选择 Claude 或黑曜石且外观为「跟随系统」时，主窗口与控制室优先同步 Antigravity 当前的浅色或深色状态（无宿主信号时回退操作系统外观），并在 5 种语言中明确说明浅色/深色可单独覆盖。
+- **回复底部统计栏顺序固定**。当消息回合末尾存在额外兄弟节点时，统计栏仍稳定锚定在正确位置，避免布局错位。
+- **紧凑模式模型标签下沿防裁切**。进一步收紧紧凑模式下模型标签的垂直裁切保护，完整保留字母下伸部分。
+
+---
+
+### What's New in v2.6.0-beta.3
+
+- **Theme System mode follows Antigravity light/dark.** When Theme is set to Claude or Obsidian and Appearance is set to System, both the host window and Studio sidecar now follow Antigravity’s resolved light/dark theme (falling back to OS appearance when no host signal is present), with 5-locale guidance clarifying that Light and Dark override independently.
+- **Turn stats bar anchoring.** Keep the per-turn stats bar anchored after trailing turn siblings.
+- **Compact model label clipping fix.** Prevent descender clipping inside compact model selector labels.
+
+[完整变更 / Full changelog](https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.6.0-beta.2...v2.6.0-beta.3)
+
+---
+
 ## [v2.6.0-beta.2] - 2026-12-15
 
 > [中文](#v260-beta2-更新亮点) · [English](#whats-new-in-v260-beta2)
