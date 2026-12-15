@@ -691,7 +691,7 @@ test('Precise subtitle deduplication hides redundant .row-desc (preserving hover
   }
 
   // 2. Guidance / location / host-path rows preserve visible .row-desc
-  for (const key of ['sidebarPolish', 'periodicSelector', 'toolbarPluginPin', 'conversationFork', 'inlineStats', 'thoughtTranslate']) {
+  for (const key of ['paletteMode', 'sidebarPolish', 'periodicSelector', 'toolbarPluginPin', 'conversationFork', 'inlineStats', 'thoughtTranslate']) {
     const r = row(key);
     assert.ok(r?.querySelector('.row-desc')?.textContent, `${key} keeps visible guidance .row-desc`);
   }
@@ -1070,6 +1070,8 @@ test('theme and appearance use separate native dropdowns and preserve keyboard f
   }
   assert.deepEqual(select('palette').children.map(opt => opt.value), ['claude', 'obsidian', 'host']);
   assert.deepEqual(select('paletteMode').children.map(opt => opt.value), ['system', 'light', 'dark']);
+  assert.equal(row('palette').querySelector('.row-desc'), null);
+  assert.match(row('paletteMode').querySelector('.row-desc')?.textContent || '', /Antigravity/);
   assert.deepEqual(current('palette'), ['claude']);
   assert.deepEqual(current('paletteMode'), ['dark']);
   await choose('paletteMode', 'system');
