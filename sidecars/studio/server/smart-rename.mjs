@@ -9,6 +9,10 @@ import notify from '../../../src/notify-core.js';
 import { callConversationService, callLanguageServer } from './host-services.mjs';
 
 const JOB_MS = 25_000;
+const STALE_LOCK_MS = JOB_MS * 4;
+const RECOVERY_BATCH_SIZE = 8;
+const RECOVERY_RETRY_DELAY_MS = 15_000;
+const RECOVERY_MAX_RETRIES = 3;
 const WINDOW = 96;
 const MANUAL_FULL_LIMIT = 600;
 const CREATE_INTENT_TTL_MS = 60_000;
@@ -32,30 +36,82 @@ export function saveSmartRenameConfigApi(data) {
   return res.ok ? { ...res, presetPrompts: core.PRESET_PROMPTS } : res;
 }
 
-// Publish a complete PID atomically. After a crash, contenders use the same next
-// slot; nobody unlinks another process's lock (including during stale recovery).
+function isStaleLock(lock, now = Date.now()) {
+  try {
+    const stat = fs.lstatSync(lock);
+    return stat.isFile() && Number.isFinite(stat.mtimeMs) && (now - stat.mtimeMs > STALE_LOCK_MS);
+  } catch {
+    return false;
+  }
+}
+
+function isLockAlive(lock, now = Date.now()) {
+  try {
+    const pid = Number(fs.readFileSync(lock, 'utf8'));
+    if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+    process.kill(pid, 0);
+    return !isStaleLock(lock, now);
+  } catch (err) {
+    if (err.code === 'EPERM') return !isStaleLock(lock, now);
+    if (err.code === 'ENOENT' || err.code === 'ESRCH') return false;
+    throw err;
+  }
+}
+
+function listKeyLockSlots(dir, key) {
+  const prefix = key + '-';
+  let names;
+  try { names = fs.readdirSync(dir); }
+  catch (err) { if (err.code === 'ENOENT') return []; throw err; }
+  const slots = [];
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    const suffix = name.slice(prefix.length);
+    if (!/^\d+$/.test(suffix)) continue;
+    slots.push({ slot: Number(suffix), file: path.join(dir, name) });
+  }
+  slots.sort((a, b) => a.slot - b.slot);
+  return slots;
+}
+
+// Publish a complete PID atomically. Scan every existing slot for the key before
+// and after linking so stale-slot cleanup can never violate mutual exclusion.
 function claim(dir, key) {
   fs.mkdirSync(dir, { recursive: true });
   const owner = path.join(dir, randomUUID());
   fs.writeFileSync(owner, String(process.pid), { flag: 'wx', mode: 0o600 });
   try {
-    for (let slot = 0; ; slot++) {
+    const existing = listKeyLockSlots(dir, key);
+    for (const entry of existing) {
+      if (isLockAlive(entry.file)) return null;
+    }
+    const startSlot = existing.length ? existing[existing.length - 1].slot + 1 : 0;
+    for (let slot = startSlot; ; slot++) {
       const lock = path.join(dir, key + '-' + slot);
       try {
         fs.linkSync(owner, lock);
-        return () => discard(lock);
       } catch (err) {
         if (err.code !== 'EEXIST') throw err;
+        if (isLockAlive(lock)) return null;
+        continue;
       }
+      let conflict = false;
       try {
-        const pid = Number(fs.readFileSync(lock, 'utf8'));
-        if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) continue;
-        process.kill(pid, 0);
-        return null;
+        for (const entry of listKeyLockSlots(dir, key)) {
+          if (entry.slot !== slot && isLockAlive(entry.file)) {
+            conflict = true;
+            break;
+          }
+        }
       } catch (err) {
-        if (err.code === 'ENOENT' || err.code === 'EPERM') return null;
-        if (err.code !== 'ESRCH') throw err;
+        discard(lock);
+        throw err;
       }
+      if (conflict) {
+        discard(lock);
+        return null;
+      }
+      return () => discard(lock);
     }
   } finally {
     discard(owner);
@@ -69,6 +125,7 @@ function discard(file) {
 const DAY = 86_400_000;
 const ID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const MARKER = new RegExp('^(?:internal-|auto-[0-9a-f]{32}-)' + ID + '$', 'i');
+const LOCK_FILE_RE = new RegExp('^([0-9a-f]{32}-' + ID + ')-(\\d+)$', 'i');
 const RELAY = new RegExp('^\\.notify-(?:stop-' + ID + '|deliver-\\d+-\\d+-[a-z0-9]+)\\.json$', 'i');
 
 // Limit metadata work even on long-lived installs. Rotate the sample across sweeps.
@@ -85,6 +142,42 @@ export function pruneRenameFiles(dataDir, now = Date.now()) {
         if (stat.isFile() && stat.mtimeMs < now - ttl) discard(file);
       } catch {}
     }
+  }
+  // Key-coordinated lock sweep: only prune a key's locks when every slot for that key
+  // is older than DAY, unlinking from highest slot down to preserve mutual exclusion.
+  const dir = workDir(dataDir);
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return; }
+  const byKey = new Map();
+  for (const name of names) {
+    const m = LOCK_FILE_RE.exec(name);
+    if (!m) continue;
+    const lockKey = m[1].toLowerCase();
+    let list = byKey.get(lockKey);
+    if (!list) { list = []; byKey.set(lockKey, list); }
+    list.push({ slot: Number(m[2]), file: path.join(dir, name) });
+  }
+  const keys = Array.from(byKey.keys());
+  if (!keys.length) return;
+  const offset = Math.floor(Math.random() * keys.length);
+  for (let i = 0; i < Math.min(keys.length, 64); i++) {
+    const slots = byKey.get(keys[(offset + i) % keys.length]);
+    let allExpired = true;
+    for (const entry of slots) {
+      try {
+        const stat = fs.lstatSync(entry.file);
+        if (!stat.isFile() || !(stat.mtimeMs < now - DAY)) {
+          allExpired = false;
+          break;
+        }
+      } catch {
+        allExpired = false;
+        break;
+      }
+    }
+    if (!allExpired) continue;
+    slots.sort((a, b) => b.slot - a.slot);
+    for (const entry of slots) discard(entry.file);
   }
 }
 
@@ -229,15 +322,56 @@ async function recoverOne(intent, cid, options) {
   } finally { release(); }
 }
 
+const recoveryLastAttempt = new Map();
+const recoveryRetryTimers = new Map();
+let recoveryAttemptSeq = 0;
+
+function attemptKey(dataDir, tag) {
+  return dataDir + '\0' + tag;
+}
+
+function clearRecoveryRetry(dataDir) {
+  const existing = recoveryRetryTimers.get(dataDir);
+  if (existing) {
+    clearTimeout(existing);
+    recoveryRetryTimers.delete(dataDir);
+  }
+}
+
+function pruneRecoveryAttempts(dataDir, activeItems) {
+  const activeKeys = new Set(activeItems.map(item => attemptKey(dataDir, item.tag)));
+  const prefix = dataDir + '\0';
+  for (const key of recoveryLastAttempt.keys()) {
+    if (key.startsWith(prefix) && !activeKeys.has(key)) recoveryLastAttempt.delete(key);
+  }
+  while (recoveryLastAttempt.size > 1024) {
+    const oldest = recoveryLastAttempt.keys().next().value;
+    if (oldest === undefined) break;
+    recoveryLastAttempt.delete(oldest);
+  }
+}
+
 export async function recoverSmartRenameTemps({
-  env = process.env, dataDir = core.resolveDataDir(env), callConv = callConversationService, callLs = callLanguageServer,
+  env = process.env,
+  dataDir = core.resolveDataDir(env),
+  callConv = callConversationService,
+  callLs = callLanguageServer,
+  retryDelayMs = (callConv === callConversationService && callLs === callLanguageServer) ? RECOVERY_RETRY_DELAY_MS : 0,
+  maxRetries = RECOVERY_MAX_RETRIES,
+  _retryAttempt = 0,
 } = {}) {
+  clearRecoveryRetry(dataDir);
   pruneRenameFiles(dataDir);
   if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN) return;
   const myPrefix = hostKey(env) + '-';
   const allPending = pendingCreates(dataDir).filter(item => item.promptHash);
-  allPending.sort((a, b) => Number(b.key.startsWith(myPrefix)) - Number(a.key.startsWith(myPrefix)));
-  const pending = allPending.slice(0, 8);
+  pruneRecoveryAttempts(dataDir, allPending);
+  allPending.sort((a, b) =>
+    ((recoveryLastAttempt.get(attemptKey(dataDir, a.tag)) || 0) - (recoveryLastAttempt.get(attemptKey(dataDir, b.tag)) || 0)) ||
+    (Number(b.key.startsWith(myPrefix)) - Number(a.key.startsWith(myPrefix))) ||
+    (a.createdAt - b.createdAt)
+  );
+  const pending = allPending.slice(0, RECOVERY_BATCH_SIZE);
   if (!pending.length) return;
   const candidates = [];
   if (pending.some(item => !item.cid)) {
@@ -254,8 +388,25 @@ export async function recoverSmartRenameTemps({
     }
   }
   for (const item of pending) {
+    const key = attemptKey(dataDir, item.tag);
+    recoveryLastAttempt.delete(key);
+    recoveryLastAttempt.set(key, ++recoveryAttemptSeq);
     const cid = item.cid || candidates.find(([, record]) => core.hasTag(record, item.tag))?.[0];
     await recoverOne(item, cid, { env, dataDir, callConv, callLs }).catch(() => {});
+  }
+  const remaining = pendingCreates(dataDir).filter(item => item.promptHash);
+  pruneRecoveryAttempts(dataDir, remaining);
+  if (retryDelayMs > 0 && _retryAttempt < maxRetries && remaining.length > 0 &&
+      (allPending.length > pending.length || remaining.some(item => item.key.startsWith(myPrefix)))) {
+    const timer = setTimeout(() => {
+      recoveryRetryTimers.delete(dataDir);
+      if (!fs.existsSync(intentDir(dataDir))) return;
+      void recoverSmartRenameTemps({
+        env, dataDir, callConv, callLs, retryDelayMs, maxRetries, _retryAttempt: _retryAttempt + 1,
+      }).catch(() => {});
+    }, retryDelayMs);
+    timer.unref?.();
+    recoveryRetryTimers.set(dataDir, timer);
   }
 }
 
@@ -471,7 +622,6 @@ export async function renameConversation({ conversationId: cid }, {
       }
       if (!title) await delay(Math.min(pollMs, remaining()));
     }
-    await confirm(remaining());
     const temp = await conversation(ownedId);
     const current = await summary(ownedId);
     if (!core.hasTag(temp, tag) || temp.state?.runState !== 'RUN_STATE_IDLE' || !successful(current) ||
@@ -484,6 +634,12 @@ export async function renameConversation({ conversationId: cid }, {
     const latest = await conversation(cid);
     if ((latest.annotations?.title ?? '') !== originalTitle) fail('title_changed');
     if (autoMode && checkSource(latest, now) !== turn) fail('wrong_turn');
+    checkSettings();
+    await confirm(remaining());
+    if (!autoMode) {
+      const afterConfirm = await conversation(cid);
+      if ((afterConfirm.annotations?.title ?? '') !== originalTitle) fail('title_changed');
+    }
     checkSettings();
     await rpc(callLs, 'UpdateConversationAnnotations', { cascadeId: cid, annotations: { title }, mergeAnnotations: true });
     if (autoMode) {

@@ -158,13 +158,20 @@ for (const change of ['title_changed', 'disabled', 'wrong_turn']) {
   test('rechecks automatic commit for ' + change, async t => {
     const f = fixture(t);
     core.saveConfig(f.opts.dataDir, 'turn1');
-    let n = 0;
-    const r = await f.run({ autoMode: 'turn1', confirm: async () => {
-      if (++n !== 2) return;
-      if (change === 'title_changed') f.conv.annotations.title = '手动标题';
-      else if (change === 'disabled') core.saveConfig(f.opts.dataDir, 'off');
-      else f.steps.push(user('新一轮'));
-    } });
+    let mutated = false;
+    const r = await f.run({
+      autoMode: 'turn1',
+      callConv: async (...args) => {
+        const res = await f.opts.callConv(...args);
+        if (args[0] === 'CreateConversation' && !mutated) {
+          mutated = true;
+          if (change === 'title_changed') f.conv.annotations.title = '手动标题';
+          else if (change === 'disabled') core.saveConfig(f.opts.dataDir, 'off');
+          else f.steps.push(user('新一轮'));
+        }
+        return res;
+      },
+    });
     assert.equal(r.reason, change);
     assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'));
     assert.equal(f.calls.at(-1)[0], 'DeleteConversation');
@@ -361,7 +368,14 @@ test('automatic rename checks parent indexes, children, title and turn identity 
     for (const at of [1, 2]) {
       let phase = 0;
       f.calls.length = 0;
-      const result = await f.run({ autoMode: 'turn1', confirm: async () => { phase++; },
+      const result = await f.run({
+        autoMode: 'turn1',
+        confirm: async () => { if (phase === 0) phase = 1; },
+        callConv: async (...args) => {
+          const res = await f.opts.callConv(...args);
+          if (args[0] === 'CreateConversation') phase = 2;
+          return res;
+        },
         callLs: async (...args) => {
           const answer = await f.opts.callLs(...args);
           const index = answer.data.trajectorySummaries;
@@ -463,16 +477,18 @@ test('an unresolved overlapping Stop may notify but cannot enter auto rename', a
 test('prompt substitution or a second input invalidates adoption and deletion independently', async t => {
   for (const change of ['replace', 'append', 'after commit']) {
     const f = fixture(t);
-    let count = 0;
-    const result = await f.run({ confirm: async () => {
-      if (++count !== 2) return;
-      if (change === 'replace') f.generated[0] = user('different prompt');
-      if (change === 'append') f.generated.push(user('another question'));
-    }, callLs: async (...args) => {
-      const answer = await f.opts.callLs(...args);
-      if (args[0] === 'UpdateConversationAnnotations') f.generated.push(user('another question'));
-      return answer;
-    } });
+    let tempReads = 0;
+    const result = await f.run({
+      callLs: async (...args) => {
+        const answer = await f.opts.callLs(...args);
+        if (args[0] === 'GetCascadeTrajectorySteps' && args[1].cascadeId === f.tmp && ++tempReads === 1) {
+          if (change === 'replace') f.generated[0] = user('different prompt');
+          if (change === 'append') f.generated.push(user('another question'));
+        }
+        if (args[0] === 'UpdateConversationAnnotations') f.generated.push(user('another question'));
+        return answer;
+      },
+    });
     assert.equal(result.ok, change === 'after commit');
     assert.equal(f.calls.some(([m]) => m === 'UpdateConversationAnnotations'), result.ok);
     assert.ok(!f.calls.some(([m]) => m === 'DeleteConversation'));
@@ -584,13 +600,17 @@ test('auto-rename aborts before write if an active child subagent appears during
     const f = fixture(t);
     core.saveConfig(f.opts.dataDir, 'turn1');
     const childId = randomUUID();
-    let phase = 0;
+    let created = false;
     const result = await f.run({
       autoMode: 'turn1',
-      confirm: async () => { phase++; },
+      callConv: async (...args) => {
+        const res = await f.opts.callConv(...args);
+        if (args[0] === 'CreateConversation') created = true;
+        return res;
+      },
       callLs: async (...args) => {
         const res = await f.opts.callLs(...args);
-        if (res.data.trajectorySummaries && phase >= 2) {
+        if (res.data.trajectorySummaries && created) {
           res.data.trajectorySummaries[childId] = {
             status,
             trajectoryMetadata: { parentConversationId: f.cid },
@@ -802,4 +822,385 @@ test('cross-host startup recovery preserves foreign-host intents on http_404 and
     },
   });
   assert.equal(fs.existsSync(suffixed), false, 'matching host http_404 cleans already-deleted intent');
+});
+
+test('manual rename defers second window confirmation until after all verification RPCs and aborts commit if switched or disabled', async t => {
+  // 1. Window switches/cancels during the pre-commit verification RPCs -> second confirm rejects before UpdateConversationAnnotations
+  {
+    const f = fixture(t);
+    const trace = [];
+    let switchedDuringVerify = false;
+    let confirmCalls = 0;
+    const result = await f.run({
+      callConv: async (method, body, options) => {
+        const res = await f.opts.callConv(method, body, options);
+        trace.push(method + ':' + (body.conversationId === f.cid ? 'src' : body.conversationId === f.tmp ? 'tmp' : 'create'));
+        if (method === 'GetConversation' && body.conversationId === f.cid && trace.includes('CreateConversation:create')) {
+          switchedDuringVerify = true;
+        }
+        return res;
+      },
+      callLs: async (method, body, options) => {
+        const res = await f.opts.callLs(method, body, options);
+        trace.push(method + (body.cascadeId ? ':' + (body.cascadeId === f.cid ? 'src' : 'tmp') : ''));
+        return res;
+      },
+      confirm: async () => {
+        confirmCalls++;
+        trace.push('confirm:' + confirmCalls);
+        if (confirmCalls === 2 && switchedDuringVerify) throw new Error('canceled');
+      },
+    });
+    assert.deepEqual(result, { ok: false, reason: 'canceled' });
+    assert.equal(confirmCalls, 2);
+    const idxConfirm2 = trace.indexOf('confirm:2');
+    const idxCreate = trace.indexOf('CreateConversation:create');
+    const afterCreate = trace.slice(idxCreate + 1, idxConfirm2);
+    assert.ok(afterCreate.includes('GetConversation:tmp'), 'verifies temp conversation before second confirm');
+    assert.ok(afterCreate.includes('GetCascadeTrajectorySteps:tmp'), 'verifies temp steps before second confirm');
+    assert.ok(afterCreate.includes('GetConversation:src'), 're-reads source conversation before second confirm');
+    assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'), 'must not commit after rejected second confirm');
+    assert.equal(f.calls.at(-1)[0], 'DeleteConversation', 'cleans up temp conversation after abort');
+  }
+
+  // 2. Settings disabled while awaiting second confirm -> synchronous recheck blocks UpdateConversationAnnotations
+  {
+    const f = fixture(t);
+    let menuOn = true;
+    let confirmCalls = 0;
+    const result = await f.run({
+      menuEnabled: () => menuOn,
+      confirm: async () => {
+        if (++confirmCalls === 2) menuOn = false;
+      },
+    });
+    assert.deepEqual(result, { ok: false, reason: 'disabled' });
+    assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'));
+    assert.equal(f.calls.at(-1)[0], 'DeleteConversation');
+  }
+});
+
+test('pruneRenameFiles removes expired lock files (>1d) while preserving fresh locks', async t => {
+  const f = fixture(t);
+  const dir = path.join(f.opts.dataDir, 'smart-rename');
+  fs.mkdirSync(dir, { recursive: true });
+  const staleLock = path.join(dir, 'a'.repeat(32) + '-' + f.cid + '-0');
+  const freshLock = path.join(dir, 'b'.repeat(32) + '-' + f.cid + '-1');
+  const unrelated = path.join(dir, 'not-a-lock-0');
+  fs.writeFileSync(staleLock, String(process.pid));
+  fs.writeFileSync(freshLock, String(process.pid));
+  fs.writeFileSync(unrelated, String(process.pid));
+  const expired = new Date(Date.now() - 25 * 3600_000);
+  fs.utimesSync(staleLock, expired, expired);
+  fs.utimesSync(unrelated, expired, expired);
+
+  pruneRenameFiles(f.opts.dataDir);
+  assert.equal(fs.existsSync(staleLock), false, 'removes lock file older than 1 day');
+  assert.equal(fs.existsSync(freshLock), true, 'preserves active/fresh lock file');
+  assert.equal(fs.existsSync(unrelated), true, 'ignores non-lock files');
+});
+
+test('claim treats reused-PID lock older than JOB_MS * 4 as stale instead of permanent busy, while respecting fresh locks', async t => {
+  const f = fixture(t);
+  const dir = path.join(f.opts.dataDir, 'smart-rename');
+  let keyPrefix;
+  const probe = await f.run({
+    confirm: async () => {
+      if (keyPrefix) return;
+      const lock = fs.readdirSync(dir).find(name => name.endsWith('-0'));
+      keyPrefix = lock.slice(0, -1);
+    },
+  });
+  assert.equal(probe.ok, true);
+  const slot0 = path.join(dir, keyPrefix + '0');
+
+  // Fresh lock owned by a live PID (process.pid) must block as busy
+  fs.writeFileSync(slot0, String(process.pid));
+  assert.deepEqual(await f.run(), { ok: false, reason: 'busy' });
+
+  // Once the lock is older than JOB_MS * 4 (100s), claim advances to slot 1 and succeeds
+  const stale = new Date(Date.now() - 120_000);
+  fs.utimesSync(slot0, stale, stale);
+  const recovered = await f.run();
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.title, '修复登录');
+});
+
+test('recoverSmartRenameTemps rotates past 8 stuck intents so the 9th intent is covered on round 2 without starvation', async t => {
+  const f = fixture(t);
+  const dir = path.join(f.opts.dataDir, 'smart-rename', 'creating');
+  fs.mkdirSync(dir, { recursive: true });
+  // Obtain exact host prefix via a lost-create helper
+  await loseReply(f);
+  const [sampleName] = fs.readdirSync(dir);
+  const hostPrefix = sampleName.split('-')[1];
+  const samplePayload = JSON.parse(fs.readFileSync(path.join(dir, sampleName), 'utf8'));
+  fs.unlinkSync(path.join(dir, sampleName));
+
+  const baseTime = Date.now() - 60_000;
+  const stuckIds = new Set();
+  const records = [];
+  for (let i = 0; i < 9; i++) {
+    const srcId = randomUUID();
+    const tmpId = randomUUID();
+    const tag = core.TEMP_TAG + '-' + randomUUID();
+    const file = path.join(dir, `creating-${hostPrefix}-${srcId}-${tag}-${tmpId}`);
+    fs.writeFileSync(file, JSON.stringify({
+      tag,
+      sourceId: srcId,
+      createdAt: baseTime + i * 1000,
+      promptHash: samplePayload.promptHash,
+    }), { mode: 0o600 });
+    records.push({ srcId, tmpId, tag, file });
+    if (i < 8) stuckIds.add(tmpId);
+  }
+  const ninth = records[8];
+  const deleted = [];
+  const attempted = [];
+  const options = {
+    ...f.opts,
+    callConv: async (method, body) => {
+      if (method === 'GetConversation') {
+        attempted.push(body.conversationId);
+        if (stuckIds.has(body.conversationId)) return { ok: false, reason: 'timeout' };
+        if (body.conversationId === ninth.tmpId) {
+          return good({ id: ninth.tmpId, state: { runState: 'RUN_STATE_IDLE' }, metadata: { tags: [core.TEMP_TAG, ninth.tag] } });
+        }
+      }
+      if (method === 'DeleteConversation') {
+        deleted.push(body.conversationId);
+        return good({});
+      }
+      return good({});
+    },
+    callLs: async (method, body) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return good({
+          trajectorySummaries: {
+            [ninth.tmpId]: {
+              stepCount: f.generated.length,
+              trajectoryId: ninth.tmpId,
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              latestExecutorTerminationReason: 'EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL',
+            },
+          },
+        });
+      }
+      if (method === 'GetCascadeTrajectorySteps' && body.cascadeId === ninth.tmpId) {
+        return good({ steps: f.generated });
+      }
+      return good({ steps: [] });
+    },
+  };
+
+  // Round 1 processes the first 8 stuck records (budget = 8); 9th is not reached yet
+  await recoverSmartRenameTemps(options);
+  assert.equal(attempted.length, 8);
+  assert.equal(attempted.includes(ninth.tmpId), false);
+  assert.deepEqual(deleted, []);
+  assert.equal(fs.existsSync(ninth.file), true);
+
+  // Round 2 prioritizes the unattempted 9th record and cleans it up cleanly
+  await recoverSmartRenameTemps(options);
+  assert.equal(attempted.includes(ninth.tmpId), true);
+  assert.deepEqual(deleted, [ninth.tmpId]);
+  assert.equal(fs.existsSync(ninth.file), false);
+
+  // Bounded delayed retry automatically schedules a single follow-up pass when retryDelayMs > 0 and stops at maxRetries
+  const tenthSrc = randomUUID();
+  const tenthTmp = randomUUID();
+  const tenthTag = core.TEMP_TAG + '-' + randomUUID();
+  const tenthFile = path.join(dir, `creating-${hostPrefix}-${tenthSrc}-${tenthTag}-${tenthTmp}`);
+  fs.writeFileSync(tenthFile, JSON.stringify({
+    tag: tenthTag,
+    sourceId: tenthSrc,
+    createdAt: baseTime + 10_000,
+    promptHash: samplePayload.promptHash,
+  }), { mode: 0o600 });
+  // Reset attempt tracking by calling with a fresh dataDir subset or directly verifying retry on 9 items:
+  // Right now 8 stuck items have newer attempt seqs than unattempted tenthFile -> make tenthFile arrive after round 1
+  fs.unlinkSync(tenthFile);
+  let retryRounds = 0;
+  const retryDeleted = [];
+  const retryOpts = {
+    ...options,
+    retryDelayMs: 15,
+    maxRetries: 1,
+    callConv: async (method, body) => {
+      if (method === 'GetConversation' && body.conversationId === tenthTmp) {
+        return good({ id: tenthTmp, state: { runState: 'RUN_STATE_IDLE' }, metadata: { tags: [core.TEMP_TAG, tenthTag] } });
+      }
+      if (method === 'DeleteConversation' && body.conversationId === tenthTmp) {
+        retryDeleted.push(tenthTmp);
+        return good({});
+      }
+      return options.callConv(method, body);
+    },
+    callLs: async (method, body) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return good({
+          trajectorySummaries: {
+            [tenthTmp]: {
+              stepCount: f.generated.length,
+              trajectoryId: tenthTmp,
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              latestExecutorTerminationReason: 'EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL',
+            },
+          },
+        });
+      }
+      if (method === 'GetCascadeTrajectorySteps' && body.cascadeId === tenthTmp) {
+        return good({ steps: f.generated });
+      }
+      return options.callLs(method, body);
+    },
+  };
+  const beforeRetryAttempts = attempted.length;
+  await recoverSmartRenameTemps({
+    ...retryOpts,
+    callConv: async (method, body) => {
+      if (method === 'GetConversation' && !fs.existsSync(tenthFile) && retryRounds === 0) {
+        retryRounds = 1;
+        // Write 10th intent after round 0 already snapshotted its 8 stuck items so retry pass picks it up
+        fs.writeFileSync(tenthFile, JSON.stringify({
+          tag: tenthTag,
+          sourceId: tenthSrc,
+          createdAt: baseTime + 10_000,
+          promptHash: samplePayload.promptHash,
+        }), { mode: 0o600 });
+      }
+      return retryOpts.callConv(method, body);
+    },
+  });
+  const deadline = Date.now() + 1000;
+  while (retryDeleted.length === 0 && Date.now() < deadline) await delay(10);
+  assert.deepEqual(retryDeleted, [tenthTmp]);
+  assert.equal(fs.existsSync(tenthFile), false);
+  const attemptsAfterRetry = attempted.length;
+  assert.ok(attemptsAfterRetry > beforeRetryAttempts);
+  await delay(50);
+  assert.equal(attempted.length, attemptsAfterRetry, 'delayed retry stops after maxRetries');
+});
+
+test('stale slot-0 lock + active slot-1 + pruneRenameFiles preserves mutual exclusion against concurrent contender', async t => {
+  const f = fixture(t);
+  const dir = path.join(f.opts.dataDir, 'smart-rename');
+  let keyPrefix;
+  const probe = await f.run({
+    confirm: async () => {
+      if (keyPrefix) return;
+      const lock = fs.readdirSync(dir).find(name => name.endsWith('-0'));
+      keyPrefix = lock.slice(0, -1);
+    },
+  });
+  assert.equal(probe.ok, true);
+  const slot0 = path.join(dir, keyPrefix + '0');
+  fs.writeFileSync(slot0, String(process.pid));
+  const expired = new Date(Date.now() - 25 * 3600_000);
+  fs.utimesSync(slot0, expired, expired);
+
+  let contenderResult;
+  const firstRun = await f.run({
+    confirm: async () => {
+      if (contenderResult !== undefined) return;
+      // Run prune while slot 1 is actively held: slot 0 must NOT be deleted and contender must see busy
+      pruneRenameFiles(f.opts.dataDir);
+      assert.equal(fs.existsSync(slot0), true, 'prune must not unlink slot 0 while slot 1 is active for the same key');
+      contenderResult = await f.run();
+    },
+  });
+  assert.equal(firstRun.ok, true);
+  assert.deepEqual(contenderResult, { ok: false, reason: 'busy' });
+
+  // After firstRun releases slot 1, only expired slot 0 remains and prune cleanly removes it
+  pruneRenameFiles(f.opts.dataDir);
+  assert.equal(fs.existsSync(slot0), false, 'prune removes expired slot 0 once no active slots remain for the key');
+});
+
+test('manual rename aborts with title_changed if source title is edited during the second confirm', async t => {
+  const f = fixture(t);
+  let confirmCalls = 0;
+  const result = await f.run({
+    confirm: async () => {
+      if (++confirmCalls === 2) {
+        f.conv.annotations.title = '用户刚改的标题';
+      }
+    },
+  });
+  assert.deepEqual(result, { ok: false, reason: 'title_changed' });
+  assert.ok(!f.calls.some(([m]) => m === 'UpdateConversationAnnotations'));
+  assert.equal(f.calls.at(-1)[0], 'DeleteConversation');
+});
+
+test('recoverSmartRenameTemps rotates across mixed hosts so 8 stuck current-host intents do not starve an older host intent', async t => {
+  const f = fixture(t);
+  const dir = path.join(f.opts.dataDir, 'smart-rename', 'creating');
+  fs.mkdirSync(dir, { recursive: true });
+  await loseReply(f);
+  const [sampleName] = fs.readdirSync(dir);
+  const hostPrefix = sampleName.split('-')[1];
+  const otherHostPrefix = (hostPrefix.startsWith('a') ? 'b' : 'a').repeat(32);
+  const samplePayload = JSON.parse(fs.readFileSync(path.join(dir, sampleName), 'utf8'));
+  fs.unlinkSync(path.join(dir, sampleName));
+
+  const baseTime = Date.now() - 60_000;
+  const stuckIds = new Set();
+  for (let i = 0; i < 8; i++) {
+    const srcId = randomUUID();
+    const tmpId = randomUUID();
+    const tag = core.TEMP_TAG + '-' + randomUUID();
+    fs.writeFileSync(path.join(dir, `creating-${hostPrefix}-${srcId}-${tag}-${tmpId}`), JSON.stringify({
+      tag, sourceId: srcId, createdAt: baseTime + i * 1000, promptHash: samplePayload.promptHash,
+    }), { mode: 0o600 });
+    stuckIds.add(tmpId);
+  }
+  const otherSrc = randomUUID();
+  const otherTmp = randomUUID();
+  const otherTag = core.TEMP_TAG + '-' + randomUUID();
+  const otherFile = path.join(dir, `creating-${otherHostPrefix}-${otherSrc}-${otherTag}-${otherTmp}`);
+  fs.writeFileSync(otherFile, JSON.stringify({
+    tag: otherTag, sourceId: otherSrc, createdAt: baseTime + 9000, promptHash: samplePayload.promptHash,
+  }), { mode: 0o600 });
+
+  const deleted = [];
+  const options = {
+    ...f.opts,
+    callConv: async (method, body) => {
+      if (method === 'GetConversation') {
+        if (stuckIds.has(body.conversationId)) return { ok: false, reason: 'timeout' };
+        if (body.conversationId === otherTmp) {
+          return good({ id: otherTmp, state: { runState: 'RUN_STATE_IDLE' }, metadata: { tags: [core.TEMP_TAG, otherTag] } });
+        }
+      }
+      if (method === 'DeleteConversation') {
+        deleted.push(body.conversationId);
+        return good({});
+      }
+      return good({});
+    },
+    callLs: async (method, body) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return good({
+          trajectorySummaries: {
+            [otherTmp]: {
+              stepCount: f.generated.length,
+              trajectoryId: otherTmp,
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              latestExecutorTerminationReason: 'EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL',
+            },
+          },
+        });
+      }
+      if (method === 'GetCascadeTrajectorySteps' && body.cascadeId === otherTmp) {
+        return good({ steps: f.generated });
+      }
+      return good({ steps: [] });
+    },
+  };
+
+  await recoverSmartRenameTemps(options);
+  assert.deepEqual(deleted, [], 'round 1 prioritizes current-host untried intents');
+  await recoverSmartRenameTemps(options);
+  assert.deepEqual(deleted, [otherTmp], 'round 2 rotates to untried other-host intent instead of starving it');
+  assert.equal(fs.existsSync(otherFile), false);
 });

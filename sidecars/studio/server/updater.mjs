@@ -547,7 +547,6 @@ const UPDATE_NOT_APPLIED = Object.freeze({
 const NON_BACKEND_EXEMPT_EXACT = new Set([
   'src/ui-runtime.js',
   'src/style.css',
-  'src/usage-core.js',
   'src/effort-core.js',
   'src/i18n-core.js',
   'src/ripple-core.js',

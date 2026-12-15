@@ -327,7 +327,7 @@
             reset: '倒计时',
           },
           smartRename: {
-            autoNotice: '自动整理会使用 Antigravity 内置模型读取对话摘要并更新标题。',
+            autoNotice: '自动整理会新建一个临时 Hydrogen 对话读取摘要并更新标题（沿用宿主工具权限，完成后自动删除）。',
             menuOn: '手动开',
             menuOff: '手动关',
             autoPrefix: '自动：',
@@ -620,7 +620,7 @@
             reset: '倒數',
           },
           smartRename: {
-            autoNotice: '自動整理會使用 Antigravity 內建模型讀取對話摘要並更新標題。',
+            autoNotice: '自動整理會新建一個臨時 Hydrogen 對話讀取摘要並更新標題（沿用宿主工具權限，完成後自動刪除）。',
             menuOn: '手動開',
             menuOff: '手動關',
             autoPrefix: '自動：',
@@ -913,7 +913,7 @@
             reset: '倒數',
           },
           smartRename: {
-            autoNotice: '自動改名會用 Antigravity 內置模型讀取對話摘要同更新標題。',
+            autoNotice: '自動整理會開一個臨時 Hydrogen 對話讀取摘要同更新標題（沿用宿主工具權限，完成後自動刪除）。',
             menuOn: '手動開',
             menuOff: '手動關',
             autoPrefix: '自動：',
@@ -1206,7 +1206,7 @@
             reset: 'Reset',
           },
           smartRename: {
-            autoNotice: 'Auto-rename uses Antigravity’s built-in model to read the conversation summary and update the title.',
+            autoNotice: 'Auto-rename creates a temporary Hydrogen chat to summarize and update titles (uses host tool permissions; deleted when done).',
             menuOn: 'Manual on',
             menuOff: 'Manual off',
             autoPrefix: 'Auto: ',
@@ -1499,7 +1499,7 @@
             reset: '残り時間',
           },
           smartRename: {
-            autoNotice: '自動名前変更では、Antigravity の内蔵モデルが会話の要約を読み、タイトルを更新します。',
+            autoNotice: '自動整理は一時的な Hydrogen 会話を作成して要約とタイトル更新を行います（ホストのツール権限を継承し、完了後に削除されます）。',
             menuOn: '手動オン',
             menuOff: '手動オフ',
             autoPrefix: '自動：',

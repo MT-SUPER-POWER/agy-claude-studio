@@ -624,6 +624,7 @@
     syncNativeContext(ui);
 
     const primaryCard = pickPrimaryComposer(cards, home);
+    const hudSuppressed = !isUsageStatsEnabled();
 
     currentPrimaryCard = primaryCard;
     let activeInfoForCrab = null;
@@ -768,7 +769,6 @@
         const paneKey = inConvo ? cascadeId || (typeof location !== 'undefined' ? location.pathname : 'convo') : '';
         syncPinRightPane(paneKey);
       }
-      const hudSuppressed = !isUsageStatsEnabled();
 
       if (hudSuppressed || !footer) {
         card
@@ -782,17 +782,8 @@
         if (hudSuppressed) {
           if (card === primaryCard) clearTurnBadges();
           if (runtime.openPopover) closeContextPopover();
-          const cachedForCrab = inConvo && cascadeId ? activeTrajCache.get(cascadeId)?.data || null : null;
-          if (card === primaryCard) activeInfoForCrab = cachedForCrab;
-          if (runtime.cfg.mascot === 'crab' && inConvo && cascadeId && card === primaryCard) {
-            fetchActiveConvo(cascadeId, false, card).then((fresh) => {
-              if (!runtime.destroyed && card === currentPrimaryCard && fresh && fresh !== cachedForCrab && isCardStillInCascade(card, cascadeId)) {
-                syncCrab(card, fresh, cascadeId);
-                syncWorkingDots(card, fresh, cascadeId);
-              }
-            });
-          } else if (runtime.cfg.workingDots !== false && inConvo && cascadeId && card === primaryCard) {
-            deferredWorkingDotsFetch = { card, cascadeId, cached: cachedForCrab };
+          if (card === primaryCard && inConvo && cascadeId) {
+            activeInfoForCrab = activeTrajCache.get(cascadeId)?.data || null;
           }
         }
         syncSeasonalOverlays(card);
@@ -840,21 +831,13 @@
     cleanupUsageMonitorFooterSplit();
     syncCrab(primaryCard, activeInfoForCrab, cascadeIdForCrab);
     syncWorkingDots(primaryCard, activeInfoForCrab, cascadeIdForCrab);
-    if (
-      deferredWorkingDotsFetch &&
-      runtime.workingDotsState?.host &&
-      runtime.workingDotsState.host.isConnected !== false
-    ) {
-      const { card: dotsCard, cascadeId: dotsCascadeId, cached: cachedForDots } = deferredWorkingDotsFetch;
-      fetchActiveConvo(dotsCascadeId, false, dotsCard).then((fresh) => {
-        if (
-          !runtime.destroyed &&
-          dotsCard === currentPrimaryCard &&
-          fresh &&
-          fresh !== cachedForDots &&
-          isCardStillInCascade(dotsCard, dotsCascadeId)
-        ) {
-          syncWorkingDots(dotsCard, fresh, dotsCascadeId);
+    // Without the HUD, only Clawd or an actually mounted status row needs fresh data.
+    if (hudSuppressed && primaryCard && cascadeIdForCrab && (runtime.cfg.mascot === 'crab' || runtime.workingDotsState?.host)) {
+      fetchActiveConvo(cascadeIdForCrab, false, primaryCard).then((fresh) => {
+        if (!runtime.destroyed && primaryCard === currentPrimaryCard && fresh &&
+            fresh !== activeInfoForCrab && isCardStillInCascade(primaryCard, cascadeIdForCrab)) {
+          syncCrab(primaryCard, fresh, cascadeIdForCrab);
+          syncWorkingDots(primaryCard, fresh, cascadeIdForCrab);
         }
       });
     }

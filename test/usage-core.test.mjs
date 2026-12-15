@@ -2305,3 +2305,18 @@ test('compareUsageRecordFreshness protects newer and higher-calls records from o
   assert.equal(usageCore.compareUsageRecordFreshness(newerNoOwn, sameRevWithOwn), -1);
   assert.equal(usageCore.isUsageRecordFresher(sameRevWithOwn, newerNoOwn, { allowEqual: true }), false);
 });
+
+test('fork slice does not alias inherited step 0 to absolute step 100', () => {
+  const ts = day => ({ seconds: String(new Date(2026, 11, day, 12).getTime() / 1000) });
+  const inherited = windowCall([0], 900);
+  inherited.metadata.value.createdAt = ts(7);
+  const rec = usageCore.analyzeTrajectoryForUsage({ trajectory: {
+    stepOffset: 100,
+    steps: [{ metadata: { createdAt: ts(9) } }],
+    generatorMetadata: [inherited, windowCall([100], 200)],
+  } }, { forkParentConversationId: 'parent', createdTime: ts(8), stepCount: 101 }, 'fork');
+  assert.equal(rec.calls, 2);
+  assert.equal(rec.ownCalls, 1);
+  assert.deepEqual(Object.keys(rec.ownDays), ['2026-12-09']);
+  assert.equal(rec.ownDays['2026-12-09'].total, 200);
+});

@@ -2335,3 +2335,45 @@ test('hot-upgrade with stale ui-runtime.js require.cache preserves schema-3 user
     cleanupTempDir(dir);
   }
 });
+
+function twoWindowCdp(status) {
+  return {
+    createWatcherEnabledReader: () => () => true,
+    readPort: () => 1234,
+    listPages: async () => ['closed', 'open'].map(title => ({ title, webSocketDebuggerUrl: title })),
+    buildInjectExpression: () => 'inject',
+    CdpSession: {
+      async connect(url) {
+        if (url === 'closed') throw new Error('window closed');
+        return { evaluate: async () => ({ status }), close() {} };
+      },
+    },
+  };
+}
+
+test('injectOnce continues after a connection failure', async () => {
+  assert.deepEqual(await injectMod.injectOnce({ cdp: twoWindowCdp('ok'), log() {} }),
+    { port: 1234, injected: 1, skipped: 0, failed: 1 });
+});
+
+test('a skipped window does not mask a failure in injectOnce or the CLI', async () => {
+  await assert.rejects(injectMod.injectOnce({ cdp: twoWindowCdp('skipped-non-host'), log() {} }), /window closed/);
+  const filename = require.resolve('../src/inject.js');
+  const mainModule = {};
+  const cliRequire = id => id === './cdp' ? twoWindowCdp('skipped-non-host') : require(id);
+  cliRequire.main = mainModule;
+  let error;
+  let exitCode;
+  await vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    module: mainModule, require: cliRequire, __dirname: path.dirname(filename),
+    process: { argv: ['node', filename], env: {}, exit(code) { exitCode = code; } },
+    console: { log() {}, error(message) { error = message; } },
+  });
+  assert.equal(exitCode, 1);
+  assert.match(error, /window closed/);
+});
+
+test('usage-core is a backend dependency of CDP', async () => {
+  const { requiresBackendRestart } = await import('../sidecars/studio/server/updater.mjs');
+  assert.equal(requiresBackendRestart('src/usage-core.js'), true);
+});

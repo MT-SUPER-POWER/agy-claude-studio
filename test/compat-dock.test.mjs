@@ -2233,3 +2233,238 @@ test('Slash draft protection, Dock multi-view & unbound sync, and multi-window c
     for (const id of timers) clearTimeout(id);
   }
 });
+
+test('getStudioCommandFrame accepts live expanded docked slot across conversations and Home, rejects collapsed or pinRightPane=off', async () => {
+  const fs = await import('node:fs');
+  const timers = new Set();
+  const cidA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const cidB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const origin = 'http://127.0.0.1:4332';
+  const srcA = `${origin}/agy-claude-studio--studio/?token=t&conversationId=${cidA}`;
+
+  const makeEl = (tag, attrs = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const classes = new Set(String(attrs.class || '').split(/\s+/).filter(Boolean));
+    const styleProps = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      parentElement: null,
+      children,
+      _text: '',
+      _rect: { left: 0, top: 0, right: 1400, bottom: 900, width: 1400, height: 900 },
+      get isConnected() {
+        let cur = this;
+        while (cur) {
+          if (cur === docEl) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      get firstElementChild() { return this.children[0] || null; },
+      get className() { return Array.from(classes).join(' '); },
+      set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      get textContent() { return this.children.length ? this.children.map((c) => c.textContent).join('') : this._text; },
+      set textContent(v) { this._text = String(v ?? ''); this.children.length = 0; },
+      get src() { return attrMap.get('src') || ''; },
+      set src(v) { attrMap.set('src', String(v)); },
+      style: {
+        setProperty(k, v) { styleProps.set(k, String(v)); },
+        getPropertyValue(k) { return styleProps.get(k) || ''; },
+        removeProperty(k) { styleProps.delete(k); },
+      },
+      classList: {
+        add(...cs) { cs.forEach((c) => classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        contains(c) { return classes.has(c); },
+        toggle(c, f) { const on = f === undefined ? !classes.has(c) : Boolean(f); if (on) classes.add(c); else classes.delete(c); return on; },
+      },
+      getAttribute(k) { return attrMap.has(k) ? attrMap.get(k) : null; },
+      setAttribute(k, v) { attrMap.set(k, String(v)); if (k === 'class') this.className = v; },
+      hasAttribute(k) { return attrMap.has(k); },
+      removeAttribute(k) { attrMap.delete(k); },
+      appendChild(c) { if (c.parentElement) c.remove(); c.parentElement = this; this.children.push(c); return c; },
+      append(...nodes) { for (const n of nodes) this.appendChild(n); },
+      insertBefore(c, ref) {
+        if (c.parentElement) c.remove();
+        c.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, c);
+        else this.children.push(c);
+        return c;
+      },
+      remove() {
+        if (this.parentElement) {
+          const idx = this.parentElement.children.indexOf(this);
+          if (idx >= 0) this.parentElement.children.splice(idx, 1);
+          this.parentElement = null;
+        }
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      getBoundingClientRect() {
+        if (classes.has('ag-cs-dock-body')) return { left: 1080, top: 70, right: 1390, bottom: 880, width: 310, height: 810 };
+        return this._rect;
+      },
+      matches(sel) { return matchesSelector(this, sel); },
+      closest(sel) {
+        for (let cur = this; cur; cur = cur.parentElement) {
+          if (cur.matches(sel)) return cur;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (matchesSelector(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return el;
+  };
+
+  const docEl = makeEl('html');
+  const head = docEl.appendChild(makeEl('head'));
+  const body = docEl.appendChild(makeEl('body'));
+  const split = body.appendChild(makeEl('div', { 'data-testid': 'aux-pane-split' }));
+  const mainPane = split.appendChild(makeEl('div', { 'data-testid': 'conversation-view', 'data-cascade-id': cidA }));
+  split.appendChild(makeEl('div', { class: 'native-splitter' }));
+  const auxPane = split.appendChild(makeEl('div', { 'data-aux-pane-open': 'false' }));
+  auxPane.appendChild(makeEl('div', { 'data-side-panel-strip': '', 'data-active-tab-id': 'browser__1' }));
+
+  const overlay = body.appendChild(makeEl('div'));
+  const slot = overlay.appendChild(makeEl('div', {
+    'data-testid': 'sidecar-iframe-slot',
+    'data-sidecar-id': 'agy-claude-studio/studio',
+    'data-sidecar-url': srcA,
+    'data-visible': 'false',
+  }));
+  const frame = slot.appendChild(makeEl('iframe', { src: srcA }));
+  frame.contentWindow = { postMessage() {} };
+
+  const doc = {
+    documentElement: docEl,
+    head,
+    body,
+    createElement: (t) => makeEl(t),
+    querySelector: (s) => docEl.querySelector(s),
+    querySelectorAll: (s) => docEl.querySelectorAll(s),
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let activeCid = cidA;
+  let homeRoot = null;
+  const cfg = { ...cdp.DEFAULT_CONFIG, pinRightPane: 'studio', pinnedToolbarPlugins: [] };
+  const runtime = {
+    cfg,
+    destroyed: false,
+    getLang: () => 'zh-CN',
+    getEffectivePalette: () => 'claude',
+    detectHostTheme: () => 'dark',
+    saveSetting() {},
+    applyRootAttrs() {},
+    normalizeCascadeId: (s) => String(s || '').trim().toLowerCase(),
+    sameCascadeId: (a, b) => Boolean(a && b && String(a).toLowerCase() === String(b).toLowerCase()),
+    foregroundConversationId: () => activeCid,
+    findVisibleConversationView: () => (homeRoot ? null : mainPane),
+    findHomeRoot: () => homeRoot,
+    invalidateEffortCutCache() {},
+    scheduleSync() {},
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timers.add(id); return id; },
+    clearTimeout: (id) => { timers.delete(id); clearTimeout(id); },
+    requestAnimationFrame: (fn) => { const id = setTimeout(() => fn(Date.now()), 5); timers.add(id); return id; },
+    cancelAnimationFrame: (id) => { timers.delete(id); clearTimeout(id); },
+  };
+
+  const storage = new Map();
+  const sandbox = {
+    document: doc,
+    URL,
+    Event: class { constructor(type) { this.type = type; } },
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => { storage.set(k, String(v)); },
+      removeItem: (k) => { storage.delete(k); },
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent: () => true,
+    setTimeout: runtime.setTimeout,
+    clearTimeout: runtime.clearTimeout,
+    requestAnimationFrame: runtime.requestAnimationFrame,
+    cancelAnimationFrame: runtime.cancelAnimationFrame,
+    performance: { now: () => Date.now() },
+    Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, console,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    const ctx = vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(new URL('../src/sidecar-core.js', import.meta.url), 'utf8'), ctx);
+    sandbox.module = { exports: {} };
+    vm.runInContext(fs.readFileSync(new URL('../src/runtime/dock.js', import.meta.url), 'utf8'), ctx);
+    const dockApi = sandbox.module.exports(runtime);
+
+    // Initial mount on conversation A binds the dock to slot A
+    dockApi.syncPinnedStudioDock();
+    assert.equal(slot.getAttribute('data-ag-cs-docked-slot'), '1');
+
+    // 1. Switch to conversation B (slot still belongs to cidA, data-visible="false", matched=false)
+    activeCid = cidB;
+    mainPane.setAttribute('data-cascade-id', cidB);
+    dockApi.syncPinnedStudioDock();
+    assert.equal(slot.getAttribute('data-ag-cs-docked-slot'), '1');
+    const crossConvoCmd = dockApi.getStudioCommandFrame();
+    assert.ok(crossConvoCmd, 'Expanded live docked Studio slot must be reachable by getStudioCommandFrame across conversations');
+    assert.equal(crossConvoCmd.frame, frame);
+    assert.equal(crossConvoCmd.origin, origin);
+    assert.equal(dockApi.openStudioPane().status, 'already_docked');
+
+    // 2. Collapsed dock returns null so openStudioPane expands it and next probe succeeds
+    dockApi.setPinnedDockCollapsed(true);
+    assert.equal(dockApi.getStudioCommandFrame(), null, 'Collapsed dock must return null so openStudioPane expands it first');
+    const expandRes = dockApi.openStudioPane();
+    assert.deepEqual({ ...expandRes }, { ok: true, status: 'dock_expanded' });
+    const afterExpandCmd = dockApi.getStudioCommandFrame();
+    assert.ok(afterExpandCmd && afterExpandCmd.frame === frame, 'Next probe after dock_expanded must resolve live command frame');
+
+    // 3. Home surface (unbound, matched=false, data-visible="false"): expanded returns frame, collapsed returns null
+    activeCid = '';
+    mainPane.removeAttribute('data-testid');
+    mainPane.removeAttribute('data-cascade-id');
+    mainPane.className = 'agy-home';
+    homeRoot = mainPane;
+    dockApi.syncPinnedStudioDock();
+    assert.equal(slot.getAttribute('data-ag-cs-docked-slot'), '1');
+    const homeCmd = dockApi.getStudioCommandFrame();
+    assert.ok(homeCmd && homeCmd.frame === frame, 'Expanded live docked slot on Home must be reachable by getStudioCommandFrame');
+    dockApi.setPinnedDockCollapsed(true);
+    assert.equal(dockApi.getStudioCommandFrame(), null, 'Collapsed dock on Home must return null');
+    assert.deepEqual({ ...dockApi.openStudioPane() }, { ok: true, status: 'dock_expanded' });
+    assert.ok(dockApi.getStudioCommandFrame()?.frame === frame, 'Re-expanding dock on Home restores command frame');
+
+    // 4. pinRightPane === 'off' keeps strict guard (returns null for hidden mismatched slot)
+    homeRoot = null;
+    mainPane.setAttribute('data-testid', 'conversation-view');
+    mainPane.setAttribute('data-cascade-id', cidB);
+    activeCid = cidB;
+    cfg.pinRightPane = 'off';
+    dockApi.syncPinnedStudioDock();
+    assert.equal(slot.hasAttribute('data-ag-cs-docked-slot'), false);
+    assert.equal(dockApi.getStudioCommandFrame(), null, 'pinRightPane=off must keep strict guard for hidden non-matching slot');
+  } finally {
+    for (const id of timers) clearTimeout(id);
+  }
+});

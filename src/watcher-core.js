@@ -541,6 +541,7 @@ async function startWatchController(options = {}) {
         baseChanged === 'periodic-override.json';
       let refreshOnly = false;
       try {
+        delete require.cache[require.resolve('./usage-core.js')];
         delete require.cache[require.resolve('./cdp')];
         const freshCdp = require('./cdp');
         currentConfig = freshCdp.readConfig();
