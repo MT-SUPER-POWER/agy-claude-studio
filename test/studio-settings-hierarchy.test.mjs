@@ -1045,12 +1045,11 @@ test('Risk confirmation modal fails closed when DOM is missing, traps Tab/Shift+
   assert.equal(trapHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input').checked, false);
 });
 
-test('theme family, automatic appearance and manual mode save independently with keyboard focus intact', async () => {
+test('one appearance row switches between system, light and dark without losing theme or focus', async () => {
   const { sectionsEl, docRef, apiCalls, flush } = createStudioSettingsHarness({ palette: 'claude-dark' });
   const row = key => sectionsEl.querySelector('[data-row-key="' + key + '"]');
-  const selected = val => row(['light', 'dark'].includes(val) ? 'paletteMode' : 'palette')
+  const selected = val => row(['system', 'light', 'dark'].includes(val) ? 'paletteMode' : 'palette')
     ?.querySelector('button.sub-seg-btn[data-seg-val="' + val + '"]') ?? null;
-  const follow = () => row('paletteFollowSystem')?.querySelector('input') ?? null;
   const click = async val => {
     const button = selected(val);
     button.focus();
@@ -1059,43 +1058,60 @@ test('theme family, automatic appearance and manual mode save independently with
     assert.equal(selected(val).getAttribute('aria-pressed'), 'true');
     assert.equal(docRef.activeElement, selected(val));
   };
-  const toggle = async checked => {
-    follow().checked = checked;
-    follow().focus();
-    follow().fire('change');
-    await flush();
-    assert.equal(follow().checked, checked);
-    assert.equal(docRef.activeElement, follow());
-    assert.deepEqual(apiCalls.at(-1).payload, { key: 'paletteFollowSystem', value: checked });
-  };
   const body = row('homeLayout').parentElement;
-  for (const key of ['palette', 'paletteFollowSystem', 'paletteMode']) {
+  assert.equal(row('paletteFollowSystem'), null);
+  for (const key of ['palette', 'paletteMode']) {
     assert.ok(row(key).parentElement === body, key + ' uses the same row hover and spacing as Home Layout');
     assert.equal(row(key).classList.contains('is-attached-sub'), false);
     assert.equal(row(key).querySelector('select'), null);
   }
   assert.equal(selected('claude').getAttribute('aria-pressed'), 'true');
   assert.equal(selected('dark').getAttribute('aria-pressed'), 'true');
-  assert.equal(follow().checked, false);
-  assert.equal(follow().getAttribute('aria-label'), '跟随系统明暗');
-  await toggle(true);
-  assert.equal(selected('dark'), null);
-  assert.equal(selected('light'), null);
+  assert.equal(selected('system').textContent, '跟随系统');
+  await click('system');
+  assert.deepEqual(apiCalls.at(-1).payload, { updates: { paletteFollowSystem: true } });
+  assert.equal(selected('dark').getAttribute('aria-pressed'), 'false');
+  assert.equal(selected('light').getAttribute('aria-pressed'), 'false');
+  const afterSystem = apiCalls.length;
+  await click('system');
+  assert.equal(apiCalls.length, afterSystem, 'clicking the current mode does not save');
   await click('obsidian');
   assert.deepEqual(apiCalls.at(-1).payload, { key: 'palette', value: 'obsidian-dark' });
-  assert.equal(follow().checked, true);
-  await toggle(false);
-  assert.equal(selected('dark').getAttribute('aria-pressed'), 'true');
+  assert.equal(selected('system').getAttribute('aria-pressed'), 'true');
+  const beforeManual = apiCalls.length;
   await click('light');
-  assert.deepEqual(apiCalls.at(-1).payload, { key: 'palette', value: 'obsidian' });
+  assert.equal(apiCalls.length, beforeManual + 1, 'change the palette and leave System in one request');
+  assert.deepEqual(apiCalls.at(-1).payload, { updates: { palette: 'obsidian', paletteFollowSystem: false } });
+  await click('dark');
+  assert.deepEqual(apiCalls.at(-1).payload, { updates: { palette: 'obsidian-dark' } });
+  await click('system');
+  await click('dark');
+  assert.deepEqual(apiCalls.at(-1).payload, { updates: { paletteFollowSystem: false } });
+  await click('light');
   await click('claude');
   assert.deepEqual(apiCalls.at(-1).payload, { key: 'palette', value: 'claude' });
   await click('host');
   assert.deepEqual(apiCalls.at(-1).payload, { key: 'palette', value: 'host' });
-  assert.equal(follow(), null);
-  assert.equal(selected('dark'), null);
+  assert.equal(row('paletteMode'), null);
   assert.match(row('palette').querySelector('.row-desc').textContent, /Antigravity/);
   await click('obsidian');
-  assert.equal(follow().checked, false);
+  assert.equal(selected('system').getAttribute('aria-pressed'), 'false');
   assert.equal(apiCalls.filter(c => c.payload?.key === 'paletteMode').length, 0);
+});
+
+test('rapid appearance and family clicks resolve against queued settings', async () => {
+  const { sectionsEl, apiCalls, flush } = createStudioSettingsHarness({ palette: 'claude-dark', paletteFollowSystem: true });
+  const button = val => sectionsEl.querySelector('button.sub-seg-btn[data-seg-val="' + val + '"]');
+  assert.equal(button('system').getAttribute('aria-pressed'), 'true');
+  button('light').fire('click');
+  button('obsidian').fire('click');
+  button('system').fire('click');
+  await flush();
+  assert.deepEqual(apiCalls.slice(-3).map(call => call.payload), [
+    { updates: { palette: 'claude', paletteFollowSystem: false } },
+    { key: 'palette', value: 'obsidian' },
+    { updates: { paletteFollowSystem: true } },
+  ]);
+  assert.equal(button('obsidian').getAttribute('aria-pressed'), 'true');
+  assert.equal(button('system').getAttribute('aria-pressed'), 'true');
 });

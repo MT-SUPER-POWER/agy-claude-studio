@@ -324,13 +324,18 @@
     [data-seg-key="palette"][data-seg-val="obsidian"]::before {
       background: linear-gradient(135deg, #5779ce 50%, #dee8ff 50%);
     }
-    @container palette (min-width: 252px) {
+    @container palette (min-width: 200px) {
+      [data-row-key="paletteMode"] .sub-seg-control button.sub-seg-btn {
+        font-size: 12px;
+      }
+    }
+    @container palette (min-width: 300px) {
       [data-row-key="paletteMode"].row.is-stacked {
         flex-direction: row;
         align-items: center;
       }
       [data-row-key="paletteMode"] .sub-seg-control {
-        width: 148px;
+        width: 210px;
       }
     }
     @container palette (max-width: 254px) {
@@ -342,6 +347,12 @@
       }
     }
     @container palette (max-width: 178px) {
+      [data-row-key="paletteMode"] .sub-seg-control {
+        grid-template-columns: 1.25fr 1fr 1fr;
+      }
+      [data-row-key="paletteMode"] .sub-seg-control button.sub-seg-btn {
+        padding-inline: 1px;
+      }
       [data-row-key="palette"] .sub-seg-control {
         grid-template-columns: minmax(0, 1fr);
       }

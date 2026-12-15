@@ -181,7 +181,7 @@
 
     function getSelectCurrentValue(key, cfg) {
       if (key === 'palette') return paletteFamily(cfg.palette);
-      if (key === 'paletteMode') return paletteMode(cfg.palette);
+      if (key === 'paletteMode') return paletteMode(cfg.palette, cfg.paletteFollowSystem);
       if (key === 'compactPreset') return cfg.compactPreset || 'clean';
       if (key === 'stepTimelineStyle') return cfg.stepTimelineStyle || 'card';
       if (key === 'footerLayout') return cfg.footerLayout === 'centered' ? 'centered' : 'compact';
@@ -291,25 +291,28 @@
     // overwrites the user's manual appearance, even while changing families.
     function appendPaletteRows(body, cfg, t, statsOn) {
       const native = cfg.palette === 'host';
-      const selectPalette = (family, mode, current) => {
-        const next = family !== 'host' && mode === 'dark' ? family + '-dark' : family;
-        if (next !== current) void saveOne('palette', next);
-      };
+      const paletteId = (family, mode) => family !== 'host' && mode === 'dark' ? family + '-dark' : family;
       body.appendChild(buildStandardRow('palette', cfg, t, statsOn, {
         segmented: true, hideDesc: !native,
         onSelect: (family, latest) => {
           const mode = latest.palette === 'host' ? document.documentElement.getAttribute('data-theme') : paletteMode(latest.palette);
-          selectPalette(family, mode, latest.palette);
+          const next = paletteId(family, mode);
+          if (next !== latest.palette) void saveOne('palette', next);
         },
       }));
       if (native) return;
-      body.appendChild(buildStandardRow('paletteFollowSystem', cfg, t, statsOn));
-      if (cfg.paletteFollowSystem) return;
       body.appendChild(buildStandardRow('paletteMode', cfg, t, statsOn, {
         segmented: true,
         onSelect: (mode, latest) => {
-          if (latest.palette === 'host' || latest.paletteFollowSystem) return;
-          selectPalette(paletteFamily(latest.palette), mode, latest.palette);
+          if (latest.palette === 'host') return;
+          const follow = mode === 'system';
+          const updates = {};
+          if (!follow) {
+            const next = paletteId(paletteFamily(latest.palette), mode);
+            if (next !== latest.palette) updates.palette = next;
+          }
+          if (follow !== Boolean(latest.paletteFollowSystem)) updates.paletteFollowSystem = follow;
+          if (Object.keys(updates).length) void saveMany(updates, 'paletteMode');
         },
       }));
     }

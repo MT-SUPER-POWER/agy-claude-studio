@@ -98,7 +98,7 @@ flowchart TD
 
 ### 主题与明暗模式
 
-主窗口和控制室使用 `palette` 保存固定配色。`paletteFollowSystem` 开启时，两端根据系统明暗选择同一主题的浅色或深色，保留手动配色。关闭跟随时恢复手动选择。原生主题的配色和明暗由 Antigravity 控制。
+主题选择保留原有 `palette` 值。控制室把「外观」的跟随系统、浅色、深色三项映射到 `palette` 和 `paletteFollowSystem`，一次提交变更的字段。主窗口与控制室跟随系统明暗时不回写固定配色。控制室首帧只接收允许的配色名和跟随标记。原生模式继续由 Antigravity 提供配色。
 
 ### 渲染层配置差量刷新协议 (`RendererConfigDeltaV1`)
 
