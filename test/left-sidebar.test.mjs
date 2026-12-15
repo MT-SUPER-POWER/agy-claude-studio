@@ -642,3 +642,214 @@ test('Chat mode preserves restore state across left sidebar unmount and restores
   assert.equal(leftToggleClicks, leftBefore, 'must not toggle left sidebar when plugin did not collapse it');
   assert.equal(auxToggleClicks, auxBefore, 'must not close user-opened aux pane');
 });
+
+test('Chat resets session flags on native exit and manual left-sidebar reopen so later disable/teardown never pops left sidebar open', async () => {
+  const f = fixture({ withDivider: true });
+  const auxSplit = f.el('div', f.main, f.tid('aux-pane-split'));
+  const auxHost = f.el('div', auxSplit, { 'data-aux-pane-open': 'true', 'data-split-overlaid': 'false' });
+  const strip = f.el('div', auxHost, { 'data-side-panel-strip': '', 'data-active-tab-id': 'browser__gemini' });
+  const urlInput = f.el('input', auxHost, { 'data-testid': 'browser-url-input', value: 'https://gemini.google.com/app' });
+  urlInput.value = 'https://gemini.google.com/app';
+
+  const geminiTabBtn = f.el('button', strip, { 'data-tab-id': 'browser__gemini' });
+  geminiTabBtn.__reactFiber$1 = {
+    memoizedProps: {
+      tab: {
+        id: 'browser__gemini',
+        content: {
+          customView: {
+            serializedInputs: JSON.stringify({
+              tabId: 'browser__gemini',
+              entryUrl: 'https://gemini.google.com/app',
+            }),
+          },
+        },
+      },
+    },
+  };
+  geminiTabBtn.click = () => {
+    strip.setAttribute('data-active-tab-id', 'browser__gemini');
+    urlInput.value = 'https://gemini.google.com/app';
+  };
+
+  let maxClicks = 0;
+  const maxBtn = f.el('button', auxHost, f.tid('toggle-maximize-pane'));
+  maxBtn.click = () => {
+    maxClicks += 1;
+    const overlaid = auxHost.getAttribute('data-split-overlaid') === 'true';
+    auxHost.setAttribute('data-split-overlaid', overlaid ? 'false' : 'true');
+  };
+
+  let leftOpen = true;
+  let leftToggleClicks = 0;
+  const leftToggleBtn = f.el('button', f.root, { ...f.tid('sidebar-toggle'), 'aria-expanded': 'true' });
+  leftToggleBtn.click = () => {
+    leftToggleClicks += 1;
+    leftOpen = !leftOpen;
+    leftToggleBtn.setAttribute('aria-expanded', leftOpen ? 'true' : 'false');
+    f.left.style.width = leftOpen ? '281px' : '0px';
+  };
+
+  f.sync();
+  // Case 1: Enter Chat -> user natively unmaximizes & closes/leaves Gemini tab -> sync resets session state
+  f.click(f.chatBtn());
+  assert.equal(leftOpen, false);
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(maxClicks, 1);
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'true');
+
+  // User exits via host native controls (unmaximizes and switches away to terminal, leaving left sidebar collapsed by choice)
+  auxHost.setAttribute('data-split-overlaid', 'false');
+  strip.setAttribute('data-active-tab-id', 'terminal__1');
+  f.sync();
+
+  const leftClicksBeforeDisable = leftToggleClicks;
+  const maxClicksBeforeDisable = maxClicks;
+  f.cfg.sidebarExtensionsSection = false;
+  f.sync();
+  f.r.teardownLeftSidebar();
+  assert.equal(leftToggleClicks, leftClicksBeforeDisable, 'must not pop open left sidebar after native Chat exit');
+  assert.equal(leftOpen, false);
+  assert.equal(maxClicks, maxClicksBeforeDisable);
+
+  // Case 2: Enter Chat -> user manually reopens left sidebar -> sync clears collapsedLeftOnEnter ->
+  // user manually collapses left sidebar again -> disabling plugin unmaximizes Chat but keeps left sidebar collapsed
+  f.r.destroyed = false;
+  f.cfg.sidebarExtensionsSection = true;
+  leftToggleBtn.click(); // open left sidebar again
+  assert.equal(leftOpen, true);
+  f.sync();
+  f.click(f.chatBtn());
+  assert.equal(leftOpen, false);
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'true');
+
+  leftToggleBtn.click(); // user manually reopens left sidebar
+  assert.equal(leftOpen, true);
+  f.sync(); // clears collapsedLeftOnEnter
+  leftToggleBtn.click(); // user deliberately collapses left sidebar themselves
+  assert.equal(leftOpen, false);
+  const clicksBeforeDisable2 = leftToggleClicks;
+  f.cfg.sidebarExtensionsSection = false;
+  f.sync();
+  assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false', 'still unmaximizes active Chat pane on disable');
+  assert.equal(leftToggleClicks, clicksBeforeDisable2, 'must not reopen user-collapsed left sidebar after collapsedLeftOnEnter was cleared');
+  assert.equal(leftOpen, false);
+});
+
+test('Chat async opener returning Promise<false> or rejecting does not collapse/maximize terminal and falls back to openExternal', async () => {
+  for (const mode of ['resolve_false', 'reject']) {
+    const f = fixture({ withDivider: true });
+    const auxSplit = f.el('div', f.main, f.tid('aux-pane-split'));
+    const auxHost = f.el('div', auxSplit, { 'data-aux-pane-open': 'true', 'data-split-overlaid': 'false' });
+    f.el('div', auxHost, { 'data-side-panel-strip': '', 'data-active-tab-id': 'terminal__1' });
+
+    let maxClicks = 0;
+    const maxBtn = f.el('button', auxHost, f.tid('toggle-maximize-pane'));
+    maxBtn.click = () => {
+      maxClicks += 1;
+      auxHost.setAttribute('data-split-overlaid', 'true');
+    };
+
+    let leftOpen = true;
+    let leftToggleClicks = 0;
+    const leftToggleBtn = f.el('button', f.root, { ...f.tid('sidebar-toggle'), 'aria-expanded': 'true' });
+    leftToggleBtn.click = () => {
+      leftToggleClicks += 1;
+      leftOpen = !leftOpen;
+      leftToggleBtn.setAttribute('aria-expanded', leftOpen ? 'true' : 'false');
+    };
+
+    f.root.__reactContainer$test.current.memoizedProps.value.openUrlInBrowserPane = (url) => {
+      f.browserOpens.push(url);
+      return mode === 'resolve_false'
+        ? Promise.resolve(false)
+        : Promise.reject(new Error('browser pane unavailable'));
+    };
+
+    f.sync();
+    f.click(f.chatBtn());
+    assert.equal(leftToggleClicks, 0, `${mode}: must not eagerly collapse left sidebar while opener Promise is pending`);
+    assert.equal(maxClicks, 0, `${mode}: must not eagerly maximize terminal while opener Promise is pending`);
+
+    await new Promise(r => setTimeout(r, 40));
+    assert.deepEqual(f.browserOpens, ['https://gemini.google.com/app']);
+    assert.deepEqual(f.externalOpens, ['https://gemini.google.com/app'], `${mode}: must fall back to openExternal`);
+    assert.equal(leftToggleClicks, 0, `${mode}: must never collapse left sidebar on failed async opener`);
+    assert.equal(leftOpen, true);
+    assert.equal(maxClicks, 0, `${mode}: must never maximize unrelated terminal tab on failed async opener`);
+    assert.equal(auxHost.getAttribute('data-split-overlaid'), 'false');
+  }
+
+  // Stale async opener Promise superseded by disabling feature must be ignored cleanly
+  const fStale = fixture({ withDivider: true });
+  const auxSplit = fStale.el('div', fStale.main, fStale.tid('aux-pane-split'));
+  const auxHost = fStale.el('div', auxSplit, { 'data-aux-pane-open': 'true', 'data-split-overlaid': 'false' });
+  fStale.el('div', auxHost, { 'data-side-panel-strip': '', 'data-active-tab-id': 'terminal__1' });
+  let resolveOpener;
+  fStale.root.__reactContainer$test.current.memoizedProps.value.openUrlInBrowserPane = (url) => {
+    fStale.browserOpens.push(url);
+    return new Promise((resolve) => { resolveOpener = resolve; });
+  };
+  fStale.sync();
+  fStale.click(fStale.chatBtn());
+  fStale.cfg.sidebarExtensionsSection = false;
+  fStale.sync();
+  resolveOpener(false);
+  await new Promise(r => setTimeout(r, 25));
+  assert.deepEqual(fStale.externalOpens, [], 'stale Promise callback after disable must not trigger external fallback');
+});
+
+test('Chat waits for active Gemini tab before maximizing and restores left sidebar without maximizing terminal on timeout', async () => {
+  // 1. Non-Gemini active tab (terminal) never switches to Gemini -> never clicks maximize, restores left sidebar on timeout
+  const fTimeout = fixture({ withDivider: true });
+  const auxSplit1 = fTimeout.el('div', fTimeout.main, fTimeout.tid('aux-pane-split'));
+  const auxHost1 = fTimeout.el('div', auxSplit1, { 'data-aux-pane-open': 'true', 'data-split-overlaid': 'false' });
+  fTimeout.el('div', auxHost1, { 'data-side-panel-strip': '', 'data-active-tab-id': 'terminal__1' });
+  let maxClicks1 = 0;
+  const maxBtn1 = fTimeout.el('button', auxHost1, fTimeout.tid('toggle-maximize-pane'));
+  maxBtn1.click = () => { maxClicks1 += 1; auxHost1.setAttribute('data-split-overlaid', 'true'); };
+
+  let leftOpen1 = true;
+  let leftToggleClicks1 = 0;
+  const leftToggleBtn1 = fTimeout.el('button', fTimeout.root, { ...fTimeout.tid('sidebar-toggle'), 'aria-expanded': 'true' });
+  leftToggleBtn1.click = () => {
+    leftToggleClicks1 += 1;
+    leftOpen1 = !leftOpen1;
+    leftToggleBtn1.setAttribute('aria-expanded', leftOpen1 ? 'true' : 'false');
+  };
+
+  fTimeout.sync();
+  fTimeout.click(fTimeout.chatBtn());
+  assert.equal(leftOpen1, false, 'collapses left sidebar on sync opener success');
+  // Wait beyond sum of MAXIMIZE_RETRY_DELAYS (0 + 50 + 120 + 240 + 420 = 830ms)
+  await new Promise(r => setTimeout(r, 950));
+  assert.equal(maxClicks1, 0, 'must never maximize unrelated terminal tab when Gemini tab never activates');
+  assert.equal(auxHost1.getAttribute('data-split-overlaid'), 'false');
+  assert.equal(leftOpen1, true, 'must restore plugin-collapsed left sidebar after maximize timeout');
+  assert.equal(leftToggleClicks1, 2);
+
+  // 2. Async tab switch from terminal to Gemini after 35ms -> skips maximize at t=0, maximizes once Gemini activates
+  const fDelayed = fixture({ withDivider: true });
+  const auxSplit2 = fDelayed.el('div', fDelayed.main, fDelayed.tid('aux-pane-split'));
+  const auxHost2 = fDelayed.el('div', auxSplit2, { 'data-aux-pane-open': 'true', 'data-split-overlaid': 'false' });
+  const strip2 = fDelayed.el('div', auxHost2, { 'data-side-panel-strip': '', 'data-active-tab-id': 'terminal__1' });
+  let maxClicks2 = 0;
+  const maxBtn2 = fDelayed.el('button', auxHost2, fDelayed.tid('toggle-maximize-pane'));
+  maxBtn2.click = () => { maxClicks2 += 1; auxHost2.setAttribute('data-split-overlaid', 'true'); };
+
+  fDelayed.root.__reactContainer$test.current.memoizedProps.value.openUrlInBrowserPane = (url) => {
+    fDelayed.browserOpens.push(url);
+    setTimeout(() => {
+      strip2.setAttribute('data-active-tab-id', 'browser__gemini_new');
+    }, 35);
+    return true;
+  };
+  fDelayed.sync();
+  fDelayed.click(fDelayed.chatBtn());
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(maxClicks2, 0, 'must not click maximize while still on terminal tab');
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal(maxClicks2, 1, 'must maximize once active tab switches to Gemini browser');
+  assert.equal(auxHost2.getAttribute('data-split-overlaid'), 'true');
+});

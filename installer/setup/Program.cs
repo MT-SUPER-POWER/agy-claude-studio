@@ -780,6 +780,29 @@ namespace AgyClaudeStudio.Installer
             return norm;
         }
 
+        private static string OwnershipFile()
+        {
+            return Path.Combine(GetUninstallerDir(), "install-location.txt");
+        }
+
+        private static bool CanRetryUninstall(string norm)
+        {
+            try
+            {
+                string[] owner = File.ReadAllLines(OwnershipFile());
+                if (owner.Length < 2 || !PathsEqual(owner[0], norm) || owner[1] != "pending") return false;
+                // A reused path must not authorize deletion of unrelated new files.
+                HashSet<string> remaining = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 2; i < owner.Length; i++) remaining.Add(owner[i]);
+                foreach (string entry in Directory.GetFileSystemEntries(norm, "*", SearchOption.AllDirectories))
+                {
+                    if (!remaining.Contains(entry)) return false;
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
         public static string ValidateStudioUninstallTarget(string targetDir)
         {
             string norm = ValidateCommonTargetSafety(targetDir, true);
@@ -801,7 +824,7 @@ namespace AgyClaudeStudio.Installer
             if (!hasStudioOwnership)
             {
                 bool isEmptyDefaultDir = !HasAnyFileSystemEntries(norm) && PathsEqual(norm, GetDefaultInstallDir());
-                if (!isEmptyDefaultDir)
+                if (!isEmptyDefaultDir && !CanRetryUninstall(norm))
                 {
                     throw new InvalidOperationException("无法确认目标目录属于 Claude Studio（缺少有效 plugin.json 或核心插件文件），已中止卸载以防误删无关目录。");
                 }
@@ -1373,22 +1396,28 @@ namespace AgyClaudeStudio.Installer
             if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
             string serialized = MiniJson.Stringify(root, true) + "\n";
             string tmpPath = cfgPath + ".tmp." + Process.GetCurrentProcess().Id;
-            File.WriteAllText(tmpPath, serialized, new UTF8Encoding(false));
-            if (File.Exists(cfgPath))
+            try
             {
-                try
+                File.WriteAllText(tmpPath, serialized, new UTF8Encoding(false));
+                if (File.Exists(cfgPath))
                 {
-                    File.Replace(tmpPath, cfgPath, null, true);
+                    try
+                    {
+                        File.Replace(tmpPath, cfgPath, null, true);
+                    }
+                    catch
+                    {
+                        File.Copy(tmpPath, cfgPath, true);
+                    }
                 }
-                catch
+                else
                 {
-                    File.Copy(tmpPath, cfgPath, true);
-                    try { File.Delete(tmpPath); } catch { }
+                    File.Move(tmpPath, cfgPath);
                 }
             }
-            else
+            finally
             {
-                File.Move(tmpPath, cfgPath);
+                try { File.Delete(tmpPath); } catch { }
             }
         }
 
@@ -2009,6 +2038,9 @@ namespace AgyClaudeStudio.Installer
                 {
                     report(85, "已按参数跳过快捷方式与系统卸载入口注册");
                 }
+
+                Directory.CreateDirectory(uninstallerDir);
+                File.WriteAllText(OwnershipFile(), NormalizePathForCompare(installDir));
             }
             catch
             {
@@ -2172,12 +2204,6 @@ namespace AgyClaudeStudio.Installer
                     string lnk = Path.Combine(startupDir, LegacyStartupLnkNames[i]);
                     try { if (File.Exists(lnk)) File.Delete(lnk); } catch { }
                 }
-
-                if (string.IsNullOrEmpty(GetTestSystemRoot()))
-                {
-                    try { Registry.CurrentUser.DeleteSubKeyTree(UninstallRegSubKey, false); } catch { }
-                    try { Registry.CurrentUser.DeleteSubKeyTree(LegacyStyleUninstallRegSubKey, false); } catch { }
-                }
             }
 
             string dirDeleteError = null;
@@ -2191,6 +2217,17 @@ namespace AgyClaudeStudio.Installer
                 catch (Exception ex)
                 {
                     dirDeleteError = ex.Message;
+                    try
+                    {
+                        string[] owner = File.ReadAllLines(OwnershipFile());
+                        if (owner.Length > 0 && PathsEqual(owner[0], installDir))
+                        {
+                            List<string> pending = new List<string> { owner[0], "pending" };
+                            pending.AddRange(Directory.GetFileSystemEntries(installDir, "*", SearchOption.AllDirectories));
+                            File.WriteAllLines(OwnershipFile(), pending.ToArray());
+                        }
+                    }
+                    catch { }
                     report(86, "[!] 无法完全移除插件目录 (" + installDir + "): " + ex.Message);
                 }
             }
@@ -2201,7 +2238,7 @@ namespace AgyClaudeStudio.Installer
             {
                 failures.Add("无法更新宿主配置 config.json");
             }
-            if (dirStillExists)
+            if (dirStillExists || dirDeleteError != null)
             {
                 failures.Add(string.IsNullOrEmpty(dirDeleteError)
                     ? "插件目录未能完全删除"
@@ -2209,10 +2246,19 @@ namespace AgyClaudeStudio.Installer
             }
 
             string uninstallerDir = GetUninstallerDir();
+            if (failures.Count == 0 && !opts.NoAutostart)
+            {
+                if (string.IsNullOrEmpty(GetTestSystemRoot()))
+                {
+                    try { Registry.CurrentUser.DeleteSubKeyTree(UninstallRegSubKey, false); } catch { }
+                    try { Registry.CurrentUser.DeleteSubKeyTree(LegacyStyleUninstallRegSubKey, false); } catch { }
+                }
+            }
             string selfExe = Assembly.GetExecutingAssembly().Location;
             bool runningInsideUninstallerDir = IsExecutableInsideDir(selfExe, uninstallerDir);
             if (failures.Count == 0 && Directory.Exists(uninstallerDir))
             {
+                try { File.Delete(OwnershipFile()); } catch { }
                 if (!runningInsideUninstallerDir)
                 {
                     try { Directory.Delete(uninstallerDir, true); } catch { }

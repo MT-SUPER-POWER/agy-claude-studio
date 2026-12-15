@@ -2464,6 +2464,99 @@ test('compact plan card enforces cross-conversation isolation, strict full-conte
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(convoA.ed.querySelectorAll('[data-lexical-decorator="true"]').length, 1, 'plain HUD /compact must still convert native slash menu item when compactEnhance is false');
 
+    // 8. P1-2: Cross-conversation plain-text draft protection — filling plan in convo A must NEVER allow clobbering
+    // an identical plain-text draft (without /compact chip) in convo B, nor in convo A after chip removal.
+    sandbox.window.__agClaudeStudio.refreshConfig({ compactEnhance: true, compactPreset: 'ai' });
+    const cardA3 = convoA.resp.querySelector('.ag-cs-compact-plan-card');
+    const cardB3 = convoB.resp.querySelector('.ag-cs-compact-plan-card');
+    assert.ok(cardA3 && cardB3, 'Both conversations must mount compact plan cards');
+    const fillBtnA3 = cardA3.querySelector('.ag-cs-compact-plan-btn.is-secondary');
+    const runBtnA3 = cardA3.querySelector('.ag-cs-compact-plan-btn.is-primary');
+    const statusA3 = cardA3.querySelector('.ag-cs-compact-plan-status');
+    const taA3 = cardA3.querySelector('.ag-cs-compact-plan-input');
+    const runBtnB3 = cardB3.querySelector('.ag-cs-compact-plan-btn.is-primary');
+    const statusB3 = cardB3.querySelector('.ag-cs-compact-plan-status');
+    const sharedPlanText = 'preserve architecture baseline and pending regression tests only';
+    taA3.value = sharedPlanText;
+    taA3.dispatchEvent({ type: 'input' });
+    convoA.ed.textContent = '';
+    convoA.lexParas = [];
+    allowMenuMount = true;
+    fillBtnA3.click();
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(convoA.sendClicks, 1, 'Fill Only in convo A must not auto-send');
+
+    // Put the exact same plain-text string (NO /compact chip) as an unsent draft in convo B
+    convoB.ed.textContent = sharedPlanText;
+    convoB.lexParas = [{ type: 'paragraph', children: [{ type: 'text', text: sharedPlanText }] }];
+    const sendBClicksBefore = convoB.sendClicks;
+    runBtnB3.click();
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(convoB.sendClicks, sendBClicksBefore, 'Convo B must NOT auto-send over plain-text draft matching convo A filled plan');
+    assert.equal(convoB.ed.textContent, sharedPlanText, 'Convo B plain-text draft must remain untouched');
+    assert.ok(statusB3.textContent.includes('草稿'), 'Convo B must trigger draft protection status');
+
+    // Even inside convo A, removing the /compact chip so only plain text remains must protect the plain-text draft
+    convoA.ed.textContent = sharedPlanText;
+    convoA.lexParas = [{ type: 'paragraph', children: [{ type: 'text', text: sharedPlanText }] }];
+    runBtnA3.click();
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(convoA.sendClicks, 1, 'Convo A must NOT overwrite plain-text draft lacking /compact chip');
+    assert.equal(convoA.ed.textContent, sharedPlanText);
+    assert.ok(statusA3.textContent.includes('草稿'));
+
+    // Failed fill (menu_timeout) must NOT record the plan as filled on the editor
+    const failedPlanText = 'menu timeout plan should never be recorded as filled';
+    taA3.value = failedPlanText;
+    taA3.dispatchEvent({ type: 'input' });
+    convoA.ed.textContent = '';
+    convoA.lexParas = [];
+    allowMenuMount = false;
+    fillBtnA3.click();
+    await new Promise((r) => setTimeout(r, 900));
+    assert.ok(statusA3.textContent.includes('命令菜单'), 'menu_timeout status expected');
+    allowMenuMount = true;
+    // User manually types /compact + failedPlanText; switching to another plan must NOT treat it as plugin-filled
+    convoA.ed.textContent = '';
+    const manualP = makeEl('p');
+    manualP.appendChild(makeEl('span', { attrs: { 'data-lexical-decorator': 'true' }, text: 'compact' }));
+    manualP.appendChild(makeEl('span', { text: ` ${failedPlanText}` }));
+    convoA.ed.appendChild(manualP);
+    convoA.lexParas = [{
+      type: 'paragraph',
+      children: [
+        { type: 'contextScopeItemMention', trigger: '@', value: '/compact', recipe: '{"uri":"file:///compact"}' },
+        { type: 'text', text: ` ${failedPlanText}` },
+      ],
+    }];
+    taA3.value = 'another different compaction directive for convo a';
+    taA3.dispatchEvent({ type: 'input' });
+    runBtnA3.click();
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(convoA.sendClicks, 1, 'Failed fill must not whitelist manual /compact text for overwriting');
+    assert.ok(statusA3.textContent.includes('草稿'), 'Must protect manually typed /compact text after failed fill');
+
+    // 9. Neon P2-4: Synchronous throw inside fillCompactCommand after op creation must settle op, unlock buttons, and leave no stale op
+    convoA.ed.textContent = '';
+    convoA.lexParas = [];
+    const origFocus = convoA.ed.focus;
+    let shouldThrowFocus = true;
+    convoA.ed.focus = () => {
+      if (shouldThrowFocus) throw new Error('simulated sync focus error');
+      return origFocus.call(convoA.ed);
+    };
+    runBtnA3.click();
+    convoA.ed.focus = origFocus;
+    shouldThrowFocus = false;
+    assert.equal(runBtnA3.disabled, false, 'Synchronous throw in fillCompactCommand must settle op and unlock primary button');
+    assert.equal(fillBtnA3.disabled, false, 'Synchronous throw in fillCompactCommand must settle op and unlock secondary button');
+    assert.ok(statusA3.textContent.length > 0, 'Synchronous throw must report error status on card');
+    // Subsequent valid fill succeeds cleanly (proving op was settled and cleaned from activeCompactOpByEditor)
+    fillBtnA3.click();
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(fillBtnA3.disabled, false);
+    assert.ok(convoA.ed.textContent.includes('another different compaction directive'), 'Subsequent fill after error recovery must succeed');
+
     void taA;
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox);
   } finally {

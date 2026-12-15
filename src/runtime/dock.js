@@ -1388,7 +1388,16 @@
 
   function getStudioCommandFrame() {
     const found = findLiveStudioSlot();
-    if (!found || (found.slotCid && !found.matched && !found.isVisible)) return null;
+    if (!found) return null;
+    const isDockedLive = Boolean(
+      getEffectivePinRightPane() === 'studio' &&
+      pinnedDock.el?.isConnected &&
+      !pinnedDock.collapsed &&
+      found.slot === pinnedDock.slotEl &&
+      found.iframe === pinnedDock.iframeEl &&
+      found.slot.getAttribute?.('data-ag-cs-docked-slot') === '1'
+    );
+    if (found.slotCid && !found.matched && !found.isVisible && !isDockedLive) return null;
     const { iframe: frame, slot } = found;
     const src = frame.getAttribute('src');
     const origin = dockWidthTargetOrigin(src, slot.getAttribute('data-sidecar-url'), slot.getAttribute('data-sidecar-id'));

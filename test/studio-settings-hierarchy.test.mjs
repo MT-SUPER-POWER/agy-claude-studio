@@ -850,9 +850,16 @@ test('rename selects save in place with independent drafts, focus and localized 
   assert.equal(timing().value, 'turn2');
   const notice = () => rename().querySelector('.smart-rename-notice');
   assert.equal(notice().hidden, false);
-  assert.match(notice().textContent, /内置模型/);
+  assert.match(notice().textContent, /Hydrogen/);
+  assert.match(notice().textContent, /权限/);
   for (const lang of ['zh-CN', 'zh-TW', 'yue', 'en', 'ja']) {
-    assert.match(vm.runInContext("TEXTS['" + lang + "'].subCluster.smartRename.autoNotice", ctx), /Antigravity/);
+    const autoNotice = vm.runInContext("TEXTS['" + lang + "'].subCluster.smartRename.autoNotice", ctx);
+    assert.equal(typeof autoNotice, 'string', `${lang} autoNotice is a string`);
+    assert.ok(autoNotice.trim().length > 0, `${lang} autoNotice is non-empty`);
+    assert.match(autoNotice, /Hydrogen/, `${lang} autoNotice mentions Hydrogen`);
+    assert.match(autoNotice, /临时|臨時|temporary|一時的/, `${lang} autoNotice mentions temporary chat`);
+    assert.match(autoNotice, /权限|權限|permissions|権限/, `${lang} autoNotice mentions host tool permissions`);
+    assert.match(autoNotice, /删除|刪除|deleted|削除/, `${lang} autoNotice mentions auto deletion`);
   }
   assert.equal(rename().querySelector('.sub-seg-control'), null);
   assert.equal(prompt().value, 'Default prompt');
