@@ -68,7 +68,7 @@
       return btn;
     }
 
-    function buildSubSegControl(key, options, currentVal, ariaLabel, { disabled = false, onSelect = null } = {}) {
+    function buildSubSegControl(key, options, currentVal, ariaLabel, { disabled = false } = {}) {
       const wrap = document.createElement('div');
       wrap.className = 'sub-seg-control' + (options.length === 3 ? ' is-3col' : '');
       wrap.setAttribute('role', 'group');
@@ -87,7 +87,6 @@
         btn.addEventListener('click', () => {
           if (disabled || btn.disabled) return;
           const latestCfg = typeof getEffectiveConfig === 'function' ? getEffectiveConfig() : currentConfig;
-          if (onSelect) return onSelect(val, latestCfg);
           if ((latestCfg?.[key] ?? currentVal) === val) return;
           void saveOne(key, val);
         });
@@ -244,7 +243,7 @@
         row.appendChild(buildDepthControl(options, cfg.translationDepth || 'full', labelText));
       } else if (segmented && Array.isArray(options)) {
         row.classList.add('is-stacked');
-        row.appendChild(buildSubSegControl(key, options, getSelectCurrentValue(key, cfg), labelText, { disabled: dimmed, onSelect }));
+        row.appendChild(buildSubSegControl(key, options, getSelectCurrentValue(key, cfg), labelText, { disabled: dimmed }));
       } else if (!options) {
         const customOnChange = key === 'sidebarExtensionsSection'
           ? (cb) => {
@@ -258,7 +257,6 @@
           : null;
         row.appendChild(buildSwitchControl(key, isSwitchChecked(key, cfg, statsOn), dimmed, {
           small: smallSwitch,
-          ariaLabel: labelText,
           onChange: customOnChange,
         }));
       } else {
@@ -293,8 +291,9 @@
       const native = cfg.palette === 'host';
       const paletteId = (family, mode) => family !== 'host' && mode === 'dark' ? family + '-dark' : family;
       body.appendChild(buildStandardRow('palette', cfg, t, statsOn, {
-        segmented: true, hideDesc: !native,
-        onSelect: (family, latest) => {
+        hideDesc: !native,
+        onSelect: family => {
+          const latest = getEffectiveConfig();
           const mode = latest.palette === 'host' ? document.documentElement.getAttribute('data-theme') : paletteMode(latest.palette);
           const next = paletteId(family, mode);
           if (next !== latest.palette) void saveOne('palette', next);
@@ -302,8 +301,8 @@
       }));
       if (native) return;
       body.appendChild(buildStandardRow('paletteMode', cfg, t, statsOn, {
-        segmented: true,
-        onSelect: (mode, latest) => {
+        onSelect: mode => {
+          const latest = getEffectiveConfig();
           if (latest.palette === 'host') return;
           const follow = mode === 'system';
           const updates = {};
