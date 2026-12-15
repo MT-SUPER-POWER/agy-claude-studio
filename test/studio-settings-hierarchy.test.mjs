@@ -1047,9 +1047,10 @@ test('Risk confirmation modal fails closed when DOM is missing, traps Tab/Shift+
 
 test('theme family, automatic appearance and manual mode save independently with keyboard focus intact', async () => {
   const { sectionsEl, docRef, apiCalls, flush } = createStudioSettingsHarness({ palette: 'claude-dark' });
-  const group = () => sectionsEl.querySelector('[data-cluster-parent="palette"]');
-  const selected = val => group().querySelector('button.sub-seg-btn[data-seg-val="' + val + '"]');
-  const follow = () => group().querySelector('[data-row-key="paletteFollowSystem"] input');
+  const row = key => sectionsEl.querySelector('[data-row-key="' + key + '"]');
+  const selected = val => row(['light', 'dark'].includes(val) ? 'paletteMode' : 'palette')
+    ?.querySelector('button.sub-seg-btn[data-seg-val="' + val + '"]') ?? null;
+  const follow = () => row('paletteFollowSystem')?.querySelector('input') ?? null;
   const click = async val => {
     const button = selected(val);
     button.focus();
@@ -1067,7 +1068,12 @@ test('theme family, automatic appearance and manual mode save independently with
     assert.equal(docRef.activeElement, follow());
     assert.deepEqual(apiCalls.at(-1).payload, { key: 'paletteFollowSystem', value: checked });
   };
-  assert.equal(group().querySelector('select'), null);
+  const body = row('homeLayout').parentElement;
+  for (const key of ['palette', 'paletteFollowSystem', 'paletteMode']) {
+    assert.ok(row(key).parentElement === body, key + ' uses the same row hover and spacing as Home Layout');
+    assert.equal(row(key).classList.contains('is-attached-sub'), false);
+    assert.equal(row(key).querySelector('select'), null);
+  }
   assert.equal(selected('claude').getAttribute('aria-pressed'), 'true');
   assert.equal(selected('dark').getAttribute('aria-pressed'), 'true');
   assert.equal(follow().checked, false);
@@ -1088,7 +1094,7 @@ test('theme family, automatic appearance and manual mode save independently with
   assert.deepEqual(apiCalls.at(-1).payload, { key: 'palette', value: 'host' });
   assert.equal(follow(), null);
   assert.equal(selected('dark'), null);
-  assert.match(group().querySelector('.row-desc').textContent, /Antigravity/);
+  assert.match(row('palette').querySelector('.row-desc').textContent, /Antigravity/);
   await click('obsidian');
   assert.equal(follow().checked, false);
   assert.equal(apiCalls.filter(c => c.payload?.key === 'paletteMode').length, 0);

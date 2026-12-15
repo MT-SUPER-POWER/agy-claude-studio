@@ -297,11 +297,8 @@
     }
     /* Theme and brightness are independent. Give short sidebars their own
        layout so none of the three names needs an ellipsis. */
-    [data-cluster-parent="palette"] {
+    .section[data-group-id="basics"] > .section-body {
       container: palette / inline-size;
-    }
-    [data-cluster-parent="palette"] > .row-desc {
-      padding: 3px 0 4px;
     }
     [data-row-key="palette"] .sub-seg-control button.sub-seg-btn {
       display: flex;

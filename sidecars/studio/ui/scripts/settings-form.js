@@ -289,38 +289,29 @@
 
     // Keep the existing fixed palette IDs in config. Following the system never
     // overwrites the user's manual appearance, even while changing families.
-    function buildPaletteControls(cfg, t, statsOn) {
-      const cluster = createClusterWrapper('palette');
+    function appendPaletteRows(body, cfg, t, statsOn) {
       const native = cfg.palette === 'host';
       const selectPalette = (family, mode, current) => {
         const next = family !== 'host' && mode === 'dark' ? family + '-dark' : family;
         if (next !== current) void saveOne('palette', next);
       };
-      cluster.appendChild(buildStandardRow('palette', cfg, t, statsOn, {
-        segmented: true, hideDesc: true,
+      body.appendChild(buildStandardRow('palette', cfg, t, statsOn, {
+        segmented: true, hideDesc: !native,
         onSelect: (family, latest) => {
           const mode = latest.palette === 'host' ? document.documentElement.getAttribute('data-theme') : paletteMode(latest.palette);
           selectPalette(family, mode, latest.palette);
         },
       }));
-      if (native) {
-        const hint = document.createElement('div');
-        hint.className = 'row-desc';
-        hint.textContent = t.items.palette[1];
-        cluster.appendChild(hint);
-      } else {
-        cluster.appendChild(buildStandardRow('paletteFollowSystem', cfg, t, statsOn, { attached: true }));
-        if (!cfg.paletteFollowSystem) {
-          cluster.appendChild(buildStandardRow('paletteMode', cfg, t, statsOn, {
-            attached: true, segmented: true,
-            onSelect: (mode, latest) => {
-              if (latest.palette === 'host' || latest.paletteFollowSystem) return;
-              selectPalette(paletteFamily(latest.palette), mode, latest.palette);
-            },
-          }));
-        }
-      }
-      return cluster;
+      if (native) return;
+      body.appendChild(buildStandardRow('paletteFollowSystem', cfg, t, statsOn));
+      if (cfg.paletteFollowSystem) return;
+      body.appendChild(buildStandardRow('paletteMode', cfg, t, statsOn, {
+        segmented: true,
+        onSelect: (mode, latest) => {
+          if (latest.palette === 'host' || latest.paletteFollowSystem) return;
+          selectPalette(paletteFamily(latest.palette), mode, latest.palette);
+        },
+      }));
     }
 
     let activeRiskModalTrigger = null;
@@ -1065,7 +1056,7 @@
           }
 
           if (key === 'palette') {
-            body.appendChild(buildPaletteControls(cfg, t, statsOn));
+            appendPaletteRows(body, cfg, t, statsOn);
             continue;
           }
 
