@@ -174,10 +174,18 @@
         };
         const merged = { ...saved };
         // An added default must not wake a previously dormant renderer-local profile.
-        if (prevBase.smartRenameMenu === undefined && saved.smartRenameMenu === undefined &&
-            !isAllFeaturesDisabled(prevBase) && isAllFeaturesDisabled({ ...prevBase, ...saved })) {
-          prevBase.smartRenameMenu = true;
-          merged.smartRenameMenu = false;
+        const added = ['smartRenameMenu', 'workingDots'].filter(
+          key => prevBase[key] === undefined && saved[key] === undefined
+        );
+        if (added.length) {
+          const legacyBase = { ...prevBase };
+          for (const key of added) legacyBase[key] = false;
+          if (!isAllFeaturesDisabled(legacyBase) && isAllFeaturesDisabled({ ...legacyBase, ...saved })) {
+            for (const key of added) {
+              prevBase[key] = true; // A newly introduced default is not an off -> on edit.
+              merged[key] = false;
+            }
+          }
         }
         for (const key of Object.keys(cleanBase)) {
           if (!sameConfigVal(prevBase[key], cleanBase[key])) {
@@ -252,7 +260,7 @@
       data-ag-cs-smart-rename-current data-ag-cs-smooth-caret data-ag-cs-stats-key data-ag-cs-step-body data-ag-cs-step-icon
       data-ag-cs-step-timeline data-ag-cs-compact-chat data-ag-cs-compact-plan-src data-ag-cs-collapsed-last-turn data-ag-cs-duplicate-style data-ag-cs-style data-ag-cs-takeover data-ag-cs-thought-scroll
       data-ag-cs-tool-counts data-ag-cs-top-key data-ag-cs-turn-key data-ag-cs-wf-row-summary data-ag-cs-wf-summary data-ag-cs-wf-text
-      data-ag-cs-working-dots data-ag-cs-working-dots-host
+      data-ag-cs-working-dots data-ag-cs-working-dots-host data-ag-cs-working-dots-native-icon
     `.trim().split(/\s+/);
     const strip = el => {
       if (!el) return;
@@ -1392,10 +1400,14 @@
       }
     }
     if (cfg.workingDots !== false) {
+      const dotsHost = runtime.workingDotsState?.host;
       if (
         targetEl.classList?.contains?.('animate-shimmer-text') ||
-        targetEl.getAttribute?.('data-ag-cs-working-dots-host') === '1' ||
-        targetEl.parentElement?.getAttribute?.('data-ag-cs-working-dots-host') === '1'
+        (dotsHost &&
+          (targetEl === dotsHost ||
+            (typeof dotsHost.contains === 'function'
+              ? dotsHost.contains(targetEl)
+              : Boolean(targetEl.closest?.('[data-ag-cs-working-dots-host="1"]')))))
       ) {
         return true;
       }

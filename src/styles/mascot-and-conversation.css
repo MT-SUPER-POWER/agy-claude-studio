@@ -97,7 +97,7 @@ html[data-ag-cs-style="1"] [data-ag-cs-takeover="1"] {
   }
 }
 
-html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-ag-cs-working-dots-host="1"]:not(button) {
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-ag-cs-working-dots-host="1"]:not(button):not(.flex) {
   display: inline-flex;
   align-items: center;
 }
@@ -128,8 +128,9 @@ html[data-ag-cs-style][data-ag-cs-working-dots="on"] .ag-cs-working-dots-svg {
   overflow: visible;
 }
 
-/* Replace static wireframe step icon while live semantic dots are mounted on that row */
-html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-ag-cs-working-dots-host="1"][data-ag-cs-step-icon]::before {
+/* Replace static wireframe step icon or leading native icon while live semantic dots are mounted on that row */
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-ag-cs-working-dots-host="1"][data-ag-cs-step-icon]::before,
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-ag-cs-working-dots-host="1"] [data-ag-cs-working-dots-native-icon="1"] {
   display: none !important;
 }
 

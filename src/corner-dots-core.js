@@ -453,37 +453,156 @@
     return null;
   }
 
-  function classifyTextToDotState(text) {
+  const LEADING_SYM_RE =
+    /^[\s\u200B-\u200D\uFEFF•·∙●○▸▹►▶▪▫◆◇★☆⏳🔄✨⚡….,:;!?()[\]{}<>'"`~|/\\_-]+/;
+  const LEADING_AUX_RE = /^(?:(?:currently|still|now)\s+|正在\s*|已\s*)/i;
+  const NOT_FILENAME_FOLLOW = '(?!\\.[a-z0-9]|[/\\\\_-])';
+  const LEADING_FILENAME_RE =
+    /^(?:[a-z0-9._-]+\.[a-z0-9]{1,10}|[a-z0-9._-]*[/\\][^\s]+|[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]+(?:\s+중)?\.[a-z0-9]{1,10})(?=\s|$|[をのにはが을를])/i;
+  const SOV_TAIL = '(?:\\s+\\d+[smh秒分초](?:\\s+\\d+[smh秒分초])*)?[\\s….!?:：]*$';
+
+  function stripLeadingSymbols(text) {
     const s = typeof text === 'string' ? text.trim() : '';
-    if (!s) return null;
-    if (/^(?:thinking|thought|已思考|正在思考|思考中|諗緊|諗咗|思考)/i.test(s) || /\bthinking\b/i.test(s)) {
-      return 'think';
+    return s ? s.replace(LEADING_SYM_RE, '').trim() : '';
+  }
+
+  function normalizeActionLead(text) {
+    const clean = stripLeadingSymbols(text);
+    if (!clean) return '';
+    return clean.replace(LEADING_AUX_RE, '').trim();
+  }
+
+  const EXPLICIT_COMPACTING_ORIG_RE = new RegExp(`^正在\\s*(?:压缩|壓縮)${NOT_FILENAME_FOLLOW}`);
+  const EXPLICIT_COMPACTING_LEAD_RE = new RegExp(
+    '^(?:' +
+      'compacting\\b' +
+      '|(?:压缩|壓縮)(?:中|緊|紧|上下文|对话|對話|会话|會話|历史|歷史|记录|記錄|记忆|記憶|内容|內容|…|\\.{2,}|\\s|$)' +
+      '|圧縮(?:中|して|…|\\.{2,}|\\s|$)' +
+      '|압축(?:\\s*중|하는|…|\\.{2,}|\\s|$)' +
+    `)${NOT_FILENAME_FOLLOW}`,
+    'i'
+  );
+  const EXPLICIT_COMPACTING_SOV_RE = new RegExp(
+    `(?:を圧縮(?:中|しています)?|圧縮中|압축\\s*중)${SOV_TAIL}`,
+    'i'
+  );
+
+  function isExplicitCompactingText(text) {
+    const clean = stripLeadingSymbols(text);
+    if (!clean) return false;
+    if (EXPLICIT_COMPACTING_ORIG_RE.test(clean)) return true;
+    const lead = clean.replace(LEADING_AUX_RE, '').trim();
+    if (!lead) return false;
+    if (!LEADING_FILENAME_RE.test(lead) && EXPLICIT_COMPACTING_LEAD_RE.test(lead)) return true;
+    return EXPLICIT_COMPACTING_SOV_RE.test(clean);
+  }
+
+  const LEADING_STATE_PATTERNS = [
+    [
+      'think',
+      new RegExp(
+        '^(?:' +
+          '(?:think(?:ing)?|thought|reason(?:ing)?|ponder(?:ing)?|deliberat(?:e|ing)|reflect(?:ing)?)\\b' +
+          '|(?:思考(?:中|了|緊|紧)?|思索|推理(?:中)?|諗緊|諗咗)' +
+          '|(?:考え(?:中|て))' +
+          '|(?:생각(?:\\s*중|하는)?|사고(?:\\s*중)?|추론(?:\\s*중)?)' +
+        `)${NOT_FILENAME_FOLLOW}`,
+        'i'
+      ),
+    ],
+    [
+      'default',
+      new RegExp(
+        '^(?:' +
+          '(?:working|loading|connecting|preparing|waiting|initializing|starting|processing)\\b' +
+          '|(?:工作中|工作緊|工作紧|做緊嘢|做緊|加载|載入|载入|连接中|連接中|准备中|準備中|处理中|處理中|等待中)' +
+          '|(?:作業中|接続中|準備中|処理中)' +
+          '|(?:작업\\s*중|로딩\\s*중|연결\\s*중|준비\\s*중|처리\\s*중|대기\\s*중)' +
+        `)${NOT_FILENAME_FOLLOW}`,
+        'i'
+      ),
+    ],
+    [
+      'search',
+      new RegExp(
+        '^(?:' +
+          '(?:search(?:ing)?|grep(?:ping)?|find(?:ing)?|list(?:ing)?|explor(?:e|ing)|look(?:ing)?\\s*up|lookup|brows(?:e|ing)|fetch(?:ing)?|query(?:ing)?|scan(?:ning)?|locat(?:e|ing))\\b' +
+          '|(?:搜索|查找|搜寻|搜尋|检索|檢索|探索|列出|获取|獲取|浏览|瀏覽|查询|查詢|搵緊|搜尋緊|列出緊)' +
+          '|(?:検索(?:中|して)?|探索(?:中)?|取得(?:中)?|ブラウズ)' +
+          '|(?:검색(?:\\s*중|하는)?|찾는\\s*중|찾기|탐색(?:\\s*중)?|조회(?:\\s*중)?)' +
+        `)${NOT_FILENAME_FOLLOW}`,
+        'i'
+      ),
+    ],
+    [
+      'read',
+      new RegExp(
+        '^(?:' +
+          '(?:read(?:ing)?|view(?:ing)?|inspect(?:ing)?|analy[sz](?:e|ing)|check(?:ing)?|open(?:ing)?|review(?:ing)?|examin(?:e|ing))\\b' +
+          '|(?:读取|讀取|查看|检查|檢查|检视|檢視|分析|阅读|閱讀|打开|打開|审阅|審閱|讀緊|睇緊|檢查緊|分析緊)' +
+          '|(?:読み込[みんで]|読み取[りって]|確認(?:中)?|閲覧(?:中)?|検査(?:中)?)' +
+          '|(?:읽는\\s*중|읽기|분석(?:\\s*중)?|확인(?:\\s*중)?|검토(?:\\s*중)?|검사(?:\\s*중)?)' +
+        `)${NOT_FILENAME_FOLLOW}`,
+        'i'
+      ),
+    ],
+    [
+      'write',
+      new RegExp(
+        '^(?:' +
+          '(?:writ(?:e|ing)|edit(?:ing)?|updat(?:e|ing)|creat(?:e|ing)|generat(?:e|ing)|draft(?:ing)?|compos(?:e|ing)|implement(?:ing)?|refactor(?:ing)?|sav(?:e|ing)|fix(?:ing)?|add(?:ing)?|modif(?:y|ying)|patch(?:ing)?|replac(?:e|ing)|delet(?:e|ing)|remov(?:e|ing)|renam(?:e|ing))\\b' +
+          '|(?:写入|寫入|编写|編寫|编辑|編輯|修改|更新|创建|創建|建立|生成|撰写|撰寫|重构|重構|修复|修復|保存|儲存|删除|刪除|改緊|寫緊|編輯緊|更新緊|建立緊)' +
+          '|(?:編集(?:中)?|書き込[みんで]|作成(?:中)?|修正(?:中)?)' +
+          '|(?:편집(?:\\s*중)?|수정(?:\\s*중)?|작성(?:\\s*중)?|쓰는\\s*중|생성(?:\\s*중)?|업데이트(?:\\s*중)?|저장(?:\\s*중)?|삭제(?:\\s*중)?)' +
+        `)${NOT_FILENAME_FOLLOW}`,
+        'i'
+      ),
+    ],
+    [
+      'code',
+      new RegExp(
+        '^(?:' +
+          '(?:run(?:ning)?|exec(?:ut(?:e|ing))?|test(?:ing)?|build(?:ing)?|compil(?:e|ing)|install(?:ing)?|deploy(?:ing)?|verif(?:y|ying)|debug(?:ging)?|lint(?:ing)?|format(?:ting)?|benchmark(?:ing)?|command|terminal|shell)\\b' +
+          '|(?:运行|運行|执行|執行|测试|測試|构建|構建|建置|编译|編譯|安装|安裝|部署|验证|驗證|调试|調試|命令|终端|終端|行緊|執行緊|測試緊|建置緊)' +
+          '|(?:実行(?:中)?|テスト(?:中)?|ビルド(?:中)?|コンパイル(?:中)?|インストール(?:中)?|検証(?:中)?|デバッグ(?:中)?|コマンド)' +
+          '|(?:실행(?:\\s*중)?|테스트(?:\\s*중)?|빌드(?:\\s*중)?|컴파일(?:\\s*중)?|설치(?:\\s*중)?|검증(?:\\s*중)?|디버그(?:\\s*중)?|명령)' +
+        `)${NOT_FILENAME_FOLLOW}`,
+        'i'
+      ),
+    ],
+  ];
+
+  // Trailing verb fallback for SOV locales (Japanese / Korean), evaluated only when no leading verb matched.
+  const SOV_STATE_PATTERNS = [
+    ['think', new RegExp(`(?:思考中|考え中|생각\\s*중|사고\\s*중|추론\\s*중)${SOV_TAIL}`, 'i')],
+    ['default', new RegExp(`(?:作業中|接続中|準備中|処理中|작업\\s*중|로딩\\s*중|연결\\s*중|준비\\s*중|처리\\s*중)${SOV_TAIL}`, 'i')],
+    ['search', new RegExp(`(?:検索中|探索中|取得中|검색\\s*중|찾는\\s*중|탐색\\s*중)${SOV_TAIL}`, 'i')],
+    ['read', new RegExp(`(?:読み込み中|読み取り中|確認中|分析中|閲覧中|検査中|읽는\\s*중|분석\\s*중|확인\\s*중|검토\\s*중)${SOV_TAIL}`, 'i')],
+    ['write', new RegExp(`(?:編集中|書き込み中|作成中|更新中|修正中|生成中|保存中|削除中|편집\\s*중|수정\\s*중|작성\\s*중|생성\\s*중|업데이트\\s*중)${SOV_TAIL}`, 'i')],
+    ['code', new RegExp(`(?:実行中|テスト中|ビルド中|コンパイル中|検証中|インストール中|실행\\s*중|테스트\\s*중|빌드\\s*중|검증\\s*중)${SOV_TAIL}`, 'i')],
+  ];
+
+  function classifyTextToDotState(text) {
+    if (isExplicitCompactingText(text)) return 'default';
+    const lead = normalizeActionLead(text);
+    if (!lead) return null;
+    if (!LEADING_FILENAME_RE.test(lead)) {
+      for (let i = 0; i < LEADING_STATE_PATTERNS.length; i += 1) {
+        if (LEADING_STATE_PATTERNS[i][1].test(lead)) return LEADING_STATE_PATTERNS[i][0];
+      }
     }
-    if (/\b(?:compacting|working|loading|connecting)\b|压缩|壓縮|工作中|加载|載入/i.test(s)) {
-      return 'default';
-    }
-    if (/\b(?:search\w*|grep\w*|find\w*|list\w*|explor\w*|lookup|brows\w*|fetch\w*|query\w*)\b|搜索|查找|搜寻|搜尋|检索|探索|列出|获取|検索/i.test(s)) {
-      return 'search';
-    }
-    if (/\b(?:read\w*|view\w*|inspect\w*|analyz\w*|check\w*|open\w*)\b|读取|讀取|查看|检查|檢視|检视|分析|閱讀|読み込み/i.test(s)) {
-      return 'read';
-    }
-    if (/\b(?:writ\w*|edit\w*|updat\w*|creat\w*|generat\w*|draft\w*|compos\w*|implement\w*|refactor\w*|sav(?:e|ing)\w*|fix\w*|add\w*)\b|写入|寫入|编写|編寫|编辑|編輯|修改|更新|创建|建立|生成|撰写|重构|修复|修復|編集|作成/i.test(s)) {
-      return 'write';
-    }
-    if (/\b(?:run\w*|exec\w*|test\w*|build\w*|compil\w*|command\w*|terminal|shell|install\w*|deploy\w*|verif\w*|debug\w*)\b|运行|運行|执行|執行|测试|測試|构建|構建|编译|命令|终端|验证|検証|コマンド|実行/i.test(s)) {
-      return 'code';
+    for (let i = 0; i < SOV_STATE_PATTERNS.length; i += 1) {
+      if (SOV_STATE_PATTERNS[i][1].test(lead)) return SOV_STATE_PATTERNS[i][0];
     }
     return null;
   }
 
   function resolveWorkingDotState({ activeInfo, shimmerText, hostTestId } = {}) {
-    const textState = classifyTextToDotState(shimmerText);
-    if (hostTestId === 'thinking-collapsible-trigger' || textState === 'think') {
-      return 'think';
-    }
+    if (hostTestId === 'thinking-collapsible-trigger') return 'think';
+    if (isExplicitCompactingText(shimmerText)) return 'default';
     const stepState = classifyStepToDotState(activeInfo?.activeStep);
     if (stepState) return stepState;
+    const textState = classifyTextToDotState(shimmerText);
     if (textState) return textState;
     if (activeInfo?.isThinking) return 'think';
     return 'default';
@@ -499,6 +618,7 @@
     sampleOrbits,
     createCornerDotsEngine,
     classifyStepToDotState,
+    isExplicitCompactingText,
     classifyTextToDotState,
     resolveWorkingDotState,
   };

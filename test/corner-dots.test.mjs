@@ -10,12 +10,13 @@ const usageCore = require('../src/usage-core.js');
 const cornerDotsCore = require('../src/corner-dots-core.js');
 
 function createWorkingDotsDom({ reducedMotion = false } = {}) {
-  const timers = new Set();
+  const timers = new Map();
   let nextTimerId = 1;
   const rafCallbacks = new Map();
   let nextRafId = 1;
   let nowTs = 1000;
   const docListeners = new Map();
+  const observers = [];
 
   const matchesSimple = (node, simple) => {
     let rest = simple.trim();
@@ -198,6 +199,14 @@ function createWorkingDotsDom({ reducedMotion = false } = {}) {
       matches(sel) {
         return matchesChain(this, sel);
       },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
       closest(sel) {
         let cur = this;
         while (cur) {
@@ -266,8 +275,21 @@ function createWorkingDotsDom({ reducedMotion = false } = {}) {
   };
 
   class MockMutationObserver {
-    observe() {}
-    disconnect() {}
+    constructor(cb) {
+      this._cb = cb;
+      this._active = false;
+      this._target = null;
+      this._options = null;
+      observers.push(this);
+    }
+    observe(target, options) {
+      this._active = true;
+      this._target = target;
+      this._options = options || {};
+    }
+    disconnect() {
+      this._active = false;
+    }
   }
 
   const sandbox = {
@@ -305,7 +327,7 @@ function createWorkingDotsDom({ reducedMotion = false } = {}) {
     },
     setTimeout(fn) {
       const id = nextTimerId++;
-      timers.add(id);
+      timers.set(id, fn);
       return id;
     },
     clearTimeout(id) {
@@ -313,7 +335,7 @@ function createWorkingDotsDom({ reducedMotion = false } = {}) {
     },
     setInterval() {
       const id = nextTimerId++;
-      timers.add(id);
+      timers.set(id, null);
       return id;
     },
     clearInterval(id) {
@@ -338,6 +360,25 @@ function createWorkingDotsDom({ reducedMotion = false } = {}) {
     card,
     makeEl,
     activeRafCount: () => rafCallbacks.size,
+    advanceTime(ms) {
+      nowTs += ms;
+    },
+    flushTimers() {
+      const entries = Array.from(timers.entries());
+      for (const [id, fn] of entries) {
+        if (typeof fn === 'function') {
+          timers.delete(id);
+          fn();
+        }
+      }
+    },
+    emitMutation(records) {
+      for (const obs of observers) {
+        if (obs._active && typeof obs._cb === 'function') {
+          obs._cb(records, obs);
+        }
+      }
+    },
     flushRaf(deltaMs = 16.67) {
       nowTs += deltaMs;
       const entries = Array.from(rafCallbacks.entries());
@@ -672,9 +713,521 @@ test('config schema, dormancy, byte budget, isOwnPluginNode, and CSS gates for w
 
   const css = cdp.readCss();
   assert.ok(css.includes('html[data-ag-cs-style][data-ag-cs-working-dots="on"] .ag-cs-working-dots'));
+  assert.ok(css.includes('[data-ag-cs-working-dots-host="1"]:not(button):not(.flex)'));
   assert.doesNotMatch(css, /:has\([^)]*ag-cs-working-dots/);
 
   const fs = require('node:fs');
   const chatActionsSrc = fs.readFileSync(new URL('../src/runtime/chat-actions.js', import.meta.url), 'utf8');
   assert.ok(chatActionsSrc.includes('.ag-cs-working-dots'), 'isOwnPluginNode must include .ag-cs-working-dots');
+});
+
+test('workingDots skips idle trajectory fetch when HUD and Clawd are off, fetches only while mounted, and Clawd alone still fetches', async () => {
+  const dom = createWorkingDotsDom();
+  const cascadeId = '11111111-1111-1111-1111-111111111111';
+  dom.convView.setAttribute('data-cascade-id', cascadeId);
+
+  let stepCount = 2;
+  let trajCalls = 0;
+  let activeSteps = [
+    { status: 2, metadata: { toolCall: { name: 'edit_file' } }, step: { case: 'replaceFileContent', value: {} } },
+  ];
+  const store = {
+    getState: () => ({
+      conversation: { convoState: { type: 'active', cascadeId } },
+      trajectorySummaries: {
+        summaries: {
+          [cascadeId]: {
+            stepCount,
+            status: 2,
+            lastModifiedTime: { seconds: 1700000000 + stepCount, nanos: 0 },
+          },
+        },
+      },
+    }),
+    subscribe: () => () => {},
+  };
+  const svc = {
+    async getCascadeTrajectory() {
+      trajCalls += 1;
+      return { cascadeId, trajectory: { steps: activeSteps } };
+    },
+  };
+  dom.convView.__reactFiber$test = {
+    memoizedProps: { store },
+    dependencies: { firstContext: { memoizedValue: svc, next: null } },
+    return: null,
+  };
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+
+  const cfg = {
+    ...cdp.DEFAULT_CONFIG,
+    usageStatsEnabled: false,
+    mascot: 'off',
+    workingDots: true,
+    homeLayout: 'off',
+  };
+
+  vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+  await flushMicrotasks();
+  assert.equal(trajCalls, 0, 'idle conversation with HUD and Clawd off must not fetch trajectory');
+
+  dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+  dom.flushRaf(0);
+  await flushMicrotasks();
+  assert.equal(trajCalls, 0, 'repeated idle sync must still not fetch trajectory');
+
+  // Mount a live status row -> triggers one trajectory fetch and refines dot state to write
+  const tgBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const tgShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' });
+  tgBtn.appendChild(tgShimmer);
+  dom.stepRows.appendChild(tgBtn);
+
+  dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+  dom.flushRaf(0);
+  await flushMicrotasks();
+  assert.equal(trajCalls, 1, 'mounted working-dots row must trigger one trajectory fetch');
+  const dotsWrap = tgBtn.querySelector('.ag-cs-working-dots');
+  assert.ok(dotsWrap);
+  for (let i = 0; i < 120; i += 1) {
+    if (dotsWrap.getAttribute('data-dot-state') === 'write') break;
+    dom.flushRaf(20);
+  }
+  assert.equal(dotsWrap.getAttribute('data-dot-state'), 'write');
+
+  // Remove live row -> dots unmount and further syncs stop fetching even when stepCount changes
+  tgShimmer.classList.remove('animate-shimmer-text');
+  stepCount += 1;
+  dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+  dom.flushRaf(0);
+  await flushMicrotasks();
+  assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
+  assert.equal(trajCalls, 1, 'idle sync after row removal must not fetch trajectory');
+
+  // Clawd alone (HUD & workingDots off) still fetches fresh trajectory data
+  stepCount += 1;
+  dom.sandbox.__agClaudeStudio.refreshConfig({ ...cfg, mascot: 'crab', workingDots: false });
+  dom.flushRaf(0);
+  await flushMicrotasks();
+  assert.equal(trajCalls, 2, 'Clawd alone must continue fetching trajectory without HUD');
+
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+});
+
+test('workingDots mounts on outer [data-step-index] headerRow to suppress duplicate step icon', () => {
+  const dom = createWorkingDotsDom();
+  const cfg = {
+    ...cdp.DEFAULT_CONFIG,
+    workingDots: true,
+    stepTimelineStyle: 'card',
+    mascot: 'off',
+    usageStatsEnabled: false,
+    homeLayout: 'off',
+  };
+
+  // Match real Antigravity v2.40.0 DOM for a running run_command step
+  const stepEl = dom.makeEl('div', { attrs: { 'data-step-index': '2288' }, className: 'flex flex-row' });
+  stepEl.__reactFiber$test = {
+    memoizedProps: { step: { status: 2, step: { case: 'runCommand', value: {} } } },
+    return: null,
+  };
+  const grow = dom.makeEl('div', { className: 'min-w-0 grow' });
+  const col = dom.makeEl('div', { className: 'flex flex-col' });
+  const headerRow = dom.makeEl('div', { className: 'group flex w-full min-w-0 items-center min-h-8 py-1 px-2' });
+  const innerWrap = dom.makeEl('div', { className: 'flex min-w-0 items-center gap-x-1' });
+  const shimmer = dom.makeEl('span', { className: 'animate-shimmer-text truncate' });
+  const mask = dom.makeEl('span', { className: 'shimmer-text-mask', text: 'Running npm test' });
+  const rightTools = dom.makeEl('div', { className: 'flex items-center shrink-0' });
+
+  shimmer.appendChild(mask);
+  innerWrap.appendChild(shimmer);
+  headerRow.appendChild(innerWrap);
+  headerRow.appendChild(rightTools);
+  col.appendChild(headerRow);
+  grow.appendChild(col);
+  stepEl.appendChild(grow);
+  dom.stepRows.appendChild(stepEl);
+
+  vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+
+  assert.equal(headerRow.getAttribute('data-ag-cs-step-icon'), 'terminal');
+  assert.equal(headerRow.getAttribute('data-ag-cs-working-dots-host'), '1');
+  assert.equal(innerWrap.getAttribute('data-ag-cs-working-dots-host'), null);
+  const dotsWrap = headerRow.querySelector('.ag-cs-working-dots');
+  assert.ok(dotsWrap);
+  assert.equal(dotsWrap.parentElement, headerRow, 'working dots must mount directly on outer headerRow');
+  assert.equal(dotsWrap.getAttribute('data-dot-state'), 'code');
+
+  // Re-syncing must not mistake our own working-dots SVG for a native leading icon
+  dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+  dom.flushRaf(0);
+  assert.equal(headerRow.getAttribute('data-ag-cs-step-icon'), 'terminal');
+  assert.equal(headerRow.getAttribute('data-ag-cs-working-dots-host'), '1');
+  assert.equal(dotsWrap.parentElement, headerRow);
+
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+});
+
+test('workingDots isolates main conversation from side-panel, nested conversation-view, and prose shimmers', () => {
+  const dom = createWorkingDotsDom();
+  const cfg = {
+    ...cdp.DEFAULT_CONFIG,
+    workingDots: true,
+    mascot: 'off',
+    usageStatsEnabled: false,
+    homeLayout: 'off',
+  };
+
+  // Main conversation A live reading row
+  const mainReadingBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const mainReadingShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Reading package.json' });
+  mainReadingBtn.appendChild(mainReadingShimmer);
+  dom.stepRows.appendChild(mainReadingBtn);
+
+  // Secondary pane embedded inside or alongside main view (later in DOM order)
+  const sidePanel = dom.makeEl('div', { attrs: { 'data-testid': 'side-panel-v2' } });
+  const sideBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const sideShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Running side task' });
+  sideBtn.appendChild(sideShimmer);
+  sidePanel.appendChild(sideBtn);
+  dom.stepRows.appendChild(sidePanel);
+
+  // Nested conversation-view (e.g., inline subagent panel) later in DOM order
+  const nestedView = dom.makeEl('div', { attrs: { 'data-testid': 'conversation-view' } });
+  const nestedBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const nestedShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Running nested convo' });
+  nestedBtn.appendChild(nestedShimmer);
+  nestedView.appendChild(nestedBtn);
+  dom.stepRows.appendChild(nestedView);
+
+  // Prose paragraph containing a shimmer span (must never become dots host)
+  const prose = dom.makeEl('div', { className: 'prose' });
+  const proseP = dom.makeEl('p');
+  const proseShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Running prose example' });
+  proseP.appendChild(proseShimmer);
+  prose.appendChild(proseP);
+  dom.stepRows.appendChild(prose);
+
+  vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+
+  assert.equal(mainReadingBtn.getAttribute('data-ag-cs-working-dots-host'), '1');
+  assert.equal(mainReadingBtn.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'read');
+  assert.equal(sideBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+  assert.equal(nestedBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+  assert.equal(proseP.getAttribute('data-ag-cs-working-dots-host'), null);
+  assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 1);
+
+  // Once main reading row completes, side-panel / nested / prose shimmers must NOT hijack the dots
+  mainReadingShimmer.classList.remove('animate-shimmer-text');
+  dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+  dom.flushRaf(0);
+  assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
+  assert.equal(sideBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+  assert.equal(nestedBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+  assert.equal(proseP.getAttribute('data-ag-cs-working-dots-host'), null);
+  assert.equal(dom.activeRafCount(), 0);
+
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+});
+
+test('workingDots unmounts instead of resuming rAF when shimmer ended while document was hidden', () => {
+  const dom = createWorkingDotsDom();
+  const cfg = {
+    ...cdp.DEFAULT_CONFIG,
+    workingDots: true,
+    mascot: 'off',
+    usageStatsEnabled: false,
+    homeLayout: 'off',
+  };
+
+  const thinkBtn = dom.makeEl('button', { attrs: { 'data-testid': 'thinking-collapsible-trigger' } });
+  const thinkShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Thinking for 4s' });
+  thinkBtn.appendChild(thinkShimmer);
+  dom.stepRows.appendChild(thinkBtn);
+
+  vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+  assert.ok(thinkBtn.querySelector('.ag-cs-working-dots'));
+  assert.equal(dom.activeRafCount(), 1);
+
+  // Hide document -> stops rAF loop
+  dom.doc.hidden = true;
+  dom.doc.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(dom.activeRafCount(), 0);
+
+  // Shimmer ends while hidden
+  thinkShimmer.classList.remove('animate-shimmer-text');
+
+  // Document becomes visible again -> unmounts immediately and never restarts dots loop
+  dom.doc.hidden = false;
+  dom.doc.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
+  assert.equal(thinkBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+  assert.equal(dom.sandbox.__agClaudeStudio.getState().hasWorkingDots, false);
+  dom.flushRaf(0);
+  assert.equal(dom.activeRafCount(), 0);
+
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+});
+
+test('workingDots cleans up via MutationObserver when animate-shimmer-text is removed from a grandchild span', () => {
+  const dom = createWorkingDotsDom();
+  const cfg = {
+    ...cdp.DEFAULT_CONFIG,
+    workingDots: true,
+    mascot: 'off',
+    usageStatsEnabled: false,
+    homeLayout: 'off',
+  };
+
+  const thinkBtn = dom.makeEl('button', { attrs: { 'data-testid': 'thinking-collapsible-trigger' } });
+  const mutedWrap = dom.makeEl('span', { className: 'text-muted-foreground' });
+  const grandchildShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Thinking for 4s' });
+  mutedWrap.appendChild(grandchildShimmer);
+  thinkBtn.appendChild(mutedWrap);
+  dom.stepRows.appendChild(thinkBtn);
+
+  vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+  assert.ok(thinkBtn.querySelector('.ag-cs-working-dots'));
+  assert.equal(thinkBtn.getAttribute('data-ag-cs-working-dots-host'), '1');
+  assert.equal(dom.activeRafCount(), 1);
+
+  // Advance past observer throttle gap, strip class from grandchild, and emit MutationRecord
+  dom.advanceTime(200);
+  grandchildShimmer.classList.remove('animate-shimmer-text');
+  dom.emitMutation([{ type: 'attributes', attributeName: 'class', target: grandchildShimmer }]);
+  dom.flushTimers();
+  dom.flushRaf(0);
+
+  assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
+  assert.equal(thinkBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+  assert.equal(dom.activeRafCount(), 0);
+
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+});
+
+test('cornerDotsCore classifier avoids filename false positives, prioritizes explicit compacting, and supports Cantonese', () => {
+  const editActiveInfo = usageCore.analyzeActiveConversation({
+    steps: [
+      {
+        status: 2,
+        metadata: { toolCall: { name: 'edit_file' } },
+        step: { case: 'generic', value: {} },
+      },
+    ],
+  });
+  const runActiveInfo = usageCore.analyzeActiveConversation({
+    steps: [{ status: 2, step: { case: 'runCommand', value: {} } }],
+  });
+
+  // Real edit_file step must not be hijacked by filename containing "thinking"
+  assert.equal(
+    cornerDotsCore.resolveWorkingDotState({
+      activeInfo: editActiveInfo,
+      shimmerText: 'Editing thinking.md',
+      hostTestId: 'tool-group-collapsible',
+    }),
+    'write'
+  );
+  assert.equal(
+    cornerDotsCore.resolveWorkingDotState({
+      activeInfo: editActiveInfo,
+      shimmerText: '正在编辑 thinking.md',
+      hostTestId: 'tool-group-collapsible',
+    }),
+    'write'
+  );
+
+  // Thinking trigger button still stays think regardless of text
+  assert.equal(
+    cornerDotsCore.resolveWorkingDotState({
+      activeInfo: editActiveInfo,
+      shimmerText: 'Editing thinking.md',
+      hostTestId: 'thinking-collapsible-trigger',
+    }),
+    'think'
+  );
+
+  // Text-only fallback matches leading action phrase, not trailing filenames
+  assert.equal(cornerDotsCore.resolveWorkingDotState({ shimmerText: 'Editing README.md' }), 'write');
+  assert.equal(cornerDotsCore.resolveWorkingDotState({ shimmerText: 'Reading search.js' }), 'read');
+  assert.equal(cornerDotsCore.resolveWorkingDotState({ shimmerText: 'Editing thinking.md' }), 'write');
+  assert.equal(cornerDotsCore.resolveWorkingDotState({ shimmerText: 'Editing compacting.md' }), 'write');
+  assert.equal(cornerDotsCore.resolveWorkingDotState({ shimmerText: 'Searching edit_file.js' }), 'search');
+
+  // Cantonese action prefixes
+  assert.equal(cornerDotsCore.resolveWorkingDotState({ shimmerText: '改緊檔案' }), 'write');
+  assert.equal(cornerDotsCore.resolveWorkingDotState({ shimmerText: '讀緊頁面' }), 'read');
+  assert.equal(cornerDotsCore.resolveWorkingDotState({ shimmerText: '行緊指令' }), 'code');
+  assert.equal(cornerDotsCore.resolveWorkingDotState({ shimmerText: '搵緊檔案' }), 'search');
+  assert.equal(cornerDotsCore.resolveWorkingDotState({ shimmerText: '諗緊' }), 'think');
+
+  // Explicit compacting overrides stale runCommand step, whereas generic "Working" does not
+  assert.equal(
+    cornerDotsCore.resolveWorkingDotState({
+      activeInfo: runActiveInfo,
+      shimmerText: 'Compacting conversation',
+      hostTestId: 'agent-loading',
+    }),
+    'default'
+  );
+  assert.equal(
+    cornerDotsCore.resolveWorkingDotState({
+      activeInfo: runActiveInfo,
+      shimmerText: '正在压缩上下文',
+      hostTestId: 'agent-loading',
+    }),
+    'default'
+  );
+  assert.equal(
+    cornerDotsCore.resolveWorkingDotState({
+      activeInfo: runActiveInfo,
+      shimmerText: 'Working',
+      hostTestId: 'agent-loading',
+    }),
+    'code'
+  );
+
+  // Non-English filename prefixes must not hijack classification or block JA/KO SOV verbs (P2-4)
+  assert.equal(cornerDotsCore.classifyTextToDotState('搜索.ts'), null);
+  assert.equal(cornerDotsCore.classifyTextToDotState('读取.json'), null);
+  assert.equal(cornerDotsCore.classifyTextToDotState('压缩.zip'), null);
+  assert.equal(cornerDotsCore.isExplicitCompactingText('压缩.zip'), false);
+  assert.equal(cornerDotsCore.classifyTextToDotState('搜索.ts を編集中'), 'write');
+  assert.equal(cornerDotsCore.classifyTextToDotState('検索中.ts を編集中'), 'write');
+  assert.equal(cornerDotsCore.classifyTextToDotState('検索中.tsを編集中'), 'write');
+  assert.equal(cornerDotsCore.classifyTextToDotState('思考中.ts を編集中'), 'write');
+  assert.equal(cornerDotsCore.classifyTextToDotState('검색 중.ts 수정 중'), 'write');
+  assert.equal(cornerDotsCore.classifyTextToDotState('test.ts を編集中'), 'write');
+  assert.equal(cornerDotsCore.classifyTextToDotState('搜索 README.md'), 'search');
+  assert.equal(cornerDotsCore.classifyTextToDotState('검색 중 package.json'), 'search');
+  assert.equal(cornerDotsCore.classifyTextToDotState('读取README.md'), 'read');
+  assert.equal(cornerDotsCore.classifyTextToDotState('已分析stream-steps.js#L350-500'), 'read');
+  assert.equal(cornerDotsCore.classifyTextToDotState('正在编辑thinking.md'), 'write');
+});
+
+test('workingDots blocks prose shimmer inside [data-step-index], ignores CSS-hidden rows, and hides/restores leading native icon', async () => {
+  const dom = createWorkingDotsDom();
+  const cfg = {
+    ...cdp.DEFAULT_CONFIG,
+    workingDots: true,
+    mascot: 'off',
+    usageStatsEnabled: false,
+    homeLayout: 'off',
+  };
+  const reads = [];
+  const svc = {
+    async getCascadeTrajectory({ cascadeId }) {
+      reads.push(cascadeId);
+      return { trajectory: { steps: [{ status: 2, step: { case: 'runCommand', value: {} } }] } };
+    },
+  };
+  dom.inputBox.setAttribute('data-cascade-id', 'p2-guard');
+  dom.inputBox.__reactFiber$test = { dependencies: { firstContext: { memoizedValue: svc } } };
+
+  // P2-1: prose shimmer nested inside a [data-step-index] .group.flex.items-center must NOT activate outer row
+  const proseStep = dom.makeEl('div', { attrs: { 'data-step-index': '10' } });
+  const proseRow = dom.makeEl('div', { className: 'group flex items-center' });
+  const proseBox = dom.makeEl('div', { className: 'prose' });
+  const proseShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Running test' });
+  proseBox.appendChild(proseShimmer);
+  proseRow.appendChild(proseBox);
+  proseStep.appendChild(proseRow);
+  dom.stepRows.appendChild(proseStep);
+
+  // P2-2: CSS-hidden status row (checkVisibility() === false) must NOT mount dots or trigger fetch
+  const hiddenBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  hiddenBtn.checkVisibility = () => false;
+  const hiddenShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Reading hidden.js' });
+  hiddenShimmer.checkVisibility = () => false;
+  hiddenBtn.appendChild(hiddenShimmer);
+  dom.stepRows.appendChild(hiddenBtn);
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+    await new Promise(setImmediate);
+    assert.equal(proseRow.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(hiddenBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
+    assert.equal(dom.activeRafCount(), 0);
+    assert.deepEqual(reads, []);
+
+    // P2-3: [data-step-index] row with a leading native SVG icon marks ONLY the leading icon, leaves trailing chevron untouched, and restores on unmount
+    const nativeStep = dom.makeEl('div', { attrs: { 'data-step-index': '11' } });
+    const nativeRow = dom.makeEl('div', { className: 'group flex items-center' });
+    const leadingSvg = dom.makeEl('svg', { className: 'native-leading' });
+    const textWrap = dom.makeEl('div', { className: 'flex' });
+    const liveShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Running test' });
+    const trailingChevron = dom.makeEl('svg', { className: 'trailing-chevron' });
+    textWrap.appendChild(liveShimmer);
+    nativeRow.appendChild(leadingSvg);
+    nativeRow.appendChild(textWrap);
+    nativeRow.appendChild(trailingChevron);
+    nativeStep.appendChild(nativeRow);
+    dom.stepRows.appendChild(nativeStep);
+
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    await new Promise(setImmediate);
+    assert.equal(nativeRow.getAttribute('data-ag-cs-working-dots-host'), '1');
+    assert.equal(leadingSvg.getAttribute('data-ag-cs-working-dots-native-icon'), '1');
+    assert.equal(trailingChevron.getAttribute('data-ag-cs-working-dots-native-icon'), null);
+    assert.deepEqual(reads, ['p2-guard']);
+
+    // Once shimmer completes, leading native icon attribute is cleanly removed
+    liveShimmer.classList.remove('animate-shimmer-text');
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    assert.equal(nativeRow.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(leadingSvg.getAttribute('data-ag-cs-working-dots-native-icon'), null);
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
+
+    // P2-3a: interactive leading <button><svg/></button> must NEVER be hidden
+    const btnStep = dom.makeEl('div', { attrs: { 'data-step-index': '12' } });
+    const btnRow = dom.makeEl('div', { className: 'group flex items-center' });
+    const expandBtn = dom.makeEl('button', { attrs: { 'aria-label': 'Expand' } });
+    expandBtn.appendChild(dom.makeEl('svg'));
+    const btnShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Running test' });
+    btnRow.appendChild(expandBtn);
+    btnRow.appendChild(btnShimmer);
+    btnStep.appendChild(btnRow);
+    dom.stepRows.appendChild(btnStep);
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    assert.equal(btnRow.getAttribute('data-ag-cs-working-dots-host'), '1');
+    assert.equal(expandBtn.getAttribute('data-ag-cs-working-dots-native-icon'), null);
+    btnShimmer.classList.remove('animate-shimmer-text');
+
+    // Interactive direct <svg role="button" tabindex="0"> must NEVER be hidden either
+    const svgBtnStep = dom.makeEl('div', { attrs: { 'data-step-index': '12b' } });
+    const svgBtnRow = dom.makeEl('div', { className: 'group flex items-center' });
+    const interactiveSvg = dom.makeEl('svg', { attrs: { role: 'button', tabindex: '0' } });
+    const svgBtnShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Running test' });
+    svgBtnRow.appendChild(interactiveSvg);
+    svgBtnRow.appendChild(svgBtnShimmer);
+    svgBtnStep.appendChild(svgBtnRow);
+    dom.stepRows.appendChild(svgBtnStep);
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    assert.equal(svgBtnRow.getAttribute('data-ag-cs-working-dots-host'), '1');
+    assert.equal(interactiveSvg.getAttribute('data-ag-cs-working-dots-native-icon'), null);
+    svgBtnShimmer.classList.remove('animate-shimmer-text');
+
+    // P2-3b: leading <svg> nested inside a single non-interactive <div class="flex"> wrapper IS hidden & restored
+    const nestedStep = dom.makeEl('div', { attrs: { 'data-step-index': '13' } });
+    const nestedRow = dom.makeEl('div', { className: 'group flex items-center' });
+    const innerFlex = dom.makeEl('div', { className: 'flex' });
+    const nestedSvg = dom.makeEl('svg');
+    const nestedShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Running test' });
+    innerFlex.appendChild(nestedSvg);
+    innerFlex.appendChild(nestedShimmer);
+    nestedRow.appendChild(innerFlex);
+    nestedStep.appendChild(nestedRow);
+    dom.stepRows.appendChild(nestedStep);
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    assert.equal(nestedRow.getAttribute('data-ag-cs-working-dots-host'), '1');
+    assert.equal(nestedSvg.getAttribute('data-ag-cs-working-dots-native-icon'), '1');
+    nestedShimmer.classList.remove('animate-shimmer-text');
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    assert.equal(nestedSvg.getAttribute('data-ag-cs-working-dots-native-icon'), null);
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
 });

@@ -1304,21 +1304,96 @@ test('D31–D40: 3-way localStorage merge, NON_LOCAL_SETTINGS isolation, resilie
     }
   }
 
-  // D39: Legacy all-disabled profile without smartRenameMenu remains dormant on delta refresh
+  // D39: Legacy all-disabled profiles missing newly added default-on keys remain dormant,
+  // persist false for each missing key, still wake on explicit off -> on delta edits,
+  // and non-dormant legacy profiles legitimately adopt the new default.
   {
-    const { smartRenameMenu: _drop1, ...legacyAllOff } = ALL_OFF_CONFIG;
-    const { smartRenameMenu: _drop2, ...legacyBase } = cdp.RENDERER_DEFAULTS;
-    const dom = createMiniDomSandbox({
-      localStorageSeed: {
-        'agClaudeStyle.lastFileConfig.v1': JSON.stringify(legacyBase),
-        'agClaudeStyle.settings.v1': JSON.stringify(legacyAllOff),
-      },
-    });
-    try {
-      dom.run(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG));
-      assert.equal(dom.sandbox.__agClaudeStudio.getState, undefined, 'D39: legacy dormant profile must not wake up');
-    } finally {
-      dom.cleanup();
+    const omitKeys = (obj, keys) => {
+      const copy = { ...obj };
+      for (const k of keys) delete copy[k];
+      return copy;
+    };
+    for (const missingKeys of [['smartRenameMenu'], ['workingDots'], ['smartRenameMenu', 'workingDots']]) {
+      const legacyAllOff = omitKeys(ALL_OFF_CONFIG, missingKeys);
+      const legacyBase = omitKeys(cdp.RENDERER_DEFAULTS, missingKeys);
+
+      // 1. Legacy dormant profile stays dormant and persists false for every missing key
+      const dom = createMiniDomSandbox({
+        localStorageSeed: {
+          'agClaudeStyle.lastFileConfig.v1': JSON.stringify(legacyBase),
+          'agClaudeStyle.settings.v1': JSON.stringify(legacyAllOff),
+        },
+      });
+      try {
+        dom.run(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG));
+        assert.equal(
+          dom.sandbox.__agClaudeStudio.getState,
+          undefined,
+          `D39(${missingKeys.join('+')}): legacy dormant profile must not wake up`
+        );
+        const persisted = JSON.parse(dom.storage.get('agClaudeStyle.settings.v1') || '{}');
+        for (const key of missingKeys) {
+          assert.equal(
+            persisted[key],
+            false,
+            `D39(${missingKeys.join('+')}): must persist ${key}=false`
+          );
+        }
+
+        // 2. Explicit off -> on delta edit wakes the dormant renderer for each feature
+        for (const feature of missingKeys) {
+          const domWake = createMiniDomSandbox({
+            localStorageSeed: {
+              'agClaudeStyle.lastFileConfig.v1': JSON.stringify(legacyBase),
+              'agClaudeStyle.settings.v1': JSON.stringify(legacyAllOff),
+            },
+          });
+          try {
+            domWake.run(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG));
+            assert.equal(domWake.sandbox.__agClaudeStudio.getState, undefined);
+            domWake.run(
+              cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, [feature]: false }, hash, EMPTY_RUNTIME)
+            );
+            assert.equal(domWake.sandbox.__agClaudeStudio.getState, undefined);
+            domWake.run(
+              cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, [feature]: true }, hash, EMPTY_RUNTIME)
+            );
+            assert.equal(
+              domWake.sandbox.__agClaudeStudio.getState?.().cfg[feature],
+              true,
+              `D39(${missingKeys.join('+')}): explicit off -> on delta edit must wake renderer for ${feature}`
+            );
+          } finally {
+            domWake.cleanup();
+          }
+        }
+      } finally {
+        dom.cleanup();
+      }
+    }
+
+    // 3. Non-dormant legacy profile (at least one old feature enabled in saved) adopts workingDots: true
+    {
+      const legacySavedActive = omitKeys({ ...ALL_OFF_CONFIG, palette: 'claude' }, ['workingDots']);
+      const legacyBase = omitKeys(cdp.RENDERER_DEFAULTS, ['workingDots']);
+      const domActive = createMiniDomSandbox({
+        localStorageSeed: {
+          'agClaudeStyle.lastFileConfig.v1': JSON.stringify(legacyBase),
+          'agClaudeStyle.settings.v1': JSON.stringify(legacySavedActive),
+        },
+      });
+      try {
+        domActive.run(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG));
+        const st = domActive.sandbox.__agClaudeStudio.getState?.();
+        assert.ok(st, 'D39(non-dormant): active legacy profile should remain active');
+        assert.equal(
+          st.cfg.workingDots,
+          true,
+          'D39(non-dormant): missing workingDots should adopt new default true when profile is active'
+        );
+      } finally {
+        domActive.cleanup();
+      }
     }
   }
 
