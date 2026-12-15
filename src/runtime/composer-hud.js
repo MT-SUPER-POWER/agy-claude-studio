@@ -33,6 +33,7 @@
   let quotaFetchPromise = null;
   let quotaWarmupPromise = null;
   let quotaWarmupGen = 0;
+  let quotaWarmupFailCount = 0;
   let lastManualQuotaRefreshAt = 0;
   let lastAutoQuotaWarmupAt = 0;
   let manualQuotaSnapshot = null; // retained dual-window result (passive, warmup, persisted, or manual)
@@ -684,6 +685,7 @@
   function resetQuotaWarmupState({ clearPersisted = false } = {}) {
     cancelNativeQuotaRefresh();
     lastAutoQuotaWarmupAt = 0;
+    quotaWarmupFailCount = 0;
     persistedQuotaLoaded = false;
     if (clearPersisted) {
       clearPersistedQuotaSnapshot();
@@ -801,19 +803,91 @@
     return promise;
   }
 
-  async function fetchQuotaViaRpcFallback(store, { origin = 'warmup' } = {}) {
-    if (runtime.destroyed) return false;
-    const h = ensureHooks(true);
-    if (!h || typeof h.svc?.retrieveUserQuotaSummary !== 'function') return false;
+  function findQuotaClientOnObject(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    if (typeof obj.retrieveUserQuotaSummary === 'function') return obj;
     try {
-      const raw = await h.svc.retrieveUserQuotaSummary({});
+      const keys = Object.keys(obj);
+      for (let i = 0; i < keys.length; i += 1) {
+        const sub = obj[keys[i]];
+        if (sub && typeof sub === 'object' && typeof sub.retrieveUserQuotaSummary === 'function') {
+          return sub;
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  function findQuotaSummaryFetcher(card) {
+    const h = ensureHooks(true);
+    if (typeof h?.svc?.retrieveUserQuotaSummary === 'function') {
+      return (force) => h.svc.retrieveUserQuotaSummary(force ? { forceRefresh: true } : {});
+    }
+    const anchors = [];
+    const seen = new Set();
+    const pushAnchor = (el) => {
+      if (el && typeof el === 'object' && !seen.has(el)) {
+        seen.add(el);
+        anchors.push(el);
+      }
+    };
+    pushAnchor(ownedComposerChild(card, '[data-testid="model-selector-trigger"]'));
+    if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+      pushAnchor(document.querySelector('[data-testid="model-selector-trigger"]'));
+    }
+    pushAnchor(card);
+    pushAnchor(card?.closest?.('[data-testid="agent-input-box"]'));
+
+    for (let a = 0; a < anchors.length; a += 1) {
+      const el = anchors[a];
+      let fk = null;
+      try {
+        fk = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+      } catch {
+        fk = null;
+      }
+      if (!fk) continue;
+      let steps = 0;
+      for (let f = el[fk]; f && steps < 40; f = f.return, steps += 1) {
+        const fromProvider = findQuotaClientOnObject(f.memoizedProps?.value);
+        if (fromProvider) return (force) => fromProvider.retrieveUserQuotaSummary(Boolean(force));
+        for (let d = f.dependencies?.firstContext; d; d = d.next) {
+          const fromDep = findQuotaClientOnObject(d.memoizedValue);
+          if (fromDep) return (force) => fromDep.retrieveUserQuotaSummary(Boolean(force));
+        }
+        let childSteps = 0;
+        for (let ch = f.child; ch && childSteps < 12; ch = ch.sibling, childSteps += 1) {
+          let hookSteps = 0;
+          for (let hk = ch.memoizedState; hk && hookSteps < 24; hk = hk.next, hookSteps += 1) {
+            const v = hk.memoizedState;
+            const cands = Array.isArray(v) ? v : v?.deps ? v.deps : [v];
+            for (let i = 0; i < cands.length; i += 1) {
+              const c = cands[i];
+              if (c && typeof c === 'object' && typeof c.retrieveUserQuotaSummary === 'function') {
+                return (force) => c.retrieveUserQuotaSummary(Boolean(force));
+              }
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  async function fetchQuotaViaRpcFallback(store, { card = null, origin = 'warmup', forceRefresh = false } = {}) {
+    if (runtime.destroyed) return false;
+    const fetcher = findQuotaSummaryFetcher(card);
+    if (typeof fetcher !== 'function') return false;
+    try {
+      const raw = await fetcher(Boolean(forceRefresh));
       if (runtime.destroyed) return false;
       const fetchedAt = Date.now();
       const hit = validateRawQuotaHit(raw, fetchedAt);
       if (!hit) return false;
+      const h = ensureHooks(true);
       let st = null;
       try {
-        st = (store || h.store || findHostReduxStore())?.getState?.() || null;
+        st = (store || h?.store || findHostReduxStore())?.getState?.() || null;
       } catch {
         st = null;
       }
@@ -822,7 +896,7 @@
         : st?.userStatus?.userStatus || st?.userStatus || null;
       const prior = manualQuotaSnapshot;
       if (prior && Date.now() < prior.expiresAt && !coversSnapshot(hit, prior)) return false;
-      manualQuotaSnapshot = makeQuotaSnapshot(hit, store || h.store || findHostReduxStore(), userStatusObj, origin);
+      manualQuotaSnapshot = makeQuotaSnapshot(hit, store || h?.store || findHostReduxStore(), userStatusObj, origin);
       if (isQuotaAutoWarmupEnabled() && manualQuotaSnapshot.dualPools.length > 0) {
         savePersistedQuotaSnapshot(manualQuotaSnapshot);
       }
@@ -881,7 +955,6 @@
     if ((hasDual || hasFulfilledApi) && !needsRefreshForDrift) return null;
 
     const gen = ++quotaWarmupGen;
-    lastAutoQuotaWarmupAt = now;
     const run = (async () => {
       const nativeRes = await triggerQuietNativeQuotaPanel(card, null, cascadeId, {
         origin: 'warmup',
@@ -892,11 +965,20 @@
       let ok = nativeRes?.status === 'refreshed';
       if (!ok && nativeRes?.status !== 'panel-open' && nativeRes?.status !== 'aborted') {
         const store = ensureHooks(true)?.store || findHostReduxStore();
-        ok = await fetchQuotaViaRpcFallback(store, { origin: 'warmup' });
+        ok = await fetchQuotaViaRpcFallback(store, { card, origin: 'warmup', forceRefresh: false });
       }
-      if (ok && !runtime.destroyed && quotaWarmupGen === gen) {
+      if (runtime.destroyed || quotaWarmupGen !== gen) return false;
+      if (ok) {
+        lastAutoQuotaWarmupAt = Date.now();
+        quotaWarmupFailCount = 0;
         syncPassiveQuotaCache(true);
         refreshQuotaUIAfterUpdate(card, cascadeId);
+      } else {
+        quotaWarmupFailCount += 1;
+        lastAutoQuotaWarmupAt =
+          quotaWarmupFailCount < 3
+            ? Date.now() - QUOTA_AUTO_WARMUP_COOLDOWN_MS + 3000
+            : Date.now();
       }
       return ok;
     })().finally(() => {
@@ -933,7 +1015,7 @@
       isQuotaAutoWarmupEnabled()
     ) {
       const store = ensureHooks(true)?.store || findHostReduxStore();
-      const rpcOk = await fetchQuotaViaRpcFallback(store, { origin: 'manual' });
+      const rpcOk = await fetchQuotaViaRpcFallback(store, { card, origin: 'manual', forceRefresh: true });
       if (rpcOk) {
         lastManualQuotaRefreshAt = startedAt;
         return result('refreshed');

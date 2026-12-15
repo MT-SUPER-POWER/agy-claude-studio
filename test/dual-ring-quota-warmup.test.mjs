@@ -350,3 +350,113 @@ test('hot-toggling quotaAutoWarmup to false and REMOVE_EXPRESSION restore strict
     env.cleanup();
   }
 });
+
+test('v2.38+ fiber-hook discovery fetches dual quota when h.svc lacks retrieveUserQuotaSummary', async () => {
+  const env = createPassiveQuotaSandbox({
+    initialStoreState: { userStatus: makeUserStatus(0.82), modelQuotaApi: { queries: {} } },
+  });
+  try {
+    const inputBox = env.card.closest('[data-testid="agent-input-box"]');
+    delete inputBox.__reactFiber$test.dependencies.firstContext.memoizedValue.retrieveUserQuotaSummary;
+
+    const calls = [];
+    const client = {
+      async retrieveUserQuotaSummary(forceRefresh) {
+        calls.push(forceRefresh);
+        const fivePct = calls.length === 1 ? 82 : 45;
+        return {
+          $typeName: 'exa.language_server_pb.RetrieveUserQuotaSummaryResponse',
+          response: makeDualRaw(fivePct, 41, BigInt(1_796_207_200), BigInt(1_796_459_200)),
+        };
+      },
+    };
+    const parentFiber = {
+      child: {
+        memoizedState: {
+          memoizedState: { deps: [false, client, () => {}] },
+          next: null,
+        },
+        sibling: null,
+      },
+      return: null,
+    };
+    env.modelBtn.__reactFiber$v238 = { return: parentFiber };
+
+    const cfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', mascot: 'off' };
+    assert.equal(vm.runInNewContext(cdp.buildInjectExpression(cfg), env.sandbox).status, 'ok');
+
+    const ring = () => env.footer.querySelector('.ag-cs-context-ring');
+    const pill = () => env.card.querySelector('.ag-cs-hud-quota-pill');
+    await waitFor(() => ring()?.getAttribute('data-ring-dual') === '1', 'dual ring via fiber-hook quota client');
+    assert.deepEqual(calls, [false], 'warmup passes forceRefresh=false');
+    assert.match(pill().textContent, /5h 82% · 7d 41%/);
+
+    // Persisted despite BigInt timestamps in response.groups
+    const stored = JSON.parse(env.sandbox.localStorage.getItem('ag_cs_dual_quota_snapshot_v1') || 'null');
+    assert.ok(stored && stored.raw?.groups?.length === 1);
+
+    // Firing intervals must not poll
+    env.advanceTimeMs(120_000);
+    env.fireAllIntervals();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(calls.length, 1);
+
+    // Explicit manual refresh invokes forceRefresh=true
+    ring().dispatch('click');
+    const pop = env.body.querySelector('.ag-cs-ctx-popover');
+    pop.querySelector('[data-ctx-act="refresh-quota"]').dispatch('click');
+    await waitFor(() => pill()?.textContent.includes('5h 45% · 7d 41%'), 'manual refresh via fiber-hook quota client');
+    assert.deepEqual(calls, [false, true]);
+  } finally {
+    env.sandbox.__agClaudeStudio?.destroy();
+    env.cleanup();
+  }
+});
+
+test('cold-start late-mount does not lock out warmup for 180s and retries after short backoff', async () => {
+  const env = createPassiveQuotaSandbox({
+    initialStoreState: { userStatus: makeUserStatus(0.74), modelQuotaApi: { queries: {} } },
+  });
+  try {
+    const inputBox = env.card.closest('[data-testid="agent-input-box"]');
+    delete inputBox.__reactFiber$test.dependencies.firstContext.memoizedValue.retrieveUserQuotaSummary;
+
+    const cfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', mascot: 'off' };
+    assert.equal(vm.runInNewContext(cdp.buildInjectExpression(cfg), env.sandbox).status, 'ok');
+
+    const ring = () => env.footer.querySelector('.ag-cs-context-ring');
+    await waitFor(() => ring()?.textContent.includes('74%'), 'initial fallback before quota client mounts');
+    assert.equal(ring().hasAttribute('data-ring-dual'), false);
+    // Let the initial warmup microtask settle before advancing fake time.
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Mount the fiber-hook quota client slightly later (e.g. React finished mounting model selector)
+    let calls = 0;
+    env.modelBtn.__reactFiber$late = {
+      return: {
+        child: {
+          memoizedState: {
+            memoizedState: {
+              retrieveUserQuotaSummary: async () => {
+                calls += 1;
+                return { response: makeDualRaw(74, 52, BigInt(1_796_207_200), BigInt(1_796_459_200)) };
+              },
+            },
+            next: null,
+          },
+          sibling: null,
+        },
+        return: null,
+      },
+    };
+
+    // Only 3.5s (not 180s!) is needed for retry
+    env.advanceTimeMs(3500);
+    env.fireAllIntervals();
+    await waitFor(() => ring()?.getAttribute('data-ring-dual') === '1', 'retried warmup succeeds after 3.5s');
+    assert.equal(calls, 1);
+  } finally {
+    env.sandbox.__agClaudeStudio?.destroy();
+    env.cleanup();
+  }
+});
