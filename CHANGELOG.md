@@ -2,6 +2,34 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.5.2-beta.5] - 2026-12-15
+
+> [中文](#v252-beta5-更新亮点) · [English](#whats-new-in-v252-beta5)
+
+### v2.5.2-beta.5 更新亮点
+
+`v2.5.2-beta.5` 修复了 Antigravity v2.38+ 下双环配额自动预热与手动刷新失效的问题。
+
+#### 修复
+
+- **适配 Antigravity v2.38+ 配额客户端位置变更**：当 `h.svc.retrieveUserQuotaSummary` 不再暴露时，`findQuotaSummaryFetcher(card)` 会沿 `[data-testid="model-selector-trigger"]` 祖先 React Fiber 的 Provider、Context 与同级子组件 hook 定位客户端并调用 `retrieveUserQuotaSummary(Boolean(forceRefresh))`，使首页与冷启动无需先打开原生「查看用量」即可自动拉取 5h / 7d 双窗数据。
+- **修复冷启动重试退避时间**：自动预热前 2 次失败后采用 3 秒退避重试，避免首次未挂载即锁定 180 秒冷却。
+
+---
+
+### What's New in v2.5.2-beta.5
+
+`v2.5.2-beta.5` fixes dual-ring quota cold-start warmup and manual refresh in Antigravity v2.38+.
+
+#### Bug Fixes
+
+- **Adapt to Antigravity v2.38+ quota client lookup**: When `h.svc.retrieveUserQuotaSummary` is absent, `findQuotaSummaryFetcher(card)` traverses ancestor React Fiber providers, contexts, and sibling hooks from `[data-testid="model-selector-trigger"]` and invokes `retrieveUserQuotaSummary(Boolean(forceRefresh))`, allowing Home and cold-start views to fetch 5h / 7d dual-window data without opening native "View Usage" first.
+- **Fix cold-start warmup retry backoff**: The first two failed auto-warmup attempts now back off for 3 seconds instead of immediately locking out for 180 seconds.
+
+**Full Changelog**: https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.5.2-beta.4...v2.5.2-beta.5
+
+---
+
 ## [v2.5.2-beta.4] - 2026-12-15
 
 > [中文](#v252-beta4-更新亮点) · [English](#whats-new-in-v252-beta4)
