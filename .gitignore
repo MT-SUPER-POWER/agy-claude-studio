@@ -25,3 +25,4 @@ releases/
 installer.exe
 .watch.lock.json
 .mcp-hosts/
+usage-cache.json
