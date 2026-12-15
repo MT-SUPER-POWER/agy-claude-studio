@@ -384,7 +384,9 @@
           : `Quotas were just refreshed — available again in ${waitStr}`
         : ui.quotaManualRefreshTitle || 'Manually refresh model quotas (once every 3 minutes)';
       const sourceLabel =
-        runtime.quotaCacheSource === 'modelQuotaApi' || runtime.quotaCacheSource === 'userStatus'
+        runtime.quotaCacheSource === 'warmup'
+          ? ui.quotaSourceWarmup || 'Auto-refreshed'
+          : runtime.quotaCacheSource === 'modelQuotaApi' || runtime.quotaCacheSource === 'userStatus'
           ? ui.quotaSourceHost || 'Local cache'
           : runtime.quotaCacheSource === 'manual'
           ? ui.quotaSourceManual || 'Refreshed'

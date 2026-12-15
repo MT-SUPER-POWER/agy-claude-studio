@@ -173,6 +173,7 @@
       'モデルクォータを手動更新（3分に1回まで）',
     ],
     quotaSourceHost: ['本地缓存', '本機快取', '本機快取', 'Local cache', 'ローカルキャッシュ'],
+    quotaSourceWarmup: ['已自动刷新', '已自動重新整理', '已自動刷新', 'Auto-refreshed', '自動更新済み'],
     quotaSourceManual: ['已手动刷新', '已手動重整', '已手動刷新', 'Refreshed', '手動更新済み'],
     quotaRefreshingLabel: ['正在刷新…', '重新整理中…', '刷新緊…', 'Refreshing…', '更新中…'],
     quotaRefreshUnavailable: [

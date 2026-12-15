@@ -2448,6 +2448,7 @@
   }
 
   const QUOTA_MANUAL_REFRESH_COOLDOWN_MS = 180000;
+  const QUOTA_SNAPSHOT_TTL_MS = 6 * 3600 * 1000;
 
   function unwrapUserStatus(userStatusOrState) {
     let cur = userStatusOrState;
@@ -2518,6 +2519,15 @@
   // Classify only real, enabled buckets. Five-hour and weekly buckets in two
   // different groups are not a dual-window pool.
   const quotaCoverageByData = new WeakMap();
+  function validBucketPct(bucket) {
+    if (bucket.remaining?.case === 'remainingFraction') {
+      const n = bucket.remaining.value;
+      return Number.isFinite(n) && n >= 0 && n <= 1 ? n * 100 : null;
+    }
+    const n = bucket.remainingPct;
+    return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
+  }
+
   function quotaCoverage(data) {
     if (!data || typeof data !== 'object' || data.readFailed || data.response?.readFailed ||
         data.isInitialized === false || data.response?.isInitialized === false) return null;
@@ -2526,30 +2536,80 @@
     if (quotaCoverageByData.has(data)) return quotaCoverageByData.get(data);
     const groups = data.response?.groups || data.groups;
     if (!Array.isArray(groups)) return null;
-    let usable = false;
+    let usable = false, nextResetMs = Infinity;
+    const fullResets = [];
     const dualPools = [];
     for (const g of groups) {
       if (!Array.isArray(g?.buckets)) return null;
       let five = false, week = false;
       for (const b of g.buckets) {
         if (!b) return null;
-        if (b.disabled || !(Number.isFinite(b.remainingPct) ||
-            (b.remaining?.case === 'remainingFraction' && Number.isFinite(b.remaining.value)))) continue;
+        const pct = validBucketPct(b);
+        if (b.disabled || pct === null) continue;
         usable = true;
+        const resetMs = tsSec(b.resetTime) * 1000;
+        if (resetMs > 0) {
+          if (pct === 100) fullResets.push(resetMs);
+          else nextResetMs = Math.min(nextResetMs, resetMs);
+        }
         if (b.window === '5h') five = true;
         if (b.window === 'weekly') week = true;
       }
       if (five && week) dualPools.push(String(g.displayName || g.name || ''));
     }
-    const result = usable ? dualPools : null;
+    const result = usable ? { dualPools, nextResetMs, fullResets } : null;
     quotaCoverageByData.set(data, result);
     return result;
+  }
+
+  // The host can retain a fulfilled query indefinitely. Age its original data
+  // exactly like the retained copy, including when a refetch is pending.
+  function quotaExpiresAt(raw, fetchedAt, ttl = QUOTA_SNAPSHOT_TTL_MS) {
+    const coverage = quotaCoverage(raw);
+    if (!coverage) return 0;
+    let expiresAt = Math.min(fetchedAt + ttl, coverage.nextResetMs);
+    // A newly replenished 100% bucket may still carry the previous reset.
+    for (const reset of coverage.fullResets) if (reset > fetchedAt) expiresAt = Math.min(expiresAt, reset);
+    return expiresAt;
+  }
+
+  // Same allowlist at both ends of the bridge. Never serialize the account,
+  // the Redux store, the full protobuf, or arbitrary renderer-supplied fields.
+  function sanitizeQuotaSnapshot(value, now = Date.now()) {
+    const { raw, fetchedAt, expiresAt } = value || {};
+    const groups = raw?.response?.groups || raw?.groups;
+    if (!Number.isSafeInteger(fetchedAt) || fetchedAt <= 0 || fetchedAt > now ||
+        !Number.isFinite(expiresAt) || !Array.isArray(groups) || groups.length > 32 ||
+        groups.some(g => !Array.isArray(g?.buckets) || g.buckets.length > 16 ||
+          g.buckets.some(b => !b || typeof b !== 'object')) ||
+        raw.readFailed || raw.response?.readFailed || raw.isInitialized === false ||
+        raw.response?.isInitialized === false) return null;
+    const label = s => typeof s === 'string' ? s.slice(0, 160) : '';
+    const clean = { isInitialized: true, groups: groups.map(g => ({
+      displayName: label(g.displayName || g.name),
+      buckets: g.buckets.map(b => {
+        const pct = validBucketPct(b);
+        const seconds = Math.floor(tsSec(b.resetTime));
+        return {
+          bucketId: label(b.bucketId), displayName: label(b.displayName), window: label(b.window),
+          disabled: Boolean(b.disabled), resetTime: seconds > 0 ? { seconds } : null,
+          ...(pct !== null ? { remainingPct: pct } : {}),
+        };
+      }),
+    })) };
+    const coverage = quotaCoverage(clean);
+    const deadline = Math.min(expiresAt, quotaExpiresAt(clean, fetchedAt));
+    if (!coverage?.dualPools.length || now >= deadline) return null;
+    return {
+      v: 1, fetchedAt, expiresAt: deadline, raw: clean, dualPools: coverage.dualPools,
+      userStatusSig: typeof value.userStatusSig === 'string' ? value.userStatusSig.slice(0, 8192) : '',
+    };
   }
 
   // Passively read host Redux quota cache without triggering network requests.
   // Matches Antigravity v2.37+ RTK Query slice `modelQuotaApi.queries` (endpoint `getModelQuota`, key `all`)
   // and falls back to `userStatus.cascadeModelConfigData.clientModelConfigs` when `queries` is cold.
-  function extractHostQuotaCache(storeState) {
+  function extractHostQuotaCache(storeState, { nowMs = 0, ignored = null } = {}) {
     if (!storeState || typeof storeState !== 'object') {
       return { raw: null, source: 'none', updatedAt: 0, readFailed: false, cacheKey: '' };
     }
@@ -2565,11 +2625,13 @@
           ? entry.endpointName === 'getModelQuota'
           : key === 'all' || key.startsWith('getModelQuota(');
         if (!isKnownQuotaQuery || entry.status === 'rejected' || entry.status === 'uninitialized') continue;
-        const dualPools = quotaCoverage(entry.data);
-        if (!dualPools) continue;
+        const coverage = quotaCoverage(entry.data);
+        if (!coverage || ignored?.has(entry.data)) continue;
+        const { dualPools } = coverage;
         // A refetch can keep old data while it is pending. Its start time
         // must never make the *previous* response look newly fulfilled.
         const ts = Number(entry.fulfilledTimeStamp) || 0;
+        if (nowMs && (ts > nowMs || nowMs >= quotaExpiresAt(entry.data, ts))) continue;
         if (!best || ts > bestTs || (ts === bestTs && dualPools.length >= bestDualPools.length)) {
           best = entry;
           bestKey = key;
@@ -2643,12 +2705,7 @@
           name: String(b.displayName || ''),
           window: String(b.window || ''),
           disabled: Boolean(b.disabled),
-          remainingPct:
-            b.remaining?.case === 'remainingFraction'
-              ? Math.max(0, Math.min(100, Number(b.remaining.value || 0) * 100))
-              : typeof b.remainingPct === 'number'
-              ? b.remainingPct
-              : null,
+          remainingPct: validBucketPct(b),
           resetSeconds,
           resetIn: resetSeconds > 0 ? fmtResetTime(resetSeconds, lang) : '',
           desc: String(b.description || ''),
@@ -2897,7 +2954,14 @@
       }
 
       // 3. Broad provider heuristics apply ONLY to real shared pools (never mismatch per-model fallback pools)
-      const sharedGroups = groups.filter((g) => !g.isPerModelFallback);
+      const provider = classifyQuotaFallbackProvider(lower, modelIdStrLower);
+      const sharedGroups = groups.filter(g => {
+        if (g.isPerModelFallback) return false;
+        // A response can contain only the other provider's pool. Fall back
+        // to userStatus in that case, never to the other provider's quota.
+        const groupProvider = classifyQuotaFallbackProvider(g.name);
+        return !provider || !groupProvider || provider === groupProvider;
+      });
       if (!preferred && sharedGroups.length > 0) {
         if (lower.includes('argon')) {
           preferred = sharedGroups.find((g) => /argon/i.test(g.name));
@@ -3252,6 +3316,9 @@
     analyzeActiveConversation,
     attachSubagentSummaries,
     QUOTA_MANUAL_REFRESH_COOLDOWN_MS,
+    QUOTA_SNAPSHOT_TTL_MS,
+    quotaExpiresAt,
+    sanitizeQuotaSnapshot,
     unwrapUserStatus,
     extractHostQuotaCache,
     getQuotaCooldownStatus,

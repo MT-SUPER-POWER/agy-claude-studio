@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { isDeepStrictEqual } = require('node:util');
+const { createHash } = require('node:crypto');
 const { execFileSync, spawn } = require('child_process');
 const usageCore = require('./usage-core.js');
 
@@ -122,6 +123,8 @@ const CONFIG_FILE =
   CONFIG_FILE_ENV ||
   (PLUGIN_DATA_DIR ? path.join(PLUGIN_DATA_DIR, 'config.json') : LEGACY_CONFIG_FILE);
 const USAGE_CACHE_FILE = path.join(STATE_DIR, 'usage-cache.json');
+// One-shot source checkouts should never collect account data in the repository.
+const QUOTA_CACHE_FILE = PLUGIN_DATA_DIR || STATE_DIR_ENV ? path.join(STATE_DIR, 'quota-cache.json') : null;
 
 function atomicWriteFileSync(filePath, content) {
   const dir = path.dirname(filePath);
@@ -1217,12 +1220,12 @@ function readUsageCache(filePath = USAGE_CACHE_FILE) {
   }
 }
 
-function writeFileStrictAtomicSync(filePath, content) {
+function writeFileStrictAtomicSync(filePath, content, options = 'utf8') {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
-    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.writeFileSync(tmpPath, content, options);
     let lastErr = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
@@ -1483,6 +1486,73 @@ async function handleUsageCacheBinding({
   }
   if (!origin.sameWorld() || !homeEnabled()) return;
   await origin.evaluate('window.__agClaudeStudio?.onUsageCacheResult?.(' + JSON.stringify(reply) + ')').catch(() => {});
+}
+
+// Synchronous read/merge/atomic rename serializes the desktop watcher's windows.
+// Never accept a filename, account key or snapshot from the binding payload.
+function accessQuotaCache(filePath, request) {
+  const { principal, mode } = request;
+  if (!filePath || typeof principal !== 'string' || !principal.trim() || principal.length > 512) {
+    return { ok: false };
+  }
+  const key = createHash('sha256').update(principal).digest('hex');
+  const now = Date.now();
+  const entries = new Map();
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.size > 1024 * 1024) return { ok: false };
+    const parsed = parseJsonText(fs.readFileSync(filePath, 'utf8'));
+    if (parsed?.v !== 1) return { ok: false };
+    for (const [id, value] of Object.entries(parsed.snapshots || {})) {
+      if (!/^[a-f0-9]{64}$/.test(id) || value?.v !== 1) continue;
+      const snapshot = usageCore.sanitizeQuotaSnapshot(value, now);
+      if (snapshot && Buffer.byteLength(JSON.stringify(snapshot)) <= 65536) entries.set(id, snapshot);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
+  }
+  const old = entries.get(key);
+  if (mode === 'load') return { ok: true, snapshot: old || null };
+  if (mode === 'clear') {
+    if (!entries.delete(key)) return { ok: true };
+  } else if (mode === 'save') {
+    const next = usageCore.sanitizeQuotaSnapshot(request.snapshot, now);
+    if (!next || Buffer.byteLength(JSON.stringify(next)) > 65536) return { ok: false };
+    // Reject older results and strict subsets. A genuinely new provider
+    // may be the only one in the response for the selected model.
+    if (old && (old.fetchedAt > next.fetchedAt ||
+        (old.dualPools.length > next.dualPools.length && next.dualPools.every(pool => old.dualPools.includes(pool))))) {
+      return { ok: true };
+    }
+    entries.set(key, next);
+  } else return { ok: false };
+  const recent = [...entries].sort((a, b) => b[1].fetchedAt - a[1].fetchedAt).slice(0, 8);
+  writeFileStrictAtomicSync(filePath, JSON.stringify({ v: 1, snapshots: Object.fromEntries(recent) }),
+    { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  return { ok: true };
+}
+
+async function handleQuotaCacheBinding({
+  msg, session, executionContextId, trustedSource, enabled,
+  config = () => readConfig(), quotaCacheFile = QUOTA_CACHE_FILE,
+}) {
+  const requestId = msg?.requestId;
+  if (msg?.action !== 'quotaCache' || typeof requestId !== 'string' ||
+      !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId) || !enabled()) return;
+  const origin = await captureBindingDocument(session, trustedSource, executionContextId, 'usage');
+  if (!origin?.sameWorld() || !enabled()) return;
+  const res = await origin.evaluate('window.__agClaudeStudio?.getQuotaCacheRequest?.(' + JSON.stringify(requestId) + ')');
+  const request = res?.result?.value;
+  if (!request || !await origin.current() || !enabled()) return;
+  const cfg = config();
+  const allowed = request.mode === 'clear' ? cfg?.quotaAutoWarmup === false
+    : cfg?.usageStatsEnabled === true && cfg.quotaAutoWarmup === true;
+  let reply = { ok: false };
+  if (allowed) {
+    try { reply = accessQuotaCache(quotaCacheFile, request); } catch {}
+  }
+  if (!origin.sameWorld() || !enabled()) return;
+  await origin.evaluate('window.__agClaudeStudio?.onQuotaCacheResult?.(' + JSON.stringify({ requestId, ...reply }) + ')');
 }
 
 class CdpSession {
@@ -3372,6 +3442,7 @@ module.exports = {
   resolveHostConversationsDir,
   listLocalConversationFiles,
   handleUsageCacheBinding,
+  handleQuotaCacheBinding,
   isInjectableTarget,
   listPages,
   detectAntigravityProcess,

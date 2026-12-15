@@ -635,6 +635,12 @@ async function watch({
             });
             return;
           }
+          if (msg?.action === 'quotaCache') {
+            await cdpApi.handleQuotaCacheBinding({
+              msg, session, executionContextId, trustedSource, enabled: () => !entry.retired && enabled(),
+            });
+            return;
+          }
           if (msg?.action === 'usageCacheLoad' || msg?.action === 'usageCacheSave' || msg?.action === 'listLocalConversations') {
             await cdpApi.handleUsageCacheBinding({
               msg, session, executionContextId, trustedSource,

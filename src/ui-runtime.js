@@ -1917,6 +1917,12 @@
     onUsageCacheResult(result) {
       runtime.onUsageCacheResult?.(result);
     },
+    getQuotaCacheRequest(requestId) {
+      return runtime.getQuotaCacheRequest(requestId);
+    },
+    onQuotaCacheResult(result) {
+      runtime.onQuotaCacheResult(result);
+    },
     onAiTranslateResult(res) {
       if (runtime.destroyed) return;
       const requestId = String(res?.requestId || '');
@@ -2027,6 +2033,7 @@
         hasContextPopover: Boolean(runtime.openPopover && runtime.openPopover.isConnected),
         hasPeriodicSelector: Boolean(runtime.openPsDrawer && runtime.openPsDrawer.isConnected),
         quotaSource: runtime.quotaCacheSource,
+        quotaSnapshotOrigin: runtime.manualQuotaSnapshot?.origin || null,
         quotaManualCooldownMs: getQuotaManualCooldown().remainingMs,
       };
     },
@@ -2036,7 +2043,7 @@
     const previous = cfg;
     cfg = next;
     if (cfg.homeLayout !== 'studio') runtime.cancelHomeUsageWork?.();
-    if (cfg.usageStatsEnabled === false) runtime.cancelNativeQuotaRefresh();
+    if (cfg.usageStatsEnabled === false && previous.usageStatsEnabled !== false) runtime.resetQuotaWarmupState();
     if (cfg.quotaAutoWarmup === false && previous.quotaAutoWarmup !== false) {
       runtime.resetQuotaWarmupState?.({ clearPersisted: true });
     }

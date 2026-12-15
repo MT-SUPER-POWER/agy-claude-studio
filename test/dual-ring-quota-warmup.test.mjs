@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import cdp from '../src/cdp.js';
+import usageCore from '../src/usage-core.js';
 import { createPassiveQuotaSandbox } from './helpers/passive-quota-sandbox.mjs';
 
 const read = (p) => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8');
@@ -459,4 +460,293 @@ test('cold-start late-mount does not lock out warmup for 180s and retries after 
     env.sandbox.__agClaudeStudio?.destroy();
     env.cleanup();
   }
+});
+
+/** Isolated renderer clock. A quota sync is an event, never an RPC timer. */
+function coldHud(t, { user = makeUserStatus(0.9), query = null, fetch, client = 'context' } = {}) {
+  let now = 1_796_200_000_000;
+  const timers = new Map();
+  let state = { userStatus: user, modelQuotaApi: { queries: {} } };
+  const store = { getState: () => state };
+  const storage = new Map();
+  const sandbox = {
+    module: {}, Date: class extends Date { static now() { return now; } },
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key),
+    },
+  };
+  sandbox.module.exports = {};
+  vm.runInNewContext(read('src/runtime/composer-hud.js'), sandbox);
+  const runtime = {
+    cfg: { ...cdp.DEFAULT_CONFIG, hudTopBar: false, hudBottomBar: false },
+    usageCore, getLang: () => 'en', fmtBucketReset: () => '',
+    ensureHooks: () => ({ svc: {}, store }),
+    setTimeout: (fn, ms) => { const id = Symbol(); timers.set(id, { fn, ms }); return id; },
+    clearTimeout: id => timers.delete(id),
+  };
+  const hud = sandbox.module.exports(runtime);
+  t.after(() => {
+    runtime.destroyed = true;
+    hud.resetQuotaWarmupState();
+    assert.equal(timers.size, 0);
+  });
+  const calls = [];
+  const service = {
+    async retrieveUserQuotaSummary(force) {
+      calls.push(force);
+      if (fetch) return fetch(force, calls.length);
+      return { response: { groups: [
+        ...makeDualRaw(39, 75).groups,
+        { ...makeDualRaw(62, 56).groups[0], displayName: 'Claude and GPT models' },
+      ] } };
+    },
+  };
+  const button = { getAttribute: () => 'Select model, current: Gemini 4 Neon (High)' };
+  const card = { querySelector: selector => selector.includes('model-selector-trigger') ? button : null };
+  function mount(kind) {
+    const value = kind === 'context' ? { core: { cloudCodeService: service } } : {};
+    card.__reactFiber$box = { dependencies: { firstContext: { memoizedValue: value } } };
+    button.__reactFiber$model = kind === 'hook'
+      ? { return: { child: { memoizedState: { memoizedState: [service, [service, false]] } } } }
+      : null;
+  }
+  function publish(data, status = 'fulfilled') {
+    state = { ...state, modelQuotaApi: { queries: data ? { all: {
+      endpointName: 'getModelQuota', status, data, fulfilledTimeStamp: now,
+    } } : {} } };
+  }
+  mount(client);
+  if (query) publish(query);
+  return {
+    hud, runtime, calls, card, storage, mount, publish, timers,
+    setUser: userStatus => { state = { ...state, userStatus }; },
+    advance: ms => { now += ms; },
+    ring: () => hud.getRingTelemetryForCard(card, null).ring,
+    sync: () => { hud.syncPassiveQuotaCache(); return hud.maybeAutoWarmupDualQuota(card, 'active'); },
+  };
+}
+
+test('the composer context alone exposes the quota service before the selector child mounts', async t => {
+  const h = coldHud(t);
+  await h.sync();
+  assert.deepEqual(h.calls, [false]);
+  assert.equal(h.ring().dualQuota.isDual, true);
+  assert.equal(h.hud.quotaCacheSource, 'warmup');
+  assert.equal(h.hud.getQuotaManualCooldown().inCooldown, false);
+  assert.equal((await h.hud.refreshQuotaManually(h.card, null, 'active')).ok, true);
+  assert.deepEqual(h.calls, [false, true]);
+});
+
+test('unmounted controls never spend the RPC failure budget, even after three misses', async t => {
+  const h = coldHud(t, { client: 'none' });
+  for (let i = 0; i < 3; i++) { await h.sync(); h.advance(3500); }
+  assert.deepEqual(h.calls, []);
+  h.mount('hook');
+  await h.sync();
+  assert.deepEqual(h.calls, [false]);
+  assert.equal(h.ring().dualQuota.isDual, true);
+});
+
+test('warmup checks the selected pool, including when another pool already has dual windows', async t => {
+  for (const other of [false, true]) {
+    const query = makeDualRaw(90, 80);
+    query.groups[0].buckets.pop();
+    if (other) query.groups.push({ ...makeDualRaw(62, 56).groups[0], displayName: 'Claude and GPT models' });
+    const h = coldHud(t, { query, client: 'hook' });
+    await h.sync();
+    assert.deepEqual(h.calls, [false]);
+    assert.equal(h.ring().dualQuota.isDual, true);
+    h.advance(190_000);
+    await h.sync();
+    assert.equal(h.calls.length, 1);
+  }
+});
+
+test('a pending host refetch is allowed to finish before filling a missing window', async t => {
+  const h = coldHud(t, { client: 'hook' });
+  const partial = makeDualRaw(90, 80);
+  partial.groups[0].buckets.pop();
+  h.publish(partial, 'pending');
+  await h.sync();
+  assert.deepEqual(h.calls, []);
+  h.advance(1000);
+  h.publish(partial);
+  await h.sync();
+  assert.deepEqual(h.calls, [false]);
+});
+
+test('a confirmed single-window account stays neutral and does not poll', async t => {
+  const partial = makeDualRaw(60, 80);
+  partial.groups[0].buckets.pop();
+  const h = coldHud(t, { client: 'hook', fetch: () => partial });
+  await h.sync();
+  for (let i = 0; i < 5; i++) { h.advance(190_000); await h.sync(); }
+  assert.equal(h.ring().dualQuota.isDual, false);
+  assert.equal(h.ring().pctRound, 60);
+  assert.equal(h.calls.length, 1);
+});
+
+test('a retained RTK result cannot mask userStatus changes or resurrect expired data', async t => {
+  for (const reason of ['drift', 'reset', 'ttl']) {
+    const query = makeDualRaw(90, 80, reason === 'reset' ? 1_796_200_220 : null, 1_796_459_200);
+    const h = coldHud(t, { query, client: 'hook' });
+    await h.sync();
+    assert.equal(h.ring().pctRound, 80);
+    assert.equal(h.calls.length, 0);
+    h.advance(reason === 'ttl' ? 21_600_001 : 225_000);
+    if (reason === 'drift') h.setUser(makeUserStatus(0.39));
+    else assert.equal(h.ring().dualQuota.isDual, false, reason + ' must retire the old entry immediately');
+    await h.sync();
+    assert.equal(h.calls.length, 1, reason);
+    assert.equal(h.ring().pctRound, 39, reason);
+    assert.equal(h.hud.manualQuotaSnapshot.drifted, false);
+  }
+});
+
+test('a late quota response cannot cross an account change, opt-out or teardown', async t => {
+  for (const reason of ['account', 'disable', 'destroy']) {
+    let finish;
+    const h = coldHud(t, { client: 'hook', fetch: () => new Promise(resolve => { finish = resolve; }) });
+    const pending = h.sync();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(typeof finish, 'function');
+    if (reason === 'account') h.setUser(makeUserStatus(0.77, 'user-B'));
+    else {
+      h.runtime.cfg.quotaAutoWarmup = false;
+      h.runtime.destroyed = reason === 'destroy';
+      h.hud.resetQuotaWarmupState({ clearPersisted: reason === 'disable' });
+    }
+    finish(makeDualRaw(39, 75));
+    await pending;
+    assert.equal(h.hud.manualQuotaSnapshot, null, reason);
+    assert.equal(h.storage.size, 0, reason);
+  }
+});
+
+test('unrelated providers cannot supply dual rings or suppress the selected model query', async t => {
+  const query = makeDualRaw(23, 12);
+  query.groups[0].displayName = 'Claude and GPT models';
+  const h = coldHud(t, { query });
+  assert.equal(h.ring().dualQuota.isDual, false);
+  assert.equal(h.ring().pctRound, 90);
+  await h.sync();
+  assert.deepEqual(h.calls, [false]);
+  assert.equal(h.ring().pctRound, 39);
+});
+
+test('an unknown account stays passive, then starts when identified and never reuses another account’s Redux result', async t => {
+  const h = coldHud(t, { user: null, fetch: () => makeDualRaw(39, 75) });
+  await h.sync();
+  assert.deepEqual(h.calls, []);
+  h.setUser(makeUserStatus(0.77));
+  await h.sync();
+  assert.deepEqual(h.calls, [false]);
+  h.advance(2000);
+  h.publish(makeDualRaw(55, 22));
+  await h.sync();
+  assert.equal(h.ring().pctRound, 22);
+  h.setUser(makeUserStatus(0.81, 'user-B'));
+  h.mount('none');
+  await h.sync();
+  assert.equal(h.ring().pctRound, 81);
+  assert.equal(h.storage.size, 0);
+});
+
+test('only real request failures count toward the long cooldown', async t => {
+  const h = coldHud(t, { fetch: (_, n) => { if (n <= 3) throw Error('offline'); return makeDualRaw(63, 89); } });
+  for (let n = 1; n <= 3; n++) {
+    await h.sync();
+    h.advance(2000);
+    await h.sync();
+    assert.equal(h.calls.length, n);
+    h.advance(1500);
+  }
+  h.advance(170000);
+  await h.sync();
+  assert.equal(h.calls.length, 3);
+  h.advance(7000);
+  await h.sync();
+  assert.equal(h.calls.length, 4);
+  assert.equal(h.ring().pctRound, 63);
+});
+
+test('a hanging RPC releases its slot and its late completion cannot replace a fresh response', async t => {
+  let resolve;
+  const h = coldHud(t, { fetch: (_, n) => n === 1 ? new Promise(done => { resolve = done; }) : makeDualRaw(62, 73) });
+  const pending = h.sync();
+  await new Promise(done => setImmediate(done));
+  assert.equal(h.timers.size, 1);
+  const deadline = [...h.timers.values()][0];
+  assert.ok(deadline.ms > 0 && deadline.ms <= 10000);
+  deadline.fn();
+  await pending;
+  assert.equal(h.timers.size, 0);
+  h.advance(4000);
+  await h.sync();
+  assert.equal(h.calls.length, 2);
+  resolve(makeDualRaw(11, 15));
+  await new Promise(done => setImmediate(done));
+  assert.equal(h.ring().pctRound, 62);
+});
+
+test('concurrent manual refreshes share the same direct call and are cancellable', async t => {
+  const h = coldHud(t, { fetch: () => new Promise(() => {}) });
+  const manual = () => h.hud.refreshQuotaManually(h.card, null, 'active');
+  const requests = [manual(), manual()];
+  await new Promise(done => setImmediate(done));
+  assert.deepEqual(h.calls, [true]);
+  assert.ok(h.hud.quotaFetchPromise);
+  h.runtime.cfg.quotaAutoWarmup = false;
+  h.hud.resetQuotaWarmupState({ clearPersisted: true });
+  for (const res of await Promise.all(requests)) assert.equal(res.status, 'aborted');
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.hud.quotaFetchPromise, null);
+});
+
+test('a hidden footer ring without other quota displays does not initiate a query', async t => {
+  const h = coldHud(t);
+  h.runtime.cfg.inlineStats = false;
+  await h.sync();
+  assert.equal(h.calls.length, 0);
+  h.runtime.cfg.hudTopBar = true;
+  h.runtime.cfg.hudTopBarQuota = true;
+  await h.sync();
+  assert.equal(h.calls.length, 1);
+});
+
+test('a pending host query without a timestamp cannot block warmup permanently', async t => {
+  const h = coldHud(t);
+  const partial = makeDualRaw(57, 79);
+  partial.groups[0].buckets.pop();
+  h.publish(partial, 'pending');
+  await h.sync();
+  assert.equal(h.calls.length, 0);
+  h.advance(10001);
+  await h.sync();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.ring().pctRound, 39);
+});
+
+test('a response for just the selected provider can replace an unrelated cached pool', async t => {
+  const other = makeDualRaw(23, 12);
+  other.groups[0].displayName = 'Claude and GPT models';
+  const h = coldHud(t, { query: other, fetch: () => makeDualRaw(67, 78) });
+  await h.sync();
+  assert.equal(h.ring().pctRound, 67);
+  assert.equal(h.ring().dualQuota.isDual, true);
+  h.advance(181000);
+  await h.sync();
+  assert.equal(h.calls.length, 1);
+});
+
+test('a manual query that confirms a single window does not immediately trigger a second request', async t => {
+  const single = makeDualRaw(42, 81);
+  single.groups[0].buckets.pop();
+  const h = coldHud(t, { fetch: () => single });
+  assert.equal((await h.hud.refreshQuotaManually(h.card, null, 'active')).ok, true);
+  await h.sync();
+  assert.equal(h.ring().pctRound, 42);
+  assert.deepEqual(h.calls, [true]);
 });

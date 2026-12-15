@@ -25,6 +25,7 @@ flowchart TD
 
     subgraph Data["本地私有数据 (plugin_data, 不入库)"]
         Config["config.json / notify.json / scripts.json / smart-rename.json"]
+        QuotaCache["quota-cache.json · 按账号隔离的双窗快照"]
     end
 
     subgraph Daemon["守护与零构建装配层"]
@@ -60,11 +61,13 @@ flowchart TD
 
     MCP --> Watcher --> CDP
     Config <--> CDP
+    QuotaCache <--> CDP
     Config <--> Server
     Cores --> CDP
     RT --> CDP
     CSS --> CDP
     CDP -- "CDP 注入 JS/CSS & 热刷新" --> Renderer
+    Renderer -- "配额快照请求 ID，校验主文档后取数" --> CDP
 
     Main --> Server
     Server --> Bundle
@@ -95,6 +98,12 @@ flowchart TD
 提交时重读目标和相关设置，再用宿主 `UpdateConversationAnnotations` 的合并模式单独更新标题。采纳与删除前复核唯一标签和单轮提示词。创建前在私有 `smart-rename/creating/` 目录写入源 CID、标签、时间及提示词哈希。迟到 Stop 或 Sidecar 启动时（每次最多 8 条）在原锁下复核并尝试补偿删除。清理意图保留 24 小时，Stop 中转文件保留 1 小时，内部 CID 和自动去重标记保留 30 天，分批过期。活跃任务每轮只读取一次标记目录，在会话列表、轨迹摘要与 CDP 回退间共享内部 CID 集合。
 
 设置面板在进入或重新聚焦时重读私有配置，保留未保存的文案。在线升级期间，旧脚本清单或缺失的后端路由只影响智能重命名设置。配置迁移复用渲染层的全关判断，避免新菜单唤醒原本休眠的窗口。工具栏图标由完整注入和 Dock 缓存提供。轻量刷新脚本达到 3072 UTF-8 字节时，两种 watcher 都改用最新配置完整注入，避免截断用户设置。
+
+### 配额 HUD
+
+输入区先读宿主 `modelQuotaApi` 和 `userStatus`。开启 `quotaAutoWarmup` 后，主输入区按当前模型检查五小时和周额度。缺少有效双窗或账号额度发生变化时，先复用原生指示器，再尝试输入区 React Context 中的 `core.cloudCodeService` 和兼容的选择器客户端。服务尚未挂载时等下一次输入区同步，只有实际查询失败才累计退避。切换账号、关闭功能或卸载会取消等待并丢弃迟到的结果。
+
+两个 Node watcher 都通过 `quotaCache` 接收请求 ID，校验主文档、执行上下文与配置后才读写私有数据目录。快照按账号标识摘要分组，最多保留 8 个账号，最长有效期为 6 小时，遇到更早的额度重置点即失效。只保存额度和判断变化所需的字段。没有可写的私有目录或 watcher 时，降级到当前来源的 `localStorage`。这个流程独立于首页用量统计。
 
 ### 渲染层配置差量刷新协议 (`RendererConfigDeltaV1`)
 
@@ -161,7 +170,7 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 - `src/i18n-sync.js` — 远端语言包与 `i18n-compat.json` 保护名单同步。
 - `src/ai-translate-core.js` — 思考链 AI 翻译请求构造、服务商配置与敏感凭据脱敏。
 - `src/sidecar-core.js` — Sidecar 面板协作、三栏 Dock 状态辅助计算。
-- `src/usage-core.js` — 首页用量看板与上下文 Token 数据解析。
+- `src/usage-core.js` — 首页用量、上下文 Token 与配额解析，双窗覆盖、过期与快照字段校验。
 - `src/ripple-core.js` — 首页字符波纹海网格与动画计算。
 - `src/mascot-core.js` — 像素小螃蟹 Clawd 情绪与交互状态机。
 - `src/crab-assets.js` — Clawd 像素帧与内嵌 SVG 资源。
@@ -182,7 +191,7 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 
 - `src/runtime/theme.js` — 主题调色板切换、宿主亮暗态同步与主题变量绑定。
 - `src/runtime/host-and-home.js` — 宿主顶栏/壳层适配、首页用量看板与字符波纹海挂载。
-- `src/runtime/composer-hud.js` — 输入区上下文用量双环 HUD 与快捷操作胶囊。支持可选 `quotaAutoWarmup`（默认开启：冷启动缺双窗时优先静默触发宿主指示器、不可用时回退单次查询预热，被动留存并跨重启持久化有效双窗快照，无后台定时轮询；关闭时回到严格被动，仅显式刷新触发宿主指示器）。
+- `src/runtime/composer-hud.js` — 输入区用量双环 HUD 与快捷操作胶囊，按模型和账号管理配额预热、主动刷新与快照恢复。关闭自动预热后仅被动读取或由用户显式触发原生查询。
 - `src/runtime/context-inspector.js` — 对话上下文检查器浮层与 `/compact` / `/btw` 交互协同。
 - `src/runtime/mascot-and-badges.js` — 像素小螃蟹 Clawd 渲染、协作模式徽章与对话装饰。
 - `src/runtime/effort.js` — 思考强度滑块与宿主原生选项同步；通过 `resolveModelEffortContext()` 导出真实多档位/可提交判定与稳定 `contextKey`，供行内徽章与停靠胶囊共享并维护弹窗生命周期。

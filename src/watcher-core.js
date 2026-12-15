@@ -252,6 +252,12 @@ async function startWatchController(options = {}) {
             });
             return;
           }
+          if (msg?.action === 'quotaCache') {
+            await require('./cdp').handleQuotaCacheBinding({
+              msg, session, executionContextId, trustedSource, enabled: () => !entry.retired && enabled(),
+            });
+            return;
+          }
           if (msg?.action === 'usageCacheLoad' || msg?.action === 'usageCacheSave' || msg?.action === 'listLocalConversations') {
             const cdpMod = require('./cdp');
             await cdpMod.handleUsageCacheBinding({
