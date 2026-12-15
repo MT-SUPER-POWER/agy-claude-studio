@@ -3,11 +3,13 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { isDeepStrictEqual } = require('node:util');
 const { execFileSync, spawn } = require('child_process');
+const usageCore = require('./usage-core.js');
 
 const STYLE_ID = 'ag-claude-studio-css';
 const LEGACY_STYLE_ID = 'ag-claude-style-css';
-const PLUGIN_VERSION = '2.5.1';
+const PLUGIN_VERSION = '2.6.0';
 const SETTING_BINDING = '__agClaudeStudioSetting';
 const STARTUP_GRACE_SECONDS = 90;
 const IS_MAC = process.platform === 'darwin';
@@ -151,13 +153,18 @@ const DEFAULT_CONFIG = {
   stepTimelineStyle: 'card',
   workedForSummary: true,
   mascot: 'crab',
+  workingDots: true,
   logoInk: 'accent',
   pinRightPane: 'studio',
   usageStatsEnabled: true,
   inlineStats: true,
+  footerLayout: 'compact',
+  cacheTtlHint: false,
   ringMode: 'quota',
+  quotaCycleMode: 'auto',
   quotaRingStyle: 'claude',
   nativeContextRing: 'auto',
+  ringOrder: 'native-left',
   turnBadges: true,
   hudTopBar: true,
   hudTopBarMode: 'remaining',
@@ -165,7 +172,9 @@ const DEFAULT_CONFIG = {
   hudTopBarQuotaLabel: 'window',
   hudBottomBar: false,
   hudRimProgress: false,
+  hudPolish: false,
   effortSliderStyle: 'chatgpt',
+  effortDockPill: false,
   effortAccent: true,
   smoothCaret: true,
   sidebarRestyle: true,
@@ -179,11 +188,13 @@ const DEFAULT_CONFIG = {
   compactCustomText: '',
   periodicSelector: true,
   orchestratorSwitch: true,
+  orchestratorCompactIcon: false,
   pluginPageTranslate: true,
   fileLinkContextMenu: true,
   imageContextMenu: true,
   pluginCardContextMenu: true,
   fileTreeContextMenu: true,
+  smartRenameMenu: true,
   compactChatLayout: false,
   windowUnreadBadge: false,
   conversationFork: true,
@@ -213,13 +224,18 @@ const CONFIG_VALIDATORS = {
   stepTimelineStyle: ['guide', 'card', 'off'],
   workedForSummary: 'boolean',
   mascot: ['crab', 'off'],
+  workingDots: 'boolean',
   logoInk: ['accent', 'foreground', 'host'],
   pinRightPane: ['off', 'studio'],
   usageStatsEnabled: 'boolean',
   inlineStats: 'boolean',
+  footerLayout: ['compact', 'centered'],
+  cacheTtlHint: 'boolean',
   ringMode: ['quota', 'quota-used', 'context', 'context-used', 'off'],
-  quotaRingStyle: ['claude', 'apple'],
+  quotaCycleMode: ['auto', '5h', 'weekly'],
+  quotaRingStyle: ['claude', 'apple', 'single'],
   nativeContextRing: ['hide', 'auto'],
+  ringOrder: ['native-left', 'studio-left'],
   turnBadges: 'boolean',
   hudTopBar: 'boolean',
   hudTopBarMode: ['remaining', 'used'],
@@ -227,7 +243,9 @@ const CONFIG_VALIDATORS = {
   hudTopBarQuotaLabel: ['window', 'reset'],
   hudBottomBar: 'boolean',
   hudRimProgress: 'boolean',
+  hudPolish: 'boolean',
   effortSliderStyle: ['claude', 'chatgpt', 'off'],
+  effortDockPill: 'boolean',
   effortAccent: 'boolean',
   smoothCaret: 'boolean',
   sidebarRestyle: 'boolean',
@@ -237,14 +255,16 @@ const CONFIG_VALIDATORS = {
   sidebarExtensionsSection: 'boolean',
   placeholderStyle: ['studio', 'host'],
   compactEnhance: 'boolean',
-  compactPreset: ['empty', 'clean', 'dev', 'continue', 'handoff', 'custom'],
+  compactPreset: ['empty', 'clean', 'dev', 'continue', 'handoff', 'ai', 'custom'],
   periodicSelector: 'boolean',
   orchestratorSwitch: 'boolean',
+  orchestratorCompactIcon: 'boolean',
   pluginPageTranslate: 'boolean',
   fileLinkContextMenu: 'boolean',
   imageContextMenu: 'boolean',
   pluginCardContextMenu: 'boolean',
   fileTreeContextMenu: 'boolean',
+  smartRenameMenu: 'boolean',
   compactChatLayout: 'boolean',
   windowUnreadBadge: 'boolean',
   conversationFork: 'boolean',
@@ -343,6 +363,26 @@ function writeFileAtomic(filePath, content) {
   }
 }
 
+// Self-contained mirror of src/ui-runtime.js:isAllFeaturesDisabled so hot-reloading cdp.js
+// in an already-running Sidecar process (whose require.cache still holds an older ui-runtime.js)
+// never throws a TypeError during config sanitization.
+function isAllFeaturesDisabled(cfg) {
+  // Child settings (ripple, placeholder, page translation, translation depth, effort accent, HUD children under
+  // usageStatsEnabled, compact preset/text and pinned IDs) have no independent renderer lifecycle when their parent
+  // toggle is off. Schema/launcher/channel/polling settings alone likewise need no renderer hooks.
+  return cfg.language === 'en' && cfg.palette === 'host' && cfg.homeLayout === 'off' &&
+    cfg.stepTimelineStyle === 'off' && cfg.mascot === 'off' && cfg.logoInk === 'host' &&
+    cfg.pinRightPane === 'off' && cfg.effortSliderStyle === 'off' &&
+    cfg.compactChatLayout !== true && cfg.windowUnreadBadge !== true &&
+    cfg.sidebarPolish !== true && cfg.sidebarEmptyCollapse !== true &&
+    cfg.sidebarExtensionsSection !== true && cfg.smartRenameMenu !== true &&
+    ['glassEffect', 'composerRestyle', 'workedForSummary', 'usageStatsEnabled', 'smoothCaret',
+      'sidebarRestyle', 'sidebarCompact', 'compactEnhance', 'periodicSelector', 'orchestratorSwitch',
+      'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu',
+      'conversationFork', 'toolbarPluginPin', 'geminiLoader', 'quotaAutoRetry',
+      'thoughtTranslate', 'workingDots'].every(key => cfg[key] === false);
+}
+
 function sanitizeConfig(raw) {
   const out = {
     ...DEFAULT_CONFIG,
@@ -393,8 +433,6 @@ function sanitizeConfig(raw) {
       }
     }
   }
-  // Locked off while sidebar extensions remains a Labs demo.
-  out.sidebarExtensionsSection = false;
   if (!Number.isInteger(out.pollIntervalMs) || out.pollIntervalMs < 250 || out.pollIntervalMs > 60000) {
     out.pollIntervalMs = DEFAULT_CONFIG.pollIntervalMs;
   }
@@ -420,6 +458,12 @@ function sanitizeConfig(raw) {
     Number.isInteger(out.configSchemaVersion) && out.configSchemaVersion >= 1
       ? out.configSchemaVersion
       : CURRENT_CONFIG_SCHEMA_VERSION;
+  const dormantDefaults = {};
+  if (raw.smartRenameMenu === undefined) dormantDefaults.smartRenameMenu = false;
+  if (raw.workingDots === undefined) dormantDefaults.workingDots = false;
+  if (Object.keys(dormantDefaults).length > 0 && isAllFeaturesDisabled({ ...out, ...dormantDefaults })) {
+    Object.assign(out, dormantDefaults);
+  }
   return out;
 }
 
@@ -433,7 +477,9 @@ function upgradePersistedConfig(raw) {
       ? raw.configSchemaVersion
       : 1;
   const config = sanitizeConfig(raw);
-  let migrated = false;
+  let migrated =
+    (raw?.smartRenameMenu === undefined && config.smartRenameMenu === false) ||
+    (raw?.workingDots === undefined && config.workingDots === false);
   if (prevSchema < 2) {
     // Schema v2: independent 3-column Claude Studio dock no longer blocks browser/files/terminal,
     // so enable pinRightPane ('studio') once when upgrading from v1 configs.
@@ -1038,12 +1084,11 @@ function nonNegNum(val) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-function sanitizeUsageCacheRecord(raw, fallbackId = '') {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (!raw.days || typeof raw.days !== 'object' || Array.isArray(raw.days)) return null;
+function sanitizeUsageDays(rawDays) {
   const days = Object.create(null);
+  if (!rawDays || typeof rawDays !== 'object' || Array.isArray(rawDays)) return days;
   let dayCount = 0;
-  for (const [dk, dayRaw] of Object.entries(raw.days)) {
+  for (const [dk, dayRaw] of Object.entries(rawDays)) {
     if (dayCount >= 2000) break;
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dk) || !dayRaw || typeof dayRaw !== 'object' || Array.isArray(dayRaw)) continue;
     const hours = new Array(24).fill(0);
@@ -1079,6 +1124,13 @@ function sanitizeUsageCacheRecord(raw, fallbackId = '') {
     };
     dayCount += 1;
   }
+  return days;
+}
+
+function sanitizeUsageCacheRecord(raw, fallbackId = '') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!raw.days || typeof raw.days !== 'object' || Array.isArray(raw.days)) return null;
+  const days = sanitizeUsageDays(raw.days);
   const cascadeId = typeof raw.cascadeId === 'string' && raw.cascadeId.length <= 128 ? raw.cascadeId : fallbackId;
   const out = {
     cascadeId,
@@ -1093,6 +1145,21 @@ function sanitizeUsageCacheRecord(raw, fallbackId = '') {
   if (raw.deleted === true) out.deleted = true;
   if (raw.orphanLocal === true) out.orphanLocal = true;
   if (raw.cloud === true) out.cloud = true;
+  if (isCloudUsageRecord(out)) {
+    out.cloud = true;
+    delete out.deleted;
+    if (typeof out.homeVersion === 'string' && out.homeVersion.endsWith('|false')) {
+      out.homeVersion = out.homeVersion.slice(0, -6) + '|true';
+    }
+  }
+  const forkParentRaw = typeof raw.forkParentId === 'string' ? raw.forkParentId.trim() : '';
+  if (forkParentRaw && isSafeCacheKey(forkParentRaw, 128) && forkParentRaw !== cascadeId) {
+    out.forkParentId = forkParentRaw;
+  }
+  if (out.forkParentId && raw.ownDays && typeof raw.ownDays === 'object' && !Array.isArray(raw.ownDays)) {
+    out.ownDays = sanitizeUsageDays(raw.ownDays);
+    out.ownCalls = Math.floor(nonNegNum(raw.ownCalls));
+  }
   return out;
 }
 
@@ -1160,18 +1227,11 @@ function writeFileStrictAtomicSync(filePath, content) {
 }
 
 function isIncomingUsageFresh(existing, incoming) {
-  if (!existing) return true;
-  const exMod = Number(existing.lastModifiedSec || 0);
-  const inMod = Number(incoming.lastModifiedSec || 0);
-  if (inMod > exMod) return true;
-  if (inMod < exMod) return false;
-  const exCalls = Number(existing.calls || 0);
-  const inCalls = Number(incoming.calls || 0);
-  return inCalls >= exCalls;
+  return usageCore.isUsageRecordFresher(existing, incoming, { allowEqual: true });
 }
 
 function isCloudUsageRecord(rec) {
-  return Boolean(rec && (rec.cloud === true || (typeof rec.homeVersion === 'string' && rec.homeVersion.endsWith('|true'))));
+  return usageCore.isCloudUsageRecord(rec);
 }
 
 function mergeAndSaveUsageCacheSync(patch, filePath = USAGE_CACHE_FILE) {
@@ -1212,9 +1272,23 @@ function mergeAndSaveUsageCacheSync(patch, filePath = USAGE_CACHE_FILE) {
         continue;
       }
       const existing = Object.hasOwn(merged, id) ? merged[id] : null;
-      if (existing && !isIncomingUsageFresh(existing, clean)) continue;
-      if (isCloudUsageRecord(existing)) {
+      if (existing && !isIncomingUsageFresh(existing, clean)) {
+        if (isCloudUsageRecord(clean) && (!existing.cloud || existing.deleted)) {
+          const promoted = { ...existing, cloud: true };
+          delete promoted.deleted;
+          if (typeof promoted.homeVersion === 'string' && promoted.homeVersion.endsWith('|false')) {
+            promoted.homeVersion = promoted.homeVersion.slice(0, -6) + '|true';
+          }
+          merged[id] = promoted;
+        }
+        continue;
+      }
+      if (isCloudUsageRecord(existing) || isCloudUsageRecord(clean)) {
         clean.cloud = true;
+        delete clean.deleted;
+        if (typeof clean.homeVersion === 'string' && clean.homeVersion.endsWith('|false')) {
+          clean.homeVersion = clean.homeVersion.slice(0, -6) + '|true';
+        }
       }
       delete tombstones[id];
       merged[id] = clean;
@@ -1239,14 +1313,20 @@ function mergeAndSaveUsageCacheSync(patch, filePath = USAGE_CACHE_FILE) {
         if (exMod > obsMod || (exMod === obsMod && Number.isFinite(obsCalls) && exCalls > obsCalls)) continue;
       }
       const next = { ...merged[id] };
-      if (flag === true) next.deleted = true;
-      else delete next.deleted;
+      if (isCloudUsageRecord(next)) {
+        next.cloud = true;
+        delete next.deleted;
+      } else if (flag === true) {
+        next.deleted = true;
+      } else {
+        delete next.deleted;
+      }
       merged[id] = next;
     }
   }
   const deleted = [];
   for (const [id, rec] of Object.entries(merged)) {
-    if (rec.deleted) deleted.push([id, Number(rec.lastModifiedSec || 0)]);
+    if (rec.deleted && !isCloudUsageRecord(rec)) deleted.push([id, Number(rec.lastModifiedSec || 0)]);
   }
   if (deleted.length > USAGE_CACHE_MAX_DELETED) {
     deleted.sort((a, b) => a[1] - b[1]);
@@ -1259,7 +1339,7 @@ function mergeAndSaveUsageCacheSync(patch, filePath = USAGE_CACHE_FILE) {
   const allEntries = Object.entries(merged);
   if (allEntries.length > USAGE_CACHE_MAX_TOTAL) {
     allEntries.sort((a, b) => {
-      const delDiff = (b[1].deleted ? 1 : 0) - (a[1].deleted ? 1 : 0);
+      const delDiff = (b[1].deleted && !isCloudUsageRecord(b[1]) ? 1 : 0) - (a[1].deleted && !isCloudUsageRecord(a[1]) ? 1 : 0);
       if (delDiff !== 0) return delDiff;
       return Number(a[1].lastModifiedSec || 0) - Number(b[1].lastModifiedSec || 0);
     });
@@ -1369,8 +1449,8 @@ async function handleUsageCacheBinding({
   let reply;
   try {
     if (action === 'usageCacheLoad') {
-      const { conversations: records } = readUsageCacheEnvelopeStrict(usageCacheFile);
-      reply = { requestId, action: 'load', ok: true, records };
+      const { conversations: records, tombstones } = readUsageCacheEnvelopeStrict(usageCacheFile);
+      reply = { requestId, action: 'load', ok: true, records, tombstones };
     } else if (action === 'usageCacheSave') {
       const res = await mergeAndSaveUsageCache({
         upsert: msg.upsert,
@@ -1522,6 +1602,7 @@ const RUNTIME_PARTS = [
   'ripple-core.js',
   'mascot-core.js',
   'crab-assets.js',
+  'corner-dots-core.js',
   'effort-core.js',
   'periodic-core.js',
   'quota-retry-core.js',
@@ -1547,8 +1628,47 @@ const RUNTIME_PARTS = [
   'ui-runtime.js',
 ];
 
-function readRuntimeBundle() {
-  return RUNTIME_PARTS.map((f) => fs.readFileSync(path.join(__dirname, f), 'utf8')).join('\n');
+const RENDERER_DELTA_VERSION = 1;
+const CONFIG_SCRIPT_BUDGET_BYTES = 3072;
+const RENDERER_DEFAULTS_MARKER = '/*__AG_CS_RENDERER_DEFAULTS__*/ null';
+const HOST_ONLY_CONFIG_KEYS = new Set([
+  'configSchemaVersion',
+  'autoRelaunchWithCdp',
+  'exitOnHostClose',
+  'receivePrerelease',
+]);
+
+function buildRendererDefaults(defaultsObj = DEFAULT_CONFIG, hostOnlyKeys = HOST_ONLY_CONFIG_KEYS) {
+  const excluded = hostOnlyKeys instanceof Set ? hostOnlyKeys : new Set(hostOnlyKeys || []);
+  return Object.freeze(
+    Object.fromEntries(
+      Object.entries(defaultsObj)
+        .filter(([key]) => !excluded.has(key))
+        .map(([key, value]) => [key, Array.isArray(value) ? Object.freeze([...value]) : value])
+    )
+  );
+}
+
+const RENDERER_DEFAULTS = buildRendererDefaults(DEFAULT_CONFIG, HOST_ONLY_CONFIG_KEYS);
+
+function assembleRuntimeBundle(partsOrSources, rendererDefaults = RENDERER_DEFAULTS) {
+  const marker = RENDERER_DEFAULTS_MARKER;
+  const entries = Array.isArray(partsOrSources) ? partsOrSources : Object.entries(partsOrSources);
+  return entries
+    .map(([file, source]) => {
+      if (file !== 'ui-runtime.js') return source;
+      const first = source.indexOf(marker);
+      if (first < 0 || source.indexOf(marker, first + marker.length) !== -1) {
+        throw new Error('Invalid renderer defaults marker in ui-runtime.js');
+      }
+      return source.replace(marker, () => JSON.stringify(rendererDefaults));
+    })
+    .join('\n');
+}
+
+function readRuntimeBundle(rendererDefaults = RENDERER_DEFAULTS) {
+  const entries = RUNTIME_PARTS.map((f) => [f, fs.readFileSync(path.join(__dirname, f), 'utf8')]);
+  return assembleRuntimeBundle(entries, rendererDefaults);
 }
 
 function computeHash(str) {
@@ -1641,15 +1761,86 @@ function readPinnedPluginIcons(pinnedSidecarIds, opts = {}) {
   return out;
 }
 
-const FRAME_EARLY_SKIP_GUARD_JS = `const _agSkip=(()=>{const l=globalThis.location,p=(l?.protocol||'').toLowerCase();if(!p)return 0;if(/^(about|blob|data|chrome(-extension)?|devtools|vscode-webview|agy-favicon):$/.test(p))return 1;let u,sf=0;if(l.href)try{u=new URL(l.href)}catch{}const pn=l.pathname||u?.pathname||'';try{const w=globalThis.window;sf=!!w?.top&&w.top!=w}catch{sf=1}if(p=='plugin:')return!/^swarm--/i.test(l.hostname||l.host||u?.hostname||'')&&!/^plugin:\\/\\/swarm--/i.test(l.href||'');if(/^(vscode-)?file:$/.test(p))return sf||/\\.pdf$/i.test(pn);if(/^https?:$/.test(p)){if(!sf)return 0;const hs=(l.hostname||u?.hostname||'').toLowerCase();return!/^(127\\.0\\.0\\.1|localhost|::1|\\[::1\\])$/.test(hs)||!(/(^\\?|&)extension(View|Variant)(=|&|$)/i.test(u?.search||l.search||'')||/\\/c\\/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}(\\/|$)/i.test(pn))}return 0})();`;
+const FRAME_EARLY_SKIP_GUARD_JS = `const _agSkip=(()=>{const g=globalThis,l=g.location,p=l?.protocol;if(!p)return;if(/^(about|blob|data|chrome(-extension)?|devtools|vscode-webview|agy-favicon):$/i.test(p))return 1;let u,f=0,r=l.href||'';if(r)try{u=new URL(r)}catch{}const n=l.pathname||u?.pathname||'',s=l.hostname||u?.hostname||'';try{const w=g.window;f=!!w?.top&&w.top!=w}catch{f=1}if(/^plugin:$/i.test(p))return!/^swarm--/i.test(l.hostname||l.host||s)&&!/^plugin:\\/\\/swarm--/i.test(r);if(/^(vscode-)?file:$/i.test(p))return f||/\\.pdf$/i.test(n);return/^https?:$/i.test(p)&&f&&(!/^(127\\.0\\.0\\.1|localhost|::1|\\[::1\\])$/i.test(s)||!(/(^\\?|&)extension(View|Variant)(=|&|$)/i.test(u?.search||l.search||'')||/\\/c\\/[\\da-f]{8}(-[\\da-f]{4}){3}-[\\da-f]{12}(\\/|$)/i.test(n)))})();`;
 
 // Only renderer switches and precomputed display overrides may cross the CDP boundary.
 // In particular, never serialize credentials, endpoints, or prompts from ai-translate.json.
 const RENDERER_OVERRIDE_FIELDS = new Set(['i18nOptOutSelectors', 'periodicOverride', 'pinnedPluginIcons', 'i18nPackOverride', 'i18nPackHash']);
 
+function sameRendererConfigValue(a, b) {
+  if (Object.is(a, b)) return true;
+  return (
+    a !== null &&
+    b !== null &&
+    typeof a === 'object' &&
+    typeof b === 'object' &&
+    isDeepStrictEqual(a, b)
+  );
+}
+
+function buildRendererConfigDelta(config, expectedHash, runtime = {}, rendererDefaults = RENDERER_DEFAULTS) {
+  const src = config && typeof config === 'object' ? config : {};
+  const rt = runtime && typeof runtime === 'object' ? runtime : {};
+  const payload = {
+    _d: RENDERER_DELTA_VERSION,
+    codeHash: expectedHash,
+  };
+
+  const hasRawPins = Object.hasOwn(src, 'pinnedToolbarPlugins') && src.pinnedToolbarPlugins !== undefined;
+  const normalizedPins = sanitizePinnedToolbarPlugins(
+    hasRawPins ? src.pinnedToolbarPlugins : rendererDefaults.pinnedToolbarPlugins
+  );
+
+  for (const [key, defaultValue] of Object.entries(rendererDefaults)) {
+    if (key === 'compactCustomText') continue;
+    const value =
+      key === 'pinnedToolbarPlugins'
+        ? normalizedPins
+        : Object.hasOwn(src, key) && src[key] !== undefined
+        ? src[key]
+        : defaultValue;
+    if (!sameRendererConfigValue(value, defaultValue)) {
+      payload[key] = Array.isArray(value) ? [...value] : value;
+    }
+  }
+
+  if (
+    src.compactPreset === 'custom' &&
+    typeof src.compactCustomText === 'string' &&
+    src.compactCustomText !== ''
+  ) {
+    payload.compactCustomText = src.compactCustomText;
+  }
+
+  payload.i18nOptOutSelectors = Array.isArray(rt.extraOptOut) ? [...rt.extraOptOut] : [];
+  payload.periodicOverride = rt.periodicOverride || null;
+
+  if (normalizedPins.length === 0) {
+    payload.pinnedPluginIcons = {};
+  }
+
+  payload.i18nPackOverride = rt.cloudPack?.pack || null;
+  payload.i18nPackHash = rt.cloudPack?.pack ? rt.cloudPack.hash || '' : '';
+
+  return payload;
+}
+
+function encodeConfigScriptPayload(payload, budgetBytes = CONFIG_SCRIPT_BUDGET_BYTES) {
+  const encode = (details = '') =>
+    `(()=>{${FRAME_EARLY_SKIP_GUARD_JS}if(_agSkip)return null;const c=${JSON.stringify(payload)},h=c.codeHash,a=window.__agClaudeStudio;globalThis.__agCsOverrideConfig=c;if(h&&a?.codeHash===h&&a.refreshDelta?.(c))return {status: 'refreshed'${details}}})()`;
+  const fits = (script) => Buffer.byteLength(script, 'utf8') < budgetBytes;
+  const detailed = encode(`,version:${JSON.stringify(PLUGIN_VERSION)},state:a.getState?.()||null`);
+  if (fits(detailed)) return detailed;
+  const minimal = encode();
+  // Signal the watchers to rebuild the full bootstrap instead of truncating user data.
+  return fits(minimal) ? minimal : '';
+}
+
 function rendererConfig(customConfig) {
   return Object.fromEntries(Object.entries(customConfig || readConfig()).filter(
-    ([key]) => Object.hasOwn(DEFAULT_CONFIG, key) || RENDERER_OVERRIDE_FIELDS.has(key)
+    ([key]) =>
+      (Object.hasOwn(DEFAULT_CONFIG, key) && !HOST_ONLY_CONFIG_KEYS.has(key)) ||
+      RENDERER_OVERRIDE_FIELDS.has(key)
   ));
 }
 
@@ -1670,6 +1861,30 @@ function buildInjectExpression(customConfig) {
       const remove = () => { document.removeEventListener(event, fn); pending.delete(remove); };
       pending.add(remove);
       document.addEventListener(event, fn, opts);
+      return remove;
+    };
+    const deferUntilNextTask = (fn) => {
+      const pending = globalThis.__agCsPendingReady ||= new Set();
+      let cancelled = false;
+      let timerId = null;
+      const cancel = () => {
+        cancelled = true;
+        if (timerId !== null && typeof clearTimeout === 'function') clearTimeout(timerId);
+        timerId = null;
+        pending.delete(cancel);
+      };
+      pending.add(cancel);
+      if (typeof setTimeout === 'function') {
+        timerId = setTimeout(() => {
+          timerId = null;
+          pending.delete(cancel);
+          if (!cancelled) fn();
+        }, 0);
+      } else {
+        pending.delete(cancel);
+        fn();
+      }
+      return cancel;
     };
     const applyStyle = () => {
       const targetParent = document.head || document.documentElement;
@@ -1759,9 +1974,11 @@ function buildInjectExpression(customConfig) {
               const cloudPack = readCloudLocalePackOverride(config.language);
               const pinnedPluginIcons = readPinnedPluginIcons(config.pinnedToolbarPlugins);
               const out = { ...config, binding: SETTING_BINDING, codeHash };
-              if (extraOptOut.length) out.i18nOptOutSelectors = extraOptOut;
-              if (periodicOverride) out.periodicOverride = periodicOverride;
-              if (Object.keys(pinnedPluginIcons).length) out.pinnedPluginIcons = pinnedPluginIcons;
+              out.i18nOptOutSelectors = extraOptOut.length ? extraOptOut : config.i18nOptOutSelectors || [];
+              out.periodicOverride = periodicOverride || config.periodicOverride || null;
+              out.pinnedPluginIcons = Object.keys(pinnedPluginIcons).length ? pinnedPluginIcons : config.pinnedPluginIcons || {};
+              out.i18nPackOverride = config.i18nPackOverride || null;
+              out.i18nPackHash = config.i18nPackHash || '';
               if (cloudPack && cloudPack.pack) {
                 out.i18nPackOverride = cloudPack.pack;
                 out.i18nPackHash = cloudPack.hash || '';
@@ -1769,12 +1986,7 @@ function buildInjectExpression(customConfig) {
               return out;
             })()
           )};
-          const ov = globalThis.__agCsOverrideConfig;
-          const nextCfg =
-            ov && typeof ov === 'object' && ov.codeHash === baseCfg.codeHash
-              ? { ...baseCfg, ...ov, binding: baseCfg.binding, codeHash: baseCfg.codeHash }
-              : baseCfg;
-          globalThis.__agCsUiMain(nextCfg);
+          globalThis.__agCsUiMain(baseCfg, globalThis.__agCsOverrideConfig);
         }
       } catch (e) {
         status = 'error: ' + (e && e.message ? e.message : String(e));
@@ -1784,19 +1996,27 @@ function buildInjectExpression(customConfig) {
       }
     };
 
+    const waitForConfig = typeof __agCsWaitForConfig !== 'undefined' && Boolean(__agCsWaitForConfig);
     if (document.documentElement) {
-      mount();
+      if (waitForConfig) {
+        status = 'deferred';
+        deferUntilNextTask(mount);
+      } else {
+        mount();
+      }
     } else {
       status = 'deferred';
+      let cancelReadyState = null;
+      let cancelDomLoaded = null;
       const onReady = () => {
         if (document.documentElement) {
-          document.removeEventListener('readystatechange', onReady);
-          document.removeEventListener('DOMContentLoaded', onReady);
+          cancelReadyState?.();
+          cancelDomLoaded?.();
           mount();
         }
       };
-      listenUntilReady('readystatechange', onReady);
-      listenUntilReady('DOMContentLoaded', onReady);
+      cancelReadyState = listenUntilReady('readystatechange', onReady);
+      cancelDomLoaded = listenUntilReady('DOMContentLoaded', onReady);
     }
     const st = window.__agClaudeStudio && window.__agClaudeStudio.getState ? window.__agClaudeStudio.getState() : null;
     return {
@@ -1807,28 +2027,16 @@ function buildInjectExpression(customConfig) {
   })()`;
 }
 
-function buildConfigScriptExpression(customConfig, expectedCodeHash) {
+function buildConfigScriptExpression(customConfig, expectedCodeHash, runtimeOverride = null) {
   const config = rendererConfig(customConfig);
-  const expectedHash = expectedCodeHash || '';
-  const extraOptOut = resolveExtraI18nOptOutSelectors(config);
-  const periodicOverride = readPeriodicOverride();
-  const cloudPack = readCloudLocalePackOverride(config.language);
-  const pinnedPluginIcons = readPinnedPluginIcons(config.pinnedToolbarPlugins);
-  const payload = { ...config, codeHash: expectedHash };
-  delete payload.configSchemaVersion;
-  delete payload.autoRelaunchWithCdp;
-  delete payload.exitOnHostClose;
-  payload.i18nOptOutSelectors = Array.isArray(extraOptOut) ? extraOptOut : [];
-  payload.periodicOverride = periodicOverride || null;
-  payload.pinnedPluginIcons = pinnedPluginIcons && typeof pinnedPluginIcons === 'object' ? pinnedPluginIcons : {};
-  if (cloudPack && cloudPack.pack) {
-    payload.i18nPackOverride = cloudPack.pack;
-    payload.i18nPackHash = cloudPack.hash || '';
-  } else {
-    payload.i18nPackOverride = null;
-    payload.i18nPackHash = '';
-  }
-  return `(()=>{${FRAME_EARLY_SKIP_GUARD_JS}if(_agSkip)return null;const c=${JSON.stringify(payload)},h=c.codeHash,a=window.__agClaudeStudio;globalThis.__agCsOverrideConfig=c;if(a?.refreshConfig&&(!h||a.codeHash===h)){a.refreshConfig(c);return{version:${JSON.stringify(PLUGIN_VERSION)},status: 'refreshed',state:a.getState?.()||null}}return null})()`;
+  const expectedHash = expectedCodeHash || computeHash(readRuntimeBundle());
+  const runtime = runtimeOverride || {
+    extraOptOut: resolveExtraI18nOptOutSelectors(config),
+    periodicOverride: readPeriodicOverride(),
+    cloudPack: readCloudLocalePackOverride(config.language),
+  };
+  const payload = buildRendererConfigDelta(config, expectedHash, runtime);
+  return encodeConfigScriptPayload(payload);
 }
 
 function buildRefreshExpression(customConfig, expectedCodeHash) {
@@ -1866,6 +2074,7 @@ const REMOVE_EXPRESSION = `(() => {
   delete globalThis.__agCsUiMain;
   delete globalThis.__agCsCrabAssets;
   delete globalThis.__agCsMascotCore;
+  delete globalThis.__agCsCornerDotsCore;
   delete globalThis.__agCsRippleCore;
   delete globalThis.__agCsUsageCore;
   delete globalThis.__agCsEffortCore;
@@ -3128,6 +3337,7 @@ module.exports = {
   normalizeCliPluginDataDir,
   resolvePluginDataDir,
   atomicWriteFileSync,
+  isAllFeaturesDisabled,
   sanitizeConfig,
   isThoughtTranslateAllowed,
   upgradePersistedConfig,
@@ -3182,7 +3392,16 @@ module.exports = {
   CdpSession,
   readCss,
   readRuntimeBundle,
+  assembleRuntimeBundle,
   computeHash,
+  RENDERER_DELTA_VERSION,
+  CONFIG_SCRIPT_BUDGET_BYTES,
+  HOST_ONLY_CONFIG_KEYS,
+  RENDERER_DEFAULTS,
+  buildRendererDefaults,
+  sameRendererConfigValue,
+  buildRendererConfigDelta,
+  encodeConfigScriptPayload,
   sanitizePinnedToolbarPlugins,
   readPluginLogoDataUri,
   readPinnedPluginIcons,

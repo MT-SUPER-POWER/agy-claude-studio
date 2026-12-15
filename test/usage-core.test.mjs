@@ -1724,3 +1724,599 @@ test('checkpoint before the slice invalidates earlier GM totals and cloud groups
   assert.deepEqual([fresh.contextUsed, fresh.checkpointIdx, fresh.calls], [500, 20, 2]);
   assert.deepEqual(fresh.topSteps, []);
 });
+
+test('usage record freshness comparator strictly prefers historical data, then lastModifiedSec, then calls and tokens', () => {
+  const mk = (lastModifiedSec, calls, total = calls * 100, dayCount = 1) => {
+    const days = {};
+    for (let i = 0; i < dayCount; i += 1) {
+      const dd = String(i + 1).padStart(2, '0');
+      days[`2026-12-${dd}`] = { calls: i === 0 ? calls : 0, total: i === 0 ? total : 0 };
+    }
+    return { lastModifiedSec, calls, days };
+  };
+
+  // Empty-record protection works in both directions regardless of timestamp.
+  const emptyNewer = { lastModifiedSec: 200, calls: 0, days: {} };
+  const histOlder = mk(100, 2, 200);
+  assert.equal(usageCore.compareUsageRecordFreshness(histOlder, emptyNewer), 1);
+  assert.equal(usageCore.compareUsageRecordFreshness(emptyNewer, histOlder), -1);
+  assert.equal(usageCore.isUsageRecordFresher(histOlder, emptyNewer, { allowEqual: true }), false);
+  assert.equal(usageCore.isUsageRecordFresher(emptyNewer, histOlder, { allowEqual: false }), true);
+
+  // Higher lastModifiedSec strictly beats more calls on an older revision.
+  const newerFewerCalls = mk(100, 3, 300);
+  const olderMoreCalls = mk(90, 4, 900);
+  assert.equal(usageCore.compareUsageRecordFreshness(olderMoreCalls, newerFewerCalls), -1);
+  assert.equal(usageCore.isUsageRecordFresher(newerFewerCalls, olderMoreCalls, { allowEqual: false }), false);
+  assert.equal(usageCore.isUsageRecordFresher(newerFewerCalls, olderMoreCalls, { allowEqual: true }), false);
+  assert.equal(usageCore.isUsageRecordFresher(olderMoreCalls, newerFewerCalls, { allowEqual: false }), true);
+
+  // Equal lastModifiedSec breaks ties by calls, then total tokens, then day count.
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 3, 300), mk(100, 4, 200), { allowEqual: false }), true);
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 4, 300), mk(100, 3, 900), { allowEqual: true }), false);
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 3, 300), mk(100, 3, 500), { allowEqual: false }), true);
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 3, 300, 1), mk(100, 3, 300, 2), { allowEqual: false }), true);
+
+  // Exact ties respect allowEqual.
+  assert.equal(usageCore.compareUsageRecordFreshness(mk(100, 3, 300), mk(100, 3, 300)), 0);
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 3, 300), mk(100, 3, 300), { allowEqual: false }), false);
+  assert.equal(usageCore.isUsageRecordFresher(mk(100, 3, 300), mk(100, 3, 300), { allowEqual: true }), true);
+
+  // Cloud detection handles both explicit flag and homeVersion suffix.
+  assert.equal(usageCore.isCloudUsageRecord({ cloud: true }), true);
+  assert.equal(usageCore.isCloudUsageRecord({ homeVersion: '|100|1|true' }), true);
+  assert.equal(usageCore.isCloudUsageRecord({ homeVersion: '5|100|1|false' }), false);
+});
+
+test('analyzeTrajectoryForUsage splits own post-fork usage and aggregateUsageRollup deduplicates inherited parent calls', () => {
+  const day1 = Math.floor(new Date(2026, 11, 8, 20, 30, 0).getTime() / 1000);
+  const day2Pre = Math.floor(new Date(2026, 11, 9, 10, 0, 0).getTime() / 1000);
+  const forkAt = Math.floor(new Date(2026, 11, 9, 16, 51, 3).getTime() / 1000);
+  const day2PostParent = Math.floor(new Date(2026, 11, 9, 17, 10, 0).getTime() / 1000);
+  const day2PostFork = Math.floor(new Date(2026, 11, 9, 18, 0, 0).getTime() / 1000);
+  const chainForkAt = Math.floor(new Date(2026, 11, 9, 18, 30, 0).getTime() / 1000);
+  const chainPost = Math.floor(new Date(2026, 11, 9, 19, 0, 0).getTime() / 1000);
+
+  const mkCall = (stepIdx, input, cacheRead, output, model = 'Gemini 4 Neon (XHigh)') => ({
+    stepIndices: [stepIdx],
+    metadata: {
+      value: {
+        modelDisplayName: model,
+        usage: { inputTokens: String(input), cacheReadTokens: String(cacheRead), cacheWriteTokens: '0', outputTokens: String(output) },
+      },
+    },
+  });
+  const mkStep = (sec) => ({ metadata: { createdAt: { seconds: String(sec), nanos: 0 } } });
+
+  const parentTraj = {
+    trajectory: {
+      steps: [mkStep(day1), mkStep(day2Pre), mkStep(day2PostParent)],
+      generatorMetadata: [mkCall(0, 1000, 9000, 200), mkCall(1, 2000, 18000, 400), mkCall(2, 500, 4500, 100)],
+    },
+  };
+  const parentRec = usageCore.analyzeTrajectoryForUsage(
+    parentTraj,
+    { stepCount: 3, createdTime: { seconds: String(day1) }, lastModifiedTime: { seconds: String(day2PostParent) } },
+    'parent-1'
+  );
+  assert.equal(parentRec.forkParentId, undefined);
+  assert.equal(parentRec.ownDays, undefined);
+
+  const forkTraj = {
+    trajectory: {
+      steps: [mkStep(day1), mkStep(day2Pre), mkStep(day2PostFork)],
+      generatorMetadata: [mkCall(0, 1000, 9000, 200), mkCall(1, 2000, 18000, 400), mkCall(2, 700, 6300, 300)],
+    },
+  };
+  const forkRec = usageCore.analyzeTrajectoryForUsage(
+    forkTraj,
+    {
+      stepCount: 3,
+      forkParentConversationId: 'parent-1',
+      createdTime: { seconds: String(forkAt) },
+      lastModifiedTime: { seconds: String(day2PostFork) },
+    },
+    'fork-1'
+  );
+  assert.equal(forkRec.forkParentId, 'parent-1');
+  assert.equal(forkRec.calls, 3);
+  assert.equal(forkRec.ownCalls, 1);
+  assert.equal(forkRec.ownDays['2026-12-08'], undefined);
+  assert.equal(forkRec.ownDays['2026-12-09'].calls, 1);
+  assert.equal(forkRec.ownDays['2026-12-09'].total, 7300);
+
+  // Chained fork: parent-1 -> fork-1 -> fork-2 (nested trajectoryMetadata.forkParentConversationId)
+  const chainTraj = {
+    trajectory: {
+      steps: [mkStep(day1), mkStep(day2Pre), mkStep(day2PostFork), mkStep(chainPost)],
+      generatorMetadata: [
+        mkCall(0, 1000, 9000, 200),
+        mkCall(1, 2000, 18000, 400),
+        mkCall(2, 700, 6300, 300),
+        mkCall(3, 300, 2700, 100),
+      ],
+    },
+  };
+  const chainRec = usageCore.analyzeTrajectoryForUsage(
+    chainTraj,
+    {
+      stepCount: 4,
+      trajectoryMetadata: { forkParentConversationId: 'fork-1' },
+      createdTime: { seconds: String(chainForkAt) },
+      lastModifiedTime: { seconds: String(chainPost) },
+    },
+    'fork-2'
+  );
+  assert.equal(chainRec.forkParentId, 'fork-1');
+  assert.equal(chainRec.ownCalls, 1);
+  assert.equal(chainRec.ownDays['2026-12-09'].total, 3100);
+
+  // Untouched fork (0 post-fork calls) should not duplicate parent or inflate sessions when parent is present
+  const untouchedRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [mkStep(day1), mkStep(day2Pre)],
+        generatorMetadata: [mkCall(0, 1000, 9000, 200), mkCall(1, 2000, 18000, 400)],
+      },
+    },
+    {
+      stepCount: 2,
+      forkParentConversationId: 'parent-1',
+      createdTime: { seconds: String(forkAt) },
+      lastModifiedTime: { seconds: String(forkAt) },
+    },
+    'fork-untouched'
+  );
+  assert.equal(untouchedRec.ownCalls, 0);
+  assert.deepEqual(untouchedRec.ownDays, {});
+
+  // Battle-mode forks and self-parent references are ignored
+  const battleRec = usageCore.analyzeTrajectoryForUsage(
+    forkTraj,
+    {
+      stepCount: 3,
+      forkParentConversationId: 'parent-1',
+      trajectoryMetadata: { isBattleModeFork: true },
+      createdTime: { seconds: String(forkAt) },
+      lastModifiedTime: { seconds: String(day2PostFork) },
+    },
+    'battle-1'
+  );
+  assert.equal(battleRec.forkParentId, undefined);
+  assert.equal(battleRec.ownDays, undefined);
+
+  const now = new Date(2026, 11, 9, 19, 30, 0);
+  const deduped = usageCore.aggregateUsageRollup([parentRec, forkRec, chainRec, untouchedRec], 'all', 0.0, true, now);
+  // parent: 10200 + 20400 + 5100 = 35700 (3 calls)
+  // fork-1 own: 7300 (1 call)
+  // fork-2 own: 3100 (1 call)
+  // untouched own: 0 (0 calls, not counted as session)
+  assert.equal(deduped.tokens, 35700 + 7300 + 3100);
+  assert.equal(deduped.calls, 5);
+  assert.equal(deduped.sessions, 3);
+  const dec8 = deduped.grid.cells.find((c) => c.date === '2026-12-08');
+  const dec9 = deduped.grid.cells.find((c) => c.date === '2026-12-09');
+  assert.equal(dec8.tokens, 10200, 'Dec 8 parent tokens counted exactly once');
+  assert.equal(dec9.tokens, 20400 + 5100 + 7300 + 3100, 'Dec 9 counts parent + post-fork calls without duplicating inherited history');
+
+  // If parent was never cached, a lone fork preserves inherited history; sibling forks still avoid double-counting the missing parent
+  const siblingFork = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [mkStep(day1), mkStep(day2Pre), mkStep(chainPost)],
+        generatorMetadata: [mkCall(0, 1000, 9000, 200), mkCall(1, 2000, 18000, 400), mkCall(2, 400, 3600, 200)],
+      },
+    },
+    {
+      stepCount: 3,
+      forkParentConversationId: 'parent-1',
+      createdTime: { seconds: String(forkAt) },
+      lastModifiedTime: { seconds: String(chainPost) },
+    },
+    'fork-sibling'
+  );
+  const loneFork = usageCore.aggregateUsageRollup([forkRec], 'all', 0.0, true, now);
+  assert.equal(loneFork.tokens, 10200 + 20400 + 7300);
+  assert.equal(loneFork.calls, 3);
+
+  const siblingsWithoutParent = usageCore.aggregateUsageRollup([forkRec, siblingFork], 'all', 0.0, true, now);
+  assert.equal(siblingsWithoutParent.tokens, 10200 + 20400 + 7300 + 4200);
+  assert.equal(siblingsWithoutParent.calls, 4);
+});
+
+test('analyzeTrajectoryForUsage falls back to GM timestamps without stepIndices and compares fork boundary with (seconds, nanos) precision', () => {
+  const forkSec = Math.floor(Date.UTC(2026, 11, 9, 10, 0, 0) / 1000);
+  const preSec = forkSec - 3600;
+  const postSec = forkSec + 600;
+
+  // 1. Missing stepIndices (and empty steps) falls back to chatModel.createdAt / timestamp / startTime / gm.createdAt
+  const gmOnlyTraj = {
+    trajectory: {
+      steps: [],
+      generatorMetadata: [
+        {
+          chatModel: {
+            createdAt: { seconds: String(preSec), nanos: 0 },
+            modelDisplayName: 'Gemini 4 Neon',
+            usage: { inputTokens: '1000', outputTokens: '200', cacheReadTokens: '0', cacheWriteTokens: '0' },
+          },
+        },
+        {
+          chatModel: {
+            createdAt: { seconds: String(postSec), nanos: 0 },
+            modelDisplayName: 'Gemini 4 Neon',
+            usage: { inputTokens: '500', outputTokens: '100', cacheReadTokens: '0', cacheWriteTokens: '0' },
+          },
+        },
+        {
+          createdAt: { seconds: String(postSec + 60), nanos: 0 },
+          metadata: {
+            value: {
+              modelDisplayName: 'Gemini 4 Neon',
+              usage: { inputTokens: '300', outputTokens: '50', cacheReadTokens: '0', cacheWriteTokens: '0' },
+            },
+          },
+        },
+      ],
+    },
+  };
+  const gmOnlyRec = usageCore.analyzeTrajectoryForUsage(
+    gmOnlyTraj,
+    {
+      stepCount: 3,
+      forkParentConversationId: 'parent-gm',
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec + 60), nanos: 0 },
+    },
+    'fork-gm-only'
+  );
+  assert.equal(gmOnlyRec.forkParentId, 'parent-gm');
+  assert.equal(gmOnlyRec.calls, 3);
+  assert.equal(gmOnlyRec.ownCalls, 2);
+  const postDayKey = usageCore.homeDayKey(new Date(postSec * 1000));
+  assert.equal(gmOnlyRec.ownDays[postDayKey].calls, 2);
+  assert.equal(gmOnlyRec.ownDays[postDayKey].total, 600 + 350);
+
+  // 2. Same-millisecond (seconds, nanos) boundary: pre-fork nanos < fork nanos must stay excluded, >= included
+  const subMsTraj = {
+    trajectory: {
+      steps: [
+        { metadata: { createdAt: { seconds: String(forkSec), nanos: 123100000 } } }, // 123.1ms < 123.5ms (pre-fork)
+        { metadata: { createdAt: { seconds: String(forkSec), nanos: 123500000 } } }, // 123.5ms == 123.5ms (at fork)
+        { metadata: { createdAt: { seconds: String(forkSec), nanos: 123900000 } } }, // 123.9ms > 123.5ms (post-fork)
+      ],
+      generatorMetadata: [
+        { stepIndices: [0], chatModel: { modelDisplayName: 'Gemini 4 Neon', usage: { inputTokens: '100', outputTokens: '10' } } },
+        { stepIndices: [1], chatModel: { modelDisplayName: 'Gemini 4 Neon', usage: { inputTokens: '200', outputTokens: '20' } } },
+        { stepIndices: [2], chatModel: { modelDisplayName: 'Gemini 4 Neon', usage: { inputTokens: '300', outputTokens: '30' } } },
+      ],
+    },
+  };
+  const subMsRec = usageCore.analyzeTrajectoryForUsage(
+    subMsTraj,
+    {
+      stepCount: 3,
+      forkParentConversationId: 'parent-subms',
+      createdTime: { seconds: String(forkSec), nanos: 123500000 },
+      lastModifiedTime: { seconds: String(forkSec), nanos: 123900000 },
+    },
+    'fork-subms'
+  );
+  const forkDayKey = usageCore.homeDayKey(new Date(forkSec * 1000));
+  assert.equal(subMsRec.calls, 3);
+  assert.equal(subMsRec.ownCalls, 2, 'same-millisecond earlier nanos must not leak into ownCalls');
+  assert.equal(subMsRec.ownDays[forkDayKey].total, 220 + 330);
+
+  // 3. ISO strings with sub-millisecond fractional digits preserve nanosecond ordering
+  const isoTraj = {
+    trajectory: {
+      steps: [],
+      generatorMetadata: [
+        { chatModel: { createdAt: '2026-12-09T10:00:00.123100Z', modelDisplayName: 'M', usage: { inputTokens: '100' } } },
+        { chatModel: { createdAt: '2026-12-09T10:00:00.123900Z', modelDisplayName: 'M', usage: { inputTokens: '400' } } },
+      ],
+    },
+  };
+  const isoRec = usageCore.analyzeTrajectoryForUsage(
+    isoTraj,
+    {
+      stepCount: 2,
+      forkParentConversationId: 'parent-iso',
+      createdTime: '2026-12-09T10:00:00.123500Z',
+      lastModifiedTime: '2026-12-09T10:00:00.123900Z',
+    },
+    'fork-iso'
+  );
+  assert.equal(isoRec.ownCalls, 1);
+  assert.equal(isoRec.ownDays[forkDayKey].total, 400);
+
+  // 4. Permanently timestamp-less fork trajectory leaves ownDays undefined (unsplit) rather than claiming 0 ownCalls
+  const noTsRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [],
+        generatorMetadata: [{ chatModel: { modelDisplayName: 'M', usage: { inputTokens: '500', outputTokens: '50' } } }],
+      },
+    },
+    {
+      stepCount: 1,
+      forkParentConversationId: 'parent-nots',
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec), nanos: 0 },
+    },
+    'fork-nots'
+  );
+  assert.equal(noTsRec.forkParentId, 'parent-nots');
+  assert.equal(noTsRec.calls, 1);
+  assert.equal(noTsRec.ownDays, undefined);
+
+  // 5. Partial timestamps:
+  //    (a) 1 provably pre-fork timed call (100) + 1 untimed new call (40): excludes pre-fork call and keeps untimed call
+  //        in ownDays so parent(100) + fork produces exact 2 calls / 140 tokens without losing or double-counting.
+  const partialParentRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [{ metadata: { createdAt: { seconds: String(preSec), nanos: 0 } } }],
+        generatorMetadata: [
+          { stepIndices: [0], chatModel: { modelDisplayName: 'M', usage: { inputTokens: '100', outputTokens: '0' } } },
+        ],
+      },
+    },
+    {
+      stepCount: 1,
+      createdTime: { seconds: String(preSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(preSec), nanos: 0 },
+    },
+    'parent-partial'
+  );
+  const partialTsRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [{ metadata: { createdAt: { seconds: String(preSec), nanos: 0 } } }],
+        generatorMetadata: [
+          { stepIndices: [0], chatModel: { modelDisplayName: 'M', usage: { inputTokens: '100', outputTokens: '0' } } },
+          { chatModel: { modelDisplayName: 'M', usage: { inputTokens: '40', outputTokens: '0' } } },
+        ],
+      },
+    },
+    {
+      stepCount: 2,
+      forkParentConversationId: 'parent-partial',
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec), nanos: 0 },
+    },
+    'fork-partial'
+  );
+  assert.equal(partialTsRec.forkParentId, 'parent-partial');
+  assert.equal(partialTsRec.calls, 2);
+  assert.equal(partialTsRec.ownCalls, 1, 'provably pre-fork call is excluded while untimed call stays in ownCalls');
+  assert.equal(partialTsRec.ownDays[postDayKey].total, 40);
+  const partialRollupWithParent = usageCore.aggregateUsageRollup(
+    [partialParentRec, partialTsRec],
+    'all',
+    0.0,
+    true,
+    new Date(postSec * 1000)
+  );
+  assert.equal(partialRollupWithParent.calls, 2);
+  assert.equal(partialRollupWithParent.tokens, 140);
+
+  //    (b) 1 untimed inherited call (100) + 1 timed post-fork call (40): cannot prove inherited exclusion,
+  //        so ownDays stays undefined (keeping bounded retry active without dropping usage).
+  const untimedInheritedRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [{ metadata: { createdAt: { seconds: String(postSec), nanos: 0 } } }],
+        generatorMetadata: [
+          { chatModel: { modelDisplayName: 'M', usage: { inputTokens: '100', outputTokens: '0' } } },
+          { stepIndices: [0], chatModel: { modelDisplayName: 'M', usage: { inputTokens: '40', outputTokens: '0' } } },
+        ],
+      },
+    },
+    {
+      stepCount: 2,
+      forkParentConversationId: 'parent-untimed-inherited',
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec), nanos: 0 },
+    },
+    'fork-untimed-inherited'
+  );
+  assert.equal(untimedInheritedRec.calls, 2);
+  assert.equal(untimedInheritedRec.ownDays, undefined);
+
+  // 6. Invalid truthy createdAt ({ seconds: 0 }) falls back per-field to valid timestamp
+  const fallbackFieldRec = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [],
+        generatorMetadata: [
+          {
+            chatModel: {
+              createdAt: { seconds: 0, nanos: 0 },
+              timestamp: { seconds: String(postSec), nanos: 0 },
+              modelDisplayName: 'M',
+              usage: { inputTokens: '250', outputTokens: '50' },
+            },
+          },
+        ],
+      },
+    },
+    {
+      stepCount: 1,
+      forkParentConversationId: 'parent-field-fallback',
+      createdTime: { seconds: String(forkSec), nanos: 0 },
+      lastModifiedTime: { seconds: String(postSec), nanos: 0 },
+    },
+    'fork-field-fallback'
+  );
+  assert.equal(fallbackFieldRec.ownCalls, 1);
+  assert.equal(fallbackFieldRec.ownDays[postDayKey].total, 300);
+});
+
+test('aggregateUsageRollup deterministically picks missing-parent sibling representative regardless of array order', () => {
+  const mkDay = (calls, total) => ({
+    '2026-12-09': {
+      calls,
+      input: total,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total,
+      hours: Array(24).fill(0),
+      models: { Neon: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total, calls } },
+    },
+  });
+  const now = new Date(2026, 11, 9, 19, 0, 0);
+
+  // Parent missing: F1 forked at 100 + 1 own (calls=101, ownCalls=1), F2 forked at 300 + 2 own (calls=302, ownCalls=2).
+  // Expected total calls = 302 (F2 full) + 1 (F1 own) = 303 in BOTH input orders.
+  const f1 = {
+    cascadeId: 'fork-1',
+    forkParentId: 'missing-parent',
+    calls: 101,
+    ownCalls: 1,
+    days: mkDay(101, 10100),
+    ownDays: mkDay(1, 100),
+  };
+  const f2 = {
+    cascadeId: 'fork-2',
+    forkParentId: 'missing-parent',
+    calls: 302,
+    ownCalls: 2,
+    days: mkDay(302, 30200),
+    ownDays: mkDay(2, 200),
+  };
+  const order12 = usageCore.aggregateUsageRollup([f1, f2], 'all', 0.0, true, now);
+  const order21 = usageCore.aggregateUsageRollup([f2, f1], 'all', 0.0, true, now);
+  assert.equal(order12.calls, 303);
+  assert.equal(order21.calls, 303);
+  assert.equal(order12.tokens, 30300);
+  assert.equal(order21.tokens, 30300);
+
+  // Single orphan fork with empty ownDays still preserves inherited history via full days.
+  const untouchedOrphan = {
+    cascadeId: 'fork-orphan-empty',
+    forkParentId: 'missing-solo-parent',
+    calls: 50,
+    ownCalls: 0,
+    days: mkDay(50, 5000),
+    ownDays: {},
+  };
+  const soloAgg = usageCore.aggregateUsageRollup([untouchedOrphan], 'all', 0.0, true, now);
+  assert.equal(soloAgg.calls, 50);
+  assert.equal(soloAgg.tokens, 5000);
+
+  // Mixed split + unsplit missing-parent siblings:
+  // (a) Exact inherited tie: unsplit(100) vs split(100+40, own=40) -> unsplit wins tie-break so total = 2 calls / 140 tokens in both orders.
+  const unsplitBase = {
+    cascadeId: 'fork-unsplit-base',
+    forkParentId: 'missing-mixed-parent-140',
+    calls: 1,
+    days: mkDay(1, 100),
+  };
+  const splitExtra = {
+    cascadeId: 'fork-split-extra',
+    forkParentId: 'missing-mixed-parent-140',
+    calls: 2,
+    ownCalls: 1,
+    days: mkDay(2, 140),
+    ownDays: mkDay(1, 40),
+  };
+  const mixed140AB = usageCore.aggregateUsageRollup([unsplitBase, splitExtra], 'all', 0.0, true, now);
+  const mixed140BA = usageCore.aggregateUsageRollup([splitExtra, unsplitBase], 'all', 0.0, true, now);
+  assert.equal(mixed140AB.calls, 2);
+  assert.equal(mixed140AB.tokens, 140);
+  assert.equal(mixed140BA.calls, 2);
+  assert.equal(mixed140BA.tokens, 140);
+
+  // (b) Zero-call unsplit sibling NEVER beats a populated split sibling with ownDays: {}.
+  const splitPopulated = {
+    cascadeId: 'fork-split-107',
+    forkParentId: 'missing-zero-unsplit-parent',
+    calls: 2,
+    ownCalls: 0,
+    days: mkDay(2, 107),
+    ownDays: {},
+  };
+  const zeroUnsplit = {
+    cascadeId: 'fork-unsplit-zero',
+    forkParentId: 'missing-zero-unsplit-parent',
+    calls: 0,
+    days: {},
+  };
+  const zeroAB = usageCore.aggregateUsageRollup([splitPopulated, zeroUnsplit], 'all', 0.0, true, now);
+  const zeroBA = usageCore.aggregateUsageRollup([zeroUnsplit, splitPopulated], 'all', 0.0, true, now);
+  assert.equal(zeroAB.calls, 2);
+  assert.equal(zeroAB.tokens, 107);
+  assert.equal(zeroBA.calls, 2);
+  assert.equal(zeroBA.tokens, 107);
+
+  // (c) Longer split sibling (40 inherited, own=0) is NOT dropped by a shorter unsplit sibling (20);
+  //     and equal-inherited unsplit(40) vs split(40+10, own=10) yields exact 50 / 5000 in both orders.
+  const unsplit40 = {
+    cascadeId: 'fork-unsplit-40',
+    forkParentId: 'missing-tie-50-parent',
+    calls: 40,
+    days: mkDay(40, 4000),
+  };
+  const split40Plus10 = {
+    cascadeId: 'fork-split-50',
+    forkParentId: 'missing-tie-50-parent',
+    calls: 50,
+    ownCalls: 10,
+    days: mkDay(50, 5000),
+    ownDays: mkDay(10, 1000),
+  };
+  const tie50AB = usageCore.aggregateUsageRollup([unsplit40, split40Plus10], 'all', 0.0, true, now);
+  const tie50BA = usageCore.aggregateUsageRollup([split40Plus10, unsplit40], 'all', 0.0, true, now);
+  assert.equal(tie50AB.calls, 50);
+  assert.equal(tie50AB.tokens, 5000);
+  assert.equal(tie50BA.calls, 50);
+  assert.equal(tie50BA.tokens, 5000);
+});
+
+test('compareUsageRecordFreshness protects newer and higher-calls records from ownDays downgrade', () => {
+  const mk = (lastModifiedSec, calls, extra = {}) => ({
+    lastModifiedSec,
+    calls,
+    days: { '2026-12-09': { calls, total: calls * 100 } },
+    ...extra,
+  });
+  const ownDays = { '2026-12-09': { calls: 1, total: 100 } };
+
+  // Older record with ownDays NEVER overwrites newer record without ownDays
+  const newerNoOwn = mk(200, 3);
+  const olderWithOwn = mk(190, 3, { forkParentId: 'p1', ownCalls: 1, ownDays });
+  assert.equal(usageCore.compareUsageRecordFreshness(olderWithOwn, newerNoOwn), -1);
+  assert.equal(usageCore.isUsageRecordFresher(newerNoOwn, olderWithOwn, { allowEqual: true }), false);
+  assert.equal(usageCore.isUsageRecordFresher(newerNoOwn, olderWithOwn, { allowEqual: false }), false);
+
+  // Same-second fewer-calls record with ownDays NEVER overwrites higher-calls record without ownDays
+  const sameSecMoreCalls = mk(200, 4);
+  const sameSecFewerCallsWithOwn = mk(200, 3, { forkParentId: 'p1', ownCalls: 1, ownDays });
+  assert.equal(usageCore.compareUsageRecordFreshness(sameSecFewerCallsWithOwn, sameSecMoreCalls), -1);
+  assert.equal(usageCore.isUsageRecordFresher(sameSecMoreCalls, sameSecFewerCallsWithOwn, { allowEqual: true }), false);
+
+  // Same-second equal-calls equal-tokens record WITH forkParentId + ownDays upgrades unsplit record,
+  // and unsplit record cannot downgrade it back.
+  const sameRevWithOwn = mk(200, 3, { forkParentId: 'p1', ownCalls: 1, ownDays });
+  assert.equal(usageCore.compareUsageRecordFreshness(sameRevWithOwn, newerNoOwn), 1);
+  assert.equal(usageCore.isUsageRecordFresher(newerNoOwn, sameRevWithOwn, { allowEqual: false }), true);
+  assert.equal(usageCore.compareUsageRecordFreshness(newerNoOwn, sameRevWithOwn), -1);
+  assert.equal(usageCore.isUsageRecordFresher(sameRevWithOwn, newerNoOwn, { allowEqual: true }), false);
+});
+
+test('fork slice does not alias inherited step 0 to absolute step 100', () => {
+  const ts = day => ({ seconds: String(new Date(2026, 11, day, 12).getTime() / 1000) });
+  const inherited = windowCall([0], 900);
+  inherited.metadata.value.createdAt = ts(7);
+  const rec = usageCore.analyzeTrajectoryForUsage({ trajectory: {
+    stepOffset: 100,
+    steps: [{ metadata: { createdAt: ts(9) } }],
+    generatorMetadata: [inherited, windowCall([100], 200)],
+  } }, { forkParentConversationId: 'parent', createdTime: ts(8), stepCount: 101 }, 'fork');
+  assert.equal(rec.calls, 2);
+  assert.equal(rec.ownCalls, 1);
+  assert.deepEqual(Object.keys(rec.ownDays), ['2026-12-09']);
+  assert.equal(rec.ownDays['2026-12-09'].total, 200);
+});

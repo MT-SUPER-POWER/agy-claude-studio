@@ -32,6 +32,13 @@ function findUsableBash() {
 function toBashPath(p) {
   if (process.platform !== 'win32') return p;
   const resolved = fs.existsSync(p) ? fs.realpathSync.native(p) : path.resolve(p);
+  // Git Bash may mount the Windows short TEMP path at /tmp. Use its mount
+  // table so mkdir -p need not traverse unrelated protected profile ancestors.
+  const relative = path.relative(fs.realpathSync.native(os.tmpdir()), resolved);
+  if (!path.isAbsolute(relative) && !relative.startsWith('..' + path.sep) && relative !== '..') {
+    const cygpath = path.resolve(path.dirname(bashBin), '../usr/bin/cygpath.exe');
+    return execFileSync(cygpath, ['-u', path.join(os.tmpdir(), relative)], { encoding: 'utf8' }).trim();
+  }
   return resolved.replace(/^([A-Za-z]):\\/, (_, d) => `/${d.toLowerCase()}/`).replace(/\\/g, '/');
 }
 

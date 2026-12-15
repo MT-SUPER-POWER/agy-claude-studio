@@ -162,6 +162,10 @@ test('context-mode config hot refresh controls enhancement without closing or ed
   assert.equal(x.studioRing(), null);
   hot({ usageStatsEnabled: true });
   assert.ok(h.panel.querySelector(action));
+  // Recover back to default ringMode ('quota') and nativeContextRing ('auto')
+  hot({ ringMode: 'quota', nativeContextRing: 'auto' });
+  assert.equal(root.getAttribute('data-ag-cs-native-ctx-ring'), 'show');
+  assert.equal(x.studioRing().getAttribute('data-ring-mode'), 'quota');
   vm.runInNewContext(cdp.REMOVE_EXPRESSION, x.sandbox);
   assert.equal(h.ring.hasAttribute(pct) || h.ring.hasAttribute(level), false);
   assert.deepEqual(h.panel.children, [h.official]);

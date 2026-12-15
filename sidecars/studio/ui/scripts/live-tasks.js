@@ -667,8 +667,20 @@
         renderLiveTasksCard();
       });
 
+    let activeLiveTasksBatch = null;
+
     async function loadLiveTasks(opts) {
-      await readLiveTasks(opts);
+      const batch = readLiveTasks(opts);
+      const isLeader = !batch || activeLiveTasksBatch !== batch;
+      if (batch && isLeader) activeLiveTasksBatch = batch;
+      try {
+        await batch;
+      } finally {
+        if (batch && isLeader && activeLiveTasksBatch === batch) {
+          activeLiveTasksBatch = null;
+        }
+      }
+      if (!isLeader) return;
       const hasRunning = Array.isArray(liveTasksState.running) && liveTasksState.running.length > 0;
       if (hasRunning) {
         pendingWakeConfirm = false;

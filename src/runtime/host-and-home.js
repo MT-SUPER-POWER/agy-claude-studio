@@ -920,14 +920,23 @@
   let persistSaveInFlight = false;
   let persistRetryTimer = null;
   let persistRetryAttempts = 0;
+  const LOCAL_FILES_DELETION_TTL_MS = 30000;
   const localConversationFiles = new Map(); // cascadeId -> { mtimeSec, size }
   let localFilesLoaded = false;
   let localFilesComplete = false;
+  let localFilesScanFailed = false;
+  let localFilesFreshForDeletion = false;
+  let pendingDeletionReconcile = false;
+  let localFilesScanSeq = 0;
+  let localFilesFreshUntil = 0;
   let localFilesRevision = 0;
   let lastLocalFilesScanAt = 0;
   let localFilesScanPromise = null;
+  const repairedCloudIds = new Set();
   const deferredUsage = new Map(); // id -> { version, retryAt }; never a synthetic zero record
   const manualFailedUsage = new Map(); // id -> { version, retryAt }; suppresses ghost/unreadable manual failures during cooldown
+  const UNSPLIT_FORK_MAX_RETRIES = 2;
+  const unsplitForkRetries = new Map(); // cascadeId -> { lastModifiedSec, attempts }; bounded by active summaries/records
   let homeVisitUsed = 0;
   let homeVisitScanned = 0;
   let homeVisitEpoch = 0;
@@ -993,18 +1002,27 @@
       pendingUsageBridge.delete(id);
       try { pending.resolve(null); } catch {}
     }
+    if (runtime.destroyed) {
+      persistUpsert.clear();
+      persistDeletedFlags.clear();
+      persistRemoved.clear();
+      dirtyUsageIds.clear();
+      deletedFlagMutations.clear();
+      removedUsageIds.clear();
+      repairedCloudIds.clear();
+      unsplitForkRetries.clear();
+      usageCacheDirty = false;
+    }
   }
 
   function cancelHomeUsageWork() {
     stopHistorySync();
     teardownUsageCacheBridge();
-    persistUpsert.clear();
-    persistDeletedFlags.clear();
-    persistRemoved.clear();
-    dirtyUsageIds.clear();
-    deletedFlagMutations.clear();
-    removedUsageIds.clear();
-    usageCacheDirty = false;
+    localFilesScanSeq += 1;
+    localFilesScanPromise = null;
+    localFilesFreshForDeletion = false;
+    pendingDeletionReconcile = false;
+    localFilesFreshUntil = 0;
   }
 
   function hasPendingPersistDelta() {
@@ -1044,19 +1062,20 @@
           removed: removedEntries.length ? removedEntries.map(([id, meta]) => ({ id, ...meta })) : undefined,
         }, 6000);
         if (!res?.ok) {
-          if (!isStudioHomeEnabled()) break;
-          for (const [id, meta] of removedEntries) {
-            if (!persistUpsert.has(id) && !persistRemoved.has(id)) persistRemoved.set(id, meta);
-          }
-          for (const [id, flag] of deletedEntries) {
-            if (!persistRemoved.has(id) && !persistUpsert.has(id) && !persistDeletedFlags.has(id)) {
-              persistDeletedFlags.set(id, flag);
+          if (!runtime.destroyed) {
+            for (const [id, meta] of removedEntries) {
+              if (!persistUpsert.has(id) && !persistRemoved.has(id)) persistRemoved.set(id, meta);
             }
+            for (const [id, flag] of deletedEntries) {
+              if (!persistRemoved.has(id) && !persistUpsert.has(id) && !persistDeletedFlags.has(id)) {
+                persistDeletedFlags.set(id, flag);
+              }
+            }
+            for (const [id, rec] of upsertEntries) {
+              if (!persistRemoved.has(id) && !persistUpsert.has(id)) persistUpsert.set(id, rec);
+            }
+            if (isStudioHomeEnabled()) schedulePersistRetry();
           }
-          for (const [id, rec] of upsertEntries) {
-            if (!persistRemoved.has(id) && !persistUpsert.has(id)) persistUpsert.set(id, rec);
-          }
-          schedulePersistRetry();
           break;
         }
         persistRetryAttempts = 0;
@@ -1066,10 +1085,60 @@
     }
   }
 
+  function enforceCloudRecordInvariant(id, rec, forceCloud = false) {
+    if (!rec || typeof rec !== 'object') return false;
+    if (!forceCloud && !isCloudUsage(id, rec)) return false;
+    let changed = false;
+    cloudOnlyCascadeIds.add(id);
+    if (rec.cloud !== true) {
+      rec.cloud = true;
+      changed = true;
+    }
+    if (rec.deleted) {
+      delete rec.deleted;
+      changed = true;
+    }
+    if (typeof rec.homeVersion === 'string' && rec.homeVersion.endsWith('|false')) {
+      rec.homeVersion = rec.homeVersion.slice(0, -6) + '|true';
+      changed = true;
+    }
+    return changed;
+  }
+
+  function compareUsageFreshness(incoming, existing) {
+    if (typeof usageCore.compareUsageRecordFreshness === 'function') {
+      return usageCore.compareUsageRecordFreshness(incoming, existing);
+    }
+    const inHas = hasHistoricalUsage(incoming);
+    const exHas = hasHistoricalUsage(existing);
+    if (inHas !== exHas) return inHas ? 1 : -1;
+    const inMod = Number(incoming.lastModifiedSec || 0);
+    const exMod = Number(existing.lastModifiedSec || 0);
+    if (inMod !== exMod) return inMod > exMod ? 1 : -1;
+    const inCalls = Number(incoming.calls || 0);
+    const exCalls = Number(existing.calls || 0);
+    if (inCalls !== exCalls) return inCalls > exCalls ? 1 : -1;
+    const inSplit = Boolean(incoming.forkParentId && hasForkOwnDays(incoming));
+    const exSplit = Boolean(existing.forkParentId && hasForkOwnDays(existing));
+    if (inSplit !== exSplit) return inSplit ? 1 : -1;
+    return 0;
+  }
+
+  function isDiskUsageRecordBetter(existing, incoming) {
+    if (typeof usageCore.isUsageRecordFresher === 'function') {
+      return usageCore.isUsageRecordFresher(existing, incoming, { allowEqual: false });
+    }
+    return compareUsageFreshness(incoming, existing) > 0;
+  }
+
   function ensurePersistentUsageCacheLoaded() {
     if (!isStudioHomeEnabled()) return Promise.resolve(false);
     loadUsageCache();
-    if (persistentCacheLoaded) return Promise.resolve(true);
+    if (persistentCacheLoaded) {
+      if (usageCacheDirty) saveUsageCache();
+      else if (hasPendingPersistDelta() && !persistRetryTimer) void flushPersistentUsageCache();
+      return Promise.resolve(true);
+    }
     if (persistentLoadPromise) return persistentLoadPromise;
     const bindingName = runtime.cfg?.binding;
     const send = bindingName && typeof window !== 'undefined' ? window[bindingName] : null;
@@ -1081,29 +1150,88 @@
       for (const [id, rec] of Object.entries(res.records)) {
         if (!rec || !rec.days || removedUsageIds.has(id) || persistRemoved.has(id)) continue;
         const diskIsCloud = isCloudUsage(id, rec);
-        if (diskIsCloud) cloudOnlyCascadeIds.add(id);
+        const diskHadDeleted = Boolean(diskIsCloud && rec.deleted);
+        let diskRec = rec;
+        if (diskIsCloud) {
+          cloudOnlyCascadeIds.add(id);
+          if (rec.cloud !== true || rec.deleted || (typeof rec.homeVersion === 'string' && rec.homeVersion.endsWith('|false'))) {
+            diskRec = { ...rec };
+            enforceCloudRecordInvariant(id, diskRec, true);
+          }
+        }
         const existing = usageRecords.get(id);
         if (!existing) {
-          usageRecords.set(id, diskIsCloud && rec.cloud !== true ? { ...rec, cloud: true } : rec);
+          usageRecords.set(id, diskRec);
           imported = true;
-        } else {
-          if (diskIsCloud && existing.cloud !== true) {
-            existing.cloud = true;
-            if (typeof existing.homeVersion === 'string' && existing.homeVersion.endsWith('|false')) {
-              existing.homeVersion = existing.homeVersion.slice(0, -6) + '|true';
-            }
+          if (diskHadDeleted) {
+            dirtyUsageIds.add(id);
+            usageCacheDirty = true;
           }
-          if (!dirtyUsageIds.has(id) && !persistUpsert.has(id)) {
-            const diskBetter =
-              (hasHistoricalUsage(rec) && !hasHistoricalUsage(existing)) ||
-              Number(rec.lastModifiedSec || 0) > Number(existing.lastModifiedSec || 0) ||
-              Number(rec.calls || 0) > Number(existing.calls || 0);
-            if (diskBetter) {
-              usageRecords.set(id, diskIsCloud && rec.cloud !== true ? { ...rec, cloud: true } : rec);
-              imported = true;
+        } else {
+          const wasDirty = dirtyUsageIds.has(id) || persistUpsert.has(id);
+          const existingHadDeleted = Boolean(existing.deleted) || repairedCloudIds.has(id);
+          repairedCloudIds.delete(id);
+          const existingPromoted = enforceCloudRecordInvariant(id, existing, diskIsCloud);
+          const isCloudAfter = diskIsCloud || isCloudUsage(id, existing);
+          if (!wasDirty && isDiskUsageRecordBetter(existing, diskRec)) {
+            usageRecords.set(id, diskRec);
+            imported = true;
+            if (diskHadDeleted || (isCloudAfter && existingHadDeleted)) {
+              dirtyUsageIds.add(id);
+              usageCacheDirty = true;
+            }
+          } else if (existingPromoted || (isCloudAfter && (existingHadDeleted || diskHadDeleted))) {
+            if (existingPromoted) imported = true;
+            if (isCloudAfter && (existingHadDeleted || diskHadDeleted)) {
+              dirtyUsageIds.add(id);
+              usageCacheDirty = true;
             }
           }
         }
+      }
+      for (const id of Array.from(repairedCloudIds)) {
+        repairedCloudIds.delete(id);
+        const rec = usageRecords.get(id);
+        if (rec && isCloudUsage(id, rec)) {
+          dirtyUsageIds.add(id);
+          usageCacheDirty = true;
+        }
+      }
+      const tombstoneEvictedIds = new Set();
+      if (res.tombstones && typeof res.tombstones === 'object' && !Array.isArray(res.tombstones)) {
+        for (const [id, rawTombMod] of Object.entries(res.tombstones)) {
+          if (Object.hasOwn(res.records, id)) continue;
+          if (dirtyUsageIds.has(id) || persistUpsert.has(id)) continue;
+          const existing = usageRecords.get(id);
+          if (!existing || isCloudUsage(id, existing)) continue;
+          const tombMod = Number(rawTombMod || 0);
+          if (!(tombMod > 0)) continue;
+          if (Number(existing.lastModifiedSec || 0) <= tombMod) {
+            usageRecords.delete(id);
+            deletedFlagMutations.delete(id);
+            unsplitForkRetries.delete(id);
+            tombstoneEvictedIds.add(id);
+            imported = true;
+          }
+        }
+      }
+      if (tombstoneEvictedIds.size > 0) {
+        try {
+          const parsed = JSON.parse(localStorage.getItem(STORAGE_USAGE_CACHE_KEY) || '{}');
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            let lsChanged = false;
+            for (const id of tombstoneEvictedIds) {
+              if (!Object.hasOwn(parsed, id)) continue;
+              const lsRec = parsed[id];
+              const tombMod = Number(res.tombstones[id] || 0);
+              if (!isCloudUsage(id, lsRec) && Number(lsRec?.lastModifiedSec || 0) <= tombMod) {
+                delete parsed[id];
+                lsChanged = true;
+              }
+            }
+            if (lsChanged) localStorage.setItem(STORAGE_USAGE_CACHE_KEY, JSON.stringify(parsed));
+          }
+        } catch {}
       }
       // Migrate legacy localStorage records ONLY when plugin_data/usage-cache.json is empty
       // so stale localStorage entries never resurrect records already pruned on disk.
@@ -1115,11 +1243,14 @@
         }
       }
       if (imported) {
-        usageHasData = true;
+        if (usageRecords.size > 0) usageHasData = true;
         usageRevision++;
         if (isStudioHomeEnabled() && wasHero) renderHomePanel();
       }
-      if (isStudioHomeEnabled() && hasPendingPersistDelta()) void flushPersistentUsageCache();
+      if (isStudioHomeEnabled()) {
+        if (usageCacheDirty) saveUsageCache();
+        else if (hasPendingPersistDelta() && !persistRetryTimer) void flushPersistentUsageCache();
+      }
       return true;
     }).catch(() => false).finally(() => {
       persistentLoadPromise = null;
@@ -1137,11 +1268,34 @@
     const bindingName = runtime.cfg?.binding;
     const send = bindingName && typeof window !== 'undefined' ? window[bindingName] : null;
     if (typeof send !== 'function') return Promise.resolve(false);
+    const seq = ++localFilesScanSeq;
+    localFilesFreshForDeletion = false;
+    pendingDeletionReconcile = false;
+    localFilesFreshUntil = 0;
+    localFilesScanFailed = false;
+    const markFailed = () => {
+      if (seq !== localFilesScanSeq) return;
+      localFilesScanFailed = true;
+      localFilesComplete = false;
+      localFilesFreshForDeletion = false;
+      localFilesFreshUntil = 0;
+    };
+    let scanCompletedComplete = false;
     localFilesScanPromise = sendUsageBridge({ action: 'listLocalConversations' }, 5000).then((res) => {
-      if (!isStudioHomeEnabled() || !res?.ok || !Array.isArray(res.files)) return false;
+      if (!isStudioHomeEnabled() || !res?.ok || !Array.isArray(res.files)) {
+        markFailed();
+        return false;
+      }
+      if (seq !== localFilesScanSeq) return false;
+      const complete = res.complete !== false;
+      const doneAt = Date.now();
       localFilesLoaded = true;
-      localFilesComplete = res.complete !== false;
-      lastLocalFilesScanAt = Date.now();
+      localFilesComplete = complete;
+      localFilesScanFailed = false;
+      lastLocalFilesScanAt = doneAt;
+      localFilesFreshForDeletion = complete;
+      localFilesFreshUntil = complete ? doneAt + LOCAL_FILES_DELETION_TTL_MS : 0;
+      scanCompletedComplete = complete;
       let changed = res.files.length !== localConversationFiles.size;
       const next = new Map();
       for (const f of res.files) {
@@ -1160,8 +1314,18 @@
         if (isStudioHomeEnabled() && wasHero) renderHomePanel();
       }
       return true;
-    }).catch(() => false).finally(() => {
-      localFilesScanPromise = null;
+    }).catch(() => {
+      markFailed();
+      return false;
+    }).finally(() => {
+      if (seq === localFilesScanSeq) {
+        localFilesScanPromise = null;
+        if (scanCompletedComplete && pendingDeletionReconcile && !usageLoading && isStudioHomeEnabled() && wasHero) {
+          pendingDeletionReconcile = false;
+          lastUsageFetchAt = 0;
+          void refreshUsageRollup(false);
+        }
+      }
     });
     return localFilesScanPromise;
   }
@@ -1173,7 +1337,13 @@
       const raw = JSON.parse(localStorage.getItem(STORAGE_USAGE_CACHE_KEY) || '{}');
       if (raw && typeof raw === 'object') {
         for (const [id, rec] of Object.entries(raw)) {
-          if (rec && rec.days) usageRecords.set(id, rec);
+          if (rec && rec.days) {
+            const hadDeleted = Boolean(rec.deleted);
+            if (enforceCloudRecordInvariant(id, rec) && hadDeleted) {
+              repairedCloudIds.add(id);
+            }
+            usageRecords.set(id, rec);
+          }
         }
         if (usageRecords.size > 0) usageHasData = true;
       }
@@ -1216,11 +1386,12 @@
       let importedFromDisk = false;
       for (const [id, rec] of Object.entries(disk)) {
         if (!rec || typeof rec !== 'object') continue;
+        if (isCloudUsage(id, rec)) enforceCloudRecordInvariant(id, rec, true);
         if (removedUsageIds.has(id)) {
           const rmMeta = removedUsageIds.get(id);
           const diskMod = Number(rec.lastModifiedSec || 0);
           const obsMod = Number(rmMeta?.lastModifiedSec || 0);
-          if (diskMod <= obsMod && (rec.deleted === true || Number(rec.calls || 0) === 0)) continue;
+          if (!isCloudUsage(id, rec) && diskMod <= obsMod && (rec.deleted === true || Number(rec.calls || 0) === 0)) continue;
         }
         merged[id] = rec;
         if (!usageRecords.has(id) && rec.days) {
@@ -1232,13 +1403,15 @@
         if (removedUsageIds.has(id) || dirtyUsageIds.has(id)) continue;
         if (Object.hasOwn(merged, id)) {
           const isDeleted = Boolean(mutation?.deleted);
+          if (isDeleted && isCloudUsage(id, merged[id])) continue;
           const diskMod = Number(merged[id].lastModifiedSec || 0);
           const obsMod = Number(mutation?.lastModifiedSec || 0);
           const diskCalls = Number(merged[id].calls || 0);
           const obsCalls = Number(mutation?.calls || 0);
           if (isDeleted && (diskMod > obsMod || (diskMod === obsMod && diskCalls > obsCalls))) continue;
           const next = { ...merged[id] };
-          if (isDeleted) next.deleted = true;
+          if (isCloudUsage(id, next)) enforceCloudRecordInvariant(id, next, true);
+          else if (isDeleted) next.deleted = true;
           else delete next.deleted;
           merged[id] = next;
           usageRecords.set(id, next);
@@ -1247,7 +1420,21 @@
       for (const id of dirtyUsageIds) {
         if (removedUsageIds.has(id)) continue;
         const rec = usageRecords.get(id);
-        if (rec) merged[id] = rec;
+        if (rec) {
+          const lsExisting = Object.hasOwn(merged, id) ? merged[id] : null;
+          if (lsExisting && compareUsageFreshness(rec, lsExisting) < 0) {
+            const lsUpdated = Boolean(isCloudUsage(id, rec) && enforceCloudRecordInvariant(id, lsExisting, true));
+            usageRecords.set(id, lsExisting);
+            importedFromDisk = true;
+            if (lsUpdated) persistUpsert.set(id, lsExisting);
+            else persistUpsert.delete(id);
+            continue;
+          }
+          if (isCloudUsage(id, lsExisting) || isCloudUsage(id, rec)) {
+            enforceCloudRecordInvariant(id, rec, true);
+          }
+          merged[id] = rec;
+        }
       }
       localStorage.setItem(STORAGE_USAGE_CACHE_KEY, JSON.stringify(merged));
       dirtyUsageIds.clear();
@@ -1291,9 +1478,56 @@
     return base.join('|');
   }
 
+  function summaryForkParentId(sum, id) {
+    if (typeof usageCore?.getForkParentId === 'function') return usageCore.getForkParentId(sum, id);
+    if (!sum || typeof sum !== 'object' || sum.trajectoryMetadata?.isBattleModeFork === true) return '';
+    const raw = String(sum.forkParentConversationId || sum.trajectoryMetadata?.forkParentConversationId || '').trim();
+    const selfId = String(id || '').trim();
+    return raw && raw !== selfId ? raw : '';
+  }
+
+  function hasForkOwnDays(rec) {
+    return Boolean(rec && rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays));
+  }
+
+  function unsplitForkModSec(sum, rec = null) {
+    return Math.floor(timeSec(sum?.lastModifiedTime) || Number(rec?.lastModifiedSec || 0));
+  }
+
+  function getUnsplitForkAttempts(id, sum, rec = null) {
+    const entry = unsplitForkRetries.get(id);
+    if (!entry) return 0;
+    const modSec = unsplitForkModSec(sum, rec);
+    if (entry.lastModifiedSec !== modSec) {
+      unsplitForkRetries.delete(id);
+      return 0;
+    }
+    return entry.attempts;
+  }
+
+  function noteUnsplitForkAttempt(id, sum, rec) {
+    if (!rec || !summaryForkParentId(sum, id)) return;
+    if (hasForkOwnDays(rec)) {
+      if (unsplitForkRetries.delete(id)) manualFailedRevision++;
+      return;
+    }
+    const modSec = unsplitForkModSec(sum, rec);
+    const prev = unsplitForkRetries.get(id);
+    const nextAttempts = prev && prev.lastModifiedSec === modSec ? prev.attempts + 1 : 1;
+    unsplitForkRetries.set(id, { lastModifiedSec: modSec, attempts: nextAttempts });
+    if (nextAttempts >= UNSPLIT_FORK_MAX_RETRIES) manualFailedRevision++;
+  }
+
   function isCurrentUsage(id, sum) {
     const rec = usageRecords.get(id);
     if (!rec) return false;
+    const forkParentId = summaryForkParentId(sum, id);
+    if (forkParentId) {
+      if (rec.forkParentId !== forkParentId) return false;
+      if (!hasForkOwnDays(rec) && getUnsplitForkAttempts(id, sum, rec) < UNSPLIT_FORK_MAX_RETRIES) {
+        return false;
+      }
+    }
     if (rec.homeVersion != null) return rec.homeVersion === homeUsageVersion(id, sum);
     return rec.lastModifiedSec === Math.floor(timeSec(sum.lastModifiedTime)) &&
       (isCloudUsage(id, sum) || (rec.summaryStepCount ?? rec.stepCount) === Number(sum.stepCount || 0));
@@ -1302,14 +1536,25 @@
   function recordUsage(id, rec, sum) {
     const previous = usageRecords.get(id);
     if (!rec || (!hasHistoricalUsage(rec) && hasHistoricalUsage(previous))) return false;
-    if (isCloudUsage(id, previous) || isCloudUsage(id, sum) || rec.cloud === true) {
-      rec.cloud = true;
-      cloudOnlyCascadeIds.add(id);
+    const shouldBeCloud = isCloudUsage(id, previous) || isCloudUsage(id, sum) || isCloudUsage(id, rec);
+    if (previous && compareUsageFreshness(rec, previous) < 0) {
+      if (!shouldBeCloud || !enforceCloudRecordInvariant(id, previous, true)) return false;
+      dirtyUsageIds.add(id);
+      deletedFlagMutations.delete(id);
+      removedUsageIds.delete(id);
+      usageCacheDirty = true;
+      usageHasData = true;
+      usageRevision++;
+      return true;
+    }
+    if (shouldBeCloud) {
+      enforceCloudRecordInvariant(id, rec, true);
     }
     if (sum) rec.homeVersion = homeUsageVersion(id, sum);
     if (sum?.orphanLocal) rec.orphanLocal = true;
     deferredUsage.delete(id);
     if (manualFailedUsage.delete(id)) manualFailedRevision++;
+    if (hasForkOwnDays(rec) && unsplitForkRetries.delete(id)) manualFailedRevision++;
     if (rec.homeVersion !== previous?.homeVersion || rec.calls !== previous?.calls ||
         JSON.stringify(rec) !== JSON.stringify(previous)) {
       usageRecords.set(id, rec);
@@ -1381,7 +1626,7 @@
   function pruneDeletedUsageRecords() {
     const deleted = [];
     for (const [id, rec] of usageRecords.entries()) {
-      if (rec && rec.deleted) deleted.push([id, Number(rec.lastModifiedSec || 0), Number(rec.calls || 0)]);
+      if (rec && rec.deleted && !isCloudUsage(id, rec)) deleted.push([id, Number(rec.lastModifiedSec || 0), Number(rec.calls || 0)]);
     }
     if (deleted.length <= MAX_DELETED_USAGE_RECORDS) return;
     deleted.sort((a, b) => a[1] - b[1]);
@@ -1390,6 +1635,7 @@
       usageRecords.delete(id);
       dirtyUsageIds.delete(id);
       deletedFlagMutations.delete(id);
+      unsplitForkRetries.delete(id);
       removedUsageIds.set(id, { lastModifiedSec, calls });
     }
   }
@@ -1511,27 +1757,30 @@
     if (complete) return { complete };
     const hasLightRpc = canCallGeneratorMetadataLight(h);
     const localFile = localConversationFiles.get(id);
+    const isFork = Boolean(summaryForkParentId(sum, id));
     // Giant local conversations (1000+ steps or >=8MB .db) and orphan files without Redux
     // summaries stall full getCascadeTrajectory IPC; read compact generator metadata directly.
+    // Forked conversations still need step timestamps to separate inherited parent calls from new calls.
     const preferLightOnly = Boolean(
       manual &&
       hasLightRpc &&
+      !isFork &&
       (sum?.orphanLocal ||
         Number(sum?.stepCount || 0) > LARGE_LOCAL_CONVO_STEPS ||
         Number(localFile?.size || 0) >= LARGE_LOCAL_CONVO_BYTES)
     );
-    if (preferLightOnly) return { light: true, lightOnly: true, manual: true, steps: null };
+    if (preferLightOnly) return { light: true, lightOnly: true, manual: true, steps: null, isFork };
     // Metadata alone has no step timestamps. Use it only with complete step dates
     // or when the summary dates place all usage within one hour.
     const meta = sum.trajectoryMetadata;
-    const sameHour = !sum.forkParentConversationId && !meta?.forkParentConversationId && !meta?.parentConversationId &&
+    const sameHour = !isFork && !sum.forkParentConversationId && !meta?.forkParentConversationId && !meta?.parentConversationId &&
       !meta?.rootConversationId && sameUsageHour(sum.createdTime, sum.lastModifiedTime);
     const light = hasLightRpc && (steps || sameHour);
-    return light || manual || mayReadFullOnHome(sum) ? { light, manual, steps } : null;
+    return light || manual || mayReadFullOnHome(sum) ? { light, manual, steps, isFork } : null;
   }
 
   async function readHomeUsage(id, sum, h, plan, shouldContinue) {
-    const { cloud, complete, light, lightOnly, manual, steps } = plan;
+    const { cloud, complete, light, lightOnly, manual, steps, isFork } = plan;
     const effectiveSum = enrichSummaryWithLocalFile(id, sum);
     if (complete) return usageCore.analyzeTrajectoryForUsage(complete, effectiveSum, id);
     let lightTriedApprox = false;
@@ -1575,7 +1824,7 @@
       return null;
     }
     // Fall back to lightweight generator metadata (approximate dates allowed) when full trajectory read failed or timed out.
-    if (manual && !cloud && !lightTriedApprox && canCallGeneratorMetadataLight(h)) {
+    if (manual && !cloud && !isFork && !lightTriedApprox && canCallGeneratorMetadataLight(h)) {
       return await tryLightMetadata(false);
     }
     return null;
@@ -1637,12 +1886,27 @@
         manualFailedRevision++;
       }
     }
-    const hasCompleteLocalInventory = !hasUsageBridge() || (localFilesLoaded && localFilesComplete);
+    for (const id of unsplitForkRetries.keys()) {
+      if (!presentIds.has(id)) unsplitForkRetries.delete(id);
+    }
+    const hasCompleteLocalInventory = !hasUsageBridge() || Boolean(
+      localFilesLoaded &&
+      localFilesComplete &&
+      !localFilesScanFailed &&
+      !localFilesScanPromise &&
+      localFilesFreshForDeletion &&
+      Date.now() <= localFilesFreshUntil
+    );
+    if (hasUsageBridge()) {
+      if (!hasCompleteLocalInventory) pendingDeletionReconcile = true;
+      else if (hasPrimarySummaries) pendingDeletionReconcile = false;
+    }
     let deletedStateMutated = false;
     for (const [id, rec] of Array.from(usageRecords.entries())) {
       if (presentIds.has(id)) {
         if (rec && rec.deleted) {
           delete rec.deleted;
+          if (isCloudUsage(id, rec)) enforceCloudRecordInvariant(id, rec, true);
           if (!dirtyUsageIds.has(id)) {
             deletedFlagMutations.set(id, {
               deleted: false,
@@ -1658,9 +1922,17 @@
       const isCloudRec = isCloudUsage(id, rec);
       // Never mark a record deleted without an authoritative complete inventory:
       // - cloud conversations have no local disk inventory or host deletion signal, so preserve absent cloud records
-      // - local records require a complete local conversations/ directory scan when the bridge is active
+      // - local records require a fresh, complete local conversations/ directory scan when the bridge is active
       // - non-orphan records require the full primary trajectorySummaries map (not a single-chat fallback)
-      if (isCloudRec) continue;
+      if (isCloudRec) {
+        if (enforceCloudRecordInvariant(id, rec, true)) {
+          dirtyUsageIds.add(id);
+          deletedFlagMutations.delete(id);
+          removedUsageIds.delete(id);
+          deletedStateMutated = true;
+        }
+        continue;
+      }
       if (!hasCompleteLocalInventory) continue;
       if (!rec?.orphanLocal && !hasPrimarySummaries) continue;
       if (hasHistoricalUsage(rec)) {
@@ -1736,8 +2008,23 @@
       }
     } finally {
       usageLoading = false;
-      if (historySync) void runHistorySync(historySync);
-      else if (!runtime.destroyed) renderHomePanel();
+      if (historySync) {
+        void runHistorySync(historySync);
+      } else if (
+        !runtime.destroyed &&
+        pendingDeletionReconcile &&
+        isStudioHomeEnabled() &&
+        wasHero &&
+        localFilesFreshForDeletion &&
+        !localFilesScanPromise &&
+        Date.now() <= localFilesFreshUntil
+      ) {
+        pendingDeletionReconcile = false;
+        lastUsageFetchAt = 0;
+        void refreshUsageRollup(false);
+      } else if (!runtime.destroyed) {
+        renderHomePanel();
+      }
     }
   }
 
@@ -1759,7 +2046,11 @@
     };
     try {
       const rec = await readHomeUsage(id, sum, h, plan, isCurrent);
-      if (!isCurrent() || recordUsage(id, rec, sum)) return;
+      if (!isCurrent()) return;
+      if (recordUsage(id, rec, sum)) {
+        noteUnsplitForkAttempt(id, sum, rec);
+        return;
+      }
     } catch {
       if (!isCurrent()) return;
     }
@@ -1875,10 +2166,16 @@
       homeVisitScanned = 0;
       lastUsageFetchAt = 0;
       bookPick = Math.random();
+      localFilesFreshForDeletion = false;
+      localFilesFreshUntil = 0;
       if (runtime.cfg.homeLayout === 'studio') {
-        void refreshLocalConversationFiles(false);
+        void refreshLocalConversationFiles(true);
         refreshUsageRollup(false);
       }
+    }
+    if (isStudioHomeEnabled() && !persistRetryTimer) {
+      if (usageCacheDirty) saveUsageCache();
+      else if (hasPendingPersistDelta()) void flushPersistentUsageCache();
     }
 
     const h1 = inHero ? greeting?.querySelector('h1') : null;

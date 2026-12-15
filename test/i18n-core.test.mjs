@@ -425,6 +425,8 @@ test('i18n-locales dictionary has unique English keys, complete 5-language rows,
     'Subtitle',
     'Subtitles',
     'Decorations',
+    'Standalone',
+    'Pull Requests',
   ]);
   const seen = new Set();
   for (const row of i18nLocales.DICT_ROWS) {
@@ -838,7 +840,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const cloudPack = {
       schemaVersion: 1,
       lang: 'zh-CN',
-      agyVersion: '2.38.0',
+      agyVersion: '2.40.1',
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { s: '秒', m: '分钟', h: '小时', d: '天', day: '天', hour: '小时', joiner: '' },
@@ -854,7 +856,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const packSha = crypto.createHash('sha256').update(packText, 'utf8').digest('hex');
     const mockManifest = {
       schemaVersion: 1,
-      agyVersion: '2.38.0',
+      agyVersion: '2.40.1',
       updatedAt: '2099-01-01',
       locales: { 'zh-CN': { file: 'zh-CN.json', sha256: packSha } },
     };
@@ -875,7 +877,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     });
     assert.equal(syncRes.ok, true);
     assert.equal(syncRes.source, 'cloud');
-    assert.equal(syncRes.agyVersion, '2.38.0');
+    assert.equal(syncRes.agyVersion, '2.40.1');
     assert.equal(syncRes.dictCount, 2);
 
     const statusCloud = i18nSync.getLocalePackStatus('zh-CN', dataDir);
@@ -959,7 +961,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
       lang: 'zh-CN',
       label: '简体中文',
       bundled: true,
-      agyVersion: '2.38.0',
+      agyVersion: '2.40.1',
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { sec: '秒' },
@@ -972,7 +974,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
     const newPackSha = crypto.createHash('sha256').update(newPackText, 'utf8').digest('hex');
     const newerManifest = {
       schemaVersion: 1,
-      agyVersion: '2.38.0',
+      agyVersion: '2.40.1',
       updatedAt: '2099-01-01',
       locales: {
         ...bundledManifest.locales,
@@ -1692,4 +1694,125 @@ test('inserted i18n leaves skip descendant walks, layout and equivalent writes; 
     tr.destroy();
     assert.equal(value, 'Upgrade for access');
   } finally { globalThis.NodeFilter = prev; }
+});
+
+test('AGY v2.39.0 sweep translates local Fork, API Keys, Settings Search, Redesigned Sidebar, Move to Project, and reverts cleanly', () => {
+  const { doc, body, makeEl, NodeFilter, MutationObserver } = createMiniDom();
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = MutationObserver;
+  try {
+    const forkFolder = makeEl('div', { text: 'Fork in Current Folder' });
+    const forkWorktree = makeEl('div', { text: 'Fork in New Git Worktree' });
+    const forkedFrom = makeEl('span', { text: 'Forked from', attrs: { 'aria-label': 'Forked from Original Chat' } });
+    const apiKeys = makeEl('h2', { text: 'API Keys' });
+    const searchInput = makeEl('input', { attrs: { placeholder: 'Search settings', 'aria-label': 'Search settings' } });
+    const moveToProj = makeEl('div', { text: 'Move to Project' });
+    const saveImg = makeEl('div', { text: 'Save Image' });
+    const limit5h = makeEl('div', { text: '5-hour usage limit reached' });
+    const menu = makeEl('div', { attrs: { role: 'menu' } });
+    const standalone = makeEl('span', { text: 'Standalone' });
+    const pullReqs = makeEl('span', { text: 'Pull Requests' });
+    const subtitle = makeEl('span', { text: 'Subtitle' });
+    const subtitles = makeEl('span', { text: 'Subtitles' });
+    menu.append(standalone, pullReqs, subtitle, subtitles);
+    const proseStandalone = makeEl('p', { text: 'Standalone' });
+    body.append(forkFolder, forkWorktree, forkedFrom, apiKeys, searchInput, moveToProj, saveImg, limit5h, menu, proseStandalone);
+
+    const translator = i18nCore.createDomTranslator(i18nLocales.resolveLocaleBundle);
+    translator.setLanguage('zh-CN', doc);
+    assert.equal(forkFolder.textContent, '在当前文件夹中分叉');
+    assert.equal(forkWorktree.textContent, '在新 Git 工作树中分叉');
+    assert.equal(forkedFrom.textContent, '分叉自');
+    assert.equal(forkedFrom.getAttribute('aria-label'), '分叉自 Original Chat');
+    assert.equal(apiKeys.textContent, 'API 密钥');
+    assert.equal(searchInput.getAttribute('placeholder'), '搜索设置');
+    assert.equal(moveToProj.textContent, '移动到项目');
+    assert.equal(saveImg.textContent, '保存图片');
+    assert.equal(limit5h.textContent, '已达到 5 小时使用限额');
+    assert.equal(standalone.textContent, '独立对话');
+    assert.equal(pullReqs.textContent, '拉取请求 (PR)');
+    assert.equal(subtitle.textContent, '副标题');
+    assert.equal(subtitles.textContent, '副标题');
+    assert.equal(proseStandalone.textContent, 'Standalone');
+
+    translator.setLanguage('zh-TW', doc);
+    assert.equal(forkFolder.textContent, '在目前資料夾建立分支');
+    assert.equal(apiKeys.textContent, 'API 金鑰');
+    assert.equal(moveToProj.textContent, '移至專案');
+
+    translator.setLanguage('yue', doc);
+    assert.equal(forkFolder.textContent, '喺目前資料夾分叉');
+    assert.equal(limit5h.textContent, '已經到達 5 個鐘使用上限');
+
+    translator.setLanguage('ja', doc);
+    assert.equal(forkFolder.textContent, '現在のフォルダでフォーク');
+    assert.equal(apiKeys.textContent, 'API キー');
+    assert.equal(searchInput.getAttribute('placeholder'), '設定を検索');
+    assert.equal(forkedFrom.getAttribute('aria-label'), 'フォーク元: Original Chat');
+
+    translator.setLanguage('en', doc);
+    assert.equal(forkFolder.textContent, 'Fork in Current Folder');
+    assert.equal(standalone.textContent, 'Standalone');
+    assert.equal(searchInput.getAttribute('placeholder'), 'Search settings');
+    translator.destroy();
+  } finally {
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+  }
+});
+
+test('AGY v2.40.1 sweep translates browser tab mute, scroll to top, seasonal touches, snooze, banked resets, subagent counts, and reverts cleanly', () => {
+  const { doc, body, makeEl, NodeFilter, MutationObserver } = createMiniDom();
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = MutationObserver;
+  try {
+    const muteTab = makeEl('button', { text: 'Mute Tab' });
+    const unmuteTab = makeEl('button', { text: 'Unmute Tab' });
+    const scrollTop = makeEl('button', { text: 'Scroll to Top' });
+    const seasonal = makeEl('div', { text: 'Seasonal touches' });
+    const banked = makeEl('div', { text: 'Banked Resets' });
+    const subagents = makeEl('span', { text: 'Started 3 subagents' });
+    const subCount = makeEl('span', { text: '2 subagents' });
+    const delSide = makeEl('span', { text: 'Delete side question: Why?' });
+    body.append(muteTab, unmuteTab, scrollTop, seasonal, banked, subagents, subCount, delSide);
+
+    const translator = i18nCore.createDomTranslator(i18nLocales.resolveLocaleBundle);
+    translator.setLanguage('zh-CN', doc);
+    assert.equal(muteTab.textContent, '静音标签页');
+    assert.equal(unmuteTab.textContent, '取消静音标签页');
+    assert.equal(scrollTop.textContent, '滚动到顶部');
+    assert.equal(seasonal.textContent, '季节彩蛋');
+    assert.equal(banked.textContent, '已存重置次数');
+    assert.equal(subagents.textContent, '已启动 3 个子智能体');
+    assert.equal(subCount.textContent, '2 个子智能体');
+    assert.equal(delSide.textContent, '删除旁支提问：Why?');
+
+    translator.setLanguage('zh-TW', doc);
+    assert.equal(muteTab.textContent, '將分頁靜音');
+    assert.equal(scrollTop.textContent, '捲動至頂部');
+    assert.equal(subagents.textContent, '已啟動 3 個子代理');
+
+    translator.setLanguage('yue', doc);
+    assert.equal(muteTab.textContent, '靜音分頁');
+    assert.equal(scrollTop.textContent, '碌到最頂');
+    assert.equal(subagents.textContent, '已經開咗 3 個子代理');
+
+    translator.setLanguage('ja', doc);
+    assert.equal(muteTab.textContent, 'タブをミュート');
+    assert.equal(scrollTop.textContent, '一番上へスクロール');
+    assert.equal(subagents.textContent, '3 件のサブエージェントを開始しました');
+
+    translator.setLanguage('en', doc);
+    assert.equal(muteTab.textContent, 'Mute Tab');
+    assert.equal(scrollTop.textContent, 'Scroll to Top');
+    assert.equal(subagents.textContent, 'Started 3 subagents');
+    translator.destroy();
+  } finally {
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+  }
 });

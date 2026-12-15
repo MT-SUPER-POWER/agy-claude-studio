@@ -295,9 +295,12 @@
   function hasLeadingNativeIcon(headerRow) {
     if (!headerRow) return false;
     let cur = headerRow.firstElementChild;
+    while (cur && runtime.isOwnPluginNode(cur)) cur = cur.nextElementSibling;
     for (let depth = 0; depth < 3 && cur; depth += 1) {
+      if (runtime.isOwnPluginNode(cur)) return false;
       if (cur.tagName === 'SVG' || cur.tagName === 'svg' || cur.tagName === 'IMG') return true;
       cur = cur.firstElementChild;
+      while (cur && runtime.isOwnPluginNode(cur)) cur = cur.nextElementSibling;
     }
     return false;
   }
@@ -629,7 +632,7 @@
   }
 
   return {
-    findCollapsibleBodyForTrigger, clearStreamStepVisuals, clearWorkedForSummaries, syncStreamStepVisuals,
+    findCollapsibleBodyForTrigger, findStepHeader, clearStreamStepVisuals, clearWorkedForSummaries, syncStreamStepVisuals,
     syncWorkedForSummaries, syncConversationStyles, noteConversationStyleMutations,
   };
 });

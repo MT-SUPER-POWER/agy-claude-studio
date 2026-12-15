@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { STUDIO_SCRIPT_PARTS } from '../sidecars/studio/server/html-bundle.mjs';
 import cdp from '../src/cdp.js';
 import { readStudioHtml } from '../sidecars/studio/main.mjs';
 import { matchesSelector } from './helpers/mock-dom.mjs';
@@ -13,7 +14,8 @@ function readUiFile(...segments) {
   return fs.readFileSync(path.join(ROOT_DIR, 'sidecars/studio/ui', ...segments), 'utf8');
 }
 
-function createStudioSettingsHarness(initialCfg = {}) {
+function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellModalTree = false, bundle = null, renameConfig = null } = {}) {
+  const missingIdSet = new Set(missingIds);
   const focusCalls = [];
   const apiCalls = [];
   let storedCfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', ...initialCfg };
@@ -107,29 +109,83 @@ function createStudioSettingsHarness(initialCfg = {}) {
 
   const sectionsEl = makeEl('div');
   const toastEl = makeEl('div');
+  toastEl.id = 'toast';
   const docEl = makeEl('html');
   docEl.toggleAttribute = (k, f) => {
     if (f) docEl.setAttribute(k, '');
     else docEl.attrs.delete(k);
   };
   const dummyIds = new Map();
+  const shellEl = makeEl('div');
+  shellEl.className = 'studio-shell';
+  const headerSiblingEl = makeEl('div');
+  headerSiblingEl.className = 'header-card';
+  const panelSettingsEl = makeEl('div');
+  panelSettingsEl.id = 'panel-settings';
+  panelSettingsEl.appendChild(sectionsEl);
+  if (shellModalTree) {
+    const modalEl = makeEl('div');
+    modalEl.id = 'sidebar-chat-risk-modal';
+    modalEl.hidden = true;
+    const cardEl = makeEl('div');
+    cardEl.className = 'risk-modal-card';
+    const listEl = makeEl('div');
+    listEl.id = 'chat-risk-list';
+    const actionsEl = makeEl('div');
+    const cancelEl = makeEl('button');
+    cancelEl.id = 'btn-chat-risk-cancel';
+    const confirmEl = makeEl('button');
+    confirmEl.id = 'btn-chat-risk-confirm';
+    confirmEl.disabled = true;
+    actionsEl.append(cancelEl, confirmEl);
+    cardEl.append(listEl, actionsEl);
+    modalEl.appendChild(cardEl);
+    shellEl.append(headerSiblingEl, panelSettingsEl, modalEl, toastEl);
+    dummyIds.set('sidebar-chat-risk-modal', modalEl);
+    dummyIds.set('chat-risk-list', listEl);
+    dummyIds.set('btn-chat-risk-cancel', cancelEl);
+    dummyIds.set('btn-chat-risk-confirm', confirmEl);
+  }
+  const docListeners = new Map();
   const docRef = {
     documentElement: docEl,
     activeElement: null,
     createElement: makeEl,
     createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt || '') }),
+    addEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    fire(type, ev = {}) {
+      const event = { preventDefault() {}, stopPropagation() {}, ...ev };
+      for (const fn of [...(docListeners.get(type) || [])]) fn(event);
+    },
     getElementById: (id) => {
+      if (missingIdSet.has(id)) return null;
       if (id === 'sections') return sectionsEl;
       if (id === 'toast') return toastEl;
-      if (!dummyIds.has(id)) dummyIds.set(id, makeEl('div'));
+      if (!dummyIds.has(id)) {
+        const node = makeEl(id.startsWith('btn-') ? 'button' : 'div');
+        node.id = id;
+        if (id === 'sidebar-chat-risk-modal') node.hidden = true;
+        dummyIds.set(id, node);
+      }
       return dummyIds.get(id);
     },
   };
 
+  const windowEvents = {};
   let customFetchHandler = null;
   const storageMap = new Map();
   const ctx = vm.createContext({
     Set, Array, Object, Map, JSON, Math, Number, String, Boolean,
+    URL, URLSearchParams, setInterval: () => 1,
     setTimeout: () => 1,
     clearTimeout: () => {},
     document: docRef,
@@ -139,7 +195,8 @@ function createStudioSettingsHarness(initialCfg = {}) {
         setItem: (k, v) => storageMap.set(k, String(v)),
         removeItem: (k) => storageMap.delete(k),
       },
-      addEventListener() {},
+      location: { search: '', origin: 'http://localhost' },
+      addEventListener(type, handler) { windowEvents[type] = handler; },
       sidecar: {
         async fetch(url, opts) {
           if (customFetchHandler) return customFetchHandler(url, opts);
@@ -171,24 +228,41 @@ function createStudioSettingsHarness(initialCfg = {}) {
     buildAiTranslateClearKeyRow: () => makeEl('div'),
   });
 
+  if (bundle) {
+    customFetchHandler = async url => {
+      apiCalls.push(url);
+      if (url === '/api/status') return Response.json({ ok: true, config: storedCfg, cdp: { needsCdpRestart: true } });
+      if (url.startsWith('/api/smart-rename') && renameConfig) return Response.json({ ok: true, config: renameConfig });
+      if (url.startsWith('/api/smart-rename')) return new Response('Missing', { status: 404 });
+      return Response.json({ ok: false });
+    };
+    docRef.querySelector = sel => sectionsEl.querySelector(sel);
+    docRef.querySelectorAll = sel => sectionsEl.querySelectorAll(sel);
+    vm.runInContext(bundle.map(file => readUiFile(...file.split('/').slice(1))).join(''), ctx);
+    return { ctx, apiCalls, sectionsEl, docRef, windowEvents };
+  }
+
   const actionsSrc = readUiFile('scripts', 'actions.js');
   const postActionIdx = actionsSrc.indexOf('    async function postAction(');
   assert.ok(postActionIdx > 0);
   vm.runInContext(
     [
-      ...['localization.js', 'settings-state.js', 'tabs.js', 'theme.js', 'settings-options.js', 'settings-form.js']
+      ...['localization.js', 'settings-state.js', 'tabs.js', 'theme.js', 'smart-rename.js', 'settings-options.js', 'settings-form.js']
         .map((f) => readUiFile('scripts', f)),
       actionsSrc.slice(0, postActionIdx),
     ].join('\n'),
     ctx,
   );
-  vm.runInContext('notifyLoaded = true;', ctx);
+  vm.runInContext('notifyLoaded = true; smartRenameState.loaded = true;', ctx);
   ctx.__initCfg = { ...storedCfg };
   vm.runInContext('currentConfig = __initCfg; renderForm(currentConfig, { force: true });', ctx);
 
   return {
     ctx,
     sectionsEl,
+    toastEl,
+    headerSiblingEl,
+    panelSettingsEl,
     docRef,
     focusCalls,
     apiCalls,
@@ -220,15 +294,18 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
   // Appearance clusters when active
   assert.ok(q('[data-cluster-parent="glassEffect"] [data-row-key="sidebarGlassOpacity"]'));
   assert.ok(q('[data-cluster-parent="composerRestyle"] [data-row-key="placeholderStyle"] .sub-seg-control'));
+  assert.ok(q('[data-cluster-parent="effortSliderStyle"] [data-row-key="effortDockPill"] .switch.is-sub-sm'));
   assert.ok(q('[data-cluster-parent="effortSliderStyle"] [data-row-key="effortAccent"] .switch.is-sub-sm'));
 
   // Efficiency clusters
+  assert.ok(q('[data-cluster-parent="orchestratorSwitch"] [data-row-key="orchestratorCompactIcon"] .switch.is-sub-sm'));
   assert.ok(q('[data-cluster-parent="contextMenus"] [data-row-key="contextMenuTypes"]'));
   assert.ok(q('[data-cluster-parent="compactEnhance"] button.cluster-summary-btn[data-cluster-key="compactEnhance"]'));
 
   // Telemetry clusters
   assert.ok(q('[data-cluster-parent="inlineStats"] button.cluster-summary-btn[data-cluster-key="inlineStats"]'));
   assert.ok(q('[data-cluster-parent="hudTopBar"] [data-row-key="hudTopBarControls"] .sub-chip-row'));
+  assert.ok(q('[data-group-id="telemetry"] [data-row-key="hudPolish"] .switch'));
 
   // Thought auto mode cluster
   assert.ok(q('[data-cluster-parent="thoughtTranslate"] .ai-tr-warn-banner'));
@@ -249,7 +326,14 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
   assert.equal(q('[data-cluster-parent="composerRestyle"]'), null);
   assert.equal(q('[data-row-key="placeholderStyle"]'), null);
   assert.equal(q('[data-cluster-parent="effortSliderStyle"]'), null);
+  assert.equal(q('[data-row-key="effortDockPill"]'), null);
   assert.equal(q('[data-row-key="effortAccent"]'), null);
+  // Cross-page dependency: orchestratorCompactIcon lives in Efficiency and depends on composerRestyle in Appearance,
+  // so turning composerRestyle off keeps it visible and dimmed with a cross-page hint instead of hiding it.
+  const orchCompactRow = q('[data-cluster-parent="orchestratorSwitch"] [data-row-key="orchestratorCompactIcon"]');
+  assert.ok(orchCompactRow, 'cross-page orchestratorCompactIcon stays visible when composerRestyle is off');
+  assert.equal(orchCompactRow.classList.contains('is-dimmed'), true);
+  assert.ok(orchCompactRow.querySelector('.row-desc')?.textContent, 'cross-page dependency hint is rendered');
   assert.equal(q('[data-cluster-parent="hudTopBar"]'), null);
   assert.equal(q('[data-row-key="hudTopBarControls"]'), null);
   assert.equal(q('[data-cluster-parent="thoughtTranslate"]'), null);
@@ -257,6 +341,12 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
   assert.ok(q('[data-row-key="composerRestyle"]'));
   assert.ok(q('[data-row-key="hudTopBar"]'));
   assert.ok(q('[data-row-key="thoughtTranslate"]'));
+
+  // Turning same-page parent orchestratorSwitch OFF collapses orchestratorCompactIcon cleanly
+  await ctx.saveMany({ orchestratorSwitch: false }, 'orchestratorSwitch');
+  await flush();
+  assert.equal(q('[data-cluster-parent="orchestratorSwitch"]'), null);
+  assert.equal(q('[data-row-key="orchestratorCompactIcon"]'), null);
 });
 
 test('inlineStats & compactEnhance collapsible summaries stay collapsed by default, preserve expansion across child saves, and reset on parent OFF', async () => {
@@ -332,7 +422,18 @@ test('inlineStats & compactEnhance collapsible summaries stay collapsed by defau
   compactSummary().fire('click');
   assert.equal(compactSummary().getAttribute('aria-expanded'), 'true');
   assert.ok(compactCluster().querySelector('.cluster-drawer [data-row-key="compactPreset"] select'));
+  assert.equal(compactCluster().querySelector('.cluster-drawer [data-compact-ai-notice="1"]'), null);
   assert.ok(compactCluster().querySelector('.cluster-drawer .compact-preset-box .compact-preset-input'));
+
+  // Switching compactPreset to 'ai' displays the inline token-usage notice; switching away hides it
+  await ctx.saveOne('compactPreset', 'ai');
+  await flush();
+  const aiNoticeEl = compactCluster().querySelector('.cluster-drawer [data-compact-ai-notice="1"]');
+  assert.ok(aiNoticeEl && aiNoticeEl.classList.contains('ai-tr-warn-banner'));
+  assert.match(aiNoticeEl.children[1]?.textContent || '', /Token/);
+  await ctx.saveOne('compactPreset', 'clean');
+  await flush();
+  assert.equal(compactCluster().querySelector('.cluster-drawer [data-compact-ai-notice="1"]'), null);
 
   // 6. resetStudioUiPreferences clears expandedClusters
   ctx.resetStudioUiPreferences();
@@ -619,15 +720,327 @@ test('Precise subtitle deduplication hides redundant .row-desc (preserving hover
   await flush();
   const labsExtRow = sectionsEl.querySelector('[data-group-id="labs"] [data-row-key="sidebarExtensionsSection"]');
   assert.ok(labsExtRow, 'sidebarExtensionsSection renders inside labs when receivePrerelease is true');
-  assert.equal(labsExtRow.querySelector('.row-name')?.textContent, '侧栏 DEMO');
-  assert.equal(labsExtRow.querySelector('.row-desc')?.textContent, '验证中功能，暂不对外开放');
-  assert.ok(labsExtRow.classList.contains('is-dimmed'), 'sidebar DEMO row is dimmed in labs');
+  assert.equal(labsExtRow.querySelector('.row-name')?.textContent, '侧栏 Chat（Gemini）');
+  assert.equal(labsExtRow.querySelector('.row-risk-badge')?.textContent, '风险项', 'Marks sidebar Chat with risk badge');
+  assert.equal(labsExtRow.querySelector('.row-desc')?.textContent, '在左侧栏添加 Chat 入口，点击用内置浏览器打开 Gemini 网页版');
+  assert.equal(labsExtRow.classList.contains('is-dimmed'), false, 'unlocked Labs Chat row is not dimmed');
   const labsCb = labsExtRow.querySelector('input');
-  assert.equal(labsCb.checked, false, 'sidebar DEMO switch stays unchecked');
-  assert.equal(labsCb.disabled, true, 'sidebar DEMO switch is disabled');
-  const savesBefore = apiCalls.length;
+  assert.equal(labsCb.checked, false, 'Labs Chat switch defaults to off');
+  assert.equal(labsCb.disabled, false, 'unlocked Labs Chat switch is enabled');
+
+  // Enabling opens 3-checkbox risk confirmation modal instead of saving immediately
+  const callsBeforeEnable = apiCalls.length;
   labsCb.checked = true;
   labsCb.fire('change');
   await flush();
-  assert.equal(apiCalls.length, savesBefore, 'disabled sidebar DEMO switch ignores change events');
+  assert.equal(apiCalls.length, callsBeforeEnable, 'does not save before all 3 risk acknowledgments are checked');
+  assert.equal(labsCb.checked, false, 'keeps switch off until modal is confirmed');
+  const riskModal = ctx.document.getElementById('sidebar-chat-risk-modal');
+  const riskConfirmBtn = ctx.document.getElementById('btn-chat-risk-confirm');
+  const riskCancelBtn = ctx.document.getElementById('btn-chat-risk-cancel');
+  const riskList = ctx.document.getElementById('chat-risk-list');
+  assert.equal(riskModal.hidden, false, 'risk confirmation modal is visible');
+  const riskBoxes = riskList.querySelectorAll('input');
+  assert.equal(riskBoxes.length, 3, 'renders 3 mandatory risk checkboxes');
+  assert.equal(riskConfirmBtn.disabled, true, 'confirm button starts disabled');
+
+  // Checking only 2 of 3 keeps confirm disabled
+  riskBoxes[0].checked = true;
+  riskBoxes[0].fire('change');
+  riskBoxes[1].checked = true;
+  riskBoxes[1].fire('change');
+  assert.equal(riskConfirmBtn.disabled, true, 'confirm button stays disabled until all 3 boxes are checked');
+
+  // Canceling closes modal without saving
+  riskCancelBtn.fire('click');
+  assert.equal(riskModal.hidden, true, 'cancel closes modal');
+  assert.equal(apiCalls.length, callsBeforeEnable, 'cancel does not save sidebarExtensionsSection');
+
+  // Re-opening resets all 3 boxes; checking all 3 enables confirm and saves true
+  labsCb.checked = true;
+  labsCb.fire('change');
+  assert.equal(riskModal.hidden, false);
+  const freshBoxes = riskList.querySelectorAll('input');
+  assert.equal(freshBoxes.every((b) => b.checked === false), true, 're-opening resets all checkboxes');
+  for (const box of freshBoxes) {
+    box.checked = true;
+    box.fire('change');
+  }
+  assert.equal(riskConfirmBtn.disabled, false, 'confirm button enables once all 3 are checked');
+  riskConfirmBtn.fire('click');
+  await flush();
+  assert.equal(riskModal.hidden, true);
+  assert.deepEqual(apiCalls.at(-1).payload, { key: 'sidebarExtensionsSection', value: true });
+
+  // Turning OFF saves immediately without modal
+  const updatedCb = sectionsEl.querySelector('[data-group-id="labs"] [data-row-key="sidebarExtensionsSection"] input');
+  assert.equal(updatedCb.checked, true);
+  updatedCb.checked = false;
+  updatedCb.fire('change');
+  await flush();
+  assert.equal(riskModal.hidden, true, 'turning OFF does not reopen risk modal');
+  assert.deepEqual(apiCalls.at(-1).payload, { key: 'sidebarExtensionsSection', value: false });
+
+  // Verify all 5 locales define complete sidebarChatRisk copy
+  const allTexts = vm.runInContext('TEXTS', ctx);
+  for (const lang of ['zh-CN', 'zh-TW', 'yue', 'en', 'ja']) {
+    const riskCopy = allTexts[lang]?.sidebarChatRisk;
+    assert.ok(riskCopy?.rowBadge && riskCopy?.modalBadge && riskCopy?.title && riskCopy?.subtitle, `${lang} defines risk modal header`);
+    assert.equal(Array.isArray(riskCopy?.items) && riskCopy.items.length, 3, `${lang} defines 3 risk items`);
+    assert.ok(riskCopy?.footnote && riskCopy?.cancel && riskCopy?.confirm, `${lang} defines risk footer/actions`);
+    assert.ok(riskCopy?.modalUnavailable && riskCopy?.restartRequired, `${lang} defines fail-closed and restart notices`);
+  }
+});
+
+for (const legacy of [true, false]) {
+  test('Studio bootstrap survives ' + (legacy ? 'a pre-rename script list' : 'missing rename routes'), async () => {
+    const bundle = STUDIO_SCRIPT_PARTS.filter(file => !legacy || !file.endsWith('/smart-rename.js'));
+    const { ctx, sectionsEl, docRef, apiCalls, windowEvents } = createStudioSettingsHarness({}, { bundle });
+    await new Promise(setImmediate);
+    vm.runInContext("setActiveTab('settings')", ctx);
+    windowEvents.focus();
+    await vm.runInContext('refreshStatus()', ctx);
+    assert.equal(sectionsEl.querySelector('[data-row-key="smartRenameMenu"]'), null);
+    assert.ok(sectionsEl.querySelector('[data-row-key="compactEnhance"]'));
+    assert.equal(docRef.getElementById('cdp-banner').classList.contains('show'), true);
+    assert.equal(apiCalls.filter(url => url === '/api/smart-rename/read').length, legacy ? 0 : 1);
+  });
+}
+
+test('entering Settings and refocusing the panel both reload external rename preferences', async () => {
+  const renameConfig = { autoMode: 'off' };
+  const { ctx, windowEvents } = createStudioSettingsHarness({}, { bundle: STUDIO_SCRIPT_PARTS, renameConfig });
+  await new Promise(setImmediate);
+  renameConfig.autoMode = 'turn1';
+  vm.runInContext("setActiveTab('settings')", ctx);
+  await new Promise(setImmediate);
+  assert.equal(vm.runInContext('smartRenameState.autoMode', ctx), 'turn1');
+  renameConfig.autoMode = 'turn2';
+  windowEvents.focus();
+  await new Promise(setImmediate);
+  assert.equal(vm.runInContext('smartRenameState.autoMode', ctx), 'turn2');
+});
+
+test('rename selects save in place with independent drafts, focus and localized feedback', async () => {
+  const { ctx, setCustomFetchHandler, sectionsEl, docRef, flush } = createStudioSettingsHarness();
+  const stored = { autoMode: 'turn2', promptPreset: 'verb', customPrompt: '' };
+  const writes = [];
+  let reject = false;
+  setCustomFetchHandler(async (url, options) => {
+    if (url.endsWith('/save')) {
+      const patch = JSON.parse(options.body);
+      writes.push(patch);
+      if (reject) return Response.json({ ok: false }, { status: 409 });
+      Object.assign(stored, patch);
+    }
+    return Response.json({ ok: true, config: stored, presetPrompts: { verb: 'Default prompt', topic: 'Topic prompt' } });
+  });
+  vm.runInContext("smartRenameState.loaded = false; showToast = (message, kind) => { globalThis.toastKind = kind; };", ctx);
+  const q = sel => sectionsEl.querySelector(sel);
+  const rename = () => q('[data-cluster-parent="smartRenameMenu"]');
+  const compact = () => q('[data-cluster-parent="compactEnhance"] .compact-preset-input');
+  const timing = () => rename().querySelector('[data-row-key="smartRenameAutoMode"] select');
+  const preset = () => rename().querySelector('[data-row-key="smartRenamePreset"] select');
+  const prompt = () => rename().querySelector('.smart-rename-input');
+  const save = () => rename().querySelector('.smart-rename-save');
+  q('[data-cluster-parent="compactEnhance"] .cluster-summary-btn').fire('click');
+  q('[data-row-key="smartRenameMenu"] .row-label').fire('click');
+  assert.equal(timing().disabled, true);
+  await vm.runInContext('updateSmartRenameConfig()', ctx);
+  assert.equal(timing().value, 'turn2');
+  const notice = () => rename().querySelector('.smart-rename-notice');
+  assert.equal(notice().hidden, false);
+  assert.match(notice().textContent, /Hydrogen/);
+  assert.match(notice().textContent, /权限/);
+  for (const lang of ['zh-CN', 'zh-TW', 'yue', 'en', 'ja']) {
+    const autoNotice = vm.runInContext("TEXTS['" + lang + "'].subCluster.smartRename.autoNotice", ctx);
+    assert.equal(typeof autoNotice, 'string', `${lang} autoNotice is a string`);
+    assert.ok(autoNotice.trim().length > 0, `${lang} autoNotice is non-empty`);
+    assert.match(autoNotice, /Hydrogen/, `${lang} autoNotice mentions Hydrogen`);
+    assert.match(autoNotice, /临时|臨時|temporary|一時的/, `${lang} autoNotice mentions temporary chat`);
+    assert.match(autoNotice, /权限|權限|permissions|権限/, `${lang} autoNotice mentions host tool permissions`);
+    assert.match(autoNotice, /删除|刪除|deleted|削除/, `${lang} autoNotice mentions auto deletion`);
+  }
+  assert.equal(rename().querySelector('.sub-seg-control'), null);
+  assert.equal(prompt().value, 'Default prompt');
+  assert.equal(save().disabled, true);
+  const compactDraft = compact();
+  compactDraft.value = 'Independent compact draft';
+  compactDraft.fire('input');
+  const mode = timing();
+  mode.focus();
+  mode.value = 'turn1';
+  mode.fire('change');
+  await flush();
+  assert.deepEqual(writes, [{ autoMode: 'turn1' }]);
+  assert.equal(timing(), mode);
+  assert.equal(docRef.activeElement, mode);
+  assert.equal(mode.value, 'turn1');
+  assert.equal(compact(), compactDraft);
+  assert.equal(compact().value, 'Independent compact draft');
+  assert.equal(ctx.toastKind, 'ok');
+
+  prompt().value = 'My title format';
+  prompt().fire('input');
+  const summary = () => rename().querySelector('.cluster-summary-btn');
+  summary().focus();
+  summary().fire('click');
+  assert.equal(docRef.activeElement, summary());
+  assert.equal(prompt(), null);
+  summary().fire('click');
+  assert.equal(prompt().value, 'My title format');
+  reject = true;
+  const picker = preset();
+  picker.focus();
+  picker.value = 'topic';
+  picker.fire('change');
+  await flush();
+  assert.equal(ctx.toastKind, 'err');
+  assert.equal(picker.value, 'verb');
+  assert.equal(docRef.activeElement, picker);
+  assert.equal(prompt().value, 'My title format');
+  assert.equal(save().disabled, false);
+  reject = false;
+  picker.value = 'topic';
+  picker.fire('change');
+  await flush();
+  assert.equal(picker.value, 'topic');
+  assert.equal(prompt().value, 'My title format');
+  stored.autoMode = 'off';
+  await vm.runInContext('updateSmartRenameConfig()', ctx);
+  assert.equal(notice().hidden, true);
+  assert.equal(timing().value, 'off');
+  assert.equal(prompt().value, 'My title format');
+  prompt().focus();
+  prompt().fire('keydown', { ctrlKey: true, key: 'Enter' });
+  await flush();
+  assert.deepEqual(writes.at(-1), { promptPreset: 'custom', customPrompt: 'My title format' });
+  assert.equal(docRef.activeElement, prompt());
+  assert.equal(save().disabled, true);
+  prompt().value = 'Draft to discard';
+  prompt().fire('input');
+  vm.runInContext('resetStudioUiPreferences()', ctx);
+  assert.equal(vm.runInContext('smartRenameState.draftValue', ctx), null);
+  assert.equal(vm.runInContext("expandedClusters.has('smartRenameMenu')", ctx), false);
+});
+
+test('Risk confirmation modal fails closed when DOM is missing, traps Tab/Shift+Tab with inert siblings, and guides restart on old backend rejection', async () => {
+  // 1. Missing modal DOM fails closed: keeps checkbox off, does NOT call /api/config, shows reload toast
+  const missingHarness = createStudioSettingsHarness(
+    { receivePrerelease: true, sidebarExtensionsSection: false, language: 'zh-CN' },
+    { missingIds: ['sidebar-chat-risk-modal'] }
+  );
+  const missingCb = missingHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input');
+  assert.ok(missingCb);
+  missingCb.checked = true;
+  missingCb.fire('change');
+  await missingHarness.flush();
+  assert.equal(missingCb.checked, false, 'switch stays unchecked when risk modal DOM is missing');
+  assert.equal(missingHarness.apiCalls.length, 0, 'must fail closed and never save sidebarExtensionsSection=true without modal');
+  assert.match(missingHarness.toastEl.textContent, /重新加载|Studio/);
+  assert.equal(missingHarness.toastEl.classList.contains('is-err'), true);
+
+  // Missing inner controls (e.g. confirm button) also fails closed
+  const partialHarness = createStudioSettingsHarness(
+    { receivePrerelease: true, sidebarExtensionsSection: false, language: 'en' },
+    { missingIds: ['btn-chat-risk-confirm'] }
+  );
+  const partialCb = partialHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input');
+  partialCb.checked = true;
+  partialCb.fire('change');
+  await partialHarness.flush();
+  assert.equal(partialCb.checked, false);
+  assert.equal(partialHarness.apiCalls.length, 0);
+  assert.match(partialHarness.toastEl.textContent, /Reload/i);
+
+  // 2. Full shell DOM: inert applied on background siblings, Tab/Shift+Tab trapped inside modal, focus restored only if connected
+  const trapHarness = createStudioSettingsHarness(
+    { receivePrerelease: true, sidebarExtensionsSection: false, language: 'en' },
+    { shellModalTree: true }
+  );
+  const trapCb = trapHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input');
+  trapCb.isConnected = true;
+  trapCb.checked = true;
+  trapCb.fire('change');
+  await trapHarness.flush();
+
+  const modal = trapHarness.docRef.getElementById('sidebar-chat-risk-modal');
+  const list = trapHarness.docRef.getElementById('chat-risk-list');
+  const cancelBtn = trapHarness.docRef.getElementById('btn-chat-risk-cancel');
+  const confirmBtn = trapHarness.docRef.getElementById('btn-chat-risk-confirm');
+  const boxes = list.querySelectorAll('input');
+
+  assert.equal(modal.hidden, false);
+  assert.equal(trapHarness.headerSiblingEl.hasAttribute('inert'), true, 'marks background header inert');
+  assert.equal(trapHarness.panelSettingsEl.hasAttribute('inert'), true, 'marks background settings panel inert');
+  assert.equal(trapHarness.toastEl.hasAttribute('inert'), false, 'toast remains unaffected');
+  assert.equal(trapHarness.docRef.activeElement, boxes[0], 'initial focus lands on first checkbox');
+
+  // Shift+Tab on first checkbox wraps to cancelBtn (since confirmBtn is disabled)
+  let prevented = false;
+  trapHarness.docRef.fire('keydown', { key: 'Tab', shiftKey: true, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(trapHarness.docRef.activeElement, cancelBtn, 'Shift+Tab wraps to last enabled focusable (cancelBtn)');
+
+  // Tab on cancelBtn wraps back to first checkbox while confirmBtn is disabled
+  prevented = false;
+  trapHarness.docRef.fire('keydown', { key: 'Tab', shiftKey: false, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(trapHarness.docRef.activeElement, boxes[0], 'Tab wraps from cancelBtn back to first checkbox');
+
+  // Once all 3 boxes are checked, confirmBtn becomes enabled and joins the Tab wrap cycle
+  for (const box of boxes) {
+    box.checked = true;
+    box.fire('change');
+  }
+  assert.equal(confirmBtn.disabled, false);
+  boxes[0].focus();
+  trapHarness.docRef.fire('keydown', { key: 'Tab', shiftKey: true });
+  assert.equal(trapHarness.docRef.activeElement, confirmBtn, 'Shift+Tab wraps to enabled confirmBtn');
+  trapHarness.docRef.fire('keydown', { key: 'Tab', shiftKey: false });
+  assert.equal(trapHarness.docRef.activeElement, boxes[0], 'Tab wraps from confirmBtn back to first checkbox');
+
+  // Escape closes modal, clears inert, and restores focus to connected trigger
+  trapHarness.docRef.fire('keydown', { key: 'Escape' });
+  assert.equal(modal.hidden, true);
+  assert.equal(trapHarness.headerSiblingEl.hasAttribute('inert'), false, 'restores inert on close');
+  assert.equal(trapHarness.panelSettingsEl.hasAttribute('inert'), false, 'restores inert on close');
+  assert.equal(trapHarness.docRef.activeElement, trapCb, 'restores focus to connected trigger');
+
+  // Reopen and detach trigger -> closing must NOT focus a disconnected trigger
+  trapCb.checked = true;
+  trapCb.fire('change');
+  trapCb.isConnected = false;
+  const focusCountBeforeClose = trapHarness.focusCalls.length;
+  trapHarness.docRef.fire('keydown', { key: 'Escape' });
+  assert.equal(modal.hidden, true);
+  assert.equal(trapHarness.focusCalls.length, focusCountBeforeClose, 'does not focus detached activeRiskModalTrigger');
+
+  // 3. Mixed-version old Sidecar backend rejecting sidebarExtensionsSection=true shows restart guidance
+  trapHarness.setCustomFetchHandler(async (url, opts) => {
+    const payload = JSON.parse(opts.body);
+    trapHarness.apiCalls.push({ url, payload });
+    return {
+      ok: true,
+      json: async () => ({
+        ok: false,
+        applied: [],
+        rejected: ['sidebarExtensionsSection'],
+        config: { ...cdp.DEFAULT_CONFIG, language: 'en', receivePrerelease: true, sidebarExtensionsSection: false },
+      }),
+    };
+  });
+  const liveCb = trapHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input');
+  liveCb.checked = true;
+  liveCb.fire('change');
+  for (const box of list.querySelectorAll('input')) {
+    box.checked = true;
+    box.fire('change');
+  }
+  confirmBtn.fire('click');
+  await trapHarness.flush();
+  assert.equal(modal.hidden, true);
+  assert.match(trapHarness.toastEl.textContent, /Restart Antigravity/i, 'shows friendly restart guidance instead of generic invalid error');
+  assert.equal(trapHarness.toastEl.classList.contains('is-err'), true);
+  assert.equal(trapHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input').checked, false);
 });

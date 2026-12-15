@@ -1,8 +1,12 @@
     const HUD_CHILD_KEYS = new Set([
       'inlineStats',
+      'footerLayout',
+      'cacheTtlHint',
       'ringMode',
+      'quotaCycleMode',
       'quotaRingStyle',
       'nativeContextRing',
+      'ringOrder',
       'turnBadges',
       'hudTopBar',
       'hudTopBarMode',
@@ -10,6 +14,7 @@
       'hudTopBarQuotaLabel',
       'hudBottomBar',
       'hudRimProgress',
+      'hudPolish',
     ]);
 
     const SUB_ROW_KEYS = new Set();
@@ -31,6 +36,8 @@
         dev: '丢弃冗长的工具输入输出、大段源码原文、完整 diff 与命令/测试日志、已完成任务的试错过程，以及已处理完的截图/视频细节（仅留结论；若属当前未完任务，先提炼关键视觉缺陷与位置）；完整保留核心技术架构、关键文件路径与接口/符号契约、当前分支/worktree 及未提交改动与验证状态、报错根因、已证伪的假设（避免重复排查）与踩坑红线、进行中实现细节及剩余待办。压缩完成后仅简短确认当前现场并等待下一步指示，不要自动开工或将摘要重附的历史截图/附件当作新请求。',
         continue: '丢弃冗长的工具输入输出与日志、已完成任务的试错过程，以及已处理完的图片/视频等大附件细节（仅留结论；若属当前未完任务，先提炼关键要点）；完整保留核心架构、硬约束与用户偏好/否决项，以及被打断任务的精确断点现场（已完成与进行中进度、关键文件路径、未提交改动、未决报错与下一步具体动作）和剩余待办。压缩完成后无需复述确认，直接衔接断点继续执行未完成的工作（忽略摘要重附的已处理历史截图/附件，仅在存在必须用户拍板的阻塞项时停下）。',
         handoff: '丢弃已结案任务的排查过程、旧报错、历史试错、工具输出与中间草稿，以及已处理完的图片/视频附件细节（已结案事项统一压缩为 1–3 行归档结论）；仅保留最新仓库与环境基线（分支、commit、运行态）、长期架构与用户偏好/红线，以及尚未开始的后续待办。压缩完成后仅简短确认当前干净基线并等待新任务指示，不要自动开工，也不要重提已结案事项或将摘要重附的历史截图/附件当作新请求。',
+        ai: '请不要调用任何工具或修改文件，直接结合当前对话上下文，为我量身定制一段 /compact 压缩提示词：先用 2–3 行简述本次准备丢弃的内容与重点保留的现场，再将最终压缩提示词原样放在一个语言标识为 `compact-prompt` 的代码块中（不要在代码块内加 `/compact` 前缀，控制在 180–350 字，末尾注明“压缩完成后仅简短确认并等待下一步指示，不要自动开工或将摘要重附的历史截图/附件当作新请求”）。',
+        aiNotice: '先由当前模型生成一轮定制压缩方案，确认后再执行 /compact，会额外消耗一次对话 Token。',
         placeholder: '输入你希望点击 /compact 后自动填入的压缩要求…',
         hint: '直接修改上方文字并点保存，会自动切为「自定义文案」',
         saveBtn: '保存文案',
@@ -40,6 +47,8 @@
         dev: '略過冗長的工具輸入輸出、大段原始碼全文、完整 diff 與指令/測試日誌、已完成任務的試錯過程，以及已處理完的截圖/影片細節（僅留結論；若屬目前未完任務，先提煉關鍵視覺缺陷與位置）；完整保留核心技術架構、關鍵檔案路徑與介面/符號契約、目前分支/worktree 及未提交改動與驗證狀態、報錯根因、已證偽的假設（避免重複排查）與踩坑紅線、進行中實作細節及剩餘待辦。壓縮完成後僅簡短確認目前現場並等待下一步指示，不要自動開工或將摘要重附的歷史截圖/附件當作新請求。',
         continue: '略過冗長的工具輸入輸出與日誌、已完成任務的試錯過程，以及已處理完的圖片/影片等大附件細節（僅留結論；若屬目前未完任務，先提煉關鍵要點）；完整保留核心架構、硬約束與使用者偏好/否決項，以及被打斷任務的精確斷點現場（已完成與進行中進度、關鍵檔案路徑、未提交改動、未決報錯與下一步具體動作）與剩餘待辦。壓縮完成後無需複述確認，直接銜接斷點繼續執行未完成的工作（忽略摘要重附的已處理歷史截圖/附件，僅在存在必須使用者拍板的阻塞項時停下）。',
         handoff: '略過已結案任務的排查過程、舊報錯、歷史試錯、工具輸出與中間草稿，以及已處理完的圖片/影片附件細節（已結案事項統一壓縮為 1–3 行歸檔結論）；僅保留最新倉庫與環境基線（分支、commit、執行態）、長期架構與使用者偏好/紅線，以及尚未開始的後續待辦。壓縮完成後僅簡短確認目前乾淨基線並等待新任務指示，不要自動開工，也不要重提已結案事項或將摘要重附的歷史截圖/附件當作新請求。',
+        ai: '請不要呼叫任何工具或修改檔案，直接結合目前對話上下文，為我量身訂製一段 /compact 壓縮提示詞：先用 2–3 行簡述本次準備略過的內容與重點保留的現場，再將最終壓縮提示詞原樣放在一個語言標識為 `compact-prompt` 的程式碼區塊中（不要在區塊內加 `/compact` 前綴，控制在 180–350 字，末尾註明「壓縮完成後僅簡短確認並等待下一步指示，不要自動開工或將摘要重附的歷史截圖/附件當作新請求」）。',
+        aiNotice: '先由目前模型生成一輪訂製壓縮方案，確認後再執行 /compact，會額外消耗一次對話 Token。',
         placeholder: '輸入點擊 /compact 後希望自動填入的壓縮要求…',
         hint: '直接修改上方文字並點儲存，會自動切為「自訂文案」',
         saveBtn: '儲存文案',
@@ -49,6 +58,8 @@
         dev: '丟走冗長嘅工具輸入輸出、大段源碼原文、完整 diff 同指令/測試日誌、已完成任務嘅試錯過程，同埋已處理完嘅截圖/影片細節（只留結論；如果屬於而家未完任務，先提煉關鍵視覺缺陷同位置）；完整保留核心技術架構、關鍵檔案路徑同介面/符號契約、目前分支/worktree 及未提交改動同驗證狀態、報錯根因、已證偽嘅假設（避免重複排查）同踩坑紅線、進行中實作細節及剩餘待辦。壓縮完成後淨係簡短確認而家現場再等下一步指示，唔好自動開工或者將摘要重附嘅歷史截圖/附件當成新請求。',
         continue: '丟走冗長嘅工具輸入輸出同日誌、已完成任務嘅試錯過程，同埋已處理完嘅圖片/影片等大附件細節（只留結論；如果屬於而家未完任務，先提煉關鍵要點）；完整保留核心架構、硬約束同用戶偏好/否決項，同埋被打斷任務嘅精確斷點現場（已完成同進行中進度、關鍵檔案路徑、未提交改動、未決報錯同下一步具體動作）同剩餘待辦。壓縮完成後唔使重複確認，直接駁返斷點繼續做未完成嘅工作（忽略摘要重附嘅已處理歷史截圖/附件，淨係喺有一定要用戶拍板嘅阻塞項先停低）。',
         handoff: '丟走已結案任務嘅排查過程、舊報錯、歷史試錯、工具輸出同中間草稿，同埋已處理完嘅圖片/影片附件細節（已結案事項統一壓縮成 1–3 行歸檔結論）；只保留最新倉庫同環境基線（分支、commit、運行態）、長期架構同用戶偏好/紅線，同埋未開始嘅後續待辦。壓縮完成後淨係簡短確認而家乾淨基線再等新任務指示，唔好自動開工，亦唔好重提已結案事項或者將摘要重附嘅歷史截圖/附件當成新請求。',
+        ai: '請唔好呼叫任何工具或者改檔案，直接結合而家對話上下文，幫我度身訂造一段 /compact 壓縮提示詞：先用 2–3 行簡述今次準備丟走嘅內容同重點保留嘅現場，再將最終壓縮提示詞原樣放喺一個語言標識做 `compact-prompt` 嘅程式碼區塊入面（唔好喺區塊入面加 `/compact` 前綴，控制喺 180–350 字，結尾寫明「壓縮完成後淨係簡短確認再等下一步指示，唔好自動開工或者將摘要重附嘅歷史截圖/附件當成新請求」）。',
+        aiNotice: '會先由而家個模型生成一輪度身壓縮方案，確認後先執行 /compact，會額外消耗一次對話 Token。',
         placeholder: '輸入撳 /compact 之後想自動填入嘅壓縮要求…',
         hint: '直接改上面段字再撳儲存，會自動轉做「自訂文案」',
         saveBtn: '儲存文案',
@@ -58,6 +69,8 @@
         dev: 'Drop verbose tool I/O, raw file dumps, full diffs/logs, finished trial-and-error, and processed screenshot/video details (conclusions only; for active tasks, extract visual defects/locations first). Preserve core architecture, key paths and symbol/API contracts, branch/worktree, uncommitted changes, verification status, error root causes, ruled-out hypotheses (do not re-test), pitfalls/redlines, active details, and open TODOs. After compaction, briefly confirm state and wait; do not auto-start or treat re-attached screenshots/attachments as new requests.',
         continue: 'Drop verbose tool I/O/logs, finished-task trial-and-error, and processed image/video details (keep conclusions only; for active unfinished tasks, extract key points first). Preserve core architecture, hard constraints, user preferences/rejected options, the interrupted task checkpoint (completed/in-progress status, key paths, uncommitted changes, open errors, exact next action), and remaining TODOs. After compaction, resume immediately from the checkpoint without recapping (ignore re-attached processed screenshots/attachments; pause only for blockers needing user approval).',
         handoff: 'Drop closed-task troubleshooting, resolved errors, past trial-and-error, tool outputs, drafts, and processed image/video details (condense completed work into 1–3 archive lines). Keep only the latest repo/runtime baseline (branch, commit, active state), long-term architecture, user preferences/redlines, and unstarted TODOs. After compaction, briefly confirm the clean baseline and wait for the next task; do not auto-start, revisit closed items, or treat re-attached prior screenshots/attachments as new requests.',
+        ai: 'Do not call any tools or edit files. Based on this conversation, tailor a /compact directive for me: first summarize in 2–3 brief lines what to drop and what active context to keep, then output the final compaction prompt verbatim inside a fenced code block tagged `compact-prompt` (omit any leading `/compact` prefix, keep it around 120–240 words, and end with: "After compaction, briefly confirm and wait for instructions; do not auto-start work or treat re-attached prior screenshots/attachments as new requests.").',
+        aiNotice: 'Asks the active model to draft a tailored plan before running /compact, using an extra turn of tokens.',
         placeholder: 'Enter the compaction directive to pre-fill after clicking /compact…',
         hint: 'Editing and saving switches automatically to Custom Prompt',
         saveBtn: 'Save Prompt',
@@ -67,6 +80,8 @@
         dev: '冗長なツール入出力、長大なソース全文、完全な diff やコマンド・テストログ、完了済みタスクの試行錯誤、処理済みのスクショ・動画の詳細を省き（結論のみ保持；進行中の未完タスクは重要な視覚課題と箇所を先に抽出）、中核技術アーキテクチャ、主要ファイルパスとシンボル/API契約、現在のブランチ/worktree・未コミット変更と検証状況、エラー根本原因、棄却済みの仮説（再検証しない）・既知の落とし穴・厳守制約、進行中の実装詳細と残りTODOを完全に残してください。圧縮完了後は現在の状態を簡潔に確認して次の指示を待ち、自動で作業を始めたり、要約に再添付された過去のスクショ・添付を新規依頼として扱わないでください。',
         continue: '冗長なツール入出力とログ、完了済みタスクの試行錯誤、処理済みの画像・動画など大容量添付の詳細を省き（結論のみ保持；進行中の未完タスクは要点を先に抽出）、中核アーキテクチャ、厳守制約とユーザー好み・却下案、中断中タスクの正確な再開ポイント（完了・進行状況、主要ファイルパス、未コミット変更、未解決エラーと具体的な次の手）および残りTODOを完全に保持してください。圧縮完了後は復唱や確認で止まらず（要約に再添付された処理済みスクショ・添付は無視）、ユーザー判断が必須なブロッカーがない限り、中断地点から直ちに作業を再開してください。',
         handoff: '完了済みタスクの調査過程、解決済みエラー、過去の試行錯誤、ツール出力や途中ドラフト、および処理済みの画像・動画添付の詳細を省き（完了事項は 1〜3 行の記録に要約）、最新のリポジトリ・実行環境の基準状態（ブランチ、commit、稼働状態）、長期アーキテクチャ、ユーザー好み・厳守制約、および未着手の残りTODOのみ保持してください。圧縮完了後は現在の基準状態を簡潔に確認して新しい指示を待ち、自動で作業を始めたり、完了事項や要約に再添付された過去のスクショ・添付を蒸し返さないでください。',
+        ai: 'ツール呼び出しやファイル編集は行わず、現在の会話文脈に合わせて最適な /compact 圧縮指示を作成してください。最初に省く内容と残す要点を 2〜3 行で簡潔に示し、最終的な圧縮指示本文のみを言語タグ `compact-prompt` のコードブロック内に出力してください（先頭に `/compact` は付けず 180〜350 文字程度、末尾に「圧縮完了後は簡潔な確認のみ返して次の指示を待ち、自動で作業を始めたり要約に再添付された過去のスクショ・添付を新規依頼として扱わないでください。」を明記）。',
+        aiNotice: '現在のモデルで圧縮案を 1 ターン生成し、確認後に /compact を実行します（追加でトークンを消費します）。',
         placeholder: '/compact 押下後に自動入力する圧縮指示を入力…',
         hint: '編集して保存すると自動的に「カスタム」に切り替わります',
         saveBtn: '指示を保存',
@@ -108,13 +123,13 @@
         id: 'basics',
         iconKey: 'basics',
         titleKey: 'grpBasics',
-        keys: ['pinRightPane', 'palette', 'homeLayout', 'sidebarCompact'],
+        keys: ['pinRightPane', 'palette', 'homeLayout', 'sidebarCompact', 'workingDots'],
       },
       {
         id: 'appearance',
         iconKey: 'appearance',
         titleKey: 'grpAppearance',
-        keys: ['glassEffect', 'sidebarGlassOpacity', 'composerRestyle', 'placeholderStyle', 'sidebarRestyle', 'sidebarPolish', 'sidebarEmptyCollapse', 'logoInk', 'periodicSelector', 'effortSliderStyle', 'effortAccent'],
+        keys: ['glassEffect', 'sidebarGlassOpacity', 'composerRestyle', 'placeholderStyle', 'sidebarRestyle', 'sidebarPolish', 'sidebarEmptyCollapse', 'logoInk', 'periodicSelector', 'effortSliderStyle', 'effortDockPill', 'effortAccent'],
         subgroups: [
           { beforeKey: 'glassEffect', titleKey: 'subSurfaceSkin' },
           { beforeKey: 'periodicSelector', titleKey: 'subModelWidgets' },
@@ -130,7 +145,7 @@
         id: 'efficiency',
         iconKey: 'efficiency',
         titleKey: 'grpEfficiency',
-        keys: ['compactChatLayout', 'stepTimelineStyle', 'workedForSummary', 'orchestratorSwitch', 'toolbarPluginPin', 'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu', 'windowUnreadBadge', 'conversationFork', 'quotaAutoRetry', 'compactEnhance', 'compactPreset'],
+        keys: ['compactChatLayout', 'stepTimelineStyle', 'workedForSummary', 'orchestratorSwitch', 'orchestratorCompactIcon', 'toolbarPluginPin', 'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu', 'windowUnreadBadge', 'conversationFork', 'quotaAutoRetry', 'compactEnhance', 'compactPreset', 'smartRenameMenu'],
         subgroups: [
           { beforeKey: 'compactChatLayout', titleKey: 'subReadingClarity' },
           { beforeKey: 'orchestratorSwitch', titleKey: 'subWorkflowTools' },
@@ -146,7 +161,7 @@
         id: 'telemetry',
         iconKey: 'telemetry',
         titleKey: 'grpTelemetry',
-        keys: ['usageStatsEnabled', 'inlineStats', 'ringMode', 'quotaRingStyle', 'nativeContextRing', 'turnBadges', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress'],
+        keys: ['usageStatsEnabled', 'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish'],
       },
       {
         id: 'thought',
@@ -182,13 +197,33 @@
       'compactPreset',
       'language',
       'translationDepth',
+      'footerLayout',
       'ringMode',
+      'quotaCycleMode',
       'quotaRingStyle',
+      'ringOrder',
       'hudTopBar',
       'hudBottomBar',
       'hudRimProgress',
       'thoughtAutoExpand',
     ]);
+
+    const smartRenameState = {
+      loaded: false,
+      loading: false,
+      loadFailed: false,
+      autoMode: 'off',
+      promptPreset: 'verb',
+      customPrompt: '',
+      presetPrompts: null,
+      draftDirty: false,
+      draftValue: null,
+    };
+
+    function clearSmartRenameDraft() {
+      smartRenameState.draftDirty = false;
+      smartRenameState.draftValue = null;
+    }
 
     const ALL_SETTINGS_GROUP_IDS = ['basics', 'appearance', 'motion', 'efficiency', 'translation', 'telemetry', 'thought', 'notify', 'updates', 'labs'];
     const SETTINGS_RAIL_DIVIDER_BEFORE = new Set(['telemetry']);

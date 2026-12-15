@@ -601,6 +601,7 @@
         quotaInfo: activeQuota,
         draftTokens: draftEst.tokens,
         ringMode: resolveEffectiveRingMode(runtime.cfg.ringMode),
+        quotaCycleMode: runtime.cfg.inlineStats !== false ? (runtime.cfg.quotaCycleMode || 'auto') : 'auto',
         knownLimits: knownMax > 0 ? { maxContextTokens: knownMax } : null,
       });
       // Normalized quota data is cached; countdown text must follow the current time.
@@ -675,19 +676,99 @@
     return false;
   }
 
-  function getNonIconText(root) {
-    if (!root) return '';
+  const BLOCK_TAGS = new Set([
+    'P', 'DIV', 'LI', 'BLOCKQUOTE', 'PRE', 'TR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+  ]);
+
+  function isNodeWithin(parent, child) {
+    if (!parent || !child) return false;
+    if (parent === child) return true;
+    if (typeof parent.contains === 'function') {
+      try { return Boolean(parent.contains(child)); } catch {}
+    }
+    let cur = child;
+    while (cur) {
+      if (cur === parent) return true;
+      cur = cur.parentElement || cur.parentNode || null;
+    }
+    return false;
+  }
+
+  function getNonIconTextExcluding(root, excludedSet) {
+    if (!root || (excludedSet && excludedSet.has(root))) return '';
     if (root.nodeType === 3) return String(root.nodeValue || '');
     if (isIconLigatureNode(root)) return '';
+    if (root.nodeType === 1 && String(root.tagName || '').toUpperCase() === 'BR') return '\n';
     const kids = root.childNodes || root.children || [];
     if (!kids || kids.length === 0) {
       return String(root.textContent || '');
     }
     let out = '';
+    let prevWasBlock = false;
     for (let i = 0; i < kids.length; i++) {
-      out += getNonIconText(kids[i]);
+      const child = kids[i];
+      if (excludedSet && excludedSet.has(child)) continue;
+      const part = getNonIconTextExcluding(child, excludedSet);
+      if (!part) continue;
+      const isBlock = child?.nodeType === 1 && BLOCK_TAGS.has(String(child.tagName || '').toUpperCase());
+      if (out && (isBlock || prevWasBlock) && !/\s$/.test(out) && !/^\s/.test(part)) {
+        out += '\n';
+      }
+      out += part;
+      prevWasBlock = isBlock;
     }
     return out;
+  }
+
+  function getNonIconText(root) {
+    return getNonIconTextExcluding(root, null);
+  }
+
+  function hasNonWhitespaceTextBeforeNode(root, targetNode) {
+    if (!root || !targetNode) return false;
+    let found = false;
+    let sawText = false;
+    const walk = (node) => {
+      if (!node || found || sawText) return;
+      if (node === targetNode) {
+        found = true;
+        return;
+      }
+      if (node.nodeType === 3) {
+        if (normalizeComposerWhitespace(node.nodeValue) !== '') sawText = true;
+        return;
+      }
+      if (isIconLigatureNode(node)) return;
+      const kids = node.childNodes || node.children || [];
+      if (!kids || kids.length === 0) {
+        if (
+          String(node.tagName || '').toUpperCase() !== 'BR' &&
+          normalizeComposerWhitespace(node.textContent) !== ''
+        ) {
+          sawText = true;
+        }
+        return;
+      }
+      for (let i = 0; i < kids.length; i++) {
+        walk(kids[i]);
+        if (found || sawText) return;
+      }
+    };
+    walk(root);
+    return found ? sawText : true;
+  }
+
+  function collectTopLevelDecorators(ed) {
+    if (!ed || typeof ed.querySelectorAll !== 'function') return [];
+    const raw = Array.from(ed.querySelectorAll('[data-lexical-decorator="true"], [data-chip]') || []);
+    if (raw.length > 0) {
+      return raw.filter((el) => !raw.some((other) => other !== el && isNodeWithin(other, el)));
+    }
+    const bdis = Array.from(ed.querySelectorAll('bdi') || []).filter((b) => {
+      const cmd = cleanCompactCmd(getNonIconText(b));
+      return cmd === 'compact' || cmd === 'btw';
+    });
+    return bdis;
   }
 
   function parseSlashMentionPayload(node) {
@@ -764,6 +845,68 @@
     return String(str || '').replace(/[\u200B\uFEFF\u00A0]/g, ' ').replace(/\s+/g, ' ').trim();
   }
 
+  const recentFilledCompactByEditor = new WeakMap();
+
+  function resolveEditorConvoId(ed) {
+    if (!ed) return '';
+    try {
+      return resolveElementConversationId(ed) || '';
+    } catch {
+      return '';
+    }
+  }
+
+  function rememberFilledCompactPlan(ed, text, { hasCompactChip = true, convoId = '' } = {}) {
+    if (!ed || typeof ed !== 'object') return;
+    const norm = normalizeComposerWhitespace(text);
+    if (!norm) {
+      recentFilledCompactByEditor.delete(ed);
+      return;
+    }
+    recentFilledCompactByEditor.set(ed, {
+      convoId: convoId || resolveEditorConvoId(ed),
+      text: norm,
+      hasCompactChip: Boolean(hasCompactChip),
+    });
+  }
+
+  function getRecentFilledCompactForEditor(ed) {
+    if (!ed || typeof ed !== 'object') return null;
+    const rec = recentFilledCompactByEditor.get(ed);
+    if (!rec) return null;
+    const curConvoId = resolveEditorConvoId(ed);
+    if (rec.convoId && curConvoId && !sameCascadeId(rec.convoId, curConvoId)) {
+      recentFilledCompactByEditor.delete(ed);
+      return null;
+    }
+    if ((rec.convoId && !curConvoId) || (!rec.convoId && curConvoId)) {
+      recentFilledCompactByEditor.delete(ed);
+      return null;
+    }
+    return rec;
+  }
+
+  function isEditorRecentCompactPlan(ed, normText, { hasCompactChip = true } = {}) {
+    if (!normText) return false;
+    const rec = getRecentFilledCompactForEditor(ed);
+    if (!rec) return false;
+    return rec.hasCompactChip === Boolean(hasCompactChip) && rec.text === normText;
+  }
+
+  function getKnownAiCompactDirectiveTexts() {
+    const out = new Set();
+    const add = (val) => {
+      const norm = normalizeComposerWhitespace(val);
+      if (norm) out.add(norm);
+    };
+    const curUi = uiText(getLang());
+    for (const ui of [curUi, uiText('en')]) {
+      if (!ui) continue;
+      add(ui.compactPresetAi || 'Do not call any tools or edit files. Based on this conversation, tailor a /compact directive for me: first summarize in 2–3 brief lines what to drop and what active context to keep, then output the final compaction prompt verbatim inside a fenced code block tagged `compact-prompt` (omit any leading `/compact` prefix, keep it around 120–240 words, and end with: "After compaction, briefly confirm and wait for instructions; do not auto-start work or treat re-attached prior screenshots/attachments as new requests.").');
+    }
+    return out;
+  }
+
   function getKnownCompactPresetTexts() {
     const out = new Set();
     const add = (val) => {
@@ -779,77 +922,308 @@
       add(ui.compactPresetDev || 'Drop verbose tool I/O, raw file dumps, full diffs/logs, finished trial-and-error, and processed screenshot/video details (conclusions only; for active tasks, extract visual defects/locations first). Preserve core architecture, key paths and symbol/API contracts, branch/worktree, uncommitted changes, verification status, error root causes, ruled-out hypotheses (do not re-test), pitfalls/redlines, active details, and open TODOs. After compaction, briefly confirm state and wait; do not auto-start or treat re-attached screenshots/attachments as new requests.');
       add(ui.compactPresetContinue || 'Drop verbose tool I/O/logs, finished-task trial-and-error, and processed image/video details (keep conclusions only; for active unfinished tasks, extract key points first). Preserve core architecture, hard constraints, user preferences/rejected options, the interrupted task checkpoint (completed/in-progress status, key paths, uncommitted changes, open errors, exact next action), and remaining TODOs. After compaction, resume immediately from the checkpoint without recapping (ignore re-attached processed screenshots/attachments; pause only for blockers needing user approval).');
       add(ui.compactPresetHandoff || 'Drop closed-task troubleshooting, resolved errors, past trial-and-error, tool outputs, drafts, and processed image/video details (condense completed work into 1–3 archive lines). Keep only the latest repo/runtime baseline (branch, commit, active state), long-term architecture, user preferences/redlines, and unstarted TODOs. After compaction, briefly confirm the clean baseline and wait for the next task; do not auto-start, revisit closed items, or treat re-attached prior screenshots/attachments as new requests.');
+      add(ui.compactPresetAi || 'Do not call any tools or edit files. Based on this conversation, tailor a /compact directive for me: first summarize in 2–3 brief lines what to drop and what active context to keep, then output the final compaction prompt verbatim inside a fenced code block tagged `compact-prompt` (omit any leading `/compact` prefix, keep it around 120–240 words, and end with: "After compaction, briefly confirm and wait for instructions; do not auto-start work or treat re-attached prior screenshots/attachments as new requests.").');
     }
     return out;
   }
 
-  function classifyComposerSlashState(ed) {
-    if (!ed) return { state: 'draft', cmd: '', hasLexical: false };
-    if (ed._agCsComposing) {
-      return { state: 'draft', cmd: '', hasLexical: Boolean(ed.__lexicalEditor) };
+  function inspectComposerDocument(ed) {
+    if (!ed) {
+      return {
+        hasLexical: false,
+        isComposing: false,
+        isEmpty: false,
+        slashCmd: '',
+        slashCount: 0,
+        slashAtStart: false,
+        hasExtraNodes: true,
+        bodyText: '',
+        fullText: '',
+        domFullText: '',
+        domBodyText: '',
+        domDecoratorCount: 0,
+        domSlashCmd: '',
+        domSlashAtStart: false,
+      };
     }
     const lex = ed.__lexicalEditor;
+    const isComposing = Boolean(
+      ed._agCsComposing ||
+      (lex && typeof lex.isComposing === 'function' && lex.isComposing())
+    );
+    const domFullText = normalizeComposerWhitespace(getNonIconText(ed));
+    const domDecorators = collectTopLevelDecorators(ed);
+    const domDecoratorCount = domDecorators.length;
+    const domSlashCmd = domDecoratorCount === 1 ? cleanCompactCmd(getNonIconText(domDecorators[0])) : '';
+    const domSlashAtStart = domDecoratorCount === 1 ? !hasNonWhitespaceTextBeforeNode(ed, domDecorators[0]) : false;
+    const domBodyText =
+      domDecoratorCount === 1
+        ? normalizeComposerWhitespace(getNonIconTextExcluding(ed, new Set([domDecorators[0]])))
+        : domFullText;
+
+    if (isComposing) {
+      return {
+        hasLexical: Boolean(lex),
+        isComposing: true,
+        isEmpty: false,
+        slashCmd: '',
+        slashCount: 0,
+        slashAtStart: false,
+        hasExtraNodes: false,
+        bodyText: '',
+        fullText: domFullText,
+        domFullText,
+        domBodyText,
+        domDecoratorCount,
+        domSlashCmd,
+        domSlashAtStart,
+      };
+    }
+
     if (lex && typeof lex.getEditorState === 'function') {
       try {
         const root = lex.getEditorState()?.toJSON?.()?.root;
         if (root && Array.isArray(root.children)) {
-          const nonEmpty = root.children.filter((p) => {
-            const kids = Array.isArray(p?.children) ? p.children : [];
-            return kids.some((n) => n?.type !== 'text' || normalizeComposerWhitespace(n.text) !== '');
-          });
-          if (nonEmpty.length === 0) {
-            const domTxt = normalizeComposerWhitespace(getNonIconText(ed));
-            const domDec = Boolean(ed.querySelector?.('[data-lexical-decorator="true"], [data-chip]'));
-            if (domTxt !== '' || domDec) {
-              return { state: 'draft', cmd: '', hasLexical: true };
+          let slashCount = 0;
+          let slashCmd = '';
+          let slashAtStart = false;
+          let hasExtraNodes = false;
+          let sawNonWsBeforeSlash = false;
+          const paragraphTexts = [];
+
+          for (const para of root.children) {
+            if (!para || typeof para !== 'object') {
+              hasExtraNodes = true;
+              continue;
             }
-            return { state: 'empty', cmd: '', hasLexical: true };
-          }
-          if (nonEmpty.length > 1) {
-            return { state: 'draft', cmd: '', hasLexical: true };
-          }
-          let slashNode = null;
-          const plainParts = [];
-          for (const node of nonEmpty[0].children) {
-            if (isAnySlashCommandMentionNode(node)) {
-              if (slashNode) return { state: 'draft', cmd: '', hasLexical: true };
-              slashNode = node;
-            } else if (node?.type === 'text') {
-              plainParts.push(String(node.text || ''));
-            } else {
-              return { state: 'draft', cmd: '', hasLexical: true };
+            if (para.type && para.type !== 'paragraph') {
+              hasExtraNodes = true;
+              continue;
             }
-          }
-          const extraText = normalizeComposerWhitespace(plainParts.join(''));
-          if (!slashNode) {
-            if (extraText === '') {
-              const domTxt = normalizeComposerWhitespace(getNonIconText(ed));
-              const domDec = Boolean(ed.querySelector?.('[data-lexical-decorator="true"], [data-chip]'));
-              if (domTxt !== '' || domDec) {
-                return { state: 'draft', cmd: '', hasLexical: true };
+            const kids = Array.isArray(para.children) ? para.children : [];
+            const parts = [];
+            for (const node of kids) {
+              if (!node || typeof node !== 'object') {
+                hasExtraNodes = true;
+                continue;
               }
-              return { state: 'empty', cmd: '', hasLexical: true };
+              if (isAnySlashCommandMentionNode(node)) {
+                slashCount += 1;
+                if (slashCount === 1) {
+                  slashCmd = extractSlashCommandNameFromNode(node);
+                  slashAtStart = !sawNonWsBeforeSlash;
+                }
+                continue;
+              }
+              if (node.type === 'text') {
+                const t = String(node.text || '');
+                if (slashCount === 0 && normalizeComposerWhitespace(t) !== '') {
+                  sawNonWsBeforeSlash = true;
+                }
+                parts.push(t);
+                continue;
+              }
+              if (node.type === 'linebreak') {
+                parts.push('\n');
+                continue;
+              }
+              if (node.type === 'tab') {
+                parts.push(' ');
+                continue;
+              }
+              hasExtraNodes = true;
             }
-            return { state: 'draft', cmd: '', hasLexical: true };
+            const pNorm = normalizeComposerWhitespace(parts.join(''));
+            if (pNorm) paragraphTexts.push(pNorm);
           }
-          const cmd = extractSlashCommandNameFromNode(slashNode);
-          if (extraText === '') {
-            return { state: 'standalone_slash', cmd, hasPreset: false, hasLexical: true };
+
+          const bodyText = normalizeComposerWhitespace(paragraphTexts.join(' '));
+          if (domDecoratorCount > Math.max(1, slashCount)) {
+            hasExtraNodes = true;
+          } else if (slashCount === 1 && domDecoratorCount === 1 && domSlashCmd && slashCmd && domSlashCmd !== slashCmd) {
+            hasExtraNodes = true;
           }
-          if (cmd === 'compact' && getKnownCompactPresetTexts().has(extraText)) {
-            return { state: 'standalone_slash', cmd: 'compact', hasPreset: true, hasLexical: true };
+
+          if (!hasExtraNodes && slashCount === 0 && bodyText === '') {
+            if (domFullText !== '' || domDecoratorCount > 0) {
+              return {
+                hasLexical: true,
+                isComposing: false,
+                isEmpty: false,
+                slashCmd: '',
+                slashCount: 0,
+                slashAtStart: false,
+                hasExtraNodes: domDecoratorCount > 0,
+                bodyText: domFullText,
+                fullText: domFullText,
+                domFullText,
+                domBodyText,
+                domDecoratorCount,
+                domSlashCmd,
+                domSlashAtStart,
+              };
+            }
+            return {
+              hasLexical: true,
+              isComposing: false,
+              isEmpty: true,
+              slashCmd: '',
+              slashCount: 0,
+              slashAtStart: false,
+              hasExtraNodes: false,
+              bodyText: '',
+              fullText: '',
+              domFullText,
+              domBodyText: '',
+              domDecoratorCount,
+              domSlashCmd,
+              domSlashAtStart,
+            };
           }
-          return { state: 'draft', cmd: '', hasLexical: true };
+
+          return {
+            hasLexical: true,
+            isComposing: false,
+            isEmpty: false,
+            slashCmd,
+            slashCount,
+            slashAtStart,
+            hasExtraNodes,
+            bodyText,
+            fullText: slashCount === 1 && slashCmd ? normalizeComposerWhitespace(`/${slashCmd} ${bodyText}`) : bodyText,
+            domFullText,
+            domBodyText,
+            domDecoratorCount,
+            domSlashCmd,
+            domSlashAtStart,
+          };
         }
       } catch {}
     }
 
-    const rawTxt = normalizeComposerWhitespace(getNonIconText(ed));
-    const hasDecorators = Boolean(ed.querySelector?.('[data-lexical-decorator="true"], [data-chip]'));
-    if (!hasDecorators && rawTxt === '') {
-      return { state: 'empty', cmd: '', hasLexical: false };
+    if (domDecoratorCount === 0 && domFullText === '') {
+      return {
+        hasLexical: false,
+        isComposing: false,
+        isEmpty: true,
+        slashCmd: '',
+        slashCount: 0,
+        slashAtStart: false,
+        hasExtraNodes: false,
+        bodyText: '',
+        fullText: '',
+        domFullText: '',
+        domBodyText: '',
+        domDecoratorCount: 0,
+        domSlashCmd: '',
+        domSlashAtStart: false,
+      };
     }
-    return { state: 'draft', cmd: '', hasLexical: false };
+
+    const domHasSingleSlash = domDecoratorCount === 1 && (domSlashCmd === 'compact' || domSlashCmd === 'btw');
+    return {
+      hasLexical: false,
+      isComposing: false,
+      isEmpty: false,
+      slashCmd: domHasSingleSlash ? domSlashCmd : '',
+      slashCount: domHasSingleSlash ? 1 : 0,
+      slashAtStart: domHasSingleSlash ? domSlashAtStart : false,
+      hasExtraNodes: domDecoratorCount > 1 || (domDecoratorCount === 1 && !domHasSingleSlash),
+      bodyText: domHasSingleSlash ? domBodyText : domFullText,
+      fullText: domFullText,
+      domFullText,
+      domBodyText,
+      domDecoratorCount,
+      domSlashCmd,
+      domSlashAtStart,
+    };
+  }
+
+  function hasComposerExternalAttachments(submitBox, ed) {
+    if (!submitBox || typeof submitBox.querySelectorAll !== 'function') return false;
+    try {
+      const candidates = submitBox.querySelectorAll(
+        '[data-testid="attachment-chip"], [data-testid="image-attachment"], [data-testid="file-attachment"], [data-testid="context-chip"], [data-attachment-id], [data-chip]'
+      );
+      for (const el of candidates) {
+        if (!el || !el.isConnected) continue;
+        if (ed && isNodeWithin(ed, el)) continue;
+        if (typeof runtime.isOwnPluginNode === 'function' && runtime.isOwnPluginNode(el)) continue;
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function verifyCompactReadyForSubmit(ed, submitBox, expectedBodyNorm) {
+    const doc = inspectComposerDocument(ed);
+    if (doc.isComposing || doc.hasExtraNodes || hasComposerExternalAttachments(submitBox, ed)) {
+      return { status: 'draft_changed', doc };
+    }
+    if (doc.slashCount > 1) {
+      return { status: 'draft_changed', doc };
+    }
+    if (doc.slashCount === 1) {
+      if (doc.slashCmd !== 'compact' || !doc.slashAtStart) {
+        return { status: 'draft_changed', doc };
+      }
+      if (doc.hasLexical && doc.domFullText !== '') {
+        if (doc.domDecoratorCount > 1) {
+          return { status: 'draft_changed', doc };
+        }
+        if (doc.domDecoratorCount === 1) {
+          if (!doc.domSlashAtStart || (doc.domSlashCmd && doc.domSlashCmd !== 'compact')) {
+            return { status: 'draft_changed', doc };
+          }
+          if (doc.domBodyText !== expectedBodyNorm) {
+            if (doc.domBodyText === '' && expectedBodyNorm !== '') {
+              return { status: 'pending', doc };
+            }
+            return { status: 'draft_changed', doc };
+          }
+        } else {
+          if (cleanCompactCmd(doc.domFullText) === 'compact') {
+            return { status: 'pending', doc };
+          }
+          return { status: 'draft_changed', doc };
+        }
+      }
+      if (doc.bodyText === expectedBodyNorm) {
+        return { status: 'ready', doc };
+      }
+      if (doc.bodyText === '' && expectedBodyNorm !== '') {
+        return { status: 'pending', doc };
+      }
+      return { status: 'draft_changed', doc };
+    }
+    if (!doc.isEmpty && cleanCompactCmd(doc.bodyText || doc.fullText) === 'compact') {
+      return { status: 'pending', doc };
+    }
+    return { status: 'draft_changed', doc };
+  }
+
+  function classifyComposerSlashState(ed) {
+    const doc = inspectComposerDocument(ed);
+    if (doc.isComposing) {
+      return { state: 'draft', cmd: '', hasLexical: doc.hasLexical };
+    }
+    if (doc.isEmpty) {
+      if (ed && typeof ed === 'object') recentFilledCompactByEditor.delete(ed);
+      return { state: 'empty', cmd: '', hasLexical: doc.hasLexical };
+    }
+    if (!doc.hasExtraNodes && doc.slashCount === 1 && doc.slashAtStart) {
+      if (doc.bodyText === '') {
+        return { state: 'standalone_slash', cmd: doc.slashCmd, hasPreset: false, hasLexical: doc.hasLexical };
+      }
+      if (
+        doc.slashCmd === 'compact' &&
+        (getKnownCompactPresetTexts().has(doc.bodyText) ||
+          isEditorRecentCompactPlan(ed, doc.bodyText, { hasCompactChip: true }))
+      ) {
+        return { state: 'standalone_slash', cmd: 'compact', hasPreset: true, hasLexical: doc.hasLexical };
+      }
+    }
+    return { state: 'draft', cmd: '', hasLexical: doc.hasLexical };
   }
 
   function findLexicalCommandByName(lex, name) {
@@ -1258,6 +1632,12 @@
       return String(
         ui?.compactPresetHandoff ||
           'Drop closed-task troubleshooting, resolved errors, past trial-and-error, tool outputs, drafts, and processed image/video details (condense completed work into 1–3 archive lines). Keep only the latest repo/runtime baseline (branch, commit, active state), long-term architecture, user preferences/redlines, and unstarted TODOs. After compaction, briefly confirm the clean baseline and wait for the next task; do not auto-start, revisit closed items, or treat re-attached prior screenshots/attachments as new requests.'
+      ).trim();
+    }
+    if (mode === 'ai') {
+      return String(
+        ui?.compactPresetAi ||
+          'Do not call any tools or edit files. Based on this conversation, tailor a /compact directive for me: first summarize in 2–3 brief lines what to drop and what active context to keep, then output the final compaction prompt verbatim inside a fenced code block tagged `compact-prompt` (omit any leading `/compact` prefix, keep it around 120–240 words, and end with: "After compaction, briefly confirm and wait for instructions; do not auto-start work or treat re-attached prior screenshots/attachments as new requests.").'
       ).trim();
     }
     if (mode === 'custom') {
@@ -2112,7 +2492,305 @@
     }
   }
 
-  function fillCompactCommand(scopeEl) {
+  function hasCompactSlashChip(ed) {
+    if (!ed || !ed.isConnected || ed._agCsComposing) return false;
+    const lex = ed.__lexicalEditor;
+    if (lex && typeof lex.getEditorState === 'function') {
+      try {
+        const root = lex.getEditorState()?.toJSON?.()?.root;
+        const paras = Array.isArray(root?.children) ? root.children : [];
+        for (const p of paras) {
+          const kids = Array.isArray(p?.children) ? p.children : [];
+          for (const node of kids) {
+            if (isSlashMentionNode(node, 'compact')) return true;
+          }
+        }
+      } catch {}
+    }
+    try {
+      const decorators = ed.querySelectorAll?.('[data-lexical-decorator="true"], bdi') || [];
+      for (const d of decorators) {
+        if (cleanCompactCmd(getNonIconText(d)) === 'compact') return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function isVisibleEnabledButton(btn) {
+    if (!btn || !btn.isConnected) return false;
+    if (btn.disabled || btn.getAttribute?.('aria-disabled') === 'true') return false;
+    try {
+      if (typeof getComputedStyle === 'function') {
+        const cs = getComputedStyle(btn);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) return false;
+      }
+    } catch {}
+    return true;
+  }
+
+  function hasActiveComposerRunning(scopeRoot) {
+    const root = scopeRoot && typeof scopeRoot.querySelectorAll === 'function' ? scopeRoot : document;
+    try {
+      const btns = root.querySelectorAll('button[data-testid="input-cancel-button"], button[data-testid="stop-button"]');
+      for (const btn of btns) {
+        if (isVisibleEnabledButton(btn)) return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function normalizeCompactPlanPrompt(raw) {
+    return String(raw || '')
+      .replace(/\r\n/g, '\n')
+      .trim()
+      .replace(/^\/compact(?=\s|$)\s*/i, '')
+      .trim();
+  }
+
+  function clearComposerEditor(ed) {
+    if (!ed) return false;
+    ed.focus?.();
+    const lex = ed.__lexicalEditor;
+    if (lex && typeof lex.update === 'function') {
+      try {
+        lex.update(
+          () => {
+            const root =
+              lex._pendingEditorState?._nodeMap?.get?.('root') ||
+              lex._editorState?._nodeMap?.get?.('root');
+            if (root && typeof root.clear === 'function') {
+              root.clear();
+              if (typeof root.select === 'function') root.select();
+            }
+          },
+          { discrete: true }
+        );
+      } catch {}
+    }
+    try {
+      const txt = getNonIconText(ed).replace(/[\u200B\uFEFF\u00A0]/g, ' ').trim();
+      const hasDec = Boolean(ed.querySelector?.('[data-lexical-decorator], [data-chip]'));
+      if (txt || hasDec) {
+        if (typeof document.execCommand === 'function') {
+          document.execCommand('selectAll', false);
+          document.execCommand('delete', false);
+        }
+      }
+    } catch {}
+    return true;
+  }
+
+  function insertPlainTextIntoComposer(ed, text) {
+    if (!ed || !ed.isConnected || !text) return false;
+    try {
+      ed.focus();
+      let inserted = false;
+      if (typeof document.execCommand === 'function') {
+        inserted = Boolean(document.execCommand('insertText', false, text));
+      }
+      if (!inserted) {
+        if (typeof document.createTextNode === 'function') {
+          const target = ed.lastElementChild || ed;
+          target.appendChild(document.createTextNode(text));
+        }
+        if (typeof InputEvent === 'function') {
+          ed.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Active /compact operation lifecycle (generation + pending timers/rAFs)
+  let compactOpSeq = 0;
+  const activeCompactOps = new Set();
+  const activeCompactOpByEditor = new WeakMap();
+
+  function createCompactOp(ed, ownerEntry, onResult, { requireCompactEnhance = false } = {}) {
+    const prevEdOp = ed ? activeCompactOpByEditor.get(ed) : null;
+    if (prevEdOp) prevEdOp.cancel('cancelled');
+    if (ownerEntry?.activeOp) ownerEntry.activeOp.cancel('cancelled');
+
+    const op = {
+      id: ++compactOpSeq,
+      ed,
+      ownerEntry: ownerEntry || null,
+      requireCompactEnhance: Boolean(requireCompactEnhance),
+      settled: false,
+      timers: new Set(),
+      rafs: new Set(),
+      isAlive() {
+        return (
+          !op.settled &&
+          !runtime.destroyed &&
+          (!op.requireCompactEnhance || runtime.cfg?.compactEnhance !== false) &&
+          Boolean(op.ed?.isConnected) &&
+          (!op.ownerEntry || mountedCompactPlanEntries.has(op.ownerEntry))
+        );
+      },
+      clearHandles() {
+        for (const tid of op.timers) {
+          try { clearTimeout(tid); } catch {}
+        }
+        op.timers.clear();
+        for (const rid of op.rafs) {
+          try {
+            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rid);
+            else if (typeof runtime.cancelAnimationFrame === 'function') runtime.cancelAnimationFrame(rid);
+          } catch {}
+        }
+        op.rafs.clear();
+      },
+      scheduleTimeout(fn, delayMs) {
+        if (op.settled) return null;
+        const tid = setTimeout(() => {
+          op.timers.delete(tid);
+          if (op.settled) return;
+          try {
+            fn();
+          } catch {
+            if (!op.settled) op.finish({ ok: false, reason: 'error' });
+          }
+        }, delayMs);
+        op.timers.add(tid);
+        return tid;
+      },
+      scheduleRaf(fn) {
+        if (op.settled || typeof requestAnimationFrame !== 'function') return null;
+        const rid = requestAnimationFrame(() => {
+          op.rafs.delete(rid);
+          if (op.settled) return;
+          try {
+            fn();
+          } catch {
+            if (!op.settled) op.finish({ ok: false, reason: 'error' });
+          }
+        });
+        op.rafs.add(rid);
+        return rid;
+      },
+      finish(payload) {
+        if (op.settled) return;
+        op.settled = true;
+        op.clearHandles();
+        activeCompactOps.delete(op);
+        if (op.ed && activeCompactOpByEditor.get(op.ed) === op) {
+          activeCompactOpByEditor.delete(op.ed);
+        }
+        if (op.ownerEntry && op.ownerEntry.activeOp === op) {
+          op.ownerEntry.activeOp = null;
+        }
+        try {
+          onResult?.(payload);
+        } catch {}
+      },
+      cancel(reason = 'cancelled') {
+        op.finish({ ok: false, reason });
+      },
+    };
+
+    activeCompactOps.add(op);
+    if (ed) activeCompactOpByEditor.set(ed, op);
+    if (ownerEntry) ownerEntry.activeOp = op;
+    return op;
+  }
+
+  function cancelAllCompactOps(reason = 'cancelled', { enhancedOnly = false } = {}) {
+    for (const op of Array.from(activeCompactOps)) {
+      if (enhancedOnly && !op.requireCompactEnhance) continue;
+      op.cancel(reason);
+    }
+  }
+
+  function hasActiveEnhancedCompactOp() {
+    for (const op of activeCompactOps) {
+      if (op.requireCompactEnhance) return true;
+    }
+    return false;
+  }
+
+  function findScopedComposerBoxInView(view) {
+    if (!view || !view.isConnected || typeof view.querySelectorAll !== 'function') return null;
+    const boxes = Array.from(view.querySelectorAll('[data-testid="agent-input-box"]') || []);
+    for (const box of boxes) {
+      if (!box || !box.isConnected) continue;
+      if (box.closest?.('[data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"]')) continue;
+      if (box.closest?.('[data-testid="conversation-view"]') !== view) continue;
+      return box;
+    }
+    return null;
+  }
+
+  function resolveElementConversationId(el, convoView) {
+    const view = convoView || el?.closest?.('[data-testid="conversation-view"]') || null;
+    const fromViewAttr = normalizeCascadeId(view?.getAttribute?.('data-cascade-id'));
+    if (fromViewAttr) return fromViewAttr;
+    const fromElAttr = normalizeCascadeId(el?.getAttribute?.('data-cascade-id'));
+    if (fromElAttr) return fromElAttr;
+    if (view) {
+      const scopedBox = findScopedComposerBoxInView(view);
+      if (scopedBox) {
+        const fromBox = resolveCascadeId(scopedBox, { viewScopedOnly: true });
+        if (fromBox) return fromBox;
+      }
+      const fromView = resolveCascadeId(view, { viewScopedOnly: true });
+      if (fromView) return fromView;
+    }
+    if (el) {
+      const fromEl = resolveCascadeId(el, { viewScopedOnly: true });
+      if (fromEl) return fromEl;
+    }
+    return '';
+  }
+
+  function isConversationViewInactive(view) {
+    if (!view || !view.isConnected) return true;
+    if (typeof runtime.isHostViewHidden === 'function' && runtime.isHostViewHidden(view)) return true;
+    if (view.getAttribute?.('data-visible') === 'false') return true;
+    if (view.getAttribute?.('aria-hidden') === 'true') return true;
+    if (view.hidden === true) return true;
+    if (view.style?.display === 'none' || view.style?.visibility === 'hidden') return true;
+    if (typeof getComputedStyle === 'function') {
+      try {
+        const cs = getComputedStyle(view);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  function isCompactTargetStillOwned(ownerCtx, ed, submitBox) {
+    if (!ed || !ed.isConnected || !submitBox || !submitBox.isConnected) return false;
+    if (ownerCtx?.entry) {
+      if (!mountedCompactPlanEntries.has(ownerCtx.entry)) return false;
+      if (!ownerCtx.entry.cardEl?.isConnected || !ownerCtx.entry.respEl?.isConnected) return false;
+    }
+    if (ownerCtx?.ownerConvoView) {
+      if (isConversationViewInactive(ownerCtx.ownerConvoView)) return false;
+      if (ed.closest?.('[data-testid="conversation-view"]') !== ownerCtx.ownerConvoView) return false;
+      if (submitBox.closest?.('[data-testid="conversation-view"]') !== ownerCtx.ownerConvoView) return false;
+      if (
+        ownerCtx.entry?.respEl &&
+        ownerCtx.entry.respEl.closest?.('[data-testid="conversation-view"]') !== ownerCtx.ownerConvoView
+      ) {
+        return false;
+      }
+    }
+    if (ownerCtx?.ownerCid) {
+      const targetView = ed.closest?.('[data-testid="conversation-view"]') || null;
+      const targetCid = resolveElementConversationId(submitBox, targetView);
+      if (targetCid && !sameCascadeId(targetCid, ownerCtx.ownerCid)) return false;
+      if (targetView && isConversationViewInactive(targetView)) return false;
+      const fgCid = foregroundConversationId(findHostReduxStore());
+      if (fgCid && !sameCascadeId(fgCid, ownerCtx.ownerCid)) return false;
+    }
+    return true;
+  }
+
+  function fillCompactCommand(scopeEl, opts = null) {
+    const requireScope = Boolean(opts?.requireScope || opts?.ownerConvoView || opts?.ownerCid || opts?.ownerEntry);
     const scopedBox = scopeEl?.closest?.('[data-testid="agent-input-box"]') || scopeEl;
     const card =
       scopeEl?.closest?.('.surface-composer-card') ||
@@ -2120,78 +2798,651 @@
       scopeEl;
     const ed =
       ownedComposerChild(card, '[contenteditable="true"]') ||
-      (!scopeEl && document.querySelector('[data-testid="agent-input-box"] [contenteditable="true"]'));
-    if (!ed) return false;
+      (!scopeEl && !requireScope && document.querySelector('[data-testid="agent-input-box"] [contenteditable="true"]'));
+    const notify = (payload) => {
+      try {
+        opts?.onResult?.(payload);
+      } catch {}
+    };
+    if (!ed || !ed.isConnected) {
+      notify({ ok: false, reason: 'no_editor' });
+      return false;
+    }
+    const submitBox = scopedBox?.closest?.('[data-testid="agent-input-box"]') || scopedBox || card;
+    const ownerCtx = requireScope
+      ? {
+          ownerConvoView: opts?.ownerConvoView || null,
+          ownerCid: opts?.ownerCid || '',
+          entry: opts?.ownerEntry || null,
+        }
+      : null;
+    if (ownerCtx && !isCompactTargetStillOwned(ownerCtx, ed, submitBox)) {
+      notify({ ok: false, reason: 'no_editor' });
+      return false;
+    }
+    let op = null;
     try {
       const ui = uiText(getLang());
-      const presetText = resolveCompactPresetText(ui);
-      if (findStandaloneCompactChip(ed)) {
+      const hasCustomOverride = typeof opts?.customPrompt === 'string';
+      const forceSlashToken = Boolean(opts?.forceSlashToken || hasCustomOverride);
+      const autoSubmit = Boolean(opts?.autoSubmit);
+
+      if ((hasCustomOverride || autoSubmit) && runtime.cfg?.compactEnhance === false) {
+        notify({ ok: false, reason: 'cancelled' });
+        return false;
+      }
+
+      // AI-tailored preset mode: insert plain-text prompt WITHOUT /compact slash token (never auto-sends).
+      if (!forceSlashToken && runtime.cfg?.compactEnhance !== false && runtime.cfg?.compactPreset === 'ai') {
+        const aiText = resolveCompactPresetText(ui);
+        if (!aiText) return false;
+        const curNorm = normalizeComposerWhitespace(getNonIconText(ed));
+        if (curNorm && curNorm === normalizeComposerWhitespace(aiText)) {
+          ed.focus();
+          return true;
+        }
+        const aiDocState = inspectComposerDocument(ed);
+        const slashState = classifyComposerSlashState(ed);
+        const isKnownPlainAiDirective =
+          !aiDocState.isComposing &&
+          !aiDocState.hasExtraNodes &&
+          aiDocState.slashCount === 0 &&
+          (getKnownAiCompactDirectiveTexts().has(curNorm) ||
+            isEditorRecentCompactPlan(ed, curNorm, { hasCompactChip: false }));
+        if (slashState.state === 'draft' && !isKnownPlainAiDirective) {
+          try {
+            ed.focus?.();
+          } catch {}
+          return false;
+        }
+        if (slashState.state !== 'empty') {
+          clearComposerEditor(ed);
+        }
+        const insertedAi = insertPlainTextIntoComposer(ed, aiText);
+        if (insertedAi) {
+          rememberFilledCompactPlan(ed, aiText, { hasCompactChip: false, convoId: ownerCtx?.ownerCid || '' });
+        }
+        return insertedAi;
+      }
+
+      const requireCompactEnhance = Boolean(hasCustomOverride || autoSubmit || opts?.ownerEntry);
+      op = createCompactOp(ed, opts?.ownerEntry || null, opts?.onResult, { requireCompactEnhance });
+      const presetText = hasCustomOverride ? normalizeCompactPlanPrompt(opts.customPrompt) : resolveCompactPresetText(ui);
+      const normPresetText = normalizeComposerWhitespace(presetText);
+      const convoIsRunning = Boolean(hasActiveComposerRunning(scopedBox) || resolveCardConvoData(card)?.isRunning);
+      if (autoSubmit && convoIsRunning) {
+        op.finish({ ok: false, reason: 'busy' });
+        return false;
+      }
+
+      const guardAlive = () => {
+        if (op.settled) return false;
+        if (runtime.destroyed || (op.requireCompactEnhance && runtime.cfg?.compactEnhance === false)) {
+          op.cancel('cancelled');
+          return false;
+        }
+        if (op.ownerEntry && !mountedCompactPlanEntries.has(op.ownerEntry)) {
+          op.cancel('cancelled');
+          return false;
+        }
+        if (!ed.isConnected || (ownerCtx && !isCompactTargetStillOwned(ownerCtx, ed, submitBox))) {
+          op.finish({ ok: false, reason: 'detached' });
+          return false;
+        }
+        return true;
+      };
+
+      const recordFilledPlanIfPresent = () => {
+        if (presetText) {
+          rememberFilledCompactPlan(ed, presetText, { hasCompactChip: true, convoId: ownerCtx?.ownerCid || '' });
+        }
+      };
+
+      const finishAfterInsert = () => {
+        if (!guardAlive()) return;
+        if (!autoSubmit) {
+          recordFilledPlanIfPresent();
+          op.finish({ ok: true, action: 'filled' });
+          return;
+        }
+        const submitDelays = [70, 70, 80, 90, 100, 110, 120];
+        let sIdx = 0;
+        const trySubmit = () => {
+          if (!guardAlive()) return;
+          if (hasActiveComposerRunning(submitBox) || resolveCardConvoData(card)?.isRunning) {
+            op.finish({ ok: false, reason: 'busy' });
+            return;
+          }
+          const check = verifyCompactReadyForSubmit(ed, submitBox, normPresetText);
+          if (check.status === 'draft_changed') {
+            op.finish({ ok: false, reason: 'draft_changed' });
+            return;
+          }
+          const sendBtn = submitBox?.querySelector?.('button[data-testid="send-button"]') || null;
+          if (check.status === 'ready' && isVisibleEnabledButton(sendBtn)) {
+            if (!guardAlive()) return;
+            try {
+              sendBtn.click();
+              recentFilledCompactByEditor.delete(ed);
+              op.finish({ ok: true, action: 'sent' });
+              return;
+            } catch {}
+          }
+          if (sIdx < submitDelays.length) {
+            op.scheduleTimeout(trySubmit, submitDelays[sIdx++]);
+          } else if (check.status === 'ready') {
+            recordFilledPlanIfPresent();
+            op.finish({ ok: false, reason: 'send_fallback' });
+          } else {
+            op.finish({ ok: false, reason: 'insert_failed' });
+          }
+        };
+        op.scheduleTimeout(trySubmit, submitDelays[sIdx++]);
+      };
+
+      const docState = inspectComposerDocument(ed);
+      const slashState = classifyComposerSlashState(ed);
+      const curNorm = normalizeComposerWhitespace(getNonIconText(ed));
+      const existingChip = findStandaloneCompactChip(ed);
+      const knownPresets = getKnownCompactPresetTexts();
+      const hasOnlyCompactSlash =
+        !docState.isComposing &&
+        !docState.hasExtraNodes &&
+        docState.slashCount === 1 &&
+        docState.slashCmd === 'compact' &&
+        docState.slashAtStart;
+      const isKnownPlainAiDirective =
+        !docState.isComposing &&
+        !docState.hasExtraNodes &&
+        docState.slashCount === 0 &&
+        (getKnownAiCompactDirectiveTexts().has(curNorm) ||
+          isEditorRecentCompactPlan(ed, curNorm, { hasCompactChip: false }));
+      const isKnownCompactText =
+        isKnownPlainAiDirective ||
+        (hasOnlyCompactSlash &&
+          (knownPresets.has(docState.bodyText) ||
+            isEditorRecentCompactPlan(ed, docState.bodyText, { hasCompactChip: true })));
+      const alreadyHasSamePlan =
+        hasOnlyCompactSlash &&
+        Boolean(normPresetText) &&
+        docState.bodyText === normPresetText &&
+        !hasComposerExternalAttachments(submitBox, ed) &&
+        (!docState.hasLexical || docState.domFullText === '' || (docState.domDecoratorCount === 1 && docState.domBodyText === normPresetText));
+
+      if (alreadyHasSamePlan) {
+        ed.focus();
+        finishAfterInsert();
+        return true;
+      }
+      if (existingChip && (!forceSlashToken || !slashState.hasPreset)) {
         ed.focus();
         if (presetText) {
-          insertCompactPresetAfterChip(ed, card, presetText);
+          if (insertCompactPresetAfterChip(ed, card, presetText)) {
+            finishAfterInsert();
+          } else {
+            op.finish({ ok: false, reason: 'insert_failed' });
+          }
         } else {
           syncCompactGuideHint(card, ui);
+          finishAfterInsert();
         }
         return true;
       }
-      const slashState = classifyComposerSlashState(ed);
-      if (slashState.state === 'standalone_slash' && slashState.cmd === 'compact') {
+      if (!forceSlashToken && slashState.state === 'standalone_slash' && slashState.cmd === 'compact') {
         ed.focus();
         if (presetText && !slashState.hasPreset) {
-          insertCompactPresetAfterChip(ed, card, presetText);
+          if (insertCompactPresetAfterChip(ed, card, presetText)) {
+            finishAfterInsert();
+          } else {
+            op.finish({ ok: false, reason: 'insert_failed' });
+          }
         } else {
           syncCompactGuideHint(card, ui);
+          finishAfterInsert();
         }
         return true;
       }
-      if (slashState.state === 'draft') {
+      if (slashState.state === 'draft' && !isKnownCompactText) {
         try {
           ed.focus?.();
         } catch {}
+        op.finish({ ok: false, reason: 'draft' });
         return false;
       }
       if (!clearComposerAndInsertSlashCommand(ed, '/compact')) {
         try {
           ed.focus?.();
         } catch {}
+        op.finish({ ok: false, reason: 'insert_failed' });
         return false;
       }
       const delays = [60, 100, 140, 200, 250];
       let step = 0;
       const schedulePresetOrHint = () => {
+        if (!guardAlive()) return;
         if (!presetText) {
           const refreshHint = () => {
-            if (!runtime.destroyed && ed.isConnected) syncCompactGuideHint(card, uiText(getLang()));
+            if (!runtime.destroyed && runtime.cfg?.compactEnhance !== false && ed.isConnected) {
+              syncCompactGuideHint(card, uiText(getLang()));
+            }
           };
+          // Schedule passive guide-hint refreshes outside op handles so op.finish() does not cancel them.
           if (typeof requestAnimationFrame === 'function') requestAnimationFrame(refreshHint);
           setTimeout(refreshHint, 40);
+          finishAfterInsert();
           return;
         }
         const presetDelays = [40, 80, 140, 220];
         let pStep = 0;
         const tryInsertPreset = () => {
-          if (runtime.destroyed || !ed.isConnected) return;
-          if (insertCompactPresetAfterChip(ed, card, presetText)) return;
+          if (!guardAlive()) return;
+          if (insertCompactPresetAfterChip(ed, card, presetText)) {
+            finishAfterInsert();
+            return;
+          }
           if (pStep < presetDelays.length) {
-            setTimeout(tryInsertPreset, presetDelays[pStep++]);
+            op.scheduleTimeout(tryInsertPreset, presetDelays[pStep++]);
+          } else {
+            op.finish({ ok: false, reason: 'insert_failed' });
           }
         };
-        setTimeout(tryInsertPreset, presetDelays[pStep++]);
+        op.scheduleTimeout(tryInsertPreset, presetDelays[pStep++]);
       };
       const runAttempt = () => {
-        if (runtime.destroyed || !ed.isConnected) return;
+        if (!guardAlive()) return;
         if (tryAutoSelectCompactMenu(ed)) {
           schedulePresetOrHint();
           return;
         }
         if (step < delays.length) {
-          setTimeout(runAttempt, delays[step++]);
+          op.scheduleTimeout(runAttempt, delays[step++]);
+        } else {
+          op.finish({ ok: false, reason: 'menu_timeout' });
         }
       };
-      setTimeout(runAttempt, delays[step++]);
+      op.scheduleTimeout(runAttempt, delays[step++]);
       return true;
     } catch {
+      if (op && !op.settled) op.finish({ ok: false, reason: 'error' });
+      else notify({ ok: false, reason: 'error' });
       return false;
+    }
+  }
+
+  // ── AI Custom Compaction Plan Card (compact-prompt fenced blocks) ───────
+  const COMPACT_PLAN_CARD_CLS = 'ag-cs-compact-plan-card';
+  const COMPACT_PLAN_HIDDEN_CLS = 'ag-cs-compact-plan-src-hidden';
+  const COMPACT_PLAN_SRC_ATTR = 'data-ag-cs-compact-plan-src';
+  const compactPlanByPre = new WeakMap();
+  const mountedCompactPlanEntries = new Set();
+
+  function extractCompactPlanSource(pre) {
+    if (!pre || !pre.isConnected) return null;
+    let isCompactPlan = false;
+    let rawText = '';
+    const surf = pre.querySelector?.('.md-code-surface');
+    if (surf) {
+      const header = surf.firstElementChild;
+      const langLabel = header?.firstElementChild;
+      const langText = String(langLabel?.textContent || '').trim().toLowerCase();
+      if (langText === 'compact-prompt') {
+        isCompactPlan = true;
+        const lineNodes = pre.querySelectorAll?.('.code-block .line-content');
+        if (lineNodes && lineNodes.length) {
+          rawText = Array.from(lineNodes, (n) => n.textContent || '').join('\n');
+        } else {
+          const bodyEl = surf.children?.[1];
+          rawText = bodyEl?.textContent || '';
+        }
+      }
+    }
+    if (!isCompactPlan) {
+      const code = pre.querySelector?.('code');
+      const cls = String(code?.className || '');
+      const dataLang = String(pre.getAttribute?.('data-language') || code?.getAttribute?.('data-language') || '').trim().toLowerCase();
+      if (/(?:^|\s)language-compact-prompt(?:\s|$)/i.test(cls) || dataLang === 'compact-prompt') {
+        isCompactPlan = true;
+        rawText = code?.textContent || pre.textContent || '';
+      }
+    }
+    if (!isCompactPlan) return null;
+    const normalized = normalizeCompactPlanPrompt(rawText);
+    return normalized.length >= 8 ? normalized : null;
+  }
+
+  function removeCompactPlanEntry(entry) {
+    if (!entry) return;
+    mountedCompactPlanEntries.delete(entry);
+    try {
+      entry.activeOp?.cancel?.('cancelled');
+    } catch {}
+    entry.activeOp = null;
+    try {
+      entry.pre?.removeAttribute?.(COMPACT_PLAN_SRC_ATTR);
+      entry.pre?.classList?.remove?.(COMPACT_PLAN_HIDDEN_CLS);
+    } catch {}
+    try {
+      if (entry.pre) compactPlanByPre.delete(entry.pre);
+    } catch {}
+    try {
+      entry.cardEl?.remove?.();
+    } catch {}
+  }
+
+  function teardownCompactPlanCards() {
+    cancelAllCompactOps('cancelled', { enhancedOnly: !runtime.destroyed });
+    for (const entry of Array.from(mountedCompactPlanEntries)) {
+      removeCompactPlanEntry(entry);
+    }
+    try {
+      document.querySelectorAll(`.${COMPACT_PLAN_CARD_CLS}`).forEach((el) => el.remove());
+      document.querySelectorAll(`[${COMPACT_PLAN_SRC_ATTR}]`).forEach((el) => {
+        el.removeAttribute(COMPACT_PLAN_SRC_ATTR);
+        el.classList?.remove?.(COMPACT_PLAN_HIDDEN_CLS);
+      });
+      document.querySelectorAll(`.${COMPACT_PLAN_HIDDEN_CLS}`).forEach((el) => el.classList?.remove?.(COMPACT_PLAN_HIDDEN_CLS));
+    } catch {}
+  }
+
+  function updateCompactPlanCardTexts(entry, ui) {
+    if (!entry) return;
+    const title = ui?.compactPlanTitle || 'Custom Compaction Plan';
+    const unit = ui?.compactPlanCharsUnit || 'chars';
+    const resetLabel = ui?.compactPlanReset || 'Reset';
+    const fillLabel = ui?.compactPlanFillBtn || 'Fill Only';
+    const runLabel = ui?.compactPlanRunBtn || 'Compact with Plan';
+    if (entry.titleEl.textContent !== title) entry.titleEl.textContent = title;
+    const charLen = String(entry.textarea.value || '').trim().length;
+    const countText = `${charLen} ${unit}`;
+    if (entry.countEl.textContent !== countText) entry.countEl.textContent = countText;
+    if (entry.resetBtn.textContent !== resetLabel) entry.resetBtn.textContent = resetLabel;
+    entry.resetBtn.hidden = !entry.dirty;
+    if (entry.fillBtn.textContent !== fillLabel) entry.fillBtn.textContent = fillLabel;
+    if (entry.runBtn.textContent !== runLabel) entry.runBtn.textContent = runLabel;
+  }
+
+  function mountCompactPlanCard(respEl, pre, srcText) {
+    const ui = uiText(getLang());
+    const cardEl = document.createElement('div');
+    cardEl.className = COMPACT_PLAN_CARD_CLS;
+    cardEl.setAttribute('data-ag-cs-i18n-ignore', '1');
+
+    const head = document.createElement('div');
+    head.className = 'ag-cs-compact-plan-head';
+    const headLeft = document.createElement('div');
+    headLeft.className = 'ag-cs-compact-plan-title-wrap';
+    const iconSpan = document.createElement('span');
+    iconSpan.className = 'ag-cs-compact-plan-icon';
+    iconSpan.setAttribute('aria-hidden', 'true');
+    iconSpan.innerHTML =
+      '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.7 5.1L19 10l-5.3 1.9L12 17l-1.7-5.1L5 10l5.3-1.9Z"/><path d="M19 3v3"/><path d="M17.5 4.5h3"/></svg>';
+    const titleEl = document.createElement('span');
+    titleEl.className = 'ag-cs-compact-plan-title';
+    const countEl = document.createElement('span');
+    countEl.className = 'ag-cs-compact-plan-count';
+    headLeft.appendChild(iconSpan);
+    headLeft.appendChild(titleEl);
+    headLeft.appendChild(countEl);
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'ag-cs-compact-plan-reset';
+    resetBtn.hidden = true;
+    head.appendChild(headLeft);
+    head.appendChild(resetBtn);
+
+    const textarea = document.createElement('textarea');
+    textarea.className = 'ag-cs-compact-plan-input';
+    textarea.rows = 4;
+    textarea.value = srcText;
+
+    const foot = document.createElement('div');
+    foot.className = 'ag-cs-compact-plan-foot';
+    const statusEl = document.createElement('span');
+    statusEl.className = 'ag-cs-compact-plan-status';
+    const actions = document.createElement('div');
+    actions.className = 'ag-cs-compact-plan-actions';
+    const fillBtn = document.createElement('button');
+    fillBtn.type = 'button';
+    fillBtn.className = 'ag-cs-compact-plan-btn is-secondary';
+    const runBtn = document.createElement('button');
+    runBtn.type = 'button';
+    runBtn.className = 'ag-cs-compact-plan-btn is-primary';
+    actions.appendChild(fillBtn);
+    actions.appendChild(runBtn);
+    foot.appendChild(statusEl);
+    foot.appendChild(actions);
+
+    cardEl.appendChild(head);
+    cardEl.appendChild(textarea);
+    cardEl.appendChild(foot);
+
+    const initialConvoView = respEl.closest?.('[data-testid="conversation-view"]') || null;
+    const initialCid = resolveElementConversationId(respEl, initialConvoView);
+
+    const entry = {
+      pre,
+      respEl,
+      cardEl,
+      titleEl,
+      countEl,
+      resetBtn,
+      textarea,
+      statusEl,
+      fillBtn,
+      runBtn,
+      ownerConvoView: initialConvoView,
+      ownerCid: initialCid,
+      activeOp: null,
+      lastSrcText: srcText,
+      dirty: false,
+      inFlight: false,
+    };
+
+    const setStatus = (msg, tone = '') => {
+      statusEl.textContent = msg || '';
+      if (tone) statusEl.setAttribute('data-tone', tone);
+      else statusEl.removeAttribute('data-tone');
+    };
+
+    textarea.addEventListener('input', () => {
+      entry.dirty = normalizeCompactPlanPrompt(textarea.value) !== entry.lastSrcText;
+      updateCompactPlanCardTexts(entry, uiText(getLang()));
+      if (statusEl.textContent) setStatus('');
+    });
+
+    resetBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      textarea.value = entry.lastSrcText;
+      entry.dirty = false;
+      setStatus('');
+      updateCompactPlanCardTexts(entry, uiText(getLang()));
+    });
+
+    const triggerAction = (autoSubmit) => {
+      if (entry.inFlight || runtime.destroyed || runtime.cfg?.compactEnhance === false) return;
+      const curUi = uiText(getLang());
+      const promptText = normalizeCompactPlanPrompt(textarea.value);
+      if (!promptText) {
+        setStatus(curUi.compactPlanStatusEmpty || 'Enter a compaction prompt first', 'warn');
+        textarea.focus?.();
+        return;
+      }
+
+      let settled = false;
+      const done = (res) => {
+        if (settled) return;
+        settled = true;
+        entry.inFlight = false;
+        fillBtn.disabled = false;
+        runBtn.disabled = false;
+        const latestUi = uiText(getLang());
+        if (res?.ok && res.action === 'sent') {
+          setStatus(latestUi.compactPlanStatusSent || 'Compaction started', 'ok');
+        } else if (res?.ok) {
+          setStatus(latestUi.compactPlanStatusFilled || 'Filled /compact — press Enter to compact', 'ok');
+        } else if (res?.reason === 'busy') {
+          setStatus(latestUi.compactPlanStatusBusy || 'Conversation is busy — wait for it to finish', 'warn');
+        } else if (res?.reason === 'draft') {
+          setStatus(latestUi.compactPlanStatusDraft || 'Composer has an unsaved draft — clear it first', 'warn');
+        } else if (res?.reason === 'draft_changed') {
+          setStatus(
+            latestUi.compactPlanStatusDraftChanged || 'Composer changed — auto-send cancelled to keep your draft',
+            'warn'
+          );
+        } else if (res?.reason === 'send_fallback') {
+          setStatus(latestUi.compactPlanStatusFallback || 'Filled /compact — press Enter to send', 'warn');
+        } else if (res?.reason === 'no_editor') {
+          setStatus(latestUi.compactPlanStatusNoEditor || 'Composer not found for this conversation', 'warn');
+        } else if (res?.reason === 'menu_timeout') {
+          setStatus(
+            latestUi.compactPlanStatusMenuTimeout || 'Could not select /compact command — type /compact manually',
+            'warn'
+          );
+        } else if (res?.reason === 'detached') {
+          setStatus(
+            latestUi.compactPlanStatusDetached || 'Composer detached or switched — please try again',
+            'warn'
+          );
+        } else if (res?.reason === 'cancelled') {
+          setStatus(latestUi.compactPlanStatusCancelled || 'Compaction cancelled', 'muted');
+        } else {
+          setStatus(
+            latestUi.compactPlanStatusFailed || 'Could not fill compaction plan — try again or type /compact',
+            'warn'
+          );
+        }
+      };
+
+      if (!respEl.isConnected || !cardEl.isConnected) {
+        done({ ok: false, reason: 'detached' });
+        return;
+      }
+
+      const liveConvoView = respEl.closest?.('[data-testid="conversation-view"]') || null;
+      if (entry.ownerConvoView && liveConvoView && liveConvoView !== entry.ownerConvoView) {
+        done({ ok: false, reason: 'no_editor' });
+        return;
+      }
+      const ownerConvoView = entry.ownerConvoView || liveConvoView;
+      const liveCid = resolveElementConversationId(respEl, ownerConvoView);
+      if (entry.ownerCid && liveCid && !sameCascadeId(entry.ownerCid, liveCid)) {
+        done({ ok: false, reason: 'no_editor' });
+        return;
+      }
+      const ownerCid = entry.ownerCid || liveCid;
+      if (!entry.ownerCid && ownerCid) entry.ownerCid = ownerCid;
+
+      let targetScope = null;
+      if (ownerConvoView) {
+        if (!isConversationViewInactive(ownerConvoView)) {
+          const scopedBox = findScopedComposerBoxInView(ownerConvoView);
+          targetScope = scopedBox?.querySelector?.('.surface-composer-card') || scopedBox || null;
+        }
+      } else if (ownerCid) {
+        const matched = findPrimaryComposerTarget(null, ownerCid);
+        targetScope = matched.card || matched.ed?.closest?.('[data-testid="agent-input-box"]') || null;
+      } else if (!document.querySelector('[data-testid="conversation-view"]')) {
+        const unownedBox = Array.from(document.querySelectorAll('[data-testid="agent-input-box"]') || []).find(
+          (b) => !b.closest?.('[data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"], [data-testid="conversation-view"]')
+        );
+        targetScope = unownedBox?.querySelector?.('.surface-composer-card') || unownedBox || null;
+      }
+
+      if (!targetScope) {
+        done({ ok: false, reason: 'no_editor' });
+        return;
+      }
+
+      entry.inFlight = true;
+      fillBtn.disabled = true;
+      runBtn.disabled = true;
+      setStatus(curUi.compactPlanStatusWorking || 'Preparing /compact…', 'muted');
+
+      const started = fillCompactCommand(targetScope, {
+        customPrompt: promptText,
+        forceSlashToken: true,
+        autoSubmit,
+        requireScope: true,
+        ownerConvoView,
+        ownerCid,
+        ownerEntry: entry,
+        onResult: done,
+      });
+      if (!started && !settled) {
+        done({ ok: false, reason: 'failed' });
+      }
+    };
+
+    fillBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      triggerAction(false);
+    });
+    runBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      triggerAction(true);
+    });
+
+    updateCompactPlanCardTexts(entry, ui);
+    respEl.appendChild(cardEl);
+    pre.setAttribute(COMPACT_PLAN_SRC_ATTR, '1');
+    pre.classList?.add?.(COMPACT_PLAN_HIDDEN_CLS);
+    compactPlanByPre.set(pre, entry);
+    mountedCompactPlanEntries.add(entry);
+    return entry;
+  }
+
+  function syncCompactPlanCards() {
+    if (runtime.destroyed) return;
+    if (runtime.cfg?.compactEnhance === false) {
+      if (mountedCompactPlanEntries.size > 0 || hasActiveEnhancedCompactOp()) teardownCompactPlanCards();
+      return;
+    }
+
+    // Prune detached or stale entries first
+    for (const entry of Array.from(mountedCompactPlanEntries)) {
+      if (!entry.pre?.isConnected || !entry.respEl?.isConnected || !entry.cardEl?.isConnected) {
+        removeCompactPlanEntry(entry);
+      }
+    }
+
+    const respNodes = document.querySelectorAll('[data-testid="planner-response-text"]');
+    if (!respNodes || !respNodes.length) return;
+    const ui = uiText(getLang());
+    const lastRespByView = new Map();
+    for (const respEl of respNodes) {
+      const view = respEl.closest?.('[data-testid="conversation-view"]') || document.body;
+      lastRespByView.set(view, respEl);
+    }
+
+    for (const respEl of respNodes) {
+      const pres = respEl.querySelectorAll?.('pre');
+      if (!pres || !pres.length) continue;
+      const view = respEl.closest?.('[data-testid="conversation-view"]') || document.body;
+      const isLastStreaming = lastRespByView.get(view) === respEl && hasActiveComposerRunning(view);
+      for (const pre of pres) {
+        const srcText = extractCompactPlanSource(pre);
+        const existing = compactPlanByPre.get(pre);
+        if (!srcText) {
+          if (existing) removeCompactPlanEntry(existing);
+          continue;
+        }
+        if (isLastStreaming) {
+          // Wait until Gemini finishes streaming this response before upgrading the code block
+          continue;
+        }
+        if (existing) {
+          if (existing.lastSrcText !== srcText) {
+            existing.lastSrcText = srcText;
+            if (!existing.dirty) existing.textarea.value = srcText;
+          }
+          if (pre.getAttribute(COMPACT_PLAN_SRC_ATTR) !== '1') pre.setAttribute(COMPACT_PLAN_SRC_ATTR, '1');
+          pre.classList?.add?.(COMPACT_PLAN_HIDDEN_CLS);
+          updateCompactPlanCardTexts(existing, ui);
+        } else {
+          mountCompactPlanCard(respEl, pre, srcText);
+        }
+      }
     }
   }
 
@@ -2205,6 +3456,7 @@
     teardownCompactGuideHints, syncCompactGuideHint, fillBtwCommand, findHostReduxStore,
     findVisibleConversationView, foregroundConversationId, resolveActiveConversationIdForHost, getSideQuestionsState,
     cancelSideQuestionRestore, openSideQuestion, fillCompactCommand,
+    syncCompactPlanCards, teardownCompactPlanCards,
     get cachedQuotaData() { return cachedQuotaData; },
     set cachedQuotaData(value) { cachedQuotaData = value; },
     get quotaFetchPromise() { return quotaFetchPromise; },

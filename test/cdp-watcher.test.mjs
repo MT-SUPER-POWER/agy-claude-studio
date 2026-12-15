@@ -253,13 +253,14 @@ test('host plugin decision is strict and survives an incomplete config write', (
 
 test('disable drains an in-flight registration and cancels queued reload before removing the UI', async () => {
   const calls = [];
+  const wrappedBoot = '(()=>{const __agCsWaitForConfig=true;return boot})()';
   let started, resume;
   const first = new Promise(r => { started = r; });
   const hold = new Promise(r => { resume = r; });
   const entry = { session: {
     async send(op, params) {
       if (params.source) {
-        if (params.source === 'boot') { started(); await hold; }
+        if (params.source === wrappedBoot) { started(); await hold; }
         calls.push('add ' + params.source);
         return { identifier: params.source };
       }
@@ -275,7 +276,7 @@ test('disable drains an in-flight registration and cancels queued reload before 
   resume();
   await Promise.all([initial, retiring]);
   assert.equal((await reload).status, 'paused');
-  assert.deepEqual(calls, ['add boot', 'add config', 'config', 'boot', 'remove config', 'remove boot', 'unmount']);
+  assert.deepEqual(calls, ['add ' + wrappedBoot, 'add config', 'config', 'boot', 'remove config', 'remove ' + wrappedBoot, 'unmount']);
 });
 
 for (const mode of ['cli', 'controller']) {
@@ -843,10 +844,207 @@ test('buildRefreshExpression produces lightweight config refresh payload matchin
   const full = cdp.buildInjectExpression(cdp.DEFAULT_CONFIG);
   const hash = cdp.computeHash(cdp.readRuntimeBundle());
   const refresh = cdp.buildRefreshExpression({ ...cdp.DEFAULT_CONFIG, palette: 'claude', pinnedToolbarPlugins: [] }, hash);
-  assert.ok(refresh.length < 3072, `Expected compact refresh expression, got ${refresh.length} chars`);
-  assert.ok(refresh.includes('"palette":"claude"'));
-  assert.ok(refresh.includes(hash));
+  const bytes = Buffer.byteLength(refresh, 'utf8');
+  assert.ok(bytes > 0 && bytes < 3072, `Expected compact refresh expression, got ${bytes} bytes`);
+  const m = refresh.match(/const c=(\{[\s\S]*?\}),h=c\.codeHash/);
+  assert.ok(m, 'refresh expression must serialize config delta payload');
+  const payload = JSON.parse(m[1]);
+  assert.equal(payload._d, 1);
+  assert.equal(payload.codeHash, hash);
+  assert.equal(Object.hasOwn(payload, 'palette'), false, 'default palette must be omitted from delta');
+  assert.deepEqual(payload.pinnedToolbarPlugins, []);
   assert.ok(full.includes(hash));
+
+  // Verify obsidian -> claude default recovery in a real VM runtime
+  const htmlEl = {
+    attributes: new Map(),
+    setAttribute(k, v) { this.attributes.set(k, String(v)); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+    hasAttribute(k) { return this.attributes.has(k); },
+    removeAttribute(k) { this.attributes.delete(k); },
+    appendChild() {},
+    querySelectorAll: () => [],
+  };
+  const ls = new Map();
+  const sb = {
+    window: null, globalThis: null,
+    document: {
+      documentElement: htmlEl,
+      head: { appendChild() {}, lastElementChild: null },
+      body: { appendChild() {}, querySelectorAll: () => [] },
+      readyState: 'complete', hidden: false,
+      getElementById: () => null,
+      createElement: () => ({
+        tagName: 'DIV', id: '', textContent: '', style: {},
+        classList: { add() {}, remove() {}, contains: () => false },
+        setAttribute() {}, getAttribute: () => null, removeAttribute() {},
+        appendChild() {}, addEventListener() {}, removeEventListener() {},
+        querySelectorAll: () => [], querySelector: () => null, remove() {},
+      }),
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {},
+    },
+    navigator: { language: 'en-US' }, location: { pathname: '/' },
+    localStorage: {
+      getItem: (k) => (ls.has(k) ? ls.get(k) : null),
+      setItem: (k, v) => ls.set(k, String(v)),
+      removeItem: (k) => ls.delete(k),
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    performance: { now: () => Date.now() },
+    Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl,
+  };
+  sb.window = sb;
+  sb.globalThis = sb;
+  vm.runInNewContext(cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, palette: 'obsidian', pinnedToolbarPlugins: [] }), sb);
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.palette, 'obsidian');
+  const res = vm.runInNewContext(refresh, sb);
+  assert.equal(res.status, 'refreshed');
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.palette, 'claude');
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, sb);
+});
+
+test('rename toggle and moderate custom settings stay within delta budget, and oversized settings use the new bootstrap', async () => {
+  const hash = cdp.computeHash(cdp.readRuntimeBundle());
+  const cfg = { ...cdp.DEFAULT_CONFIG, smartRenameMenu: false };
+  const script = cdp.buildRefreshExpression(cfg, hash);
+  assert.ok(script.length > 0 && Buffer.byteLength(script, 'utf8') < 3072);
+  assert.match(script, /"smartRenameMenu":false/);
+  assert.doesNotMatch(script, /data:image/);
+
+  // Previously oversized moderate payload now fits comfortably in the delta budget
+  const moderate = {
+    ...cfg,
+    compactPreset: 'custom',
+    compactCustomText: 'x'.repeat(600),
+    i18nIgnoreSelectors: Array.from({ length: 40 }, (_, i) => '.custom-' + i),
+  };
+  const moderateExpr = cdp.buildConfigScriptExpression(moderate, hash);
+  assert.ok(moderateExpr.length > 0 && Buffer.byteLength(moderateExpr, 'utf8') < 3072,
+    `Expected moderate custom payload to fit < 3072 UTF-8 bytes, got ${Buffer.byteLength(moderateExpr, 'utf8')}`);
+
+  // Valid but genuinely oversized payload (600 CJK chars + 40 long valid selectors) triggers full bootstrap fallback
+  const oversized = {
+    ...cfg,
+    compactPreset: 'custom',
+    compactCustomText: '中'.repeat(600),
+    i18nIgnoreSelectors: Array.from({ length: 40 }, (_, i) => `.custom-${i}-${'x'.repeat(64)}`),
+  };
+  const configExpr = cdp.buildConfigScriptExpression(oversized, hash);
+  assert.equal(configExpr, '');
+  const expr = cdp.buildInjectExpression(oversized);
+  const calls = [];
+  const entry = { bootstrapScriptId: 'old', configScriptId: 'stale', session: {
+    async send(method, args) { calls.push(args.identifier || args.source); return { identifier: 'new' }; },
+    async evaluate(source) { calls.push(source); },
+  } };
+  await injectMod.applyPageScripts(entry, { expr, configExpr, refreshOnly: true });
+  const wrappedOversizedBoot = `(()=>{const __agCsWaitForConfig=true;return ${expr}})()`;
+  assert.deepEqual(calls, ['stale', 'old', wrappedOversizedBoot, 'delete globalThis.__agCsOverrideConfig', expr]);
+  assert.ok(expr.includes(oversized.compactCustomText));
+});
+
+test('P2-07: buildConfigScriptExpression trims unused compactCustomText when compactPreset !== custom and preserves it for custom', () => {
+  const hash = cdp.computeHash(cdp.readRuntimeBundle());
+  const longCustom = 'Preserve architectural decisions and open blockers. '.repeat(11).slice(0, 560);
+  const parsePayload = (expr) => {
+    const m = expr.match(/const c=(\{[\s\S]*?\}),h=c\.codeHash/);
+    assert.ok(m, 'refresh expression must serialize config payload');
+    return JSON.parse(m[1]);
+  };
+
+  for (const preset of ['clean', 'ai', 'dev', 'empty']) {
+    const inputCfg = { ...cdp.DEFAULT_CONFIG, compactPreset: preset, compactCustomText: longCustom, pinnedToolbarPlugins: [] };
+    const expr = cdp.buildRefreshExpression(inputCfg, hash);
+    const payload = parsePayload(expr);
+    assert.equal(Object.hasOwn(payload, 'compactCustomText'), false, `compactCustomText must be omitted for compactPreset=${preset}`);
+    const bytes = Buffer.byteLength(expr, 'utf8');
+    assert.ok(bytes > 0 && bytes < 3072, `refresh payload for ${preset} with 560-char saved custom prompt must stay < 3072 bytes (got ${bytes})`);
+    assert.equal(inputCfg.compactCustomText, longCustom, 'caller config object must not be mutated');
+  }
+
+  const customExpr = cdp.buildRefreshExpression(
+    { ...cdp.DEFAULT_CONFIG, compactPreset: 'custom', compactCustomText: longCustom, pinnedToolbarPlugins: [] },
+    hash
+  );
+  const customBytes = Buffer.byteLength(customExpr, 'utf8');
+  assert.ok(customBytes > 0 && customBytes < 3072, `560-char custom refresh must stay < 3072 bytes (got ${customBytes})`);
+  const customPayload = parsePayload(customExpr);
+  assert.equal(customPayload.compactPreset, 'custom');
+  assert.equal(customPayload.compactCustomText, longCustom, 'compactCustomText must be preserved when compactPreset=custom');
+
+  // Runtime transitions: custom (non-empty) -> clean -> custom (re-read) -> custom (empty)
+  const htmlEl = {
+    attributes: new Map(),
+    setAttribute(k, v) { this.attributes.set(k, String(v)); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+    hasAttribute(k) { return this.attributes.has(k); },
+    removeAttribute(k) { this.attributes.delete(k); },
+    appendChild() {},
+    querySelectorAll: () => [],
+  };
+  const ls = new Map();
+  const sb = {
+    window: null, globalThis: null,
+    document: {
+      documentElement: htmlEl,
+      head: { appendChild() {}, lastElementChild: null },
+      body: { appendChild() {}, querySelectorAll: () => [] },
+      readyState: 'complete', hidden: false,
+      getElementById: () => null,
+      createElement: () => ({
+        tagName: 'DIV', id: '', textContent: '', style: {},
+        classList: { add() {}, remove() {}, contains: () => false },
+        setAttribute() {}, getAttribute: () => null, removeAttribute() {},
+        appendChild() {}, addEventListener() {}, removeEventListener() {},
+        querySelectorAll: () => [], querySelector: () => null, remove() {},
+      }),
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {},
+    },
+    navigator: { language: 'en-US' }, location: { pathname: '/' },
+    localStorage: {
+      getItem: (k) => (ls.has(k) ? ls.get(k) : null),
+      setItem: (k, v) => ls.set(k, String(v)),
+      removeItem: (k) => ls.delete(k),
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    performance: { now: () => Date.now() },
+    Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl,
+  };
+  sb.window = sb;
+  sb.globalThis = sb;
+  const savedCfg = { ...cdp.DEFAULT_CONFIG, compactPreset: 'custom', compactCustomText: longCustom, pinnedToolbarPlugins: [] };
+  vm.runInNewContext(cdp.buildInjectExpression(savedCfg), sb);
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactCustomText, longCustom);
+
+  // custom -> clean clears active runtime compactCustomText while savedCfg keeps dormant text
+  const cleanCfg = { ...savedCfg, compactPreset: 'clean' };
+  vm.runInNewContext(cdp.buildConfigScriptExpression(cleanCfg, hash), sb);
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactPreset, 'clean');
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactCustomText, '');
+  assert.equal(cleanCfg.compactCustomText, longCustom);
+
+  // clean -> custom restores saved prompt
+  vm.runInNewContext(cdp.buildConfigScriptExpression({ ...cleanCfg, compactPreset: 'custom' }, hash), sb);
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactPreset, 'custom');
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactCustomText, longCustom);
+
+  // custom non-empty -> custom empty clears active runtime compactCustomText
+  vm.runInNewContext(cdp.buildConfigScriptExpression({ ...cleanCfg, compactPreset: 'custom', compactCustomText: '' }, hash), sb);
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactPreset, 'custom');
+  assert.equal(sb.window.__agClaudeStudio.getState().cfg.compactCustomText, '');
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, sb);
 });
 
 test('writeFileAtomic and updateConfigSetting persist valid updates and preserve file atomically if rename fails', () => {
@@ -1131,7 +1329,7 @@ test('applyPageScripts separates immutable bootstrap from short config script an
   const cdpCalls = [];
   const fakeSession = {
     async send(method, params) {
-      cdpCalls.push({ method, sourceLen: params?.source?.length || 0, params });
+      cdpCalls.push({ method, sourceLen: params?.source ? Buffer.byteLength(params.source, 'utf8') : 0, params });
       if (method === 'Page.addScriptToEvaluateOnNewDocument') {
         const id = 'doc-script-' + nextId++;
         activeScripts.set(id, params.source);
@@ -1144,7 +1342,7 @@ test('applyPageScripts separates immutable bootstrap from short config script an
       return {};
     },
     async evaluate(source) {
-      cdpCalls.push({ method: 'Runtime.evaluate', sourceLen: source.length, source });
+      cdpCalls.push({ method: 'Runtime.evaluate', sourceLen: Buffer.byteLength(source, 'utf8'), source });
       if (source.includes("status: 'refreshed'")) {
         return { version: cdp.PLUGIN_VERSION, status: 'refreshed', state: { cfg: { palette: 'obsidian' } } };
       }
@@ -1350,6 +1548,55 @@ test('applyPageScripts separates immutable bootstrap from short config script an
   assert.equal(fbRes.status, 'ok');
   assert.equal(sbFallback.window.__agClaudeStudio.getState().cfg.palette, 'obsidian', 'Full fallback after fast-refresh miss must end up with obsidian');
   vm.runInNewContext(cdp.REMOVE_EXPRESSION, sbFallback);
+
+  // Case (c): Reverse direction — stale non-default bootstrap + latest delta restoring defaults (omitted keys)
+  const nonDefaultBoot = cdp.buildInjectExpression({
+    ...cdp.DEFAULT_CONFIG,
+    palette: 'obsidian',
+    pollIntervalMs: 60000,
+    language: 'ja',
+    translationDepth: 'keep-terms',
+    pinnedToolbarPlugins: ['agy-claude-studio/studio'],
+    compactPreset: 'custom',
+    compactCustomText: 'stale prompt',
+  });
+  const restoreDefaultDelta = cdp.buildConfigScriptExpression(
+    {
+      ...cdp.DEFAULT_CONFIG,
+      palette: 'claude',
+      pollIntervalMs: 2500,
+      language: 'zh-CN',
+      translationDepth: 'full',
+      pinnedToolbarPlugins: [],
+      compactPreset: 'clean',
+      compactCustomText: '',
+    },
+    hash
+  );
+  const sbReverse = mkLiveSandbox();
+  const entryReverse = {
+    bootstrapScriptId: null,
+    configScriptId: null,
+    session: {
+      async send(method) {
+        if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's-rev-' + Math.random() };
+        return {};
+      },
+      async evaluate(source) {
+        return vm.runInNewContext(source, sbReverse);
+      },
+    },
+  };
+  await injectMod.applyPageScripts(entryReverse, { expr: nonDefaultBoot, configExpr: restoreDefaultDelta, refreshOnly: false });
+  const revCfg = sbReverse.window.__agClaudeStudio.getState().cfg;
+  assert.equal(revCfg.palette, 'claude');
+  assert.equal(revCfg.pollIntervalMs, 2500);
+  assert.equal(revCfg.language, 'zh-CN');
+  assert.equal(revCfg.translationDepth, 'full');
+  assert.deepEqual([...revCfg.pinnedToolbarPlugins], []);
+  assert.equal(revCfg.compactPreset, 'clean');
+  assert.equal(revCfg.compactCustomText, '');
+  vm.runInNewContext(cdp.REMOVE_EXPRESSION, sbReverse);
 });
 
 test('evaluateWatcherOwnership classifies --managed node watcher and native --launch watcher as owned while one-shot --launch stays foreign', () => {
@@ -1833,4 +2080,300 @@ test('watcher __agClaudeStudioSetting binding rejects sub-frame, non-default, an
     else process.env.AGY_CLAUDE_STUDIO_STATE_DIR = prevStateDir;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('cdp.isAllFeaturesDisabled has exact parity with ui-runtime.js isAllFeaturesDisabled', () => {
+  const uiRuntime = require(path.join(ROOT_DIR, 'src', 'ui-runtime.js'));
+  assert.equal(typeof cdp.isAllFeaturesDisabled, 'function');
+  assert.equal(typeof uiRuntime.isAllFeaturesDisabled, 'function');
+
+  const allOff = {
+    ...cdp.DEFAULT_CONFIG,
+    language: 'en',
+    palette: 'host',
+    glassEffect: false,
+    sidebarGlassOpacity: 100,
+    homeLayout: 'off',
+    homeRipple: false,
+    composerRestyle: false,
+    stepTimelineStyle: 'off',
+    workedForSummary: false,
+    mascot: 'off',
+    logoInk: 'host',
+    pinRightPane: 'off',
+    usageStatsEnabled: false,
+    inlineStats: false,
+    ringMode: 'off',
+    nativeContextRing: 'auto',
+    turnBadges: false,
+    hudTopBar: false,
+    hudTopBarQuota: false,
+    hudTopBarQuotaLabel: 'reset',
+    hudBottomBar: false,
+    hudRimProgress: false,
+    effortSliderStyle: 'off',
+    effortAccent: false,
+    smoothCaret: false,
+    sidebarRestyle: false,
+    sidebarPolish: false,
+    sidebarEmptyCollapse: false,
+    sidebarExtensionsSection: false,
+    sidebarCompact: false,
+    placeholderStyle: 'host',
+    compactEnhance: false,
+    compactPreset: 'clean',
+    periodicSelector: false,
+    orchestratorSwitch: false,
+    pluginPageTranslate: false,
+    fileLinkContextMenu: false,
+    imageContextMenu: false,
+    pluginCardContextMenu: false,
+    fileTreeContextMenu: false,
+    compactChatLayout: false,
+    windowUnreadBadge: false,
+    conversationFork: false,
+    smartRenameMenu: false,
+    thoughtTranslate: false,
+    thoughtAutoTranslate: false,
+    thoughtAutoExpand: false,
+    toolbarPluginPin: false,
+    quotaAutoRetry: false,
+    geminiLoader: false,
+    workingDots: false,
+  };
+
+  assert.equal(cdp.isAllFeaturesDisabled(allOff), true);
+  assert.equal(cdp.isAllFeaturesDisabled(allOff), uiRuntime.isAllFeaturesDisabled(allOff));
+  assert.equal(cdp.isAllFeaturesDisabled(cdp.DEFAULT_CONFIG), false);
+  assert.equal(
+    cdp.isAllFeaturesDisabled(cdp.DEFAULT_CONFIG),
+    uiRuntime.isAllFeaturesDisabled(cdp.DEFAULT_CONFIG)
+  );
+
+  for (const key of new Set([...Object.keys(cdp.DEFAULT_CONFIG), ...Object.keys(cdp.CONFIG_VALIDATORS)])) {
+    const rule = cdp.CONFIG_VALIDATORS[key];
+    if (Array.isArray(rule)) {
+      for (const val of rule) {
+        const sample = { ...allOff, [key]: val };
+        assert.equal(
+          cdp.isAllFeaturesDisabled(sample),
+          uiRuntime.isAllFeaturesDisabled(sample),
+          `parity mismatch for ${key}=${JSON.stringify(val)}`
+        );
+      }
+    } else if (rule === 'boolean' || typeof cdp.DEFAULT_CONFIG[key] === 'boolean') {
+      for (const val of [true, false]) {
+        const sample = { ...allOff, [key]: val };
+        assert.equal(
+          cdp.isAllFeaturesDisabled(sample),
+          uiRuntime.isAllFeaturesDisabled(sample),
+          `parity mismatch for ${key}=${val}`
+        );
+      }
+      const omitted = { ...allOff };
+      delete omitted[key];
+      assert.equal(
+        cdp.isAllFeaturesDisabled(omitted),
+        uiRuntime.isAllFeaturesDisabled(omitted),
+        `parity mismatch for omitted ${key}`
+      );
+    } else {
+      const sample = { ...allOff, [key]: cdp.DEFAULT_CONFIG[key] };
+      assert.equal(
+        cdp.isAllFeaturesDisabled(sample),
+        uiRuntime.isAllFeaturesDisabled(sample),
+        `parity mismatch for ${key}`
+      );
+    }
+  }
+
+  for (const [key, val] of [
+    ['language', 'zh-CN'],
+    ['palette', 'obsidian'],
+    ['composerRestyle', true],
+    ['smartRenameMenu', true],
+    ['sidebarPolish', true],
+    ['thoughtTranslate', true],
+  ]) {
+    assert.equal(cdp.isAllFeaturesDisabled({ ...allOff, [key]: val }), false, `${key}=${val} must wake`);
+  }
+});
+
+test('hot-upgrade with stale ui-runtime.js require.cache preserves schema-3 user config and dormant smartRenameMenu', () => {
+  const uiRuntimePath = require.resolve(path.join(ROOT_DIR, 'src', 'ui-runtime.js'));
+  const cdpPath = require.resolve(path.join(ROOT_DIR, 'src', 'cdp.js'));
+  const realUiRuntime = require(uiRuntimePath);
+  const origUiCacheEntry = require.cache[uiRuntimePath];
+  const origUiExports = origUiCacheEntry.exports;
+  const origCdpCacheEntry = require.cache[cdpPath];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-hot-upgrade-'));
+
+  try {
+    // Simulate an already-running pre-upgrade Sidecar whose require.cache still holds
+    // the older ui-runtime.js exports (only { clearRuntimeDom }, without isAllFeaturesDisabled).
+    origUiCacheEntry.exports = { clearRuntimeDom: realUiRuntime.clearRuntimeDom };
+    assert.equal(require(uiRuntimePath).isAllFeaturesDisabled, undefined);
+
+    // Match sidecars/studio/server/shared.mjs:refreshConfigModulesIfChanged(), which evicts src/cdp.js only.
+    delete require.cache[cdpPath];
+    const reloadedCdp = require(cdpPath);
+
+    // 1. Existing schema-3 non-all-disabled config without smartRenameMenu
+    const schema3Custom = {
+      configSchemaVersion: 3,
+      language: 'en',
+      palette: 'host',
+      glassEffect: false,
+      sidebarGlassOpacity: 72,
+      homeLayout: 'off',
+      homeRipple: false,
+      composerRestyle: true,
+      stepTimelineStyle: 'off',
+      workedForSummary: false,
+      mascot: 'off',
+      logoInk: 'host',
+      pinRightPane: 'off',
+      usageStatsEnabled: false,
+      effortSliderStyle: 'off',
+      smoothCaret: true,
+      sidebarRestyle: false,
+      sidebarCompact: false,
+      compactEnhance: false,
+      compactCustomText: 'keep-custom-compact',
+      periodicSelector: false,
+      orchestratorSwitch: false,
+      fileLinkContextMenu: false,
+      imageContextMenu: false,
+      pluginCardContextMenu: false,
+      fileTreeContextMenu: false,
+      conversationFork: false,
+      toolbarPluginPin: false,
+      geminiLoader: false,
+      quotaAutoRetry: false,
+      thoughtTranslate: false,
+      pinnedToolbarPlugins: ['custom-plugin/panel-a', 'custom-plugin/panel-b'],
+      i18nIgnoreSelectors: ['.keep-untranslated'],
+    };
+
+    const customReadPath = path.join(dir, 'custom-read.json');
+    fs.writeFileSync(customReadPath, JSON.stringify(schema3Custom, null, 2) + '\n', 'utf8');
+    const readCustom = reloadedCdp.readConfig(customReadPath);
+    assert.equal(readCustom.language, 'en');
+    assert.equal(readCustom.palette, 'host');
+    assert.equal(readCustom.composerRestyle, true);
+    assert.equal(readCustom.homeLayout, 'off');
+    assert.equal(readCustom.glassEffect, false);
+    assert.equal(readCustom.sidebarGlassOpacity, 72);
+    assert.equal(readCustom.mascot, 'off');
+    assert.equal(readCustom.pinRightPane, 'off');
+    assert.equal(readCustom.compactCustomText, 'keep-custom-compact');
+    assert.deepEqual(readCustom.pinnedToolbarPlugins, ['custom-plugin/panel-a', 'custom-plugin/panel-b']);
+    assert.deepEqual(readCustom.i18nIgnoreSelectors, ['.keep-untranslated']);
+    assert.equal(readCustom.smartRenameMenu, true);
+
+    // Directly toggle a single setting on an untouched schema-3 file (exact Sidecar toggle-before-restart path)
+    const customTogglePath = path.join(dir, 'custom-toggle.json');
+    fs.writeFileSync(customTogglePath, JSON.stringify(schema3Custom, null, 2) + '\n', 'utf8');
+    assert.equal(reloadedCdp.updateConfigSetting('smoothCaret', false, customTogglePath), true);
+    const savedCustom = JSON.parse(fs.readFileSync(customTogglePath, 'utf8'));
+    assert.equal(savedCustom.smoothCaret, false);
+    assert.equal(savedCustom.language, 'en');
+    assert.equal(savedCustom.palette, 'host');
+    assert.equal(savedCustom.composerRestyle, true);
+    assert.equal(savedCustom.homeLayout, 'off');
+    assert.equal(savedCustom.glassEffect, false);
+    assert.equal(savedCustom.sidebarGlassOpacity, 72);
+    assert.equal(savedCustom.mascot, 'off');
+    assert.equal(savedCustom.pinRightPane, 'off');
+    assert.equal(savedCustom.compactCustomText, 'keep-custom-compact');
+    assert.deepEqual(savedCustom.pinnedToolbarPlugins, ['custom-plugin/panel-a', 'custom-plugin/panel-b']);
+    assert.deepEqual(savedCustom.i18nIgnoreSelectors, ['.keep-untranslated']);
+    assert.equal(savedCustom.smartRenameMenu, true);
+
+    // 2. Existing schema-3 all-disabled config without smartRenameMenu must stay smartRenameMenu: false
+    const schema3AllOff = {
+      ...schema3Custom,
+      composerRestyle: false,
+      smoothCaret: false,
+      sidebarPolish: false,
+      sidebarEmptyCollapse: false,
+      sidebarExtensionsSection: false,
+      compactChatLayout: false,
+      windowUnreadBadge: false,
+      pinnedToolbarPlugins: ['dormant-plugin/panel'],
+      compactCustomText: 'dormant-note',
+      sidebarGlassOpacity: 60,
+    };
+
+    const allOffReadPath = path.join(dir, 'all-off-read.json');
+    fs.writeFileSync(allOffReadPath, JSON.stringify(schema3AllOff, null, 2) + '\n', 'utf8');
+    const readAllOff = reloadedCdp.readConfig(allOffReadPath);
+    assert.equal(readAllOff.smartRenameMenu, false);
+    assert.equal(reloadedCdp.isAllFeaturesDisabled(readAllOff), true);
+    assert.deepEqual(readAllOff.pinnedToolbarPlugins, ['dormant-plugin/panel']);
+    assert.equal(readAllOff.sidebarGlassOpacity, 60);
+    assert.equal(readAllOff.compactCustomText, 'dormant-note');
+
+    const allOffTogglePath = path.join(dir, 'all-off-toggle.json');
+    fs.writeFileSync(allOffTogglePath, JSON.stringify(schema3AllOff, null, 2) + '\n', 'utf8');
+    assert.equal(reloadedCdp.updateConfigSetting('pollIntervalMs', 1500, allOffTogglePath), true);
+    const savedAllOff = JSON.parse(fs.readFileSync(allOffTogglePath, 'utf8'));
+    assert.equal(savedAllOff.pollIntervalMs, 1500);
+    assert.equal(savedAllOff.smartRenameMenu, false);
+    assert.equal(savedAllOff.language, 'en');
+    assert.equal(savedAllOff.palette, 'host');
+    assert.equal(savedAllOff.composerRestyle, false);
+    assert.equal(savedAllOff.homeLayout, 'off');
+    assert.deepEqual(savedAllOff.pinnedToolbarPlugins, ['dormant-plugin/panel']);
+    assert.equal(savedAllOff.sidebarGlassOpacity, 60);
+    assert.equal(savedAllOff.compactCustomText, 'dormant-note');
+    assert.equal(reloadedCdp.isAllFeaturesDisabled(savedAllOff), true);
+  } finally {
+    origUiCacheEntry.exports = origUiExports;
+    require.cache[uiRuntimePath] = origUiCacheEntry;
+    require.cache[cdpPath] = origCdpCacheEntry;
+    cleanupTempDir(dir);
+  }
+});
+
+function twoWindowCdp(status) {
+  return {
+    createWatcherEnabledReader: () => () => true,
+    readPort: () => 1234,
+    listPages: async () => ['closed', 'open'].map(title => ({ title, webSocketDebuggerUrl: title })),
+    buildInjectExpression: () => 'inject',
+    CdpSession: {
+      async connect(url) {
+        if (url === 'closed') throw new Error('window closed');
+        return { evaluate: async () => ({ status }), close() {} };
+      },
+    },
+  };
+}
+
+test('injectOnce continues after a connection failure', async () => {
+  assert.deepEqual(await injectMod.injectOnce({ cdp: twoWindowCdp('ok'), log() {} }),
+    { port: 1234, injected: 1, skipped: 0, failed: 1 });
+});
+
+test('a skipped window does not mask a failure in injectOnce or the CLI', async () => {
+  await assert.rejects(injectMod.injectOnce({ cdp: twoWindowCdp('skipped-non-host'), log() {} }), /window closed/);
+  const filename = require.resolve('../src/inject.js');
+  const mainModule = {};
+  const cliRequire = id => id === './cdp' ? twoWindowCdp('skipped-non-host') : require(id);
+  cliRequire.main = mainModule;
+  let error;
+  let exitCode;
+  await vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    module: mainModule, require: cliRequire, __dirname: path.dirname(filename),
+    process: { argv: ['node', filename], env: {}, exit(code) { exitCode = code; } },
+    console: { log() {}, error(message) { error = message; } },
+  });
+  assert.equal(exitCode, 1);
+  assert.match(error, /window closed/);
+});
+
+test('usage-core is a backend dependency of CDP', async () => {
+  const { requiresBackendRestart } = await import('../sidecars/studio/server/updater.mjs');
+  assert.equal(requiresBackendRestart('src/usage-core.js'), true);
 });

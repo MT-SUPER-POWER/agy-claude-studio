@@ -23,6 +23,11 @@ const MYMEMORY_TRANSLATE_URL = 'https://api.mymemory.translated.net/get';
 const TRANSLATED_CACHE_VERSION = 3;
 const BATCH_MAX_CHARS = 3500;
 const BATCH_MAX_LINES = 24;
+const CHANGELOG_FETCH_TIMEOUT_MS = 10000;
+const TRANSLATE_REQUEST_TIMEOUT_MS = 6000;
+const TRANSLATE_TOTAL_BUDGET_MS = 18000;
+const TRANSLATE_MIN_USEFUL_BUDGET_MS = 100;
+const PROVIDER_NET_ERROR_TRIP_THRESHOLD = 2;
 
 const CATEGORY_LABELS = {
   features: { zh: '新功能', en: 'Features', shortZh: '新功能', shortEn: 'features' },
@@ -339,9 +344,142 @@ function isRateLimitError(err) {
   return /(?:429|403|quota)/i.test(msg);
 }
 
-async function translateViaGoogle(text, targetLang, fetchFn = fetch) {
+function formatErrorDetail(err) {
+  if (!err) return 'unknown error';
+  const baseMsg = String(err?.message || err).trim() || 'unknown error';
+  const extras = [];
+  const seen = new Set();
+  let cur = err;
+  for (let depth = 0; cur && typeof cur === 'object' && depth < 4; depth += 1) {
+    if (seen.has(cur)) break;
+    seen.add(cur);
+    const code = typeof cur.code === 'string' && cur.code.trim() ? cur.code.trim() : '';
+    const msg = typeof cur.message === 'string' && cur.message.trim() ? cur.message.trim() : '';
+    if (depth > 0) {
+      if (code && msg && !msg.includes(code)) extras.push(`${code}: ${msg}`);
+      else if (msg && msg !== baseMsg) extras.push(msg);
+      else if (code) extras.push(code);
+    } else if (code && !baseMsg.includes(code)) {
+      extras.push(code);
+    }
+    if (Array.isArray(cur.errors) && cur.errors.length > 0) {
+      const subParts = [];
+      for (const sub of cur.errors.slice(0, 2)) {
+        const subCode = typeof sub?.code === 'string' && sub.code.trim() ? sub.code.trim() : '';
+        const subMsg = typeof sub?.message === 'string' && sub.message.trim() ? sub.message.trim() : '';
+        const item = subCode && subMsg && !subMsg.includes(subCode)
+          ? `${subCode}: ${subMsg}`
+          : subMsg || subCode;
+        if (item && !subParts.includes(item)) subParts.push(item);
+      }
+      if (subParts.length > 0) extras.push(subParts.join('; '));
+    }
+    cur = cur.cause;
+  }
+  const uniqueExtras = extras.filter((item, idx) => item && item !== baseMsg && extras.indexOf(item) === idx);
+  return uniqueExtras.length > 0 ? `${baseMsg} (${uniqueExtras.join(' -> ')})` : baseMsg;
+}
+
+function isTransientNetworkError(err) {
+  if (!err) return false;
+  const name = String(err?.name || '');
+  if (name === 'TimeoutError' || name === 'AbortError') return true;
+  const detail = formatErrorDetail(err);
+  if (/(?:mymemory_input_too_long|google_invalid|google_empty)/i.test(detail)) return false;
+  return /(?:fetch failed|timeout|timed out|aborted|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_|socket|network|http_5\d\d|HTTP 5\d\d|status_5\d\d)/i.test(
+    detail
+  );
+}
+
+function isProviderOutageError(err) {
+  return isTransientNetworkError(err);
+}
+
+function getRemainingBudgetMs(providerState, nowFn = Date.now) {
+  if (typeof providerState?.deadlineMs !== 'number' || !Number.isFinite(providerState.deadlineMs)) {
+    return Infinity;
+  }
+  return providerState.deadlineMs - nowFn();
+}
+
+function isBudgetExceeded(providerState, nowFn = Date.now, minUsefulMs = 0) {
+  const remainingMs = getRemainingBudgetMs(providerState, nowFn);
+  if (remainingMs <= 0) return true;
+  return minUsefulMs > 0 && remainingMs < minUsefulMs;
+}
+
+function clampTimeoutToBudget(timeoutMs, providerState, nowFn = Date.now, minUsefulMs = TRANSLATE_MIN_USEFUL_BUDGET_MS) {
+  const remainingMs = getRemainingBudgetMs(providerState, nowFn);
+  if (remainingMs <= 0) return 0;
+  if (Number.isFinite(remainingMs) && remainingMs < minUsefulMs) return 0;
+  const clamped = Number.isFinite(remainingMs) ? Math.min(timeoutMs, Math.floor(remainingMs)) : timeoutMs;
+  return Math.max(1, Math.floor(clamped));
+}
+
+function recordProviderSuccess(providerState, provider) {
+  if (!providerState) return;
+  if (provider === 'google') providerState.googleNetErrors = 0;
+  else if (provider === 'myMemory') providerState.myMemoryNetErrors = 0;
+}
+
+function recordProviderFailure(providerState, provider, err) {
+  if (!providerState) return;
+  const tripKey = provider === 'google' ? 'googleTripped' : 'myMemoryTripped';
+  const countKey = provider === 'google' ? 'googleNetErrors' : 'myMemoryNetErrors';
+  if (isRateLimitError(err)) {
+    providerState[tripKey] = true;
+    return;
+  }
+  if (isProviderOutageError(err)) {
+    providerState[countKey] = Number(providerState[countKey] || 0) + 1;
+    if (providerState[countKey] >= PROVIDER_NET_ERROR_TRIP_THRESHOLD) {
+      providerState[tripKey] = true;
+    }
+  }
+}
+
+async function fetchChangelogHtml(
+  url = CHANGELOG_URL,
+  {
+    fetchFn = fetch,
+    timeoutMs = CHANGELOG_FETCH_TIMEOUT_MS,
+    retryDelayMs = 350,
+    maxAttempts = 2,
+  } = {}
+) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const res = await fetchFn(url, {
+        headers: { 'User-Agent': 'ClaudeStudioChangelog/1.0' },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        const httpErr = new Error(`HTTP ${res.status} fetching ${url}`);
+        if (res.status >= 500 && attempt + 1 < maxAttempts) {
+          lastErr = httpErr;
+          if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+          continue;
+        }
+        throw httpErr;
+      }
+      return await res.text();
+    } catch (err) {
+      lastErr = err;
+      if (attempt + 1 < maxAttempts && isTransientNetworkError(err)) {
+        if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+async function translateViaGoogle(text, targetLang, fetchFn = fetch, { timeoutMs = TRANSLATE_REQUEST_TIMEOUT_MS } = {}) {
   const url = `${GOOGLE_TRANSLATE_URL}?client=gtx&sl=en&tl=${encodeURIComponent(targetLang)}&dt=t`;
   const body = new URLSearchParams({ q: String(text || '') }).toString();
+  const effectiveTimeoutMs = Math.max(1, Math.floor(Number(timeoutMs) || TRANSLATE_REQUEST_TIMEOUT_MS));
   const res = await fetchFn(url, {
     method: 'POST',
     credentials: 'omit',
@@ -350,7 +488,7 @@ async function translateViaGoogle(text, targetLang, fetchFn = fetch) {
       'User-Agent': 'Mozilla/5.0',
     },
     body,
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(effectiveTimeoutMs),
   });
   if (!res.ok) throw new Error(`google_http_${res.status}`);
   const data = await res.json();
@@ -360,15 +498,16 @@ async function translateViaGoogle(text, targetLang, fetchFn = fetch) {
   return out;
 }
 
-async function translateViaMyMemory(text, targetLang, fetchFn = fetch) {
+async function translateViaMyMemory(text, targetLang, fetchFn = fetch, { timeoutMs = TRANSLATE_REQUEST_TIMEOUT_MS } = {}) {
   const mmLang = String(targetLang || 'zh-CN').trim() || 'zh-CN';
   // Don't cache the translation of a truncated prefix as if it covered the whole line.
   if (text.length > 460) throw new Error('mymemory_input_too_long');
   const url = `${MYMEMORY_TRANSLATE_URL}?q=${encodeURIComponent(text)}&langpair=en|${encodeURIComponent(mmLang)}`;
+  const effectiveTimeoutMs = Math.max(1, Math.floor(Number(timeoutMs) || TRANSLATE_REQUEST_TIMEOUT_MS));
   const res = await fetchFn(url, {
     credentials: 'omit',
     headers: { 'User-Agent': 'Mozilla/5.0' },
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(effectiveTimeoutMs),
   });
   if (!res.ok) throw new Error(`mymemory_http_${res.status}`);
   const data = await res.json();
@@ -380,38 +519,63 @@ async function translateViaMyMemory(text, targetLang, fetchFn = fetch) {
   return out;
 }
 
-async function translateLineDetailed(line, targetLang, { fetchFn = fetch, providerState = null } = {}) {
+async function translateLineDetailed(
+  line,
+  targetLang,
+  {
+    fetchFn = fetch,
+    providerState = null,
+    nowFn = Date.now,
+    timeoutMs = TRANSLATE_REQUEST_TIMEOUT_MS,
+    minUsefulMs = TRANSLATE_MIN_USEFUL_BUDGET_MS,
+  } = {}
+) {
   if (!line || !/[A-Za-z]{2,}/.test(line)) return { text: line, failed: false };
   const { prefix, rawBody } = splitLinePrefix(line);
   if (!rawBody) return { text: line, failed: false };
+  if (isBudgetExceeded(providerState, nowFn, minUsefulMs)) return { text: line, failed: true };
   const body = preprocessTranslationText(rawBody);
 
   if (!providerState?.googleTripped) {
+    const reqTimeoutMs = clampTimeoutToBudget(timeoutMs, providerState, nowFn, minUsefulMs);
+    if (reqTimeoutMs <= 0) return { text: line, failed: true };
     try {
-      const translated = await translateViaGoogle(body, targetLang, fetchFn);
+      const translated = await translateViaGoogle(body, targetLang, fetchFn, { timeoutMs: reqTimeoutMs });
+      recordProviderSuccess(providerState, 'google');
       return { text: prefix + postprocessTranslationText(translated, rawBody, targetLang), failed: false };
     } catch (err) {
-      if (providerState && isRateLimitError(err)) {
-        providerState.googleTripped = true;
-      }
+      recordProviderFailure(providerState, 'google', err);
     }
   }
 
   if (!providerState?.myMemoryTripped) {
+    const reqTimeoutMs = clampTimeoutToBudget(timeoutMs, providerState, nowFn, minUsefulMs);
+    if (reqTimeoutMs <= 0) return { text: line, failed: true };
     try {
-      const translated = await translateViaMyMemory(body, targetLang, fetchFn);
+      const translated = await translateViaMyMemory(body, targetLang, fetchFn, { timeoutMs: reqTimeoutMs });
+      recordProviderSuccess(providerState, 'myMemory');
       return { text: prefix + postprocessTranslationText(translated, rawBody, targetLang), failed: false };
     } catch (err) {
-      if (providerState && isRateLimitError(err)) {
-        providerState.myMemoryTripped = true;
-      }
+      recordProviderFailure(providerState, 'myMemory', err);
     }
   }
 
   return { text: line, failed: true };
 }
 
-async function translateLinesBatched(lines, targetLang, { fetchFn = fetch, providerState = null } = {}) {
+async function translateLinesBatched(
+  lines,
+  targetLang,
+  {
+    fetchFn = fetch,
+    providerState = null,
+    nowFn = Date.now,
+    retryDelayMs = 350,
+    timeoutMs = TRANSLATE_REQUEST_TIMEOUT_MS,
+    minUsefulMs = TRANSLATE_MIN_USEFUL_BUDGET_MS,
+    sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+  } = {}
+) {
   const results = lines.map((line) => ({ text: line, failed: false }));
   const pending = [];
   for (let i = 0; i < lines.length; i += 1) {
@@ -446,12 +610,25 @@ async function translateLinesBatched(lines, targetLang, { fetchFn = fetch, provi
   if (curChunk.length > 0) chunks.push(curChunk);
 
   for (const chunk of chunks) {
+    if (isBudgetExceeded(providerState, nowFn, minUsefulMs)) {
+      for (const it of chunk) {
+        results[it.index] = { text: it.line, failed: true };
+      }
+      continue;
+    }
     if (!providerState?.googleTripped) {
       let chunkDone = false;
-      for (let attempt = 0; attempt < 2 && !chunkDone && !providerState?.googleTripped; attempt += 1) {
+      for (
+        let attempt = 0;
+        attempt < 2 && !chunkDone && !providerState?.googleTripped && !isBudgetExceeded(providerState, nowFn, minUsefulMs);
+        attempt += 1
+      ) {
+        const reqTimeoutMs = clampTimeoutToBudget(timeoutMs, providerState, nowFn, minUsefulMs);
+        if (reqTimeoutMs <= 0) break;
         try {
           const joined = chunk.map((it) => it.body).join('\n');
-          const translatedBlock = await translateViaGoogle(joined, targetLang, fetchFn);
+          const translatedBlock = await translateViaGoogle(joined, targetLang, fetchFn, { timeoutMs: reqTimeoutMs });
+          recordProviderSuccess(providerState, 'google');
           const parts = translatedBlock
             .split(/\r?\n/)
             .map((s) => s.trim())
@@ -469,21 +646,37 @@ async function translateLinesBatched(lines, targetLang, { fetchFn = fetch, provi
           }
           break;
         } catch (err) {
-          if (providerState && isRateLimitError(err)) {
-            providerState.googleTripped = true;
+          recordProviderFailure(providerState, 'google', err);
+          if (providerState?.googleTripped || isBudgetExceeded(providerState, nowFn, minUsefulMs)) {
             break;
           }
-          if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 350));
+          if (attempt === 0 && retryDelayMs > 0) {
+            const remainingBeforeRetry = getRemainingBudgetMs(providerState, nowFn);
+            if (remainingBeforeRetry <= 0 || (Number.isFinite(remainingBeforeRetry) && remainingBeforeRetry <= minUsefulMs)) {
+              break;
+            }
+            const maxSleepMs = Number.isFinite(remainingBeforeRetry)
+              ? Math.min(retryDelayMs, Math.max(0, Math.floor(remainingBeforeRetry - minUsefulMs)))
+              : retryDelayMs;
+            if (maxSleepMs <= 0) {
+              break;
+            }
+            await sleepFn(maxSleepMs);
           }
         }
       }
       if (chunkDone) continue;
     }
 
-    // Fallback per-line (respects circuit breakers immediately when both providers are rate-limited)
+    // Fallback per-line (respects rate-limit/outage circuit breakers and overall time budget)
     for (const it of chunk) {
-      results[it.index] = await translateLineDetailed(it.line, targetLang, { fetchFn, providerState });
+      results[it.index] = await translateLineDetailed(it.line, targetLang, {
+        fetchFn,
+        providerState,
+        nowFn,
+        timeoutMs,
+        minUsefulMs,
+      });
     }
   }
 
@@ -511,7 +704,17 @@ async function translateReleasesWithCache(
   releases,
   targetLang,
   state,
-  { translateLineFn = translateLineDetailed, fetchFn = fetch, detailCount = Infinity } = {}
+  {
+    translateLineFn = translateLineDetailed,
+    fetchFn = fetch,
+    detailCount = Infinity,
+    translationBudgetMs = TRANSLATE_TOTAL_BUDGET_MS,
+    nowFn = Date.now,
+    retryDelayMs = 350,
+    timeoutMs = TRANSLATE_REQUEST_TIMEOUT_MS,
+    minUsefulMs = TRANSLATE_MIN_USEFUL_BUDGET_MS,
+    sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+  } = {}
 ) {
   const prevCacheVersion = state.translatedCacheVersion;
   const previousFullCache =
@@ -601,8 +804,22 @@ async function translateReleasesWithCache(
   if (!pending.length) return translated;
   let results;
   if (translateLineFn === translateLineDetailed) {
-    const providerState = { googleTripped: false, myMemoryTripped: false };
-    results = await translateLinesBatched(lines, targetLang, { fetchFn, providerState });
+    const providerState = {
+      googleTripped: false,
+      myMemoryTripped: false,
+      googleNetErrors: 0,
+      myMemoryNetErrors: 0,
+      deadlineMs: Number.isFinite(translationBudgetMs) ? nowFn() + translationBudgetMs : Infinity,
+    };
+    results = await translateLinesBatched(lines, targetLang, {
+      fetchFn,
+      providerState,
+      nowFn,
+      retryDelayMs,
+      timeoutMs,
+      minUsefulMs,
+      sleepFn,
+    });
   } else {
     results = [];
     for (const line of lines) {
@@ -706,7 +923,7 @@ function formatChangelogReport({
   ];
 
   if (translationFallback && !rawOnly) {
-    lines.push('注：公共翻译接口当前限流，部分内容暂以英文展示，稍后重跑会自动补齐中文缓存。');
+    lines.push('注：公共翻译接口当前限流或连接超时，部分内容暂以英文展示，稍后重跑会自动补齐中文缓存。');
   }
 
   lines.push(
@@ -771,14 +988,7 @@ async function main() {
   const fetchLimit = cli.limit || (cli.showAll ? 8 : 5);
   const detailCount = cli.showAll ? 3 : 1;
 
-  const res = await fetch(CHANGELOG_URL, {
-    headers: { 'User-Agent': 'ClaudeStudioChangelog/1.0' },
-    signal: AbortSignal.timeout(12000),
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} fetching ${CHANGELOG_URL}`);
-  }
-  const html = await res.text();
+  const html = await fetchChangelogHtml(CHANGELOG_URL);
   const text = stripHtml(html);
   const rawReleases = parseLatestReleases(text, fetchLimit);
   if (!rawReleases.length) {
@@ -866,6 +1076,11 @@ async function main() {
 
 export {
   TRANSLATED_CACHE_VERSION,
+  CHANGELOG_FETCH_TIMEOUT_MS,
+  TRANSLATE_REQUEST_TIMEOUT_MS,
+  TRANSLATE_TOTAL_BUDGET_MS,
+  TRANSLATE_MIN_USEFUL_BUDGET_MS,
+  PROVIDER_NET_ERROR_TRIP_THRESHOLD,
   parseCliArgs,
   stripHtml,
   cleanBulletLine,
@@ -877,6 +1092,9 @@ export {
   postprocessTranslationText,
   buildReleaseContentHash,
   buildTranslationCacheKey,
+  formatErrorDetail,
+  isTransientNetworkError,
+  fetchChangelogHtml,
   translateLine,
   translateLineDetailed,
   translateLinesBatched,
@@ -888,7 +1106,7 @@ export {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   main().catch((err) => {
-    console.error('Antigravity 更新日志抓取失败:', err?.message || err);
+    console.error('Antigravity 更新日志抓取失败:', formatErrorDetail(err));
     process.exit(1);
   });
 }

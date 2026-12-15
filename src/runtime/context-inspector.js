@@ -14,6 +14,13 @@
     refreshQuotaManually, getRingTelemetryForCard, fillCompactCommand, scheduleSync,
   } = runtime;
 
+  // Icons adapted from Lucide (https://lucide.dev), ISC License
+  const TB_ICON_ATTRS = 'class="ag-cs-tb-ico %CLS%" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+  const ICON_TOOL_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-tool')}><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>`;
+  const ICON_SPEED_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-speed')}><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>`;
+  const ICON_BOT_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-bot')}><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>`;
+  const ICON_CACHE_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-cache')}><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>`;
+
   function ringDasharray(radius, pct) {
     const length = 2 * Math.PI * Number(radius);
     return `${(pct * length / 100).toFixed(2)} ${length.toFixed(2)}`;
@@ -105,6 +112,19 @@
       : '';
 
     const pctOf = (v) => Math.max(0, Math.min(100, (v / totalW) * 100)).toFixed(2);
+    const polishedHud = runtime.cfg.hudPolish === true;
+    const compactTickTip =
+      lang === 'zh-CN'
+        ? '75% 建议手动 /compact 区间（在自动压缩前主动收口更稳）'
+        : lang === 'zh-TW'
+        ? '75% 建議手動 /compact 區間（在自動壓縮前主動收口更穩）'
+        : lang === 'yue'
+        ? '75% 建議手動 /compact 區間（喺自動壓縮之前主動收口更穩陣）'
+        : lang === 'ja'
+        ? '75% 手動 /compact 推奨ライン（自動圧縮前の整理に最適）'
+        : lang === 'ko'
+        ? '75% 수동 /compact 권장 구간 (자동 압축 전에 정리하면 안전합니다)'
+        : '75% recommended /compact zone (compact before auto-summarization to keep key constraints)';
     const turnCount = Array.isArray(data?.turnDetails) ? data.turnDetails.length : data?.turns || 0;
     const toolCount = (Array.isArray(data?.toolBreakdown) ? data.toolBreakdown.length : 0) + Number(data?.subagentCount || 0);
 
@@ -209,9 +229,26 @@
                 : '';
               const labelAttr = r.id === 'draft' ? ' data-ag-live-draft-label="1"' : '';
               const valAttr = r.id === 'draft' ? ' data-ag-live-draft-val="1"' : r.id === 'rem' ? ' data-ag-live-rem-val="1"' : '';
+              const fillable = polishedHud && r.id !== 'rem' && r.id !== 'draft';
+              const rowPct = Math.max(0, Math.min(100, (r.val / totalW) * 100));
+              const usedShare = ring.usedTokens > 0 ? r.val / ring.usedTokens : 0;
+              const domTagLabel =
+                lang === 'zh-CN'
+                  ? '主占比'
+                  : lang === 'zh-TW' || lang === 'yue'
+                  ? '主佔比'
+                  : lang === 'ja'
+                  ? '主力'
+                  : lang === 'ko'
+                  ? '주력'
+                  : 'Top';
+              const domTag = fillable && ring.usedTokens >= 15000 && usedShare >= 0.45
+                ? `<span class="ag-cs-ctx-dom-tag">${escapeHtml(domTagLabel)}</span>`
+                : '';
+              const fillStyle = fillable ? ` style="--ag-cs-row-pct:${rowPct.toFixed(1)}%;--ag-cs-row-color:${r.color}"` : '';
               return `
-                <div class="ag-cs-ctx-row${r.highlight ? ' is-highlight' : ''}${hasCh ? ' is-expandable' : ''}" ${hasCh ? `data-expand-group="${r.id}"` : ''}>
-                  <span class="ag-cs-ctx-row-label"><span class="ag-cs-ctx-dot" style="background:${r.color}"></span><span${labelAttr}>${escapeHtml(r.label)}</span>${hasCh ? ` <small class="ag-cs-ctx-caret">${isExp ? '▾' : '▸'}</small>` : ''}</span>
+                <div class="ag-cs-ctx-row${r.highlight ? ' is-highlight' : ''}${hasCh ? ' is-expandable' : ''}${fillable ? ' has-fill' : ''}"${fillStyle} ${hasCh ? `data-expand-group="${r.id}"` : ''}>
+                  <span class="ag-cs-ctx-row-label"><span class="ag-cs-ctx-dot" style="background:${r.color}"></span><span${labelAttr}>${escapeHtml(r.label)}</span>${domTag}${hasCh ? ` <small class="ag-cs-ctx-caret">${isExp ? '▾' : '▸'}</small>` : ''}</span>
                   <span class="ag-cs-ctx-row-val"${valAttr}>${formatCompactK(r.val)} <small>(${((r.val / totalW) * 100).toFixed(1)}%)</small></span>
                 </div>
                 ${chHtml}`;
@@ -258,10 +295,12 @@
                     <div class="ag-cs-ctx-turn-meta">
                       <span>${escapeHtml(ui.outShort || 'Out')} ${formatCompactK(t.output)}</span>
                       ${t.thinking > 0 ? `<span>${escapeHtml(ui.thinkShort || 'Think')} ${formatCompactK(t.thinking)}</span>` : ''}
-                      ${t.toolCalls > 0 ? `<span>🔧 ×${t.toolCalls}</span>` : ''}
-                      ${t.speed > 0 ? `<span>⚡ ${t.speed} tok/s</span>` : ''}
-                      <span>${escapeHtml(ui.cacheShort || 'Cache')} ${t.cacheHitPct}%</span>
-                      ${t.subagentCalls > 0 ? `<span class="ag-cs-ctx-subagent-tag">🤖 ×${t.subagentCount || t.subagentCalls} (${formatCompactK(t.subagentTokens)})</span>` : ''}
+                      ${t.toolCalls > 0 ? `<span>${polishedHud ? ICON_TOOL_SVG : '🔧 '}×${t.toolCalls}</span>` : ''}
+                      ${t.speed > 0 ? `<span>${polishedHud ? ICON_SPEED_SVG : '⚡ '}${t.speed} tok/s</span>` : ''}
+                      ${polishedHud
+                        ? `<span title="${escapeHtml(ui.cacheShort || 'Cache')} ${t.cacheHitPct}%">${ICON_CACHE_SVG}${t.cacheHitPct}%</span>`
+                        : `<span>${escapeHtml(ui.cacheShort || 'Cache')} ${t.cacheHitPct}%</span>`}
+                      ${t.subagentCalls > 0 ? `<span class="ag-cs-ctx-subagent-tag">${polishedHud ? ICON_BOT_SVG : '🤖 '}×${t.subagentCount || t.subagentCalls} (${formatCompactK(t.subagentTokens)})</span>` : ''}
                     </div>
                   </div>
                 `;
@@ -293,14 +332,14 @@
                     (s, idx) => `
                   <div class="ag-cs-ctx-sub-item">
                     <div class="ag-cs-ctx-sub-head">
-                      <strong>🤖 #${idx + 1} (${escapeHtml(s.shortId || s.id || 'sub')}) ${s.isRunning ? `<em class="ag-cs-ctx-active-tag">${escapeHtml(ui.runningTag || 'Running')}</em>` : ''}</strong>
+                      <strong>${polishedHud ? ICON_BOT_SVG : '🤖 '}#${idx + 1} (${escapeHtml(s.shortId || s.id || 'sub')}) ${s.isRunning ? `<em class="ag-cs-ctx-active-tag">${escapeHtml(ui.runningTag || 'Running')}</em>` : ''}</strong>
                       <span>${formatCompactK(s.totalTokens)} tok</span>
                     </div>
                     <div class="ag-cs-ctx-sub-meta">
                       <span>${escapeHtml(s.model || modelName)}</span>
                       <span>${s.calls || 0} ${escapeHtml(ui.callsUnit || 'calls')} / ${s.steps || 0} ${escapeHtml(ui.stepsUnit || 'steps')}</span>
                       <span>${escapeHtml(ui.outShort || 'Out')} ${formatCompactK(s.outputTokens || 0)}</span>
-                      ${s.toolCount > 0 ? `<span>🔧 ×${s.toolCount}</span>` : ''}
+                      ${s.toolCount > 0 ? `<span>${polishedHud ? ICON_TOOL_SVG : '🔧 '}×${s.toolCount}</span>` : ''}
                     </div>
                   </div>`
                   )
@@ -431,6 +470,7 @@
         </div>
         ${lowCtxBannerHtml}
         ${quotaBadgeHtml ? `<div class="ag-cs-ctx-hero-sub">${quotaBadgeHtml}</div>` : ''}
+        ${polishedHud ? '<div class="ag-cs-ctx-bar-wrap">' : ''}
         <div class="ag-cs-ctx-bar">
           <span class="ag-cs-ctx-seg-sys" style="width:${pctOf(sys)}%" title="${escapeHtml(ui.segSystemRules || 'System')}: ${formatCompactK(sys)}"></span>
           <span class="ag-cs-ctx-seg-tools" style="width:${pctOf(tools)}%" title="${escapeHtml(ui.toolsShort || 'Tools')}: ${formatCompactK(tools)}"></span>
@@ -439,6 +479,7 @@
           ${overhead > 0 ? `<span class="ag-cs-ctx-seg-overhead" style="width:${pctOf(overhead)}%;background:#64748b" title="${escapeHtml(ui.segOverhead || 'Context Overhead')}: ${formatCompactK(overhead)}"></span>` : ''}
           <span class="ag-cs-ctx-seg-draft" data-ag-live-draft-seg="1" style="width:${pctOf(draft)}%" title="${escapeHtml(ui.draftWord || 'Draft')}: ${formatCompactK(draft)}"></span>
         </div>
+        ${polishedHud ? `<span class="ag-cs-ctx-compact-tick${ring.contextUsedPct >= 75 ? ' is-reached' : ''}" title="${escapeHtml(compactTickTip)}"></span></div>` : ''}
       </div>
       <div class="ag-cs-ctx-tabs" role="tablist">
         <button type="button" role="tab" class="ag-cs-ctx-tab${runtime.activeHudTab === 'breakdown' ? ' is-active' : ''}" data-ctx-tab="breakdown">${escapeHtml(ui.tabBreakdown || 'Breakdown')}</button>

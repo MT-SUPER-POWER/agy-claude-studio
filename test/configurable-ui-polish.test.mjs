@@ -1,0 +1,1632 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { matchesSelector, buildChildrenFromHtml } from './helpers/mock-dom.mjs';
+
+const require = createRequire(import.meta.url);
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const cdp = require('../src/cdp.js');
+
+function createPolishHarness({
+  orchestratorSelected = false,
+  turns = [],
+  sysTokens = 0,
+  msgTokens = 1000,
+  realV240Dom = false,
+  modelOptions: customModelOptions = null,
+  orchestratorPlanners: customPlanners = null,
+  selectedModelIndex = null,
+  noFiber = false,
+  noSetter = false,
+  noPlannerSetter = false,
+  noEffortSpan = false,
+  labelPrefix = null,
+  lastStepEpochMs = 0,
+  manualRaf = false,
+} = {}) {
+  const timers = new Set();
+  const makeEl = (tag, opts = {}) => {
+    const attrs = new Map(Object.entries(opts.attrs || {}));
+    const classes = new Set((opts.className || '').split(/\s+/).filter(Boolean));
+    const children = [];
+    const props = new Map();
+    const listeners = new Map();
+    let rawHtml = '';
+    const el = {
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      parentElement: null,
+      children,
+      childNodes: children,
+      get childElementCount() { return children.length; },
+      _text: opts.text || '',
+      get textContent() {
+        if (children.length === 0) return el._text;
+        return el._text + children.map((c) => c.textContent).join('');
+      },
+      set textContent(v) {
+        el._text = String(v ?? '');
+        children.length = 0;
+        rawHtml = '';
+      },
+      get innerHTML() {
+        return rawHtml || children.map((c) => `<${c.tagName.toLowerCase()}>${c.innerHTML}</${c.tagName.toLowerCase()}>`).join('');
+      },
+      set innerHTML(v) {
+        rawHtml = String(v ?? '');
+        el._text = '';
+        buildChildrenFromHtml(el, rawHtml, makeEl);
+      },
+      style: {
+        setProperty(k, v) { props.set(k, String(v)); },
+        getPropertyValue(k) { return props.get(k) || ''; },
+        removeProperty(k) { props.delete(k); },
+      },
+      classList: {
+        add(...cs) { cs.forEach((c) => classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        toggle(c, f) { const on = f === undefined ? !classes.has(c) : Boolean(f); if (on) classes.add(c); else classes.delete(c); return on; },
+        contains(c) { return classes.has(c); },
+      },
+      get className() { return [...classes].join(' '); },
+      set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      get isConnected() {
+        let p = el;
+        while (p) { if (p === html) return true; p = p.parentElement; }
+        return false;
+      },
+      get nextSibling() {
+        if (!el.parentElement) return null;
+        const sibs = el.parentElement.children;
+        const idx = sibs.indexOf(el);
+        return idx >= 0 && idx + 1 < sibs.length ? sibs[idx + 1] : null;
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      getAttributeNames() { return [...attrs.keys()]; },
+      appendChild(ch) {
+        if (ch.parentElement && ch.parentElement !== el) {
+          const idx = ch.parentElement.children.indexOf(ch);
+          if (idx >= 0) ch.parentElement.children.splice(idx, 1);
+        } else if (ch.parentElement === el) {
+          const idx = children.indexOf(ch);
+          if (idx >= 0) children.splice(idx, 1);
+        }
+        ch.parentElement = el;
+        children.push(ch);
+        return ch;
+      },
+      insertBefore(ch, ref) {
+        if (!ref) return el.appendChild(ch);
+        if (ch.parentElement) {
+          const old = ch.parentElement.children.indexOf(ch);
+          if (old >= 0) ch.parentElement.children.splice(old, 1);
+        }
+        const idx = children.indexOf(ref);
+        ch.parentElement = el;
+        if (idx >= 0) children.splice(idx, 0, ch);
+        else children.push(ch);
+        return ch;
+      },
+      removeChild(ch) {
+        const idx = children.indexOf(ch);
+        if (idx >= 0) children.splice(idx, 1);
+        ch.parentElement = null;
+        return ch;
+      },
+      remove() { if (el.parentElement) el.parentElement.removeChild(el); },
+      animate() { return { cancel() {}, finished: Promise.resolve() }; },
+      contains(other) {
+        let cur = other;
+        while (cur) { if (cur === el) return true; cur = cur.parentElement; }
+        return false;
+      },
+      addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, new Set()); listeners.get(t).add(fn); },
+      removeEventListener(t, fn) { listeners.get(t)?.delete(fn); },
+      dispatch(t, extra = {}) {
+        const ev = { type: t, target: el, stopPropagation() {}, preventDefault() {}, ...extra };
+        for (const fn of [...(listeners.get(t) || [])]) fn(ev);
+      },
+      getBoundingClientRect: () => ({ left: 100, top: 200, right: 320, bottom: 224, width: 220, height: 24 }),
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const ch of n.children) {
+            if (matchesSelector(ch, sel)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+      matches(sel) { return matchesSelector(el, sel); },
+      closest(sel) {
+        let cur = el;
+        while (cur) { if (matchesSelector(cur, sel)) return cur; cur = cur.parentElement; }
+        return null;
+      },
+    };
+    return el;
+  };
+
+  const html = makeEl('html');
+  const head = makeEl('head');
+  const body = makeEl('body', { className: 'theme-light' });
+  html.appendChild(head);
+  html.appendChild(body);
+
+  const cascadeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const convView = makeEl('div', { attrs: { 'data-testid': 'conversation-view', 'data-cascade-id': cascadeId } });
+  const turnHost = makeEl('div', { attrs: { 'data-turn-content': '1' } });
+  const assistantResp = makeEl('div', { attrs: { 'data-testid': 'agent-response' }, text: 'Done' });
+  turnHost.appendChild(assistantResp);
+  convView.appendChild(turnHost);
+
+  const inputBox = makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+  const card = makeEl('div', { className: 'surface-composer-card' });
+  const tier1 = makeEl('div', { className: 'relative w-full' });
+  const editorEl = makeEl('div', { attrs: { 'data-lexical-editor': 'true' } });
+  tier1.appendChild(editorEl);
+  card.appendChild(tier1);
+
+  const footer = makeEl('div', { className: 'agy-composer-footer' });
+  const leftWrap = makeEl('div');
+  const leftFlex = makeEl('div', { className: 'flex' });
+  const leftInner = makeEl('div', { className: 'flex' });
+  const modelWrap = makeEl('div', { className: 'no-focus-agent-input' });
+  const modelBtn = makeEl('button', { attrs: { 'data-testid': 'model-selector-trigger' } });
+  const labelOuter = makeEl('span', { attrs: { 'data-testid': 'model-selector-trigger-label' } });
+  let nameSpan = null;
+  let effortSpan = null;
+  if (realV240Dom) {
+    labelOuter._text = labelPrefix !== null ? labelPrefix : 'Gemini 4 Neon';
+    if (!noEffortSpan) {
+      effortSpan = makeEl('span', { className: 'opacity-70', text: ' High' });
+      labelOuter.appendChild(effortSpan);
+    }
+  } else {
+    nameSpan = makeEl('span', { text: 'Gemini 4 Neon' });
+    if (orchestratorSelected) labelOuter._text = labelPrefix !== null ? labelPrefix : 'Orchestrator ';
+    else if (labelPrefix !== null) labelOuter._text = labelPrefix;
+    labelOuter.appendChild(nameSpan);
+    if (!noEffortSpan) {
+      effortSpan = makeEl('span', { text: 'High' });
+      labelOuter.appendChild(effortSpan);
+    }
+  }
+  modelBtn.appendChild(labelOuter);
+
+  const defaultModelOptions = [
+    { label: 'Gemini 4 Neon (Low)', model: 'MODEL_NEON_LOW', value: 'm1' },
+    { label: 'Gemini 4 Neon (Medium)', model: 'MODEL_NEON_MED', value: 'm2' },
+    { label: 'Gemini 4 Neon (High)', model: 'MODEL_NEON_HIGH', value: 'm3' },
+    { label: 'Orchestrator (Gemini 4 Neon)', model: 'MODEL_ORCH', value: 'orch' },
+  ];
+  const defaultPlanners = [
+    { label: 'Gemini 4 Neon (Low)', modelId: 'MODEL_NEON_LOW', value: 'p_low' },
+    { label: 'Gemini 4 Neon (Medium)', modelId: 'MODEL_NEON_MED', value: 'p_med' },
+    { label: 'Gemini 4 Neon (High)', modelId: 'MODEL_NEON_HIGH', value: 'p_high' },
+  ];
+  let modelOptions = customModelOptions ? customModelOptions.slice() : defaultModelOptions;
+  let orchestratorPlanners = customPlanners ? customPlanners.slice() : defaultPlanners;
+  let selectedModel =
+    selectedModelIndex !== null
+      ? modelOptions[selectedModelIndex]
+      : orchestratorSelected
+      ? modelOptions[modelOptions.length - 1]
+      : modelOptions[Math.min(2, modelOptions.length - 1)];
+  let selectedPlanner = orchestratorPlanners[orchestratorPlanners.length - 1]?.value;
+  const setModelCalls = [];
+  const selectPlannerCalls = [];
+  const fiberProps = {
+    get modelOptions() { return modelOptions; },
+    get selectedModel() { return selectedModel; },
+    ...(noSetter ? {} : { setSelectedModel(opt) { selectedModel = opt; setModelCalls.push(opt); } }),
+    get orchestratorPlanners() { return orchestratorPlanners; },
+    get orchestratorDefaultPlanner() { return orchestratorPlanners[orchestratorPlanners.length - 1] || null; },
+    orchestratorPick: {
+      get selected() { return selectedPlanner; },
+      ...(noPlannerSetter ? {} : { select(v) { selectedPlanner = v; selectPlannerCalls.push(v); } }),
+    },
+  };
+  if (!noFiber) {
+    modelBtn.__reactFiber$test = {
+      memoizedProps: fiberProps,
+      return: null,
+    };
+  }
+
+  modelWrap.appendChild(modelBtn);
+  leftInner.appendChild(modelWrap);
+  leftFlex.appendChild(leftInner);
+  leftWrap.appendChild(leftFlex);
+  footer.appendChild(leftWrap);
+  card.appendChild(footer);
+  inputBox.appendChild(card);
+  convView.appendChild(inputBox);
+  body.appendChild(convView);
+
+  const turnHosts = [];
+  if (turns.length > 1) {
+    convView.removeChild(turnHost);
+    for (let i = 0; i < turns.length; i++) {
+      const th = makeEl('div', { attrs: { 'data-turn-content': String(i + 1) } });
+      th.appendChild(makeEl('div', { attrs: { 'data-testid': 'agent-response' }, text: `Done ${i + 1}` }));
+      convView.insertBefore(th, inputBox);
+      turnHosts.push(th);
+    }
+  } else {
+    turnHosts.push(turnHost);
+  }
+
+  let stepCursor = 0;
+  const trajSteps = [];
+  const trajMeta = [];
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i];
+    const startIdx = stepCursor;
+    trajSteps.push({ status: 3, step: { case: 'userInput', value: { query: t.prompt || 'Hi' } } });
+    stepCursor += 1;
+    for (let j = 0; j < (t.toolCalls || 0); j++) {
+      trajSteps.push({ status: 3, step: { case: 'viewFile', value: { path: 'a.js' } } });
+      stepCursor += 1;
+    }
+    const respStep = {
+      status: 3,
+      step: { case: 'plannerResponse', value: { response: 'Ok' } },
+      ...(lastStepEpochMs && i === turns.length - 1
+        ? { metadata: { completedAt: new Date(lastStepEpochMs).toISOString() } }
+        : {}),
+    };
+    trajSteps.push(respStep);
+    const endIdx = stepCursor;
+    stepCursor += 1;
+    trajMeta.push({
+      stepIndices: [startIdx, endIdx],
+      metadata: {
+        value: {
+          modelDisplayName: t.model || 'Gemini 4 Neon (High)',
+          usage: {
+            inputTokens: String(t.input || 1000),
+            cacheReadTokens: String(t.cache || 9000),
+            outputTokens: String(t.output ?? 300),
+            ...(t.thinking != null ? { thinkingTokens: String(t.thinking) } : {}),
+          },
+          chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: t.ctxUsed || 20000, maxContextTokens: 200000 } },
+          ...(lastStepEpochMs && i === turns.length - 1 ? { completedAt: new Date(lastStepEpochMs).toISOString() } : {}),
+        },
+      },
+    });
+  }
+  const trajPayload = {
+    trajectory: {
+      steps: trajSteps,
+      generatorMetadata: trajMeta,
+    },
+  };
+
+  const docListeners = new Map();
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    documentElement: html,
+    head,
+    body,
+    getElementById: (id) => html.querySelector(`#${id}`),
+    querySelector: (s) => html.querySelector(s),
+    querySelectorAll: (s) => html.querySelectorAll(s),
+    createElement: (tag) => makeEl(tag),
+    addEventListener: (t, fn) => { if (!docListeners.has(t)) docListeners.set(t, new Set()); docListeners.get(t).add(fn); },
+    removeEventListener: (t, fn) => docListeners.get(t)?.delete(fn),
+  };
+
+  const store = {
+    getState: () => ({
+      trajectorySummaries: {
+        summaries: { [cascadeId]: { summary: 'Demo', stepCount: trajPayload.trajectory.steps.length, status: 1 } },
+      },
+      userStatus: {
+        cascadeModelConfigData: {
+          clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', quotaInfo: { remainingFraction: 0.8 } }],
+        },
+      },
+    }),
+    dispatch() {},
+    subscribe() { return () => {}; },
+  };
+  inputBox.__reactFiber$test = {
+    memoizedProps: { cascadeId, store },
+    dependencies: {
+      firstContext: {
+        memoizedValue: {
+          async getCascadeTrajectory() { return trajPayload; },
+        },
+      },
+    },
+    return: null,
+  };
+  const rootFiber = {
+    child: { memoizedProps: { store } },
+    memoizedProps: {},
+    sibling: null,
+  };
+  const appRoot = makeEl('div');
+  appRoot._reactRootContainer = { _internalRoot: { current: rootFiber } };
+  body.appendChild(appRoot);
+
+  const scheduledTimeoutDelays = [];
+  const winListeners = new Map();
+  let nextManualRafId = 1;
+  const pendingManualRafs = new Map();
+  const sandbox = {
+    window: null,
+    document: doc,
+    location: { protocol: 'http:', hostname: '127.0.0.1', pathname: '/', search: '', href: 'http://127.0.0.1:3000/' },
+    localStorage: { _m: new Map(), getItem(k) { return this._m.get(k) ?? null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
+    addEventListener: (t, fn) => { if (!winListeners.has(t)) winListeners.set(t, new Set()); winListeners.get(t).add(fn); },
+    removeEventListener: (t, fn) => winListeners.get(t)?.delete(fn),
+    getComputedStyle: () => ({ display: 'flex', visibility: 'visible', opacity: '1', backgroundColor: 'rgb(255,255,255)' }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: (fn) => {
+      if (manualRaf) {
+        const id = nextManualRafId++;
+        pendingManualRafs.set(id, fn);
+        return id;
+      }
+      const id = setTimeout(() => { timers.delete(id); fn(Date.now()); }, 5);
+      timers.add(id);
+      return id;
+    },
+    cancelAnimationFrame: (id) => {
+      if (manualRaf) {
+        pendingManualRafs.delete(id);
+        return;
+      }
+      clearTimeout(id);
+      timers.delete(id);
+    },
+    setTimeout: (fn, ms) => { scheduledTimeoutDelays.push(ms); const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; },
+    clearTimeout: (id) => { clearTimeout(id); timers.delete(id); },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    performance: { now: () => Date.now() },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    electronNative: {
+      getCascadeTrajectory: async () => trajPayload,
+    },
+    URL,
+    Promise,
+    Set,
+    Map,
+    WeakMap,
+    Symbol,
+    console,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+
+  return {
+    sandbox,
+    html,
+    body,
+    convView,
+    inputBox,
+    card,
+    footer,
+    modelWrap,
+    modelBtn,
+    labelOuter,
+    nameSpan,
+    effortSpan,
+    turnHosts,
+    makeEl,
+    setModelCalls,
+    selectPlannerCalls,
+    scheduledTimeoutDelays,
+    pendingManualRafs,
+    flushRafs() {
+      const entries = [...pendingManualRafs.entries()];
+      pendingManualRafs.clear();
+      for (const [, fn] of entries) fn(Date.now());
+    },
+    dispatchDoc(type, ev = {}) {
+      const eventObj = { type, stopPropagation() {}, stopImmediatePropagation() {}, preventDefault() {}, ...ev };
+      for (const fn of [...(docListeners.get(type) || [])]) fn(eventObj);
+      return eventObj;
+    },
+    dispatchWin(type, ev = {}) {
+      const eventObj = { type, ...ev };
+      for (const fn of [...(winListeners.get(type) || [])]) fn(eventObj);
+      return eventObj;
+    },
+    setModelState({ options, selected, planners, plannerSelected }) {
+      if (options) modelOptions = options;
+      if (selected !== undefined) selectedModel = selected;
+      if (planners) orchestratorPlanners = planners;
+      if (plannerSelected !== undefined) selectedPlanner = plannerSelected;
+    },
+    cleanup: () => {
+      try { vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox); } catch {}
+      for (const id of timers) clearTimeout(id);
+      timers.clear();
+    },
+  };
+}
+
+test('effortDockPill defaults off, mounts docked effort pill when enabled, and restores inline badge when turned off', async () => {
+  assert.equal(cdp.DEFAULT_CONFIG.effortDockPill, false);
+  const h = createPolishHarness();
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: false,
+    }), h.sandbox);
+
+    assert.equal(h.footer.querySelector('.ag-cs-effort-switch'), null, 'docked effort pill must not render when effortDockPill=false');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-effort-docked'), null);
+    assert.equal(h.effortSpan.classList.contains('ag-cs-effort-badge'), true, 'inline effort badge stays active when effortDockPill=false');
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+    await new Promise((r) => setTimeout(r, 40));
+    const pill = h.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill, 'docked effort pill mounts when effortDockPill=true');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-effort-docked'), '1');
+    assert.equal(pill.getAttribute('data-ag-cs-effort-tier'), 'high');
+    assert.equal(pill.querySelector('.ag-cs-effort-switch-val')?.textContent, '高');
+    assert.equal(h.effortSpan.classList.contains('ag-cs-effort-badge'), false, 'inline effort badge is stripped while docked');
+
+    pill.dispatch('click');
+    const pop = h.body.querySelector('.ag-cs-effort-popover');
+    assert.ok(pop, 'clicking docked effort pill opens effort popover');
+    assert.equal(pill.classList.contains('is-open'), true);
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: false });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(h.footer.querySelector('.ag-cs-effort-switch'), null, 'docked pill removed when turned off');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-effort-docked'), null);
+    assert.equal(h.effortSpan.classList.contains('ag-cs-effort-badge'), true, 'inline effort badge restored when turned off');
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+    assert.ok(h.footer.querySelector('.ag-cs-effort-switch'));
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, h.sandbox);
+    assert.equal(h.footer.querySelector('.ag-cs-effort-switch'), null, 'REMOVE_EXPRESSION removes docked effort pill');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-effort-docked'), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('orchestratorCompactIcon defaults off, toggles compact prefix and orbit icon attr cleanly', () => {
+  assert.equal(cdp.DEFAULT_CONFIG.orchestratorCompactIcon, false);
+  const h = createPolishHarness({ orchestratorSelected: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: false,
+    }), h.sandbox);
+
+    assert.equal(h.html.getAttribute('data-ag-cs-orch-icon'), 'off');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-compact'), null);
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+    assert.equal(h.html.getAttribute('data-ag-cs-orch-icon'), 'on');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-compact'), '1');
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: false });
+    assert.equal(h.html.getAttribute('data-ag-cs-orch-icon'), 'off');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-compact'), null);
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, h.sandbox);
+    assert.equal(h.html.getAttribute('data-ag-cs-orch-icon'), null);
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-compact'), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, and Context HUD 75% tick cleanly', async () => {
+  assert.equal(cdp.DEFAULT_CONFIG.hudPolish, false);
+  const h = createPolishHarness({
+    turns: [{ prompt: 'Analyze', model: 'Gemini 4 Neon (High)', input: 40000, cache: 80000, output: 1200, toolCalls: 2, ctxUsed: 120000 }],
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      usageStatsEnabled: true,
+      inlineStats: true,
+      turnBadges: true,
+      hudPolish: false,
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'off');
+    const statsBtn = h.footer.querySelector('.ag-cs-inline-stats');
+    assert.ok(statsBtn);
+    assert.equal(statsBtn.querySelector('.ag-cs-stat-svg'), null, 'classic inline stats has no Lucide SVG');
+    assert.match(statsBtn.textContent, /1 轮 4 步/);
+
+    const turnBar = h.body.querySelector('.ag-cs-turn-bar');
+    assert.ok(turnBar);
+    assert.equal(turnBar.getAttribute('data-heat-level'), null, 'classic turn bar has no heat level');
+    assert.equal(turnBar.querySelector('.ag-cs-tb-ico'), null);
+    assert.ok(turnBar.textContent.includes('🔧'));
+
+    statsBtn.dispatch('click');
+    const pop = h.body.querySelector('.ag-cs-ctx-popover');
+    assert.ok(pop);
+    assert.equal(pop.querySelector('.ag-cs-ctx-compact-tick'), null, 'classic HUD popover has no 75% tick');
+    assert.equal(pop.querySelector('.ag-cs-ctx-row.has-fill'), null, 'classic HUD rows have no proportion fill');
+
+    // Toggle hudPolish ON
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ hudPolish: true });
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'on');
+    assert.ok(statsBtn.querySelector('.ag-cs-stat-svg'), 'polished inline stats renders Lucide SVGs');
+    assert.equal(statsBtn.querySelector('.ag-cs-stat-turns .ag-cs-stat-val')?.textContent, '1/4');
+    assert.match(statsBtn.getAttribute('title') || '', /1 轮 · 4 步/);
+
+    assert.ok(turnBar.getAttribute('data-heat-level'), 'polished turn bar sets heat level');
+    assert.ok(turnBar.style.getPropertyValue('--ag-cs-turn-heat'));
+    assert.ok(turnBar.querySelector('.ag-cs-tb-ico'), 'polished turn bar renders Lucide SVGs');
+    assert.equal(turnBar.textContent.includes('🔧'), false);
+
+    assert.ok(pop.querySelector('.ag-cs-ctx-compact-tick'), 'polished HUD popover renders 75% /compact tick');
+    assert.ok(pop.querySelector('.ag-cs-ctx-row.has-fill'), 'polished HUD rows render proportion fill');
+
+    // Hot-toggle back OFF restores classic DOM
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ hudPolish: false });
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'off');
+    assert.equal(statsBtn.querySelector('.ag-cs-stat-svg'), null);
+    assert.equal(statsBtn.getAttribute('title'), null);
+    assert.match(statsBtn.textContent, /1 轮 4 步/);
+    assert.equal(turnBar.getAttribute('data-heat-level'), null);
+    assert.equal(turnBar.style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.ok(turnBar.textContent.includes('🔧'));
+    assert.equal(pop.querySelector('.ag-cs-ctx-compact-tick'), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('effortDockPill refuses to mount on fixed single-tier models, missing Fiber, missing setter, or single-tier Orchestrator planners', () => {
+  const fixedOpts = [{ label: 'Fixed Model', model: 'MODEL_FIXED', value: 'fixed' }];
+
+  for (const style of ['chatgpt', 'claude']) {
+    // 1. Fixed single-tier model with no effort variants
+    const hFixed = createPolishHarness({
+      realV240Dom: true,
+      noEffortSpan: true,
+      labelPrefix: 'Fixed Model',
+      modelOptions: fixedOpts,
+      selectedModelIndex: 0,
+    });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), hFixed.sandbox);
+      assert.equal(hFixed.footer.querySelector('.ag-cs-effort-switch'), null, `fixed model (${style}) must not mount effort pill`);
+      assert.equal(hFixed.modelBtn.getAttribute('data-ag-cs-effort-docked'), null);
+    } finally {
+      hFixed.cleanup();
+    }
+
+    // 2. Missing Fiber
+    const hNoFiber = createPolishHarness({ realV240Dom: true, noFiber: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), hNoFiber.sandbox);
+      assert.equal(hNoFiber.footer.querySelector('.ag-cs-effort-switch'), null, `missing Fiber (${style}) must not mount effort pill`);
+    } finally {
+      hNoFiber.cleanup();
+    }
+
+    // 3. Missing setSelectedModel setter
+    const hNoSetter = createPolishHarness({ realV240Dom: true, noSetter: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), hNoSetter.sandbox);
+      assert.equal(hNoSetter.footer.querySelector('.ag-cs-effort-switch'), null, `missing setter (${style}) must not mount effort pill`);
+    } finally {
+      hNoSetter.cleanup();
+    }
+  }
+
+  // 4. Single-tier Orchestrator planner must NOT mount; multi-tier Orchestrator planner MUST mount
+  const hSingleOrch = createPolishHarness({
+    orchestratorSelected: true,
+    orchestratorPlanners: [{ label: 'Gemini 4 Neon (High)', modelId: 'MODEL_NEON_HIGH', value: 'p_high' }],
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), hSingleOrch.sandbox);
+    assert.equal(hSingleOrch.footer.querySelector('.ag-cs-effort-switch'), null, 'single-tier Orchestrator planner must not mount effort pill');
+  } finally {
+    hSingleOrch.cleanup();
+  }
+
+  const hMultiOrch = createPolishHarness({ orchestratorSelected: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), hMultiOrch.sandbox);
+    assert.ok(hMultiOrch.footer.querySelector('.ag-cs-effort-switch'), 'multi-tier Orchestrator planner mounts effort pill');
+  } finally {
+    hMultiOrch.cleanup();
+  }
+
+  // 5. Adjustable -> Fixed -> Adjustable transition removes pill & closes popover cleanly, then restores
+  const hSwap = createPolishHarness({ realV240Dom: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'claude',
+      effortDockPill: true,
+    }), hSwap.sandbox);
+    const pill = hSwap.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill);
+    pill.dispatch('click');
+    assert.ok(hSwap.body.querySelector('.ag-cs-effort-popover'));
+
+    hSwap.setModelState({ options: fixedOpts, selected: fixedOpts[0] });
+    hSwap.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+    assert.equal(hSwap.footer.querySelector('.ag-cs-effort-switch'), null, 'switching to fixed model removes pill');
+    assert.equal(hSwap.body.querySelector('.ag-cs-effort-popover'), null, 'switching to fixed model closes open popover');
+
+    const neonOpts = [
+      { label: 'Gemini 4 Neon (Low)', model: 'MODEL_NEON_LOW', value: 'm1' },
+      { label: 'Gemini 4 Neon (High)', model: 'MODEL_NEON_HIGH', value: 'm3' },
+    ];
+    hSwap.setModelState({ options: neonOpts, selected: neonOpts[1] });
+    hSwap.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+    assert.ok(hSwap.footer.querySelector('.ag-cs-effort-switch'), 'switching back to adjustable model restores pill');
+  } finally {
+    hSwap.cleanup();
+  }
+});
+
+test('real Antigravity v2.40.0 DOM hides ONLY native effort suffix via data-ag-cs-effort-dock-hidden, strips inline badge synchronously, and cleans up', () => {
+  const h = createPolishHarness({ realV240Dom: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: false,
+    }), h.sandbox);
+
+    assert.equal(h.labelOuter._text, 'Gemini 4 Neon', 'React direct text node preserved');
+    assert.equal(h.effortSpan.classList.contains('ag-cs-effort-badge'), true);
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), null);
+
+    // Enable docked pill — MUST strip inline badge & mark dock-hidden synchronously (zero 1-frame window)
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-effort-docked'), '1');
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), '1', 'ONLY native effort suffix gets dock-hidden');
+    assert.equal(h.labelOuter.getAttribute('data-ag-cs-effort-dock-hidden'), null, 'label outer span is never hidden');
+    assert.equal(h.labelOuter._text, 'Gemini 4 Neon', 'React model name text node stays untouched');
+    assert.equal(h.effortSpan.textContent, ' High', 'React effort span text stays untouched');
+    assert.equal(h.effortSpan.classList.contains('ag-cs-effort-badge'), false, 'stale inline badge cleared synchronously');
+    assert.equal(h.modelBtn.hasAttribute('data-ag-cs-has-effort'), false, 'stale has-effort attr cleared synchronously');
+
+    // Disable docked pill — synchronously clears dock-hidden and restores inline badge
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: false });
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-effort-docked'), null);
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), null);
+    assert.equal(h.effortSpan.classList.contains('ag-cs-effort-badge'), true);
+
+    // Re-enable, simulate lost controller, verify REMOVE_EXPRESSION still sweeps data-ag-cs-effort-dock-hidden
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), '1');
+    delete h.sandbox.window.__agClaudeStudio;
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, h.sandbox);
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), null, 'controllerless REMOVE_EXPRESSION sweeps dock-hidden');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-effort-docked'), null);
+    assert.equal(h.footer.querySelector('.ag-cs-effort-switch'), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('effort popover closes on running lock, model switch, modelBtn swap, and conversation card reuse', () => {
+  for (const style of ['chatgpt', 'claude']) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill);
+      pill.dispatch('click');
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'), `${style} docked popover opens`);
+
+      // Running lock closes open docked popover
+      h.modelBtn.disabled = true;
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(pill.getAttribute('aria-disabled'), 'true');
+      assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, `${style} docked popover closes on host lock`);
+
+      // Unlock and re-open, then switch to a different model family on the same card
+      h.modelBtn.disabled = false;
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      pill.dispatch('click');
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'));
+
+      const carbonOpts = [
+        { label: 'Gemini 4 Carbon (Low)', model: 'MODEL_CARBON_LOW', value: 'c1' },
+        { label: 'Gemini 4 Carbon (High)', model: 'MODEL_CARBON_HIGH', value: 'c2' },
+      ];
+      h.setModelState({ options: carbonOpts, selected: carbonOpts[1] });
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, `${style} popover closes when model family switches`);
+
+      // Re-open, then simulate React replacing modelBtn inside the same card
+      pill.dispatch('click');
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'));
+      const newModelBtn = h.makeEl('button', { attrs: { 'data-testid': 'model-selector-trigger' } });
+      const newLabel = h.makeEl('span', { attrs: { 'data-testid': 'model-selector-trigger-label' } });
+      newLabel._text = 'Gemini 4 Carbon';
+      newLabel.appendChild(h.makeEl('span', { className: 'opacity-70', text: ' High' }));
+      newModelBtn.appendChild(newLabel);
+      newModelBtn.__reactFiber$test = h.modelBtn.__reactFiber$test;
+      h.modelWrap.removeChild(h.modelBtn);
+      h.modelWrap.appendChild(newModelBtn);
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, `${style} popover closes when React swaps modelBtn`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('effort switch is treated as own plugin node, Enter on it does not mark user submit, and chatgpt mode ignores hidden effortAccent=false', () => {
+  const h = createPolishHarness({ realV240Dom: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortAccent: false,
+      effortDockPill: true,
+    }), h.sandbox);
+
+    assert.equal(
+      h.html.getAttribute('data-ag-cs-effort-accent'),
+      'on',
+      'hidden effortAccent=false must not mute docked pill in chatgpt mode'
+    );
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ effortSliderStyle: 'claude', effortAccent: false });
+    assert.equal(
+      h.html.getAttribute('data-ag-cs-effort-accent'),
+      'off',
+      'effortAccent=false applies in claude mode'
+    );
+
+    const pill = h.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill);
+    // Verify chat-actions isOwnPluginNode includes .ag-cs-effort-switch
+    const chatActionsSrc = fs.readFileSync(path.join(ROOT, 'src', 'runtime', 'chat-actions.js'), 'utf8');
+    assert.match(chatActionsSrc, /\.ag-cs-orch-switch,\s*\.ag-cs-effort-switch,/);
+
+    // Pressing Enter while focused on .ag-cs-effort-switch must NOT trigger markUserSubmitted (which schedules 350ms & 1100ms timers)
+    h.scheduledTimeoutDelays.length = 0;
+    let prevented = false;
+    h.dispatchDoc('keydown', {
+      key: 'Enter',
+      shiftKey: false,
+      isComposing: false,
+      target: pill,
+      preventDefault() { prevented = true; },
+    });
+    assert.equal(prevented, false, 'Enter on docked effort pill preserves native button activation');
+    assert.equal(h.scheduledTimeoutDelays.includes(350), false, 'Enter on docked effort pill must not call markUserSubmitted');
+    assert.equal(h.scheduledTimeoutDelays.includes(1100), false, 'Enter on docked effort pill must not schedule submit sync');
+
+    // Control check: pressing Enter on the Lexical editor inside agent-input-box DOES call markUserSubmitted
+    h.scheduledTimeoutDelays.length = 0;
+    const editorEl = h.card.querySelector('[data-lexical-editor="true"]');
+    h.dispatchDoc('keydown', { key: 'Enter', shiftKey: false, isComposing: false, target: editorEl });
+    assert.equal(h.scheduledTimeoutDelays.includes(350), true, 'Enter in editor still calls markUserSubmitted');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('orchestratorCompactIcon rejects non-Orchestrator label structure (Gemini 4 Neon <span>High</span>) and non-direct labelSpan', () => {
+  // Even if Fiber says orchestratorSelected, DOM without Orchestrator prefix + non-effort child span must NEVER get data-ag-cs-orch-compact
+  const hBad = createPolishHarness({
+    orchestratorSelected: true,
+    realV240Dom: true,
+    labelPrefix: 'Gemini 4 Neon ',
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), hBad.sandbox);
+    assert.equal(
+      hBad.modelBtn.getAttribute('data-ag-cs-orch-compact'),
+      null,
+      'must not hide model name when label direct text is model name and child span is only High'
+    );
+  } finally {
+    hBad.cleanup();
+  }
+
+  // Non-direct labelSpan wrapped in an extra div must also be rejected
+  const hNested = createPolishHarness({ orchestratorSelected: true });
+  const wrapper = hNested.makeEl('div');
+  hNested.modelBtn.removeChild(hNested.labelOuter);
+  wrapper.appendChild(hNested.labelOuter);
+  hNested.modelBtn.appendChild(wrapper);
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), hNested.sandbox);
+    assert.equal(
+      hNested.modelBtn.getAttribute('data-ag-cs-orch-compact'),
+      null,
+      'must not set orch-compact when labelSpan is not a direct child of modelBtn'
+    );
+  } finally {
+    hNested.cleanup();
+  }
+});
+
+test('hudPolish preserves narrow-width @container rules, centered effort order, cacheTtlHint compatibility, real heatPct tooltip, and 5-locale strings (including yue)', async () => {
+  const composerCss = fs.readFileSync(path.join(ROOT, 'src', 'styles', 'composer.css'), 'utf8');
+
+  // CSS contracts: low-specificity :where() for polish spans, cacheTtl SVG currentColor, centered effort order, dock-hidden hide rule, scoped orch-compact, non-icon SVG hide
+  assert.match(composerCss, /:where\(html\[data-ag-cs-hud-polish="on"\] \.ag-cs-inline-stats > span\)/);
+  assert.match(composerCss, /\.ag-cs-inline-stats \.ag-cs-stat-cache\[data-ag-cs-cache-ttl\] \.ag-cs-stat-svg\.is-cache\s*\{\s*color:\s*currentColor;/);
+  assert.match(composerCss, /\[data-ag-cs-footer-layout="centered"\] \.agy-composer-footer \.ag-cs-effort-switch\s*\{\s*order:\s*6\s*!important;/);
+  assert.match(composerCss, /\[data-testid="model-selector-trigger"\]\[data-ag-cs-effort-docked="1"\] \[data-ag-cs-effort-dock-hidden="1"\]\s*\{\s*display:\s*none\s*!important;/);
+  assert.match(composerCss, /\[data-ag-cs-orch-compact="1"\] > \[data-testid="model-selector-trigger-label"\]/);
+  assert.match(composerCss, /\[data-testid="model-selector-trigger"\] > svg:not\(\[data-testid="model-selector-icon"\]\)\s*\{/);
+
+  // Real heatPct (0%/1%/5% vs 8% min visual bar width) + cacheTtlHint + yue/zh-TW/ko locale check
+  const warnEpochMs = Date.now() - 4 * 60 * 1000; // 4m ago => warn
+  const h = createPolishHarness({
+    lastStepEpochMs: warnEpochMs,
+    turns: [
+      { prompt: 'Heavy 100%', model: 'Gemini 4 Neon (High)', input: 10000, cache: 10000, output: 20000, ctxUsed: 20000 },
+      { prompt: 'Tiny 0%', model: 'Gemini 4 Neon (High)', input: 100, cache: 19900, output: 0, ctxUsed: 20000 },
+      { prompt: 'Tiny 1%', model: 'Gemini 4 Neon (High)', input: 100, cache: 19900, output: 200, ctxUsed: 20000 },
+      { prompt: 'Small 5%', model: 'Gemini 4 Neon (High)', input: 100, cache: 19900, output: 1000, ctxUsed: 20000 },
+    ],
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      language: 'yue',
+      usageStatsEnabled: true,
+      inlineStats: true,
+      cacheTtlHint: true,
+      turnBadges: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+      hudPolish: true,
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Cache TTL works in hudPolish=true and survives toggling to hudPolish=false
+    const statsBtn = h.footer.querySelector('.ag-cs-inline-stats');
+    assert.equal(statsBtn.querySelector('.ag-cs-stat-cache')?.getAttribute('data-ag-cs-cache-ttl'), 'warn', 'cacheTtlHint active in hudPolish mode');
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ hudPolish: false });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(statsBtn.querySelector('.ag-cs-stat-cache')?.getAttribute('data-ag-cs-cache-ttl'), 'warn', 'cacheTtlHint preserved when switching back to classic HUD');
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ hudPolish: true });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(statsBtn.querySelector('.ag-cs-stat-cache')?.getAttribute('data-ag-cs-cache-ttl'), 'warn', 'cacheTtlHint re-applied when switching back to hudPolish');
+
+    // Heat bar: tiny turns have 8% visual bar width, but tooltip shows REAL 0% / 1% / 5% in Cantonese (not English!)
+    const bars = h.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 4);
+    assert.equal(bars[0].style.getPropertyValue('--ag-cs-turn-heat'), '100%');
+    assert.match(bars[0].getAttribute('title') || '', /今輪相對權重估算：最重輪次嘅 100%/);
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '8%', '0% turn clamps visual bar to 8%');
+    assert.match(bars[1].getAttribute('title') || '', /今輪相對權重估算：最重輪次嘅 0%/, '0% turn shows real 0% in yue tooltip');
+    assert.equal(bars[2].style.getPropertyValue('--ag-cs-turn-heat'), '8%', '1% turn clamps visual bar to 8%');
+    assert.match(bars[2].getAttribute('title') || '', /今輪相對權重估算：最重輪次嘅 1%/, '1% turn shows real 1% in yue tooltip');
+    assert.equal(bars[3].style.getPropertyValue('--ag-cs-turn-heat'), '8%', '5% turn clamps visual bar to 8%');
+    assert.match(bars[3].getAttribute('title') || '', /今輪相對權重估算：最重輪次嘅 5%/, '5% turn shows real 5% in yue tooltip');
+
+    // Docked effort pill tooltip in yue (not English/Simplified!)
+    const pill = h.footer.querySelector('.ag-cs-effort-switch');
+    assert.match(pill.getAttribute('title') || '', /撳呢度調整/, 'yue docked effort tooltip uses Cantonese');
+
+    // Context popover 75% tick in yue (not English!)
+    statsBtn.dispatch('click');
+    const pop = h.body.querySelector('.ag-cs-ctx-popover');
+    assert.match(pop.querySelector('.ag-cs-ctx-compact-tick')?.getAttribute('title') || '', /喺自動壓縮之前/, 'yue 75% tick uses Cantonese');
+
+    // Switch across zh-TW, ja, and en to verify full 5-locale support without accidental fallback
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ language: 'zh-TW' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.match(bars[0].getAttribute('title') || '', /本輪相對權重估算/);
+    assert.match(pill.getAttribute('title') || '', /點擊調整/);
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ language: 'ja' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.match(bars[0].getAttribute('title') || '', /このターンの相対負荷目安/);
+    assert.match(pill.getAttribute('title') || '', /クリックで調整/);
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ language: 'en' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.match(bars[0].getAttribute('title') || '', /Estimated turn load: 100% of the heaviest turn/);
+    assert.equal(pill.querySelector('.ag-cs-effort-switch-val')?.textContent, 'High');
+    assert.match(pill.getAttribute('title') || '', /Reasoning effort: High/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('FRAME_EARLY_SKIP_GUARD_JS rejects query-value smuggling (?next=?extensionView, ?redirect=?extensionVariant=1, ?x=extensionView) while allowing real host subframes', () => {
+  const injectSrc = cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG });
+  const guardMatch = injectSrc.match(/const _agSkip=\(\(\)=>\{[\s\S]*?\}\)\(\);/);
+  assert.ok(guardMatch, 'guard expression found in buildInjectExpression');
+  const runGuard = (href, isSubframe = true) => {
+    const u = new URL(href);
+    const win = { top: isSubframe ? {} : null };
+    if (!isSubframe) win.top = win;
+    const ctx = {
+      location: { protocol: u.protocol, href: u.href, pathname: u.pathname, hostname: u.hostname, host: u.host, search: u.search },
+      window: win,
+      URL,
+    };
+    ctx.globalThis = ctx;
+    return Boolean(vm.runInNewContext(`${guardMatch[0]} _agSkip;`, ctx));
+  };
+
+  // Negative cases: must skip (_agSkip === true)
+  assert.equal(runGuard('http://localhost/?next=?extensionView', true), true, 'must skip ?next=?extensionView');
+  assert.equal(runGuard('http://localhost/?redirect=?extensionVariant=1', true), true, 'must skip ?redirect=?extensionVariant=1');
+  assert.equal(runGuard('http://localhost/?x=extensionView', true), true, 'must skip ?x=extensionView');
+  assert.equal(runGuard('https://example.com/?extensionView=1', true), true, 'must skip remote origin subframe');
+
+  // Positive cases: must allow (_agSkip === false)
+  assert.equal(runGuard('http://localhost/?extensionView=1', true), false, 'allows real ?extensionView');
+  assert.equal(runGuard('http://127.0.0.1/?foo=1&extensionVariant=2', true), false, 'allows real &extensionVariant=');
+  assert.equal(runGuard('http://[::1]:3000/?extensionView=1', true), false, 'allows IPv6 loopback [::1]');
+  assert.equal(runGuard('http://localhost/c/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', true), false, 'allows conversation /c/<uuid> subframe');
+});
+
+test('P1-01 race: stale open slider (ChatGPT, Claude, and Orchestrator) refuses to call host setters after Fiber switches model before next sync', () => {
+  const carbonOpts = [
+    { label: 'Gemini 4 Carbon (Low)', model: 'MODEL_CARBON_LOW', value: 'c1' },
+    { label: 'Gemini 4 Carbon (High)', model: 'MODEL_CARBON_HIGH', value: 'c2' },
+  ];
+
+  // Standard ChatGPT & Claude styles: Neon -> Carbon in Fiber without refreshConfig(), then press Home on open slider
+  for (const style of ['chatgpt', 'claude']) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill);
+      pill.dispatch('click');
+      const pop = h.body.querySelector('.ag-cs-effort-popover');
+      assert.ok(pop);
+      const track = pop.querySelector('[role="slider"]');
+      assert.ok(track);
+
+      // Mutate Fiber to Carbon WITHOUT calling refreshConfig() or runSync()
+      h.setModelState({ options: carbonOpts, selected: carbonOpts[1] });
+      track.dispatch('keydown', { key: 'Home' });
+
+      assert.equal(h.setModelCalls.length, 0, `${style} must NOT invoke stale setSelectedModel after Fiber switched model`);
+      assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, `${style} must close drifted popover immediately`);
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // Orchestrator -> standard Carbon without refreshConfig(), then press Home
+  const hOrch = createPolishHarness({ orchestratorSelected: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), hOrch.sandbox);
+    const pill = hOrch.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill);
+    pill.dispatch('click');
+    const track = hOrch.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+    assert.ok(track);
+
+    hOrch.setModelState({ options: carbonOpts, selected: carbonOpts[1] });
+    track.dispatch('keydown', { key: 'Home' });
+
+    assert.equal(hOrch.selectPlannerCalls.length, 0, 'Orchestrator slider must NOT invoke stale orchestratorPick.select after leaving Orchestrator');
+    assert.equal(hOrch.setModelCalls.length, 0, 'must NOT invoke setSelectedModel after leaving Orchestrator');
+    assert.equal(hOrch.body.querySelector('.ag-cs-effort-popover'), null, 'drifted Orchestrator popover closes immediately');
+  } finally {
+    hOrch.cleanup();
+  }
+});
+
+test('P2-01: commit followed immediately by Escape cancels pending RAF and leaves zero .is-open residue on docked pill', async () => {
+  const h = createPolishHarness({ realV240Dom: true });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), h.sandbox);
+    const pill = h.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill);
+    pill.dispatch('click');
+    const track = h.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+    assert.ok(track);
+
+    track.dispatch('keydown', { key: 'Home' });
+    assert.equal(h.setModelCalls.length, 1, 'valid commit invokes setSelectedModel');
+    assert.equal(h.setModelCalls[0].value, 'm1');
+
+    h.dispatchDoc('keydown', { key: 'Escape' });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, 'popover removed after Escape');
+    assert.equal(pill.classList.contains('is-open'), false, 'docked pill must not retain .is-open after post-commit Escape');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('P2-02: plan-locked options and valueless Orchestrator planners are filtered out before mounting or committing', () => {
+  // Plan-locked Low + valid High => only 1 selectable tier => pill must NOT mount
+  const hLocked = createPolishHarness({
+    realV240Dom: true,
+    modelOptions: [
+      { label: 'Gemini 4 Neon (Low)', model: 'MODEL_NEON_LOW', value: 'l', isPlanLocked: true },
+      { label: 'Gemini 4 Neon (High)', model: 'MODEL_NEON_HIGH', value: 'h' },
+    ],
+    selectedModelIndex: 1,
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), hLocked.sandbox);
+    assert.equal(hLocked.footer.querySelector('.ag-cs-effort-switch'), null, 'plan-locked tier must not count toward real variants');
+  } finally {
+    hLocked.cleanup();
+  }
+
+  // Orchestrator planner with missing value on Low + valid Medium/High => Low omitted from slider, Home selects Medium (p_med)
+  const hValueless = createPolishHarness({
+    orchestratorSelected: true,
+    orchestratorPlanners: [
+      { label: 'Gemini 4 Neon (Low)', modelId: 'MODEL_NEON_LOW' },
+      { label: 'Gemini 4 Neon (Medium)', modelId: 'MODEL_NEON_MED', value: 'p_med' },
+      { label: 'Gemini 4 Neon (High)', modelId: 'MODEL_NEON_HIGH', value: 'p_high' },
+    ],
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), hValueless.sandbox);
+    const pill = hValueless.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill, 'two valid planner tiers still mount pill');
+    pill.dispatch('click');
+    const track = hValueless.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+    assert.equal(track.getAttribute('aria-valuemax'), '1', 'valueless Low tier is excluded leaving 2 steps (0..1)');
+    track.dispatch('keydown', { key: 'Home' });
+    assert.equal(hValueless.selectPlannerCalls.length, 1, 'Home commits first valid planner tier');
+    assert.equal(hValueless.selectPlannerCalls[0], 'p_med');
+  } finally {
+    hValueless.cleanup();
+  }
+});
+
+test('P2-03: same-family external tier change (High -> Low) syncs open ChatGPT and Claude slider aria-valuenow', () => {
+  for (const style of ['chatgpt', 'claude']) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      pill.dispatch('click');
+      const track = () => h.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+      assert.equal(track().getAttribute('aria-valuenow'), '2', `${style} starts at High (index 2)`);
+
+      // External switch to Low within the exact same model family
+      const lowOpt = h.modelBtn.__reactFiber$test.memoizedProps.modelOptions[0];
+      h.setModelState({ selected: lowOpt });
+      h.effortSpan.textContent = ' Low';
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'), `${style} popover stays open on same-family external tier update`);
+      assert.equal(pill.getAttribute('data-ag-cs-effort-tier'), 'low');
+      assert.equal(track().getAttribute('aria-valuenow'), '0', `${style} open slider aria-valuenow syncs to Low (index 0)`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('P2-04: multi-card resize when original card disconnects closes popover cleanly without jumping to Card 2 or throwing', () => {
+  const h = createPolishHarness({ realV240Dom: true });
+  // Add a second composer card in the document
+  const inputBox2 = h.makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+  const card2 = h.makeEl('div', { className: 'surface-composer-card' });
+  const footer2 = h.makeEl('div', { className: 'agy-composer-footer' });
+  const modelBtn2 = h.makeEl('button', { attrs: { 'data-testid': 'model-selector-trigger' } });
+  modelBtn2.getBoundingClientRect = () => ({ left: 500, top: 600, right: 680, bottom: 624, width: 180, height: 24 });
+  footer2.appendChild(modelBtn2);
+  card2.appendChild(footer2);
+  inputBox2.appendChild(card2);
+  h.body.appendChild(inputBox2);
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), h.sandbox);
+    const pill = h.footer.querySelector('.ag-cs-effort-switch');
+    pill.dispatch('click');
+    assert.ok(h.body.querySelector('.ag-cs-effort-popover'));
+
+    // Disconnect original card, then trigger window resize
+    h.inputBox.removeChild(h.card);
+    assert.doesNotThrow(() => h.dispatchWin('resize'));
+    assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, 'popover closes instead of jumping to Card 2 on resize');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('P2-05: non-trailing or tier-mismatched native span (<span> Max</span><span>Pro</span> under High) is NOT hidden', () => {
+  const h = createPolishHarness({ realV240Dom: true, noEffortSpan: true });
+  const maxSpan = h.makeEl('span', { text: ' Max' });
+  const proSpan = h.makeEl('span', { text: 'Pro' });
+  h.labelOuter.appendChild(maxSpan);
+  h.labelOuter.appendChild(proSpan);
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), h.sandbox);
+    assert.ok(h.footer.querySelector('.ag-cs-effort-switch'));
+    assert.equal(maxSpan.getAttribute('data-ag-cs-effort-dock-hidden'), null, 'mid-label Max span must NOT be hidden');
+    assert.equal(proSpan.getAttribute('data-ag-cs-effort-dock-hidden'), null, 'non-effort trailing Pro span must NOT be hidden');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('P2-07: yue Minimal tier uses localized short label (not English) and LICENSE includes Lucide ISC notice', () => {
+  const h = createPolishHarness({
+    realV240Dom: true,
+    modelOptions: [
+      { label: 'Gemini 4 Neon (Minimal)', model: 'MODEL_NEON_MIN', value: 'm_min' },
+      { label: 'Gemini 4 Neon (High)', model: 'MODEL_NEON_HIGH', value: 'm_high' },
+    ],
+    selectedModelIndex: 0,
+  });
+  h.effortSpan.textContent = ' Minimal';
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      language: 'yue',
+      composerRestyle: true,
+      effortSliderStyle: 'chatgpt',
+      effortDockPill: true,
+    }), h.sandbox);
+    const pill = h.footer.querySelector('.ag-cs-effort-switch');
+    assert.ok(pill);
+    assert.equal(pill.querySelector('.ag-cs-effort-switch-val')?.textContent, '極簡', 'yue Minimal tier renders localized short label');
+    assert.equal(h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'), '1', 'matching trailing Minimal suffix is hidden');
+  } finally {
+    h.cleanup();
+  }
+
+  const licenseText = fs.readFileSync(path.join(ROOT, 'LICENSE'), 'utf8');
+  assert.match(licenseText, /Lucide Icons[\s\S]*ISC License[\s\S]*Cole Bemis/);
+  const ctxInspectorSrc = fs.readFileSync(path.join(ROOT, 'src', 'runtime', 'context-inspector.js'), 'utf8');
+  assert.match(ctxInspectorSrc, /Icons adapted from Lucide \(https:\/\/lucide\.dev\), ISC License/);
+});
+
+test('P1-01 dual Fiber branches: flipping HostRoot.stateNode.current to alternate branch rejects stale submission for ChatGPT, Claude, and Orchestrator', () => {
+  const carbonOpts = [
+    { label: 'Gemini 4 Carbon (Low)', model: 'MODEL_CARBON_LOW', value: 'c1' },
+    { label: 'Gemini 4 Carbon (High)', model: 'MODEL_CARBON_HIGH', value: 'c2' },
+  ];
+
+  const cases = [
+    { style: 'chatgpt', orchestratorSelected: false },
+    { style: 'claude', orchestratorSelected: false },
+    { style: 'chatgpt', orchestratorSelected: true },
+    { style: 'claude', orchestratorSelected: true },
+  ];
+
+  for (const { style, orchestratorSelected } of cases) {
+    const h = createPolishHarness({ realV240Dom: !orchestratorSelected, orchestratorSelected });
+    try {
+      const oldProps = h.modelBtn.__reactFiber$test.memoizedProps;
+      const newSetterCalls = [];
+      let newSelected = carbonOpts[1];
+      const newProps = {
+        modelOptions: carbonOpts,
+        get selectedModel() { return newSelected; },
+        setSelectedModel(opt) { newSelected = opt; newSetterCalls.push(opt); },
+      };
+
+      const rootContainer = { current: null };
+      const hostRootA = { tag: 3, stateNode: rootContainer, return: null, child: null };
+      const parentA = { tag: 0, memoizedProps: oldProps, return: hostRootA, child: null };
+      const fiberA = { tag: 5, stateNode: h.modelBtn, memoizedProps: {}, return: parentA, alternate: null };
+      hostRootA.child = parentA;
+      parentA.child = fiberA;
+
+      const hostRootB = { tag: 3, stateNode: rootContainer, return: null, child: null };
+      const parentB = { tag: 0, memoizedProps: newProps, return: hostRootB, child: null };
+      const fiberB = { tag: 5, stateNode: h.modelBtn, memoizedProps: {}, return: parentB, alternate: fiberA };
+      hostRootB.child = parentB;
+      parentB.child = fiberB;
+      fiberA.alternate = fiberB;
+
+      rootContainer.current = hostRootA;
+      // Keep modelBtn.__reactFiber$test pointing at fiberA throughout!
+      h.modelBtn.__reactFiber$test = fiberA;
+
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill, `pill mounts on initial branch (${style}, orch=${orchestratorSelected})`);
+      pill.dispatch('click');
+      const track = h.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+      assert.ok(track);
+
+      // Flip React committed HostRoot.current to HostRoot B while DOM __reactFiber$ still points at fiberA!
+      rootContainer.current = hostRootB;
+      track.dispatch('keydown', { key: 'Home' });
+
+      assert.equal(h.setModelCalls.length, 0, `${style} (orch=${orchestratorSelected}) must NOT call stale setSelectedModel`);
+      assert.equal(h.selectPlannerCalls.length, 0, `${style} (orch=${orchestratorSelected}) must NOT call stale orchestratorPick.select`);
+      assert.equal(newSetterCalls.length, 0, `${style} (orch=${orchestratorSelected}) must NOT commit to new branch either`);
+      assert.equal(h.body.querySelector('.ag-cs-effort-popover'), null, `${style} (orch=${orchestratorSelected}) must close drifted popover`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('P2-01 controlled RAF: stale post-commit RAF does not overwrite a newer same-family tier (Low -> Medium stays Medium)', () => {
+  for (const style of ['chatgpt', 'claude']) {
+    const h = createPolishHarness({ realV240Dom: true, manualRaf: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill);
+      pill.dispatch('click');
+      const track = h.body.querySelector('.ag-cs-effort-popover [role="slider"]');
+      assert.ok(track);
+
+      // 1. Submit Low via Home (queues post-commit RAF, NOT yet flushed)
+      track.dispatch('keydown', { key: 'Home' });
+      assert.equal(h.setModelCalls.length, 1);
+      assert.equal(h.setModelCalls[0].value, 'm1');
+      assert.ok(h.pendingManualRafs.size > 0, 'post-commit RAF is queued');
+      const staleRafSnapshot = [...h.pendingManualRafs.entries()];
+
+      // 2. Host moves same family to Medium and syncs
+      const medOpt = h.modelBtn.__reactFiber$test.memoizedProps.modelOptions[1];
+      h.setModelState({ selected: medOpt });
+      h.effortSpan.textContent = ' Medium';
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(pill.getAttribute('data-ag-cs-effort-tier'), 'medium', `${style} pill synced to Medium`);
+      assert.equal(pill.querySelector('.ag-cs-effort-switch-val')?.textContent, '中');
+
+      // 3. Flush the old Low post-commit RAF — must NOT revert pill back to Low!
+      h.pendingManualRafs.clear();
+      for (const [, fn] of staleRafSnapshot) fn(Date.now());
+
+      assert.equal(pill.getAttribute('data-ag-cs-effort-tier'), 'medium', `${style} stale RAF must NOT revert pill back to Low`);
+      assert.equal(pill.querySelector('.ag-cs-effort-switch-val')?.textContent, '中', `${style} pill text stays 中`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('P2-02 drag preservation: refreshConfig preserves slider DOM node identity and _isEffortDragging across non-structural refreshes', () => {
+  for (const style of ['chatgpt', 'claude']) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: style,
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill);
+      pill.dispatch('click');
+      const pop = h.body.querySelector('.ag-cs-effort-popover');
+      assert.ok(pop);
+      const sliderBefore = pop.querySelector('[role="slider"]');
+      assert.ok(sliderBefore);
+
+      // Verify idle non-structural refreshConfig updates in-place without replacing slider DOM node
+      const lowOpt = h.modelBtn.__reactFiber$test.memoizedProps.modelOptions[0];
+      h.setModelState({ selected: lowOpt });
+      h.effortSpan.textContent = ' Low';
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(pop.querySelector('[role="slider"]'), sliderBefore, `${style} idle refreshConfig preserves slider DOM node`);
+      assert.equal(sliderBefore.getAttribute('aria-valuenow'), '0', `${style} idle refreshConfig syncs tier in-place`);
+
+      // Enter drag state on slider
+      sliderBefore.dispatch('pointerdown', { button: 0, clientX: 120, pointerId: 1 });
+      sliderBefore.dispatch('pointermove', { clientX: 165, pointerId: 1 });
+      assert.equal(pop._isEffortDragging(), true, `${style} entered drag state`);
+
+      // Non-structural refreshConfig mid-drag must NOT rebuild slider DOM or cancel drag
+      const highOpt = h.modelBtn.__reactFiber$test.memoizedProps.modelOptions[2];
+      h.setModelState({ selected: highOpt });
+      h.effortSpan.textContent = ' High';
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+      assert.equal(pop.querySelector('[role="slider"]'), sliderBefore, `${style} mid-drag refreshConfig preserves exact slider DOM node`);
+      assert.equal(pop._isEffortDragging(), true, `${style} mid-drag refreshConfig keeps _isEffortDragging() === true`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('P2-01 shared bailed-out Fiber subtree: unrelated HostRoot flip preserves Effort pill, Orchestrator switch, and open popover', () => {
+  for (const withModelAlternate of [false, true]) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      const modelProps = h.modelBtn.__reactFiber$test.memoizedProps;
+      const rootContainer = { current: null };
+
+      const hostRootA = { tag: 3, stateNode: rootContainer, return: null, child: null, alternate: null };
+      const hostRootB = { tag: 3, stateNode: rootContainer, return: null, child: null, alternate: hostRootA };
+      hostRootA.alternate = hostRootB;
+
+      const parentA = { tag: 0, memoizedProps: {}, return: hostRootA, child: null, alternate: null };
+      const parentB = { tag: 0, memoizedProps: {}, return: hostRootB, child: null, alternate: parentA };
+      parentA.alternate = parentB;
+      hostRootA.child = parentA;
+      hostRootB.child = parentB;
+
+      // Shared bailed-out subtree: both parentA.child and parentB.child point to sharedChild,
+      // while sharedChild.return still points to parentA (classic React bailout).
+      const sharedChild = { tag: 0, memoizedProps: modelProps, return: parentA, child: null };
+      const modelFiber = { tag: 5, stateNode: h.modelBtn, memoizedProps: {}, return: sharedChild, alternate: null };
+      if (withModelAlternate) {
+        const staleAlt = { tag: 5, stateNode: h.modelBtn, memoizedProps: {}, return: null, alternate: modelFiber };
+        modelFiber.alternate = staleAlt;
+      }
+      sharedChild.child = modelFiber;
+      parentA.child = sharedChild;
+      parentB.child = sharedChild;
+
+      rootContainer.current = hostRootA;
+      h.modelBtn.__reactFiber$test = modelFiber;
+
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        orchestratorSwitch: true,
+        effortSliderStyle: 'chatgpt',
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      const orch = h.footer.querySelector('.ag-cs-orch-switch');
+      assert.ok(pill, `Effort pill mounts initially (alt=${withModelAlternate})`);
+      assert.ok(orch, `Orchestrator switch mounts initially (alt=${withModelAlternate})`);
+      pill.dispatch('click');
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'));
+
+      // Unrelated React render flips HostRoot A -> HostRoot B while bailing out sharedChild
+      rootContainer.current = hostRootB;
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortDockPill: true });
+
+      assert.ok(h.footer.querySelector('.ag-cs-effort-switch'), `Effort pill survives shared-subtree HostRoot flip (alt=${withModelAlternate})`);
+      assert.ok(h.footer.querySelector('.ag-cs-orch-switch'), `Orchestrator switch survives shared-subtree HostRoot flip (alt=${withModelAlternate})`);
+      const pop = h.body.querySelector('.ag-cs-effort-popover');
+      assert.ok(pop, `open Effort popover survives shared-subtree HostRoot flip (alt=${withModelAlternate})`);
+
+      // Slider submission still succeeds on the shared live subtree
+      pop.querySelector('[role="slider"]').dispatch('keydown', { key: 'Home' });
+      assert.equal(h.setModelCalls.length, 1, `valid commit succeeds on shared subtree (alt=${withModelAlternate})`);
+      assert.equal(h.setModelCalls[0].value, 'm1');
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('P2-02 drag cancel: pointercancel and lostpointercapture flush deferred style switch with zero setter calls', () => {
+  const transitions = [
+    { from: 'chatgpt', to: 'claude', cancelEvent: 'pointercancel' },
+    { from: 'chatgpt', to: 'claude', cancelEvent: 'lostpointercapture' },
+    { from: 'claude', to: 'chatgpt', cancelEvent: 'pointercancel' },
+    { from: 'claude', to: 'chatgpt', cancelEvent: 'lostpointercapture' },
+  ];
+
+  for (const { from, to, cancelEvent } of transitions) {
+    const h = createPolishHarness({ realV240Dom: true });
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        effortSliderStyle: from,
+        effortDockPill: true,
+      }), h.sandbox);
+
+      const pill = h.footer.querySelector('.ag-cs-effort-switch');
+      assert.ok(pill);
+      pill.dispatch('click');
+      const pop = h.body.querySelector('.ag-cs-effort-popover');
+      assert.ok(pop);
+      assert.equal(pop.getAttribute('data-effort-style'), from);
+
+      const slider = pop.querySelector('[role="slider"]');
+      slider.dispatch('pointerdown', { button: 0, clientX: 120, pointerId: 1 });
+      slider.dispatch('pointermove', { clientX: 165, pointerId: 1 });
+      assert.equal(pop._isEffortDragging(), true);
+
+      // Structural style change mid-drag is deferred
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ effortSliderStyle: to });
+      assert.equal(pop.getAttribute('data-effort-style'), from, `${from}->${to} style switch deferred during drag`);
+      assert.equal(pop._agCsPendingRefresh, true);
+
+      // Cancel drag via pointercancel / lostpointercapture => flushes deferred refresh with 0 setter calls
+      slider.dispatch(cancelEvent, { clientX: 165, pointerId: 1 });
+      assert.equal(pop.getAttribute('data-effort-style'), to, `${from}->${to} flushed on ${cancelEvent}`);
+      assert.equal(pop._agCsPendingRefresh, false);
+      assert.equal(h.setModelCalls.length, 0, `${cancelEvent} must not invoke setSelectedModel`);
+      assert.ok(h.body.querySelector('.ag-cs-effort-popover'), 'popover remains open in updated style');
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('orchestratorCompactIcon accepts all official Orchestrator locale prefixes with single-planner span and rejects Standard mode', () => {
+  const localesDir = path.join(ROOT, 'locales');
+  const localePrefixes = ['zh-CN', 'zh-TW', 'yue', 'ja'].map((lang) => {
+    const pack = JSON.parse(fs.readFileSync(path.join(localesDir, `${lang}.json`), 'utf8'));
+    const translated = pack?.dict?.Orchestrator;
+    assert.ok(translated, `${lang}.json must define Orchestrator translation`);
+    return { lang, prefix: translated };
+  });
+  localePrefixes.push({ lang: 'en', prefix: 'Orchestrator' });
+
+  for (const { lang, prefix } of localePrefixes) {
+    const h = createPolishHarness({
+      orchestratorSelected: true,
+      realV240Dom: true,
+      labelPrefix: prefix,
+    });
+    h.effortSpan.textContent = ' Gemini 4 Neon High';
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        composerRestyle: true,
+        orchestratorSwitch: true,
+        orchestratorCompactIcon: true,
+        effortSliderStyle: 'chatgpt',
+        effortDockPill: true,
+      }), h.sandbox);
+
+      assert.equal(
+        h.modelBtn.getAttribute('data-ag-cs-orch-compact'),
+        '1',
+        `[${lang}] Orchestrator single-planner-span DOM ("${prefix}") must enable data-ag-cs-orch-compact`
+      );
+      assert.equal(
+        h.effortSpan.getAttribute('data-ag-cs-effort-dock-hidden'),
+        null,
+        `[${lang}] combined planner span must NOT be hidden by data-ag-cs-effort-dock-hidden`
+      );
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // Standard mode ("Gemini 4 Neon" + <span> High</span>) must stay rejected
+  const hStd = createPolishHarness({
+    orchestratorSelected: true,
+    realV240Dom: true,
+    labelPrefix: 'Gemini 4 Neon',
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), hStd.sandbox);
+    assert.equal(
+      hStd.modelBtn.getAttribute('data-ag-cs-orch-compact'),
+      null,
+      'Standard-mode model label must still be rejected by hasValidOrchCompactStructure'
+    );
+  } finally {
+    hStd.cleanup();
+  }
+});

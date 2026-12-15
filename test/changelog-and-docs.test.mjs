@@ -17,6 +17,8 @@ import {
   postprocessTranslationText,
   buildReleaseContentHash,
   buildTranslationCacheKey,
+  formatErrorDetail,
+  fetchChangelogHtml,
   translateLineDetailed,
   translateLinesBatched,
   translateViaMyMemory,
@@ -570,4 +572,231 @@ test('an oversized overview headline survives provider fallback intact and remai
   assert.equal(failed.headlineZh, headline);
   assert.equal(failed.translationFailed, true);
   assert.deepEqual(state.translatedHeadlineCache, {});
+});
+
+test('formatErrorDetail unwraps cause codes and AggregateError sub-errors without losing context', () => {
+  const resetCause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+  const fetchErr = new TypeError('fetch failed', { cause: resetCause });
+  assert.equal(formatErrorDetail(fetchErr), 'fetch failed (read ECONNRESET)');
+
+  const sub1 = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:7890'), { code: 'ECONNREFUSED' });
+  const sub2 = Object.assign(new Error('connect ECONNREFUSED ::1:7890'), { code: 'ECONNREFUSED' });
+  const agg = new AggregateError([sub1, sub2], '');
+  const aggFetchErr = new TypeError('fetch failed', { cause: agg });
+  assert.match(formatErrorDetail(aggFetchErr), /fetch failed/);
+  assert.match(formatErrorDetail(aggFetchErr), /ECONNREFUSED 127\.0\.0\.1:7890/);
+
+  const timeoutErr = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+  assert.equal(formatErrorDetail(timeoutErr), 'The operation was aborted due to timeout');
+});
+
+test('fetchChangelogHtml retries once on transient network error and does not retry on HTTP 404', async () => {
+  let transientCalls = 0;
+  const html = await fetchChangelogHtml('https://example.test/changelog', {
+    retryDelayMs: 0,
+    fetchFn: async () => {
+      transientCalls += 1;
+      if (transientCalls === 1) {
+        const cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+        throw new TypeError('fetch failed', { cause });
+      }
+      return { ok: true, status: 200, text: async () => '<html>ok</html>' };
+    },
+  });
+  assert.equal(transientCalls, 2);
+  assert.equal(html, '<html>ok</html>');
+
+  let notFoundCalls = 0;
+  await assert.rejects(
+    () =>
+      fetchChangelogHtml('https://example.test/missing', {
+        retryDelayMs: 0,
+        fetchFn: async () => {
+          notFoundCalls += 1;
+          return { ok: false, status: 404 };
+        },
+      }),
+    /HTTP 404/
+  );
+  assert.equal(notFoundCalls, 1);
+});
+
+test('translateLinesBatched circuit-breaks on repeated ECONNRESET/timeout errors and honors total time budget', async () => {
+  let googleCalls = 0;
+  let myMemoryCalls = 0;
+  const providerState = { googleTripped: false, myMemoryTripped: false, googleNetErrors: 0, myMemoryNetErrors: 0 };
+  const netFailFetch = async (url) => {
+    if (url.includes('translate.googleapis.com')) {
+      googleCalls += 1;
+      const cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+      throw new TypeError('fetch failed', { cause });
+    }
+    myMemoryCalls += 1;
+    throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+  };
+
+  const fortyLines = Array.from({ length: 40 }, (_, i) => `Fixed issue #${i + 1} with proxy timeout.`);
+  const res = await translateLinesBatched(fortyLines, 'zh-CN', {
+    fetchFn: netFailFetch,
+    providerState,
+    retryDelayMs: 0,
+  });
+
+  // Google fails twice on chunk 1 -> trips immediately (no 40x per-line storm); MyMemory trips after 2 timeouts.
+  assert.equal(googleCalls, 2);
+  assert.equal(myMemoryCalls, 2);
+  assert.equal(providerState.googleTripped, true);
+  assert.equal(providerState.myMemoryTripped, true);
+  assert.equal(res.every((item) => item.failed), true);
+
+  // Overall translation budget stops further requests immediately once deadline is reached
+  let clock = 1000;
+  let budgetCalls = 0;
+  const budgetedState = {
+    googleTripped: false,
+    myMemoryTripped: false,
+    googleNetErrors: 0,
+    myMemoryNetErrors: 0,
+    deadlineMs: 1500,
+  };
+  const slowFetch = async () => {
+    budgetCalls += 1;
+    clock += 600;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => [[['单行错位']]],
+    };
+  };
+  const budgeted = await translateLinesBatched(['First line.', 'Second line.', 'Third line.'], 'zh-CN', {
+    fetchFn: slowFetch,
+    providerState: budgetedState,
+    nowFn: () => clock,
+    retryDelayMs: 0,
+  });
+  assert.equal(budgetCalls, 1);
+  assert.equal(budgeted.every((item) => item.failed), true);
+});
+
+test('translateLinesBatched and translateLineDetailed clamp AbortSignal timeout and retry sleep to remaining budget', async (t) => {
+  const seenTimeouts = [];
+  const origTimeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    seenTimeouts.push(ms);
+    return origTimeout(ms);
+  });
+
+  // 1. Batch attempt 0 fails transiently with 420ms left, retryDelayMs=350, minUsefulMs=100:
+  //    - Attempt 0 timeout must be clamped to 420ms (not 6000ms)
+  //    - Retry sleep must be clamped to 420 - 100 = 320ms (or after attempt 0 consumes 120ms -> remaining 300ms -> sleep 200ms)
+  //    - Attempt 1 timeout must be clamped to remaining 100ms
+  let clock = 10_000;
+  const deadlineMs = clock + 420;
+  const sleeps = [];
+  let batchCalls = 0;
+  const providerState = {
+    googleTripped: false,
+    myMemoryTripped: false,
+    googleNetErrors: 0,
+    myMemoryNetErrors: 0,
+    deadlineMs,
+  };
+
+  const res = await translateLinesBatched(['First fix.', 'Second fix.'], 'zh-CN', {
+    providerState,
+    nowFn: () => clock,
+    timeoutMs: 6000,
+    retryDelayMs: 350,
+    minUsefulMs: 100,
+    sleepFn: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
+    fetchFn: async () => {
+      batchCalls += 1;
+      if (batchCalls === 1) {
+        clock += 120; // remaining becomes 300ms
+        const cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+        throw new TypeError('fetch failed', { cause });
+      }
+      clock += 60; // finishes within remaining 100ms
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [[['第一项修复。\n第二项修复。']]],
+      };
+    },
+  });
+
+  assert.equal(batchCalls, 2);
+  assert.deepEqual(seenTimeouts, [420, 100], 'each fetch timeout is clamped to remaining budget');
+  assert.deepEqual(sleeps, [200], 'retry delay is clamped to leave minUsefulMs before deadline');
+  assert.ok(clock <= deadlineMs, 'total elapsed time stays within deadlineMs');
+  assert.deepEqual(res.map((r) => r.text), ['第一项修复。', '第二项修复。']);
+  assert.equal(res.every((r) => !r.failed), true);
+
+  // 2. When remaining budget after attempt 0 is <= minUsefulMs, bail immediately without sleeping or retrying
+  seenTimeouts.length = 0;
+  sleeps.length = 0;
+  let tightCalls = 0;
+  let tightClock = 20_000;
+  const tightState = {
+    googleTripped: false,
+    myMemoryTripped: false,
+    googleNetErrors: 0,
+    myMemoryNetErrors: 0,
+    deadlineMs: tightClock + 250,
+  };
+  const tightRes = await translateLinesBatched(['Tight line.'], 'zh-CN', {
+    providerState: tightState,
+    nowFn: () => tightClock,
+    timeoutMs: 6000,
+    retryDelayMs: 350,
+    minUsefulMs: 100,
+    sleepFn: async (ms) => {
+      sleeps.push(ms);
+      tightClock += ms;
+    },
+    fetchFn: async () => {
+      tightCalls += 1;
+      tightClock += 180; // only 70ms left (< minUsefulMs)
+      throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+    },
+  });
+  assert.equal(tightCalls, 1, 'must not issue retry or MyMemory fallback when remainingMs < minUsefulMs');
+  assert.deepEqual(seenTimeouts, [250]);
+  assert.deepEqual(sleeps, [], 'must not sleep when remaining budget cannot cover minUsefulMs');
+  assert.equal(tightRes[0].failed, true);
+
+  // 3. translateLineDetailed clamps both Google and fallback MyMemory timeouts to remaining budget
+  seenTimeouts.length = 0;
+  let lineClock = 30_000;
+  const lineState = {
+    googleTripped: false,
+    myMemoryTripped: false,
+    googleNetErrors: 0,
+    myMemoryNetErrors: 0,
+    deadlineMs: lineClock + 500,
+  };
+  const lineRes = await translateLineDetailed('Fixed crash.', 'zh-CN', {
+    providerState: lineState,
+    nowFn: () => lineClock,
+    timeoutMs: 6000,
+    minUsefulMs: 100,
+    fetchFn: async (url) => {
+      if (url.includes('translate.googleapis.com')) {
+        lineClock += 320; // leaves 180ms for MyMemory
+        return { ok: false, status: 503 };
+      }
+      lineClock += 50;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ responseStatus: 200, responseData: { translatedText: '修复崩溃。' } }),
+      };
+    },
+  });
+  assert.deepEqual(seenTimeouts, [500, 180]);
+  assert.equal(lineRes.failed, false);
+  assert.equal(lineRes.text, '修复崩溃。');
 });

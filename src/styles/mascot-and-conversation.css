@@ -85,6 +85,67 @@ html[data-ag-cs-style="1"] [data-ag-cs-takeover="1"] {
   z-index: 12 !important;
 }
 
+/* ── 6b. Claude Semantic Working Dots (Live Conversation Status Row) ──── */
+@keyframes ag-cs-working-dots-in {
+  from {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-ag-cs-working-dots-host="1"]:not(button):not(.flex) {
+  display: inline-flex;
+  align-items: center;
+}
+
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] .ag-cs-working-dots {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  order: -1;
+  margin-right: 6px;
+  color: var(--ag-cs-accent, #d97757);
+  pointer-events: none;
+  user-select: none;
+  animation: ag-cs-working-dots-in 160ms ease-out;
+}
+
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] button[data-ag-cs-working-dots-host="1"] .ag-cs-working-dots {
+  margin-right: 4px;
+}
+
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] .ag-cs-working-dots-svg {
+  display: block;
+  width: 22px;
+  height: 22px;
+  overflow: visible;
+}
+
+/* Replace static wireframe step icon or leading native icon while live semantic dots are mounted on that row */
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-ag-cs-working-dots-host="1"][data-ag-cs-step-icon]::before,
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-ag-cs-working-dots-host="1"] [data-ag-cs-working-dots-native-icon="1"] {
+  display: none !important;
+}
+
+/* Hide native leading spinner inside agent-loading when semantic dots are active */
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-testid="agent-loading"][data-ag-cs-working-dots-host="1"] > svg.animate-spin,
+html[data-ag-cs-style][data-ag-cs-working-dots="on"] [data-testid="agent-loading"][data-ag-cs-working-dots-host="1"] > [data-testid="status-loading-spinner"] {
+  display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-ag-cs-style][data-ag-cs-working-dots="on"] .ag-cs-working-dots {
+    animation: none;
+  }
+}
+
 /* ── 7. Sidebar & Conversation Polish ───────────────────────────────────── */
 html[data-ag-cs-style][data-ag-cs-sidebar="on"] [data-testid="new-conversation-button"],
 html[data-ag-cs-style][data-ag-cs-sidebar="on"] [data-testid="automations-button"] {

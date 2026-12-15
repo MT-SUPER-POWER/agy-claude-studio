@@ -13,7 +13,7 @@ Claude Studio 采用**零构建、零外部 npm 运行时依赖**架构（Node.j
 1. **宿主守护与 CDP 注入链路**：Antigravity 原生 MCP 宿主（`plugin/mcp-host.js`）维持单实例守护，由 `src/cdp.js` 按清单实时拼接渲染层 JS / CSS 并通过本地 CDP 注入 Antigravity 渲染进程。
 2. **Sidecar 三栏控制室链路**：`sidecars/studio/main.mjs` 注册 HTTP API 并通过 `sidecars/studio/server/html-bundle.mjs` 将 `ui/` 碎片动态拼接为单次响应 HTML 提供给 `sidecar_sdk`。首帧只注入经过白名单验证的配色名，运行时宿主主题由窗口桥接同步；对话检查器绑定可确认的前台会话，不以后台运行状态代替选择。配置变更写入 `plugin_data` 后经 `cdp-bridge.mjs` 触发渲染进程热刷新。
 3. **升级兼容过渡链路**：已运行中的旧版 `main.mjs` 在插件热更新后、宿主重启前仍直接读取 `sidecars/studio/index.html`，该文件作为零 JS 静态双语重启过渡页兜底，重启后由新版 `main.mjs` 恢复完整控制室。
-4. **外围扩展链路**：Stop Hook 手机推送（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与 Windows C# 5 安装器（`installer/`）。
+4. **外围扩展链路**：Stop Hook 手机推送与自动整理（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与 Windows C# 5 安装器（`installer/`）。
 
 ```mermaid
 flowchart TD
@@ -24,7 +24,7 @@ flowchart TD
     end
 
     subgraph Data["本地私有数据 (plugin_data, 不入库)"]
-        Config["config.json / notify.json / scripts.json"]
+        Config["config.json / notify.json / scripts.json / smart-rename.json"]
     end
 
     subgraph Daemon["守护与零构建装配层"]
@@ -41,14 +41,18 @@ flowchart TD
 
     subgraph Studio["Studio Sidecar 控制室 (sidecars/studio/)"]
         Main["main.mjs (入口与路由)"]
-        Server["server/*.mjs (12 个后端模块)"]
+        Server["server/*.mjs"]
         Bundle["server/html-bundle.mjs (单响应 HTML 拼装)"]
-        UI["ui/index.template.html + styles/*.css (9) + scripts/*.js (13)"]
+        UI["ui/index.template.html + styles/*.css + scripts/*.js"]
         Fallback["index.html (旧进程重启过渡静态页)"]
     end
 
     subgraph Extra["外围能力"]
-        Notify["scripts/notify-stop.mjs (手机推送)"]
+        Notify["scripts/notify-stop.mjs · 接收 Stop 与应答"]
+        Dispatch["后台 Stop 分发 · 确认内部会话身份"]
+        Worker["独立自动整理 worker"]
+        Push["原有手机推送 worker"]
+        Rename["renameConversation"]
         Skills["skills/studio-* (内置技能)"]
         Locales["locales/*.json (多语种词库)"]
         Installer["installer/ (Windows C# 5 安装器)"]
@@ -69,11 +73,36 @@ flowchart TD
     Server -- "cdp-bridge 热刷新" --> CDP
     Fallback -. "升级后、重启前旧进程兜底" .-> SidecarSlot
 
-    StopHook --> Notify
+    Renderer -- "对话行菜单、当前窗口与已验证 iframe" --> SidecarSlot
+    SidecarSlot -- "SDK 认证 POST /api/smart-rename/run" --> Rename
+    StopHook --> Notify --> Dispatch
+    Dispatch --> Push
+    Dispatch --> Worker --> Rename
+    Rename --> LS["宿主轨迹、有标签的 Hydrogen 会话、更新源标题、清理临时会话"]
     Config --> Notify
     Locales --> Server
     Installer -. "离线构建与安装" .-> Daemon
 ```
+
+### 对话重命名
+
+手动路径通过当前行的 `conversation-kebab`、`aria-controls` 和菜单的 `aria-labelledby` 确认目标。选择 AI 重命名时通过宿主的 Escape 处理收起菜单。Dock 按当前窗口的会话与可见槽位选择 Studio iframe，校验槽位 ID、URL 与实际来源，冷启动时按需打开 Studio。iframe 校验父窗口与来源，通过 SDK 发起 POST。手动请求在创建和提交前分别要求原窗口确认一次性请求标识。
+
+共享 Stop Hook 将事件交给后台分发进程后返回 `{}`。后台在记录通知状态前检查标签、已确认的临时 CID 和宿主元数据。创建回执未到时，后台在创建的 25 秒时限内退避复查标签与 CID。已确认的内部事件不分发，身份未决或探测异常的事件只走通知判断。普通事件交给独立的手机推送与整理分支。自动 worker 只携带 CID、模式和原始 Stop 时间，使用 Hook 自身的宿主上下文。诊断日志只写入原因代码和时间。
+
+两路共享按宿主地址和 CID 的跨进程锁，并读取私有 `smart-rename.json` 中的自动模式与标题文案。手动模式在总步数不超过 600 时读取完整轨迹，超过时读取最后 96 步。自动模式要求完整轨迹在 96 步内，且能通过末次输入时间、步数与可用的轨迹 ID 确认设定轮次。创建与提交前均排除旁支、活跃子任务、已有标题和过期轮次。引用附件只提取名称。执行器把提取的短摘要交给带内部标签的 Hydrogen（`flash_lite`）会话。工具权限沿用宿主设置。生成结果只接受成功完成且轨迹中无工具调用的最终回复。
+
+提交时重读目标和相关设置，再用宿主 `UpdateConversationAnnotations` 的合并模式单独更新标题。采纳与删除前复核唯一标签和单轮提示词。创建前在私有 `smart-rename/creating/` 目录写入源 CID、标签、时间及提示词哈希。迟到 Stop 或 Sidecar 启动时（每次最多 8 条）在原锁下复核并尝试补偿删除。清理意图保留 24 小时，Stop 中转文件保留 1 小时，内部 CID 和自动去重标记保留 30 天，分批过期。活跃任务每轮只读取一次标记目录，在会话列表、轨迹摘要与 CDP 回退间共享内部 CID 集合。
+
+设置面板在进入或重新聚焦时重读私有配置，保留未保存的文案。在线升级期间，旧脚本清单或缺失的后端路由只影响智能重命名设置。配置迁移复用渲染层的全关判断，避免新菜单唤醒原本休眠的窗口。工具栏图标由完整注入和 Dock 缓存提供。轻量刷新脚本达到 3072 UTF-8 字节时，两种 watcher 都改用最新配置完整注入，避免截断用户设置。
+
+### 渲染层配置差量刷新协议 (`RendererConfigDeltaV1`)
+
+- **同代默认基线**：`src/cdp.js` 从 `DEFAULT_CONFIG` 剔除 4 个宿主专用键（`configSchemaVersion`、`autoRelaunchWithCdp`、`exitOnHostClose`、`receivePrerelease`）生成冻结的 `RENDERER_DEFAULTS`。`readRuntimeBundle()` 在拼接 `src/ui-runtime.js` 时将唯一替换点 `/*__AG_CS_RENDERER_DEFAULTS__*/ null` 替换为 `JSON.stringify(RENDERER_DEFAULTS)`（缺失或重复时抛错），使 `computeHash(readRuntimeBundle())` 自动覆盖默认基线变更。
+- **独立快照差量与 UTF-8 预算**：`buildRendererConfigDelta()` 生成带 `_d: 1` 与 `codeHash` 的自包含差量，仅携带与基线不同的渲染键（`compactCustomText` 仅在 `compactPreset === 'custom'` 且非空时发送），并保留 C3 显式清空字段（`i18nOptOutSelectors`、`periodicOverride`、`i18nPackOverride`、`i18nPackHash`）；仅当有效钉选列表为空时发送 `pinnedPluginIcons: {}`（精简档亦不剥离）。`buildConfigScriptExpression()` 对详细档与精简档统一按 `< 3072` UTF-8 字节校验，超限返回 `''` 触发完整重注入并清理旧 `__agCsOverrideConfig`，绝不截断用户数据。
+- **字段所有权与三层清理**：`src/ui-runtime.js` 的 `decodeRendererDelta()` 同时服务 bootstrap 首挂载、主窗口 `refreshDelta()` 与 `src/sidecar-core.js` 的 Swarm Sidecar 刷新（普通 `refreshConfig()` 保留向后兼容，但遇到含 `_d` 的对象时强制转交 `refreshDelta()`）。解码按默认基线重建全量配置、保留可信 `binding` 与 `codeHash`、`i18nPackOverride` 为空时强制清零 `i18nPackHash`，且绝不泄漏 `_d`、未知键或凭据。`loadSettings()` 与无参 `refreshConfig()` 从文件对比和本地设置中双向过滤 `NON_LOCAL_SETTINGS`（`_d`、`binding`、`codeHash`、`pollIntervalMs`、`pinnedPluginIcons` 及 C3 覆盖字段）。`src/runtime/dock.js` 通过 `reconcileToolbarPluginIcons()` 同步清理配置层、内存 `Map` 与 `localStorage` 三层图标缓存；主窗口全关闭休眠态同样在钉选为空时清除持久缓存，Sidecar 不触碰主窗口缓存。
+- **新文档注册启动顺序**：`src/inject.js` 的 `writePageScripts()` 为所有注册到 `Page.addScriptToEvaluateOnNewDocument` 的 bootstrap（含超限回退期）统一注入词法标志 `__agCsWaitForConfig`，在 DOM 已就绪的新文档上将首次 `mount()` 延迟到下一任务（登记到 `__agCsPendingReady`，可被重注入与 `REMOVE_EXPRESSION` 取消），待紧随执行的配置脚本写入 `__agCsOverrideConfig` 后再读取最新配置；当前页面主动 `evaluate(expr)` 仍同步执行并返回 `{ status: 'ok', ... }`。配置脚本执行异常时清除旧 `__agCsOverrideConfig` 并以最新完整配置回退（或明确报错，不返回假 `ok`）；一次性注入 `injectOnce` 同样在执行前清除遗留 override。
+- **跨代与 C# 安装器边界**：Windows C# 注入器（`installer/common/CdpClient.cs`）第一阶段维持完整普通配置 `refreshConfig()` 协议；因 Node 端在 `readRuntimeBundle()` 注入默认基线，两者 bundle hash 有意分离，跨代或交接时安全回退到完整重注入。
 
 ### Windows 离线安装器与发布版本
 
@@ -101,11 +130,11 @@ flowchart TD
 |---|---|---|---|---|
 | 主题配色 / 毛玻璃 / 主框架与首页波纹 | `runtime/theme.js`, `runtime/host-and-home.js`, `ripple-core.js` | `style.css`, `styles/shell-and-home.css`, `styles/glass.css`, `styles/settings.css` | `studio-status.mjs`, `cdp-bridge.mjs` | `ui/styles/theme.css`, `ui/scripts/theme.js` |
 | 三栏常驻 Dock 与侧栏协作 | `runtime/dock.js`, `sidecar-core.js` | `styles/dock.css` | `cdp-bridge.mjs` | `ui/styles/navigation.css`, `ui/scripts/tabs.js` |
-| 左侧项目与扩展区 | `runtime/left-sidebar.js`, `runtime/dock.js` | `styles/left-sidebar.css` | — | — |
+| 左侧项目与侧栏 Chat | `runtime/left-sidebar.js`, `runtime/dock.js` | `styles/left-sidebar.css` | — | — |
 | 输入框布局 / 用量 HUD / 上下文检查 | `runtime/composer-layout.js`, `runtime/composer-hud.js`, `runtime/context-inspector.js`, `usage-core.js` | `styles/composer.css`, `styles/token-hud.css` | `workspace-inspector.mjs`, `workspace-git.mjs` | `ui/styles/inspector.css`, `ui/scripts/inspector.js` |
 | 思考强度滑块 / 打字光标 / 底栏 | `runtime/effort.js`, `runtime/caret-and-footer.js`, `effort-core.js` | `styles/effort-and-caret.css` | — | — |
 | 元素周期表模型选择器 | `runtime/periodic-selector.js`, `periodic-core.js`, `periodic-sync.js` | `styles/periodic-selector.css` | `sync-apis.mjs` | `ui/scripts/settings-options.js` |
-| 像素小螃蟹 Clawd / 徽章 / 对话美化 | `runtime/mascot-and-badges.js`, `mascot-core.js`, `crab-assets.js` | `styles/mascot-and-conversation.css` | — | — |
+| 像素小螃蟹 Clawd / 语义圆点 / 徽章 / 对话美化 | `runtime/mascot-and-badges.js`, `mascot-core.js`, `crab-assets.js`, `corner-dots-core.js` | `styles/mascot-and-conversation.css` | — | — |
 | 5 语种全局汉化 / 翻译保护 | `runtime/page-translation.js`, `i18n-core.js`, `i18n-locales.js`, `i18n-sync.js` | — | `sync-apis.mjs` | `ui/scripts/localization.js` |
 | 思考链 AI 翻译 | `runtime/thought-translation.js`, `ai-translate-core.js` | `styles/thought-translation.css` | `integrations.mjs` | `ui/styles/translation.css`, `ui/scripts/translation.js` |
 | 额度感知与自动重试 / 流式步骤 / 对话分叉 | `runtime/quota-retry.js`, `quota-retry-core.js`, `runtime/stream-steps.js`, `stream-steps-core.js`, `fork-core.js` | `styles/quota.css`, `styles/stream-steps-and-fork.css` | `live-tasks.mjs` | `ui/styles/activity.css`, `ui/scripts/live-tasks.js` |
@@ -136,6 +165,7 @@ flowchart TD
 - `src/ripple-core.js` — 首页字符波纹海网格与动画计算。
 - `src/mascot-core.js` — 像素小螃蟹 Clawd 情绪与交互状态机。
 - `src/crab-assets.js` — Clawd 像素帧与内嵌 SVG 资源。
+- `src/corner-dots-core.js` — Claude 六态语义圆点纯数学模型、seam→hub 状态机与 Antigravity 运行步骤映射（改编自 sentacraft/corner-dots，MIT 协议）。
 - `src/effort-core.js` — 思考强度档位解析与滑块映射。
 - `src/periodic-core.js` — Gemini 4 元素周期表模型元数据、分组与同步提示词。
 - `src/periodic-sync.js` — 元素周期表模型清单远程拉取与合并。
@@ -143,6 +173,7 @@ flowchart TD
 - `src/stream-steps-core.js` — 流式工具步骤折叠、摘要提取与归类。
 - `src/fork-core.js` — 对话分叉提示与跳转数据构造。
 - `src/notify-core.js` — Stop Hook 手机推送多通道分发与配置校验。
+- `src/smart-rename-core.js` — Node 端私有设置、内部会话身份、宿主步骤摘要、实质轮次判定、标题提示词与清洗。
 - `src/scripts-core.js` — 本地脚本工具箱清单读写、参数校验与执行封装。
 
 ### 3.3 渲染层功能域 (`src/runtime/*.js` + `src/ui-runtime.js`)
@@ -154,17 +185,17 @@ flowchart TD
 - `src/runtime/composer-hud.js` — 输入区上下文用量双环 HUD 与快捷操作胶囊。仅显式刷新时点击当前输入框的宿主指示器；宿主挂载面板并更新 Redux，Studio 被动重绘并限时保留有效双窗，不主动调用配额 RPC。
 - `src/runtime/context-inspector.js` — 对话上下文检查器浮层与 `/compact` / `/btw` 交互协同。
 - `src/runtime/mascot-and-badges.js` — 像素小螃蟹 Clawd 渲染、协作模式徽章与对话装饰。
-- `src/runtime/effort.js` — 思考强度滑块与宿主原生选项同步。
-- `src/runtime/periodic-selector.js` — 元素周期表模型选择器弹窗与快捷键交互。
+- `src/runtime/effort.js` — 思考强度滑块与宿主原生选项同步；通过 `resolveModelEffortContext()` 导出真实多档位/可提交判定与稳定 `contextKey`，供行内徽章与停靠胶囊共享并维护弹窗生命周期。
+- `src/runtime/periodic-selector.js` — 元素周期表模型选择器弹窗、编排模式快捷开关/紧凑轨道图标（`syncOrchCompact`），以及停靠推理胶囊（`syncEffortSwitch`，按 `hasRealVariants && canCommitSelection` 守卫并同步隐藏原生档位后缀）。
 - `src/runtime/caret-and-footer.js` — 丝滑打字光标、输入框底部信息栏与快捷预设。
 - `src/runtime/dock.js` — 独立三栏常驻 Claude Studio 侧栏与防遮挡布局；向左侧扩展区提供已发现的面板入口与仅打开式后备。
-- `src/runtime/left-sidebar.js` — 独立项目导引线、空占位折叠和拥有节点的扩展区；仅对识别的原生结构写入私有标记，启动动作优先使用可验证的宿主路由。
-- `src/runtime/composer-layout.js` — 输入框布局、主卡片/会话的小螃蟹同步、悬浮胶囊与窄宽适配。原生环读数只写属性；仅对归属明确的手动面板挂载 /compact。程序刷新短暂隐藏自己打开的面板，释放后恢复宿主控制。
+- `src/runtime/left-sidebar.js` — 独立项目导引线、空占位折叠，以及实验室 `Chat` 入口（调用宿主内置浏览器面板打开 Gemini 网页版）；仅对识别的原生结构写入私有标记，不搬动宿主 React 节点。
+- `src/runtime/composer-layout.js` — 输入框布局、主卡片/会话的小螃蟹同步、悬浮胶囊、窄宽适配与底栏统计（含可选 `hudPolish` 与 `cacheTtlHint` 协同）；按 `composer-layout → periodic-selector.syncEffortSwitch → effort.resolveModelEffortContext / openEffortPopover` 顺序在单轮同步内协调停靠胶囊与行内徽章。原生环读数只写属性；仅对归属明确的手动面板挂载 /compact。程序刷新短暂隐藏自己打开的面板，释放后恢复宿主控制。
 - `src/runtime/page-translation.js` — DOM 增量全局汉化与第三方区域保护跳过。
 - `src/runtime/thought-translation.js` — 通过 `runtime/stream-steps.js` 的共用面板识别定位思考正文；翻译框与原文节点配对，宿主复用节点时恢复原文。
 - `src/runtime/quota-retry.js` — 被动额度展示卡片与限流自动重试交互。
 - `src/runtime/stream-steps.js` — 流式步骤折叠条与汇总；只读 Fiber 获取工具分组计数，以 CSS 伪元素展示。时间线启用时可暂时禁用相邻且等效的匿名会话样式表，不移动宿主节点，停用时恢复。
-- `src/runtime/chat-actions.js` — 对话本地文件链接右键菜单、灯箱交互与 `FILE_MENU_CLS` 边界。
+- `src/runtime/chat-actions.js` — 对话本地文件链接右键菜单、灯箱交互、会话 AI 重命名菜单与插件节点边界。
 - `src/runtime/script-output.js` — 本地脚本执行结果在对话区的浮层/卡片展示。
 - `src/ui-runtime.js` — 精简运行时总编排入口：初始化共享上下文、挂载 17 个功能域并导出 `clearRuntimeDom`。`isAllFeaturesDisabled()` 以父开关判断是否休眠：`nativeContextRing` 等 HUD 偏好不独立唤醒运行时；清理同样适用于 CDP 卸载且控制器已不存在的情况。
 
@@ -183,7 +214,7 @@ flowchart TD
 - `src/styles/glass.css` — 侧栏与浮层毛玻璃视觉样式。
 - `src/styles/chat-tools.css` — 本地文件右键菜单、媒体灯箱与工具浮层样式。
 - `src/styles/dock.css` — 独立三栏常驻 Dock 与分屏避让样式。
-- `src/styles/left-sidebar.css` — 按作用域和私有标记绘制左侧项目树和扩展区，关闭后恢复原生布局。
+- `src/styles/left-sidebar.css` — 按作用域和私有标记绘制左侧项目树和侧栏 `Chat` 入口，关闭后恢复原生布局。
 - `src/styles/thought-translation.css` — 思考链翻译控件与译文区块样式。
 - `src/styles/quota.css` — 额度卡片与重试提示样式。
 - `src/styles/stream-steps-and-fork.css` — 流式步骤折叠与对话分叉控件样式。
@@ -200,9 +231,10 @@ flowchart TD
 - `sidecars/studio/server/updater.mjs` — 检查 GitHub Release、执行在线自更新与 `requiresBackendRestart` 判定。
 - `sidecars/studio/server/sync-apis.mjs` — 词库包同步/重置、翻译保护名单同步与元素周期表更新 API。
 - `sidecars/studio/server/integrations.mjs` — 脚本工具箱 CRUD/执行、手机推送与思考链 AI 翻译配置及测试 API。
-- `sidecars/studio/server/live-tasks.mjs` — 当前会话与后台活跃任务聚合 API。会话列表与 Language Server 轨迹摘要合并，列表不可用时由摘要继续提供任务和子代理，两路 RPC 均不可用时回退到 CDP。
+- `sidecars/studio/server/live-tasks.mjs` — 当前会话与后台活跃任务聚合 API。会话列表与 Language Server 轨迹摘要合并，列表不可用时由摘要继续提供任务和子代理，两路 RPC 均不可用时回退到 CDP。各来源统一过滤可确认的内部重命名会话。
 - `sidecars/studio/server/workspace-git.mjs` — 工作区 Git 分支、状态与变更读取。
 - `sidecars/studio/server/file-menu.mjs` — Node 守护与 Sidecar POST 共用的文件菜单服务：按宿主工作区或已安装插件目录授权；固定工具发现与原生打开 / 复制。
+- `sidecars/studio/server/smart-rename.mjs` — 对话智能重命名服务：单轮调用 Hydrogen (`flash_lite`) 生成标题、写入 `annotations.title` 并清理临时会话。
 - `sidecars/studio/server/workspace-inspector.mjs` — 对话工作区检查器、文件打开与环境操作 API。
 
 ### 3.6 Sidecar 控制室前端 (`sidecars/studio/ui/` + `sidecars/studio/index.html`)
@@ -225,6 +257,7 @@ flowchart TD
   - `sidecars/studio/ui/scripts/tabs.js` — 三栏主 Tab 切换与面板显隐管理。
   - `sidecars/studio/ui/scripts/theme.js` — 控制室跟随宿主主题切换与渲染。
   - `sidecars/studio/ui/scripts/notifications.js` — 毛玻璃胶囊 Toast 提示与友好项名映射。
+  - `sidecars/studio/ui/scripts/smart-rename.js` — 自动整理时机控件与 SDK 认证的手动请求接收端。
   - `sidecars/studio/ui/scripts/update-and-chrome.js` — 顶栏检查更新、自更新进度与重启引导。
   - `sidecars/studio/ui/scripts/settings-options.js` — 配色、语言、模型及自定义双行下拉面板。
   - `sidecars/studio/ui/scripts/translation.js` — 词库同步、保护名单与 AI 思考链翻译表单交互。

@@ -73,7 +73,15 @@ function createPerfDom() {
     const el = {
       tagName: tag.toUpperCase(),
       nodeType: 1,
-      id,
+      _id: id,
+      get id() {
+        return this._id;
+      },
+      set id(v) {
+        this._id = String(v || '');
+        if (this._id) attrMap.set('id', this._id);
+        else attrMap.delete('id');
+      },
       children: [],
       parentElement: null,
       _text: text,
@@ -512,7 +520,8 @@ test('C2: steady-state runSync skips getBoundingClientRect when modelBtn/effort/
   }
 });
 
-test('C3: buildConfigScriptExpression explicitly emits empty arrays/null/object so refreshConfig clears stale overrides', () => {
+test('C3: buildConfigScriptExpression explicitly emits empty arrays/null/object so refreshDelta clears stale overrides', () => {
+  const realHash = cdp.computeHash(cdp.readRuntimeBundle());
   const expr = cdp.buildConfigScriptExpression(
     {
       ...cdp.DEFAULT_CONFIG,
@@ -524,13 +533,20 @@ test('C3: buildConfigScriptExpression explicitly emits empty arrays/null/object 
   const match = expr.match(/const c=(\{[\s\S]*?\}),h=c\.codeHash/);
   assert.ok(match, 'buildConfigScriptExpression must serialize config payload');
   const payload = JSON.parse(match[1]);
+  assert.equal(payload._d, 1);
   assert.deepEqual(payload.i18nOptOutSelectors, []);
   assert.equal(payload.periodicOverride, null);
   assert.deepEqual(payload.pinnedPluginIcons, {});
   assert.equal(payload.i18nPackOverride, null);
   assert.equal(payload.i18nPackHash, '');
 
-  // Verify refreshConfig clears previously set overrides when empty payload arrives
+  // Compatibility: empty expectedCodeHash auto-computes current bundle hash
+  const emptyHashExpr = cdp.buildConfigScriptExpression({ ...cdp.DEFAULT_CONFIG, pinnedToolbarPlugins: [] }, '');
+  const emptyHashMatch = emptyHashExpr.match(/const c=(\{[\s\S]*?\}),h=c\.codeHash/);
+  assert.ok(emptyHashMatch);
+  assert.equal(JSON.parse(emptyHashMatch[1]).codeHash, realHash);
+
+  // Verify refreshDelta clears previously set overrides (including DOM periodic style) when empty payload arrives
   const dom = createPerfDom();
   try {
     const initialCfg = {
@@ -540,11 +556,20 @@ test('C3: buildConfigScriptExpression explicitly emits empty arrays/null/object 
       usageStatsEnabled: false,
       quotaAutoRetry: false,
       receivePrerelease: false,
+      compactPreset: 'custom',
+      compactCustomText: 'stale custom text',
       i18nOptOutSelectors: ['.stale-selector'],
-      periodicOverride: { updatedAt: '2026-01-01T00:00:00Z', models: {} },
+      periodicOverride: {
+        updatedAt: '2026-01-01T00:00:00Z',
+        css: '.ag-cs-periodic-test{color:red}',
+        specs: [{ id: 'test-model', sym: 'Tm', num: 99 }],
+      },
       pinnedPluginIcons: { 'demo/panel': 'data:image/png;base64,AAAA' },
+      i18nPackOverride: { lang: 'zh-CN', exact: { Settings: '旧词库' } },
+      i18nPackHash: 'pack-hash-old',
     };
     vm.runInNewContext(cdp.buildInjectExpression(initialCfg), dom.sandbox);
+    assert.ok(dom.document.getElementById('ag-cs-periodic-dynamic'), 'initial periodic override CSS must mount');
 
     const refreshExpr = cdp.buildConfigScriptExpression(
       {
@@ -556,13 +581,19 @@ test('C3: buildConfigScriptExpression explicitly emits empty arrays/null/object 
         receivePrerelease: false,
         pinnedToolbarPlugins: [],
       },
-      '',
+      realHash,
     );
-    vm.runInNewContext(refreshExpr, dom.sandbox);
+    const res = vm.runInNewContext(refreshExpr, dom.sandbox);
+    assert.equal(res?.status, 'refreshed');
     const st = JSON.parse(JSON.stringify(dom.sandbox.__agClaudeStudio.getState()));
     assert.deepEqual(st.cfg.i18nOptOutSelectors, []);
     assert.equal(st.cfg.periodicOverride, null);
     assert.deepEqual(st.cfg.pinnedPluginIcons, {});
+    assert.equal(st.cfg.i18nPackOverride, null);
+    assert.equal(st.cfg.i18nPackHash, '');
+    assert.equal(st.cfg.compactCustomText, '');
+    assert.equal(Object.hasOwn(st.cfg, '_d'), false);
+    assert.equal(dom.document.getElementById('ag-cs-periodic-dynamic'), null, 'dynamic periodic CSS node must be removed');
   } finally {
     dom.cleanup();
   }
@@ -693,6 +724,8 @@ test('C4: sanitizeConfig validates every CONFIG_VALIDATORS entry and pollInterva
     hudTopBar: 'true',
     hudBottomBar: 'yes',
     hudRimProgress: 1,
+    hudPolish: 'yes',
+    effortDockPill: 'yes',
     effortAccent: 'off',
     smoothCaret: 0,
     sidebarRestyle: 'false',
@@ -700,6 +733,7 @@ test('C4: sanitizeConfig validates every CONFIG_VALIDATORS entry and pollInterva
     compactEnhance: null,
     periodicSelector: 0,
     orchestratorSwitch: 'false',
+    orchestratorCompactIcon: 'yes',
     pluginPageTranslate: 1,
     fileLinkContextMenu: 'no',
     thoughtTranslate: 0,

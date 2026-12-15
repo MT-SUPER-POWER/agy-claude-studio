@@ -7,28 +7,161 @@
     return require('./cdp').RUNTIME_PARTS.filter(file => file.startsWith('runtime/')).map(file => require('./' + file));
   }
 
+  const RENDERER_DEFAULTS = /*__AG_CS_RENDERER_DEFAULTS__*/ null;
   const STORAGE_SETTINGS_KEY = 'agClaudeStyle.settings.v1';
   const STORAGE_FILE_CFG_KEY = 'agClaudeStyle.lastFileConfig.v1';
+  const TOOLBAR_PLUGIN_ICONS_KEY = 'agCsToolbarPluginIconsV1';
+  const TOOLBAR_SIDECAR_ID_RE = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/;
+  const NON_LOCAL_SETTINGS = new Set([
+    '_d',
+    'binding',
+    'codeHash',
+    'pollIntervalMs',
+    'pinnedPluginIcons',
+    'i18nOptOutSelectors',
+    'periodicOverride',
+    'i18nPackOverride',
+    'i18nPackHash',
+  ]);
+
+  function filterLocalSettings(obj) {
+    const out = {};
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+    for (const key of Object.keys(obj)) {
+      if (!NON_LOCAL_SETTINGS.has(key)) out[key] = obj[key];
+    }
+    return out;
+  }
+
+  function isSafePluginIconSrc(src) {
+    if (typeof src !== 'string') return false;
+    const s = src.trim();
+    if (!s || s.length > 96 * 1024) return false;
+    return /^data:image\/(?:svg\+xml|png|webp|jpeg|jpg|gif|x-icon);/i.test(s) || /^https?:\/\//i.test(s);
+  }
+
+  function normalizePinnedToolbarIds(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of raw) {
+      const s = typeof item === 'string' ? item.trim().replace(/\/+$/, '') : '';
+      if (!s || s.length > 120 || !TOOLBAR_SIDECAR_ID_RE.test(s)) continue;
+      if (s.split('/').some((seg) => !seg || seg === '.' || seg === '..') || seen.has(s)) continue;
+      seen.add(s);
+      out.push(s);
+      if (out.length >= 12) break;
+    }
+    return out;
+  }
+
+  function retainPinnedIcons(previousIcons, pins) {
+    const result = {};
+    if (!previousIcons || typeof previousIcons !== 'object') return result;
+    const normalizedPins = normalizePinnedToolbarIds(pins);
+    for (const id of normalizedPins) {
+      if (Object.hasOwn(previousIcons, id) && isSafePluginIconSrc(previousIcons[id])) {
+        result[id] = previousIcons[id].trim();
+      }
+    }
+    return result;
+  }
+
+  function prunePinnedIconsForConfig(targetCfg) {
+    if (!targetCfg || typeof targetCfg !== 'object') return targetCfg;
+    const pins = normalizePinnedToolbarIds(targetCfg.pinnedToolbarPlugins);
+    targetCfg.pinnedPluginIcons = pins.length
+      ? retainPinnedIcons(targetCfg.pinnedPluginIcons, pins)
+      : {};
+    return targetCfg;
+  }
+
+  function decodeRendererDelta(previous, wire, expectedHash) {
+    if (!RENDERER_DEFAULTS) return null;
+    if (
+      !wire ||
+      typeof wire !== 'object' ||
+      Array.isArray(wire) ||
+      wire._d !== 1 ||
+      !expectedHash ||
+      wire.codeHash !== expectedHash
+    ) {
+      return null;
+    }
+
+    const next = {};
+    for (const [key, defaultValue] of Object.entries(RENDERER_DEFAULTS)) {
+      const value =
+        Object.hasOwn(wire, key) && wire[key] !== undefined
+          ? wire[key]
+          : defaultValue;
+      next[key] = Array.isArray(value) ? [...value] : value;
+    }
+
+    next.binding = previous?.binding;
+    next.codeHash = expectedHash;
+
+    next.i18nOptOutSelectors = Array.isArray(wire.i18nOptOutSelectors)
+      ? [...wire.i18nOptOutSelectors]
+      : [];
+    next.periodicOverride = wire.periodicOverride || null;
+    next.i18nPackOverride = wire.i18nPackOverride || null;
+    next.i18nPackHash =
+      next.i18nPackOverride && typeof wire.i18nPackHash === 'string'
+        ? wire.i18nPackHash
+        : '';
+
+    if (next.compactPreset !== 'custom') {
+      next.compactCustomText = '';
+    }
+
+    const pins = normalizePinnedToolbarIds(next.pinnedToolbarPlugins);
+    if (pins.length === 0) {
+      next.pinnedPluginIcons = {};
+    } else {
+      next.pinnedPluginIcons = retainPinnedIcons(previous?.pinnedPluginIcons, pins);
+    }
+
+    return next;
+  }
+
+  function clearPersistedToolbarPluginIconsIfEmpty(effectiveCfg) {
+    if (normalizePinnedToolbarIds(effectiveCfg?.pinnedToolbarPlugins).length > 0) return;
+    try {
+      if (localStorage.getItem(TOOLBAR_PLUGIN_ICONS_KEY) === null) return;
+      if (typeof localStorage.removeItem === 'function') {
+        localStorage.removeItem(TOOLBAR_PLUGIN_ICONS_KEY);
+      } else {
+        localStorage.setItem(TOOLBAR_PLUGIN_ICONS_KEY, '{}');
+      }
+    } catch {}
+  }
 
   function loadSettings(base) {
+    const finalize = (result) => {
+      if (result.compactPreset !== 'custom') result.compactCustomText = '';
+      prunePinnedIconsForConfig(result);
+      return result;
+    };
     try {
-      const cleanBase = { ...base };
-      delete cleanBase.binding;
-      delete cleanBase.pollIntervalMs;
-      delete cleanBase.codeHash;
-      delete cleanBase.pinnedPluginIcons;
+      const cleanBase = filterLocalSettings(base);
       const baseJson = JSON.stringify(cleanBase);
       const prevBaseJson = localStorage.getItem(STORAGE_FILE_CFG_KEY);
       let saved = {};
       try {
         const rawSaved = JSON.parse(localStorage.getItem(STORAGE_SETTINGS_KEY) || '{}');
-        if (rawSaved && typeof rawSaved === 'object') saved = rawSaved;
+        if (rawSaved && typeof rawSaved === 'object' && !Array.isArray(rawSaved)) {
+          saved = filterLocalSettings(rawSaved);
+        }
       } catch {}
       if (prevBaseJson && prevBaseJson !== baseJson) {
         // 3-way diff merge: only keys modified externally in config.json override saved UI state.
         let prevBase = {};
         try {
-          prevBase = JSON.parse(prevBaseJson) || {};
+          const parsedPrev = JSON.parse(prevBaseJson);
+          if (parsedPrev && typeof parsedPrev === 'object' && !Array.isArray(parsedPrev)) {
+            prevBase = filterLocalSettings(parsedPrev);
+          }
         } catch {}
         const sameConfigVal = (a, b) => {
           if (a === b) return true;
@@ -40,37 +173,59 @@
           return false;
         };
         const merged = { ...saved };
+        // An added default must not wake a previously dormant renderer-local profile.
+        const added = ['smartRenameMenu', 'workingDots'].filter(
+          key => prevBase[key] === undefined && saved[key] === undefined
+        );
+        if (added.length) {
+          const legacyBase = { ...prevBase };
+          for (const key of added) legacyBase[key] = false;
+          if (!isAllFeaturesDisabled(legacyBase) && isAllFeaturesDisabled({ ...legacyBase, ...saved })) {
+            for (const key of added) {
+              prevBase[key] = true; // A newly introduced default is not an off -> on edit.
+              merged[key] = false;
+            }
+          }
+        }
         for (const key of Object.keys(cleanBase)) {
           if (!sameConfigVal(prevBase[key], cleanBase[key])) {
             merged[key] = cleanBase[key];
           }
         }
-        localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
-        localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(merged));
-        return { ...base, ...merged, sidebarExtensionsSection: false };
+        try {
+          // Commit merged settings BEFORE advancing lastFileConfig so a partial-write failure
+          // never leaves lastFileConfig ahead of stale settings on the next identical refresh.
+          localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(merged));
+          localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
+        } catch {}
+        return finalize({ ...base, ...merged });
       }
-      if (!prevBaseJson) localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
-      return { ...base, ...saved, sidebarExtensionsSection: false };
+      if (!prevBaseJson) {
+        try {
+          localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
+        } catch {}
+      }
+      return finalize({ ...base, ...saved });
     } catch {
-      return { ...base, sidebarExtensionsSection: false };
+      return finalize({ ...base });
     }
   }
 
   function isAllFeaturesDisabled(cfg) {
     // Child settings (ripple, placeholder, page translation, translation depth, effort accent, HUD children under
-    // usageStatsEnabled, compact preset/text and pinned IDs) and locked Labs demos (sidebarExtensionsSection)
-    // have no independent renderer lifecycle when their parent toggle is off. Schema/launcher/channel/polling
-    // settings alone likewise need no renderer hooks.
+    // usageStatsEnabled, compact preset/text and pinned IDs) have no independent renderer lifecycle when their parent
+    // toggle is off. Schema/launcher/channel/polling settings alone likewise need no renderer hooks.
     return cfg.language === 'en' && cfg.palette === 'host' && cfg.homeLayout === 'off' &&
       cfg.stepTimelineStyle === 'off' && cfg.mascot === 'off' && cfg.logoInk === 'host' &&
       cfg.pinRightPane === 'off' && cfg.effortSliderStyle === 'off' &&
       cfg.compactChatLayout !== true && cfg.windowUnreadBadge !== true &&
       cfg.sidebarPolish !== true && cfg.sidebarEmptyCollapse !== true &&
+      cfg.sidebarExtensionsSection !== true && cfg.smartRenameMenu !== true &&
       ['glassEffect', 'composerRestyle', 'workedForSummary', 'usageStatsEnabled', 'smoothCaret',
         'sidebarRestyle', 'sidebarCompact', 'compactEnhance', 'periodicSelector', 'orchestratorSwitch',
         'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu',
         'conversationFork', 'toolbarPluginPin', 'geminiLoader', 'quotaAutoRetry',
-        'thoughtTranslate'].every(key => cfg[key] === false);
+        'thoughtTranslate', 'workingDots'].every(key => cfg[key] === false);
   }
 
   // Self-contained: cdp.js embeds this same sweep when no live controller survives.
@@ -82,15 +237,16 @@
     const attrs = `
       data-ag-cs-bot-key data-ag-cs-cache-key data-ag-cs-caret-host data-ag-cs-caret-typing
       data-ag-cs-caret-visible data-ag-cs-cjk data-ag-cs-composer data-ag-cs-convo-crab data-ag-cs-crab-anchor
-      data-ag-cs-crab-lifted data-ag-cs-crab-tucked data-ag-cs-dock-aux-max data-ag-cs-dock-dragging
+      data-ag-cs-crab-lifted data-ag-cs-crab-tucked data-ag-cs-chat-mode data-ag-cs-dock-aux-max data-ag-cs-dock-chat-mode data-ag-cs-dock-dragging
       data-ag-cs-dock-hidden data-ag-cs-dock-inset data-ag-cs-dock-open data-ag-cs-dock-solo
+      data-ag-cs-cache-ttl data-ag-cs-footer-layout data-ag-cs-ring-order
       data-ag-cs-docked-slot data-ag-cs-effort data-ag-cs-effort-accent data-ag-cs-effort-slider
       data-ag-cs-fork data-ag-cs-fork-tip-owned data-ag-cs-forked data-ag-cs-forked-title
       data-ag-cs-fx-glass data-ag-cs-fx-glow data-ag-cs-fx-media data-ag-cs-fx-scrollbar data-ag-cs-fx-terminal
       data-ag-cs-fx-voice data-ag-cs-gemini-loader data-ag-cs-gemini-loader-host data-ag-cs-glass
       data-ag-cs-glass-search data-ag-cs-has-effort data-ag-cs-has-glyph data-ag-cs-has-hud-widgets
-      data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
-      data-ag-cs-home-ripple data-ag-cs-home-sheet data-ag-cs-host-theme data-ag-cs-hud-compact
+      data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-orch-compact data-ag-cs-orch-icon data-ag-cs-effort-docked data-ag-cs-effort-dock-hidden data-ag-cs-effort-tier data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
+      data-ag-cs-home-ripple data-ag-cs-home-sheet data-ag-cs-host-theme data-ag-cs-hud-compact data-ag-cs-hud-polish
       data-ag-cs-i18n-ignore data-ag-cs-in-home data-ag-cs-inline-model-wrap data-ag-cs-lang
       data-ag-cs-logo-ink data-ag-cs-native-quiet data-ag-cs-native-ctx-pct data-ag-cs-native-ctx-level data-ag-cs-native-ctx-ring data-ag-cs-quota-ring-style data-ag-cs-palette data-ag-cs-periodic
       data-ag-cs-periodic-open data-ag-cs-pin-sidecar data-ag-cs-placeholder data-ag-cs-pt-key
@@ -101,9 +257,10 @@
       data-ag-cs-quota-title data-ag-cs-quota-trim-turn data-ag-cs-quota-typea-hidden data-ag-cs-quota-unwrap
       data-ag-cs-rim data-ag-cs-ring-key data-ag-cs-sidebar data-ag-cs-sidebar-compact data-ag-cs-sidebar-glass data-ag-cs-sidebar-glass-clarity data-ag-cs-sidecar-id
       data-ag-cs-tree-row data-ag-cs-project-active data-ag-cs-empty-project data-ag-cs-empty-placeholder
-      data-ag-cs-smooth-caret data-ag-cs-stats-key data-ag-cs-step-body data-ag-cs-step-icon
-      data-ag-cs-step-timeline data-ag-cs-compact-chat data-ag-cs-collapsed-last-turn data-ag-cs-duplicate-style data-ag-cs-style data-ag-cs-takeover data-ag-cs-thought-scroll
+      data-ag-cs-smart-rename-current data-ag-cs-smooth-caret data-ag-cs-stats-key data-ag-cs-step-body data-ag-cs-step-icon
+      data-ag-cs-step-timeline data-ag-cs-compact-chat data-ag-cs-compact-plan-src data-ag-cs-collapsed-last-turn data-ag-cs-duplicate-style data-ag-cs-style data-ag-cs-takeover data-ag-cs-thought-scroll
       data-ag-cs-tool-counts data-ag-cs-top-key data-ag-cs-turn-key data-ag-cs-wf-row-summary data-ag-cs-wf-summary data-ag-cs-wf-text
+      data-ag-cs-working-dots data-ag-cs-working-dots-host data-ag-cs-working-dots-native-icon
     `.trim().split(/\s+/);
     const strip = el => {
       if (!el) return;
@@ -136,6 +293,7 @@
       // React owns the slot's inline style. Only the parent holds our overlay variables.
       if (el.getAttribute?.('data-testid') === 'sidecar-iframe-slot') return;
       for (const prop of ['--ag-cs-rim-color', '--ag-cs-crab-lift', '--ag-cs-effort-cut',
+        '--ag-cs-snow-top', '--ag-cs-snow-bottom', '--ag-cs-frost-top', '--ag-cs-frost-bottom',
         '--ag-cs-dock-w', '--ag-cs-dock-solo-pr', '--ag-cs-dock-inset-top', '--ag-cs-split-w',
         '--ag-cs-dock-slot-left', '--ag-cs-dock-slot-top', '--ag-cs-dock-slot-width', '--ag-cs-dock-slot-height',
         '--ag-cs-sidebar-glass-alpha', '--ag-cs-sidebar-glass-filter']) {
@@ -146,21 +304,21 @@
     const taggedHosts = attrs.map(name => '[' + name + ']');
     taggedHosts.push('[style*="--ag-cs-"]'); // An interrupted teardown may already have cleared the marker.
     document.querySelectorAll(taggedHosts.join(', ')).forEach(stripHost);
-    for (const selector of ['.ag-cs-effort-badge', '.ag-cs-thought-orig-hidden']) {
+    for (const selector of ['.ag-cs-effort-badge', '.ag-cs-thought-orig-hidden', '.ag-cs-compact-plan-src-hidden']) {
       document.querySelectorAll(selector).forEach(el => el.classList.remove(selector.slice(1)));
     }
     const nodes = document.querySelectorAll(`
       style#ag-cs-aurora-theme-css, style#ag-token-hud-style, .ag-cs-pinned-dock, .ag-cs-dock-toolbar-btn,
       .ag-cs-sidebar-extensions, .ag-cs-toolbar-pin-group, .ag-cs-toolbar-pin-btn, .ag-cs-menu-pin-btn, .ag-cs-home-panel-seat,
-      .ag-cs-ripple-host, .ag-cs-ripple-canvas, .ag-cs-crab, .ag-cs-inline-stats, .ag-cs-periodic-trigger,
-      .ag-cs-orch-switch, .ag-cs-ps-backdrop, .ag-cs-ps-drawer, .ag-cs-context-ring, .ag-cs-um-ctx-proxy,
-      .ag-cs-native-compact, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-smooth-caret, .ag-cs-compact-hint, .ag-cs-turn-bar,
+      .ag-cs-ripple-host, .ag-cs-ripple-canvas, .ag-cs-crab, .ag-cs-working-dots, .ag-cs-inline-stats, .ag-cs-periodic-trigger,
+      .ag-cs-orch-switch, .ag-cs-effort-switch, .ag-cs-ps-backdrop, .ag-cs-ps-drawer, .ag-cs-context-ring, .ag-cs-um-ctx-proxy,
+      .ag-cs-native-compact, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-smooth-caret, .ag-cs-compact-hint, .ag-cs-compact-plan-card, .ag-cs-turn-bar,
       .ag-cs-hud-top-bar, .ag-cs-quota-floating-tip, .ag-cs-hud-bottom-bar, .ag-cs-hud-rim-progress, .ag-cs-hud-footer-chip,
       .ag-cs-thought-tr-bar, .ag-cs-thought-tr-btn, .ag-cs-thought-tr-box, .ag-cs-quota-retry-wrap,
       .ag-cs-quota-chat-card, #ag-cs-settings-sec, #ag-cs-theme-selector, #ag-cs-theme-dropdown,
       .ag-th-top-bar, .ag-th-bottom-bar, .ag-th-rim-progress, .ag-th-footer-chip, .ag-th-popover,
       .ag-th-turn-bar, .ag-th-reopen-pill, .ag-cs-home-panel, .ag-cs-page-translate-btn, .ag-cs-file-menu,
-      .ag-cs-file-toast, .ag-cs-branch-recovery, .ag-cs-branch-edit, .ag-cs-fork-btn, .ag-cs-fork-toast, .ag-cs-script-chat-card, #ag-cs-periodic-dynamic, #ag-cs-periodic-dynamic-css
+      .ag-cs-file-toast, .ag-cs-branch-recovery, .ag-cs-branch-edit, .ag-cs-fork-btn, .ag-cs-fork-toast, .ag-cs-smart-rename-item, .ag-cs-smart-rename-toast, .ag-cs-script-chat-card, #ag-cs-periodic-dynamic, #ag-cs-periodic-dynamic-css
     `);
     nodes.forEach(el => el.remove());
     const shadow = document.getElementById?.('ag-usage-monitor-capsule')?.shadowRoot;
@@ -168,10 +326,32 @@
     return nodes.length;
   }
 
-  function mount(initialConfig) {
+  function mount(bootstrapConfig, overrideConfig) {
+    let initialConfig = bootstrapConfig;
+    const hash = bootstrapConfig?.codeHash || '';
+    if (
+      overrideConfig &&
+      typeof overrideConfig === 'object' &&
+      !Array.isArray(overrideConfig) &&
+      hash &&
+      overrideConfig.codeHash === hash
+    ) {
+      if (overrideConfig._d === 1) {
+        const decoded = decodeRendererDelta(bootstrapConfig, overrideConfig, hash);
+        if (decoded) initialConfig = decoded;
+      } else if (!Object.hasOwn(overrideConfig, '_d')) {
+        initialConfig = {
+          ...bootstrapConfig,
+          ...overrideConfig,
+          binding: bootstrapConfig.binding,
+          codeHash: hash,
+        };
+      }
+    }
+
     const sidecarCore = globalThis.__agCsSidecarCore;
     if (sidecarCore && typeof location !== 'undefined' && sidecarCore.isSidecarLocation(location)) {
-      return sidecarCore.mountSidecar(initialConfig);
+      return sidecarCore.mountSidecar(initialConfig, decodeRendererDelta);
     }
 
     const VERSION = 2;
@@ -191,6 +371,7 @@
     if (
       window.__agClaudeStudio &&
       window.__agClaudeStudio.version === VERSION &&
+      typeof window.__agClaudeStudio.refreshDelta === 'function' &&
       (!CODE_HASH || window.__agClaudeStudio.codeHash === CODE_HASH)
     ) {
       window.__agClaudeStudio.refreshConfig(initialConfig);
@@ -228,7 +409,7 @@
     let cfg = loadSettings(base);
     let active = null;
     let disposed = false;
-    const controller = { version: VERSION, codeHash: CODE_HASH, refreshConfig, destroy };
+    const controller = { version: VERSION, codeHash: CODE_HASH, refreshConfig, refreshDelta, destroy };
 
     function detachActiveRuntime() {
       if (!active) return;
@@ -247,12 +428,24 @@
       }
     }
 
+    function pruneBasePinnedIcons(pins) {
+      const normalized = normalizePinnedToolbarIds(pins);
+      base.pinnedPluginIcons = normalized.length
+        ? retainPinnedIcons(base.pinnedPluginIcons, normalized)
+        : {};
+    }
+
     function reconcile() {
       if (isAllFeaturesDisabled(cfg)) {
+        prunePinnedIconsForConfig(cfg);
+        if (!normalizePinnedToolbarIds(cfg.pinnedToolbarPlugins).length) {
+          pruneBasePinnedIcons([]);
+        }
+        clearPersistedToolbarPluginIconsIfEmpty(cfg);
         detachActiveRuntime();
       } else if (!active) {
         // A fresh generation isolates delayed host promises and feature caches from reactivation.
-        active = attachActiveRuntime(base, cfg, STORAGE_SETTINGS_KEY, reconcile, getParts());
+        active = attachActiveRuntime(base, cfg, STORAGE_SETTINGS_KEY, reconcile, getParts(), pruneBasePinnedIcons);
         (globalThis.__agCsCleanups ||= []).push(destroy);
         Object.assign(controller, active.api);
         active.start();
@@ -261,15 +454,35 @@
       }
     }
 
+    function refreshDelta(wire) {
+      if (disposed) return false;
+      const rebuilt = decodeRendererDelta(base, wire, CODE_HASH);
+      if (!rebuilt) return false;
+      base = rebuilt;
+      cfg = loadSettings(base);
+      reconcile();
+      return true;
+    }
+
     function refreshConfig(next) {
       if (disposed) return;
       if (next && typeof next === 'object') {
+        if (Object.hasOwn(next, '_d')) {
+          return refreshDelta(next);
+        }
         base = { ...base, ...next };
         cfg = loadSettings(base);
       } else {
-        try { cfg = { ...cfg, ...JSON.parse(localStorage.getItem(STORAGE_SETTINGS_KEY) || '{}') }; } catch {}
+        try {
+          const rawSaved = JSON.parse(localStorage.getItem(STORAGE_SETTINGS_KEY) || '{}');
+          if (rawSaved && typeof rawSaved === 'object' && !Array.isArray(rawSaved)) {
+            cfg = { ...cfg, ...filterLocalSettings(rawSaved) };
+          }
+        } catch {}
+        if (cfg.compactPreset !== 'custom') cfg.compactCustomText = '';
+        prunePinnedIconsForConfig(cfg);
+        pruneBasePinnedIcons(cfg.pinnedToolbarPlugins);
       }
-      cfg.sidebarExtensionsSection = false;
       reconcile();
     }
 
@@ -282,14 +495,19 @@
 
     window.__agClaudeStudio = controller;
     if (isAllFeaturesDisabled(cfg)) {
+      prunePinnedIconsForConfig(cfg);
+      if (!normalizePinnedToolbarIds(cfg.pinnedToolbarPlugins).length) {
+        pruneBasePinnedIcons([]);
+      }
+      clearPersistedToolbarPluginIconsIfEmpty(cfg);
       try { globalThis[Symbol.for('ag-cs.pdf-measure-guard')]?.(); } catch {}
       clearRuntimeDom();
     } else reconcile();
   }
 
-  if (typeof module === 'object' && module.exports) module.exports = Object.assign(mount, { clearRuntimeDom });
+  if (typeof module === 'object' && module.exports) module.exports = Object.assign(mount, { clearRuntimeDom, isAllFeaturesDisabled });
   else root.__agCsUiMain = mount;
-})(typeof globalThis !== 'undefined' ? globalThis : window, function (initialConfig, cfg, STORAGE_SETTINGS_KEY, reconcile, factories) {
+})(typeof globalThis !== 'undefined' ? globalThis : window, function (initialConfig, cfg, STORAGE_SETTINGS_KEY, reconcile, factories, pruneBasePinnedIcons) {
   function setAttrIfChanged(el, name, value) {
     if (el.getAttribute(name) !== value) el.setAttribute(name, value);
   }
@@ -298,7 +516,7 @@
   }
   // Mutable bindings stay with their owner. Accessors keep refresh and teardown in sync.
   const runtime = {
-    initialConfig, STORAGE_SETTINGS_KEY, reconcile, ensureSettingsSection, scheduleSync, onStoreChanged,
+    initialConfig, STORAGE_SETTINGS_KEY, reconcile, pruneBasePinnedIcons, ensureSettingsSection, scheduleSync, onStoreChanged,
     setAttrIfChanged, removeAttrIfPresent,
     get cfg() { return cfg; },
     get submitSyncTimers() { return submitSyncTimers; },
@@ -319,8 +537,9 @@
     syncPassiveQuotaCache, getRingTelemetryForCard, teardownCompactGuideHints, fillBtwCommand,
     findHostReduxStore, resolveActiveConversationIdForHost, getSideQuestionsState,
     cancelSideQuestionRestore, openSideQuestion, fillCompactCommand,
+    syncCompactPlanCards, teardownCompactPlanCards,
     renderContextPopoverContent, positionPopoverAboveAnchor, openContextPopover, stepCrab,
-    clearCrabPress, syncCrabVisibility, unmountCrab, clearTurnBadges, hideQuotaTip,
+    clearCrabPress, syncCrabVisibility, unmountCrab, syncWorkingDotsVisibility, unmountWorkingDots, clearTurnBadges, hideQuotaTip,
     closeDetachedHudOverlays, closeEffortPopover, refreshOpenEffortPopover,
     positionEffortPopover, openEffortPopover, closePeriodicSelector,
     refreshOpenPeriodicSelector, isModelButtonLocked, openPeriodicSelector,
@@ -329,11 +548,11 @@
     detachAllConvoSyncIframes, teardownPinnedStudioDock, syncAllStudioIframesHostFocus,
     ensureHostThemeObserver,
     teardownHostThemeObserver, onWindowHostThemeMessage, invalidateHostSidecarPluginsCache,
-    getPinnedToolbarPlugins, hydrateToolbarPluginIcons, togglePinnedSidecarPlugin,
+    getPinnedToolbarPlugins, hydrateToolbarPluginIcons, reconcileToolbarPluginIcons, togglePinnedSidecarPlugin,
     toggleToolbarPluginPin, syncPluginsSubmenuPinButtons, findActiveTitlebarToolbar,
     teardownToolbarPinnedPlugins, syncToolbarPinnedPlugins, setPinnedDockCollapsed,
     syncLeftSidebar, teardownLeftSidebar, onEmptyProjectClick,
-    syncPinnedStudioDock, syncStudioActivityDomHint, syncComposers, teardownNativeContext, SETTINGS_SEC_ID, teardownPageTranslate,
+    syncPinnedStudioDock, syncStudioActivityDomHint, syncComposers, teardownNativeContext, teardownSeasonalOverlays, SETTINGS_SEC_ID, teardownPageTranslate,
     syncPluginDetailTranslateButton, pendingThoughtTranslates, createThoughtCancelledError,
     isThoughtTranslateEnabled, handleThoughtTriggerClick, teardownThoughtAutoExpand,
     hasActiveThoughtTranslateState, syncThoughtTranslateButtons, teardownThoughtTranslate,
@@ -344,7 +563,7 @@
     syncWorkedForSummaries, syncConversationStyles, noteConversationStyleMutations, syncQuotaAutoRetry, teardownQuotaAutoRetry, refreshFileMenus, handleFileMenuResult,
     clearFileLinkToast, closeFileLinkMenu, onDocContextMenu,
     isOwnPluginNode, syncForkedSidebarRows, teardownConversationFork,
-    syncConversationForkButtons, closeScriptOutputCard, showScriptOutputInChat,
+    syncConversationForkButtons, syncSmartRenameMenu, teardownSmartRename, closeScriptOutputCard, showScriptOutputInChat,
   } = runtime;
 
   function ensureSettingsSection() {
@@ -552,7 +771,13 @@
   function runSync() {
     if (runtime.destroyed) return;
     lastRunSyncAt = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
-    if (runtime.openEffortPop && (!runtime.openEffortPop.isConnected || !runtime.openEffortAnchor || !runtime.openEffortAnchor.isConnected)) {
+    if (
+      runtime.openEffortPop &&
+      (!runtime.openEffortPop.isConnected ||
+        !runtime.openEffortAnchor ||
+        !runtime.openEffortAnchor.isConnected ||
+        (runtime.openEffortModelBtn && !runtime.openEffortModelBtn.isConnected))
+    ) {
       closeEffortPopover();
     }
     applyRootAttrs();
@@ -573,6 +798,7 @@
     syncStreamStepVisuals();
     syncWorkedForSummaries();
     syncComposers(home);
+    syncCompactPlanCards();
     // A composer or its top bar may disappear in this very sync.
     closeDetachedHudOverlays();
     syncPinnedStudioDock();
@@ -582,6 +808,7 @@
     syncPluginDetailTranslateButton();
     syncThoughtTranslateButtons();
     syncConversationForkButtons();
+    syncSmartRenameMenu();
     syncForkedSidebarRows();
     syncLeftSidebar();
     ensureSettingsSection();
@@ -699,6 +926,7 @@
     const badge = t.closest('[data-testid="model-selector-trigger"] .ag-cs-effort-badge, [data-testid="model-selector-trigger"] [data-ag-cs-effort]');
     if (!badge) return null;
     const modelBtn = badge.closest('[data-testid="model-selector-trigger"]');
+    if (modelBtn && modelBtn.getAttribute('data-ag-cs-effort-docked') === '1') return null;
     if (isModelButtonLocked(modelBtn)) return null;
     return badge;
   }
@@ -708,14 +936,15 @@
     if (ev && typeof ev.button === 'number' && ev.button !== 0) return null;
     const t = ev?.target;
     if (!t || !t.closest) return null;
+    const modelBtn = t.closest('[data-testid="model-selector-trigger"]');
+    if (!modelBtn) return null;
     if (
       isEffortSliderEnabled() &&
+      modelBtn.getAttribute('data-ag-cs-effort-docked') !== '1' &&
       t.closest('[data-testid="model-selector-trigger"] .ag-cs-effort-badge, [data-testid="model-selector-trigger"] [data-ag-cs-effort]')
     ) {
       return null;
     }
-    const modelBtn = t.closest('[data-testid="model-selector-trigger"]');
-    if (!modelBtn) return null;
     if (isNativeModelMenuBypassed(ev, modelBtn)) return null;
     return modelBtn;
   }
@@ -923,6 +1152,7 @@
       ev.key === 'Enter' &&
       !ev.shiftKey &&
       !ev.isComposing &&
+      !isOwnPluginNode(ev.target) &&
       ev.target?.closest &&
       ev.target.closest('[data-testid="agent-input-box"]')
     ) {
@@ -1076,7 +1306,7 @@
     }
     if (runtime.openEffortPop && runtime.openEffortPop.isConnected) {
       positionEffortPopover(runtime.openEffortPop, runtime.openEffortAnchor || runtime.openEffortModelBtn);
-      if (typeof runtime.openEffortPop._syncEffortKnob === 'function') {
+      if (runtime.openEffortPop && runtime.openEffortPop.isConnected && typeof runtime.openEffortPop._syncEffortKnob === 'function') {
         runtime.openEffortPop._syncEffortKnob(true);
       }
     }
@@ -1169,6 +1399,19 @@
         return true;
       }
     }
+    if (cfg.workingDots !== false) {
+      const dotsHost = runtime.workingDotsState?.host;
+      if (
+        targetEl.classList?.contains?.('animate-shimmer-text') ||
+        (dotsHost &&
+          (targetEl === dotsHost ||
+            (typeof dotsHost.contains === 'function'
+              ? dotsHost.contains(targetEl)
+              : Boolean(targetEl.closest?.('[data-ag-cs-working-dots-host="1"]')))))
+      ) {
+        return true;
+      }
+    }
     if (
       typeof targetEl.closest === 'function' &&
       targetEl.closest('[data-testid="agent-input-box"]') &&
@@ -1198,6 +1441,8 @@
     }
     if (isOwnPluginNode(m.target)) return true;
     if (m.type === 'attributes' && m.target !== document.body && m.target !== document.documentElement) {
+      if (m.attributeName === 'aria-expanded' && cfg.smartRenameMenu !== false &&
+          targetEl?.getAttribute?.('data-testid') === 'conversation-kebab') return false;
       if (m.attributeName === 'aria-expanded' && cfg.stepTimelineStyle !== 'off' &&
           targetEl?.getAttribute?.('data-testid') === 'worked-for-collapsible') return false;
       if (isViewVisibilityMutation(m) || isDockStateAttrMutation(m)) return false;
@@ -1407,6 +1652,7 @@
   ];
 
   let pollTimer = null;
+  let activePollMs = 0;
   let coreTornDown = false;
   function teardownCore() {
     if (coreTornDown) return;
@@ -1429,6 +1675,7 @@
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    activePollMs = 0;
     if (runtime.titleBarResizeTimer) {
       clearTimeout(runtime.titleBarResizeTimer);
       runtime.titleBarResizeTimer = null;
@@ -1502,6 +1749,7 @@
     if (typeof document.removeEventListener === 'function') {
       try {
         document.removeEventListener('visibilitychange', syncCrabVisibility);
+        document.removeEventListener('visibilitychange', syncWorkingDotsVisibility);
       } catch {}
     }
   }
@@ -1582,6 +1830,39 @@
     }, 50);
   }
 
+  function syncPollTimer() {
+    if (runtime.destroyed || !lifecycleStarted) return;
+    const nextMs = Math.max(1000, Number(cfg.pollIntervalMs) || 2500);
+    if (pollTimer !== null && activePollMs === nextMs) return;
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    activePollMs = nextMs;
+    pollTimer = setInterval(() => {
+      if (runtime.destroyed) return;
+      runtime.pollUnreadStore();
+      if (document.hidden) return;
+      syncConversationStyles(); // Recheck CSSOM-only edits, which do not generate DOM records.
+      applyRootAttrs();
+      const home = findHomeRoot();
+      if (home && cfg.homeLayout === 'studio') {
+        refreshUsageRollup(false);
+      }
+      if (home || document.querySelector('[data-testid="conversation-view"], [data-testid="agent-input-box"]')) {
+        scheduleSync();
+      } else {
+        if (cfg.sidebarPolish || cfg.sidebarEmptyCollapse || cfg.sidebarExtensionsSection) syncLeftSidebar();
+        if (
+          (runtime.toolbarPinGroupEl && runtime.toolbarPinGroupEl.isConnected) ||
+          (getPinnedToolbarPlugins().length > 0 && findActiveTitlebarToolbar())
+        ) {
+          syncToolbarPinnedPlugins();
+        }
+      }
+    }, nextMs);
+  }
+
   let lifecycleStarted = false;
   function startLifecycle() {
     if (runtime.destroyed || lifecycleStarted || !document.documentElement) return;
@@ -1606,30 +1887,10 @@
     }
     if (typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', syncCrabVisibility);
+      document.addEventListener('visibilitychange', syncWorkingDotsVisibility);
     }
 
-    pollTimer = setInterval(() => {
-      if (runtime.destroyed) return;
-      runtime.pollUnreadStore();
-      if (document.hidden) return;
-      syncConversationStyles(); // Recheck CSSOM-only edits, which do not generate DOM records.
-      applyRootAttrs();
-      const home = findHomeRoot();
-      if (home && cfg.homeLayout === 'studio') {
-        refreshUsageRollup(false);
-      }
-      if (home || document.querySelector('[data-testid="conversation-view"], [data-testid="agent-input-box"]')) {
-        scheduleSync();
-      } else {
-        if (cfg.sidebarPolish || cfg.sidebarEmptyCollapse || cfg.sidebarExtensionsSection) syncLeftSidebar();
-        if (
-          (runtime.toolbarPinGroupEl && runtime.toolbarPinGroupEl.isConnected) ||
-          (getPinnedToolbarPlugins().length > 0 && findActiveTitlebarToolbar())
-        ) {
-          syncToolbarPinnedPlugins();
-        }
-      }
-    }, Math.max(1000, Number(cfg.pollIntervalMs) || 2500));
+    syncPollTimer();
 
     runtime.syncWindowUnreadConfig?.();
     ensureHooks(true);
@@ -1737,8 +1998,8 @@
     fillBtwCommand(scopeEl, opts) {
       return fillBtwCommand(scopeEl, opts);
     },
-    fillCompactCommand(scopeEl) {
-      return fillCompactCommand(scopeEl);
+    fillCompactCommand(scopeEl, opts) {
+      return fillCompactCommand(scopeEl, opts);
     },
     getSideQuestionsState(conversationId) {
       return getSideQuestionsState(conversationId);
@@ -1753,10 +2014,12 @@
         hasPanel: Boolean(runtime.panelEl && runtime.panelEl.isConnected),
         hasRipple: Boolean(runtime.rippleMount && runtime.rippleMount.canvas.isConnected),
         hasCrab: Boolean(runtime.crabState.root && runtime.crabState.root.isConnected),
+        hasWorkingDots: Boolean(runtime.workingDotsState?.root && runtime.workingDotsState.root.isConnected),
         hasPinnedDock: Boolean(pinnedDock.el && pinnedDock.el.isConnected),
         pinnedDockCollapsed: Boolean(pinnedDock.collapsed),
         pinnedDockSolo: Boolean(pinnedDock.soloMode),
         pinnedDockAuxMaximized: Boolean(pinnedDock.auxMaximized),
+        pinnedDockChatMode: Boolean(pinnedDock.chatModeActive),
         pinnedToolbarPlugins: getPinnedToolbarPlugins(),
         hasSmoothCaret: Boolean(document.querySelector('.ag-cs-smooth-caret')),
         hasEffortPopover: Boolean(runtime.openEffortPop && runtime.openEffortPop.isConnected),
@@ -1774,8 +2037,9 @@
     if (cfg.homeLayout !== 'studio') runtime.cancelHomeUsageWork?.();
     if (cfg.usageStatsEnabled === false) runtime.cancelNativeQuotaRefresh();
     refreshFileMenus(previous);
-    hydrateToolbarPluginIcons(cfg.pinnedPluginIcons);
+    reconcileToolbarPluginIcons(cfg.pinnedPluginIcons);
     if (!lifecycleStarted) return;
+    if (typeof syncPollTimer === 'function') syncPollTimer();
     runtime.syncWindowUnreadConfig?.();
     applyRootAttrs();
     if (typeof invalidateEffortCutCache === 'function') invalidateEffortCutCache();
@@ -1788,8 +2052,14 @@
     if (cfg.toolbarPluginPin === false && typeof teardownToolbarPinnedPlugins === 'function') {
       teardownToolbarPinnedPlugins();
     }
+    if (cfg.composerRestyle === false && typeof teardownSeasonalOverlays === 'function') {
+      teardownSeasonalOverlays();
+    }
     if (cfg.conversationFork === false && typeof teardownConversationFork === 'function') {
       teardownConversationFork();
+    }
+    if (cfg.smartRenameMenu === false && typeof teardownSmartRename === 'function') {
+      teardownSmartRename();
     }
     if (typeof invalidateHostSidecarPluginsCache === 'function') {
       invalidateHostSidecarPluginsCache();
@@ -1814,6 +2084,7 @@
       closeFileLinkMenu,
       clearFileLinkToast,
       teardownConversationFork,
+      teardownSmartRename,
       closeScriptOutputCard,
       teardownSmoothCarets,
       clearTurnBadges,
@@ -1821,6 +2092,7 @@
       unmountPanelSeat,
       () => runtime.teardownUsageCacheBridge?.(),
       unmountCrab,
+      unmountWorkingDots,
       () => cleanupUsageMonitorFooterSplit(true),
       cleanupLegacyAuroraArtifacts,
       restoreGreetings,
@@ -1830,7 +2102,9 @@
       teardownThoughtAutoExpand,
       teardownQuotaAutoRetry,
       teardownCompactGuideHints,
+      teardownCompactPlanCards,
       teardownNativeContext,
+      teardownSeasonalOverlays,
       () => domTranslator && typeof domTranslator.destroy === 'function' && domTranslator.destroy(),
     ]) {
       try {

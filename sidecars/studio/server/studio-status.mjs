@@ -189,10 +189,6 @@ async function applyConfigUpdate(data) {
   const applied = [];
   const rejected = [];
   for (const [k, v] of Object.entries(updates)) {
-    if (k === 'sidebarExtensionsSection' && v === true) {
-      rejected.push(k);
-      continue;
-    }
     if (updateConfigSetting(k, v)) {
       applied.push(k);
     } else {

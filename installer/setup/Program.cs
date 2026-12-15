@@ -13,6 +13,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgyClaudeStudio.Installer
 {
@@ -73,6 +74,19 @@ namespace AgyClaudeStudio.Installer
         public string MigratedConfigFrom;
         public bool SelfDeleteScheduled;
         public string ConfigSummary;
+        public string Error;
+    }
+
+    internal class HostPluginStateSnapshot
+    {
+        public bool FileExisted;
+        public string CreatedContent;
+        public bool HadStudioEntry;
+        public bool HadStudioEnabled;
+        public bool StudioEnabled;
+        public bool HadStyleEntry;
+        public bool HadStyleEnabled;
+        public bool StyleEnabled;
     }
 
     internal static class InstallerCore
@@ -252,19 +266,357 @@ namespace AgyClaudeStudio.Installer
             return CdpHelper.ComputeHash(Path.GetFullPath(dir).TrimEnd('\\', '/').ToLowerInvariant());
         }
 
-        public static bool PathsEqual(string a, string b)
+        private const uint FILE_SHARE_READ = 0x00000001;
+        private const uint FILE_SHARE_WRITE = 0x00000002;
+        private const uint FILE_SHARE_DELETE = 0x00000004;
+        private const uint OPEN_EXISTING = 3;
+        private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        private const uint VOLUME_NAME_DOS = 0x0;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(
+            SafeFileHandle hFile,
+            StringBuilder lpszFilePath,
+            uint cchFilePath,
+            uint dwFlags);
+
+        private enum PluginIdentityKind
         {
-            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            None,
+            Studio,
+            Foreign
+        }
+
+        private static string NormalizePathForCompare(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
             try
             {
-                string na = Path.GetFullPath(a).TrimEnd('\\', '/');
-                string nb = Path.GetFullPath(b).TrimEnd('\\', '/');
-                return string.Equals(na, nb, StringComparison.OrdinalIgnoreCase);
+                string full = Path.GetFullPath(path);
+                string root = Path.GetPathRoot(full);
+                if (!string.IsNullOrEmpty(root) && string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+                {
+                    return root;
+                }
+                return full.TrimEnd('\\', '/');
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string TryGetFinalPathExisting(string existingPath)
+        {
+            if (string.IsNullOrEmpty(existingPath)) return null;
+            try
+            {
+                using (SafeFileHandle handle = CreateFileW(
+                    existingPath,
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    IntPtr.Zero))
+                {
+                    if (handle == null || handle.IsInvalid) return null;
+                    StringBuilder sb = new StringBuilder(512);
+                    uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, VOLUME_NAME_DOS);
+                    if (len == 0) return null;
+                    if (len >= sb.Capacity)
+                    {
+                        sb = new StringBuilder((int)len + 2);
+                        len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, VOLUME_NAME_DOS);
+                        if (len == 0 || len >= sb.Capacity) return null;
+                    }
+                    string raw = sb.ToString(0, (int)len);
+                    if (raw.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        raw = @"\\" + raw.Substring(8);
+                    }
+                    else if (raw.StartsWith(@"\\?\", StringComparison.Ordinal))
+                    {
+                        raw = raw.Substring(4);
+                    }
+                    return NormalizePathForCompare(raw);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static string ResolveCanonicalPath(string path)
+        {
+            string norm = NormalizePathForCompare(path);
+            if (string.IsNullOrEmpty(norm)) return null;
+            if (Directory.Exists(norm) || File.Exists(norm))
+            {
+                string resolved = TryGetFinalPathExisting(norm);
+                return !string.IsNullOrEmpty(resolved) ? resolved : norm;
+            }
+
+            List<string> missingSegments = new List<string>();
+            string cur = norm;
+            while (!string.IsNullOrEmpty(cur))
+            {
+                if (Directory.Exists(cur) || File.Exists(cur))
+                {
+                    string resolvedBase = TryGetFinalPathExisting(cur);
+                    string combined = !string.IsNullOrEmpty(resolvedBase) ? resolvedBase : cur;
+                    for (int i = missingSegments.Count - 1; i >= 0; i--)
+                    {
+                        combined = Path.Combine(combined, missingSegments[i]);
+                    }
+                    return NormalizePathForCompare(combined);
+                }
+                string parent = Path.GetDirectoryName(cur);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+                string seg = Path.GetFileName(cur);
+                if (!string.IsNullOrEmpty(seg))
+                {
+                    missingSegments.Add(seg);
+                }
+                cur = parent;
+            }
+            return norm;
+        }
+
+        public static bool IsReparsePoint(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                FileAttributes attrs = File.GetAttributes(path);
+                return (attrs & FileAttributes.ReparsePoint) != 0;
             }
             catch
             {
                 return false;
             }
+        }
+
+        private static bool IsPathStrictlyInsideNormalized(string childNorm, string parentNorm)
+        {
+            if (string.IsNullOrEmpty(childNorm) || string.IsNullOrEmpty(parentNorm)) return false;
+            string prefix = parentNorm.EndsWith("\\", StringComparison.Ordinal) ? parentNorm : (parentNorm + "\\");
+            return childNorm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsPathInsideOrEqualNormalized(string childNorm, string parentNorm)
+        {
+            if (string.IsNullOrEmpty(childNorm) || string.IsNullOrEmpty(parentNorm)) return false;
+            return string.Equals(childNorm, parentNorm, StringComparison.OrdinalIgnoreCase) ||
+                   IsPathStrictlyInsideNormalized(childNorm, parentNorm);
+        }
+
+        private static bool PathsOverlap(string a, string b)
+        {
+            string na = NormalizePathForCompare(a);
+            string nb = NormalizePathForCompare(b);
+            if (string.IsNullOrEmpty(na) || string.IsNullOrEmpty(nb)) return false;
+            if (IsPathInsideOrEqualNormalized(na, nb) || IsPathInsideOrEqualNormalized(nb, na))
+            {
+                return true;
+            }
+            string ca = ResolveCanonicalPath(na);
+            string cb = ResolveCanonicalPath(nb);
+            if (!string.IsNullOrEmpty(ca) && !string.IsNullOrEmpty(cb))
+            {
+                if (IsPathInsideOrEqualNormalized(ca, cb) || IsPathInsideOrEqualNormalized(cb, ca))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsSameOrAncestorOf(string candidate, string protectedPath)
+        {
+            string nc = NormalizePathForCompare(candidate);
+            string np = NormalizePathForCompare(protectedPath);
+            if (string.IsNullOrEmpty(nc) || string.IsNullOrEmpty(np)) return false;
+            if (IsPathInsideOrEqualNormalized(np, nc)) return true;
+            string cc = ResolveCanonicalPath(nc);
+            string cp = ResolveCanonicalPath(np);
+            if (!string.IsNullOrEmpty(cc) && !string.IsNullOrEmpty(cp) && IsPathInsideOrEqualNormalized(cp, cc))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool IsStrictAncestorOf(string candidate, string protectedPath)
+        {
+            string nc = NormalizePathForCompare(candidate);
+            string np = NormalizePathForCompare(protectedPath);
+            if (string.IsNullOrEmpty(nc) || string.IsNullOrEmpty(np)) return false;
+            if (IsPathStrictlyInsideNormalized(np, nc)) return true;
+            string cc = ResolveCanonicalPath(nc);
+            string cp = ResolveCanonicalPath(np);
+            if (!string.IsNullOrEmpty(cc) && !string.IsNullOrEmpty(cp) && IsPathStrictlyInsideNormalized(cp, cc))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static string FindFirstReparsePointInSubpath(string rootDirNorm, string targetPathNorm)
+        {
+            if (string.IsNullOrEmpty(rootDirNorm) || string.IsNullOrEmpty(targetPathNorm)) return null;
+            if ((Directory.Exists(rootDirNorm) || File.Exists(rootDirNorm)) && IsReparsePoint(rootDirNorm))
+            {
+                return rootDirNorm;
+            }
+            if (string.Equals(rootDirNorm, targetPathNorm, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            string prefix = rootDirNorm.EndsWith("\\", StringComparison.Ordinal) ? rootDirNorm : (rootDirNorm + "\\");
+            if (!targetPathNorm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return targetPathNorm;
+            }
+            string rel = targetPathNorm.Substring(prefix.Length);
+            string[] parts = rel.Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            string cur = rootDirNorm;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                cur = Path.Combine(cur, parts[i]);
+                if (Directory.Exists(cur) || File.Exists(cur))
+                {
+                    if (IsReparsePoint(cur)) return cur;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return null;
+        }
+
+        private static string FindFirstReparsePointInside(string rootDir)
+        {
+            if (string.IsNullOrEmpty(rootDir) || !Directory.Exists(rootDir)) return null;
+            if (IsReparsePoint(rootDir)) return rootDir;
+            Stack<string> stack = new Stack<string>();
+            stack.Push(rootDir);
+            while (stack.Count > 0)
+            {
+                string current = stack.Pop();
+                string[] subDirs;
+                try { subDirs = Directory.GetDirectories(current); }
+                catch { continue; }
+                for (int i = 0; i < subDirs.Length; i++)
+                {
+                    if (IsReparsePoint(subDirs[i])) return subDirs[i];
+                    stack.Push(subDirs[i]);
+                }
+                string[] files;
+                try { files = Directory.GetFiles(current); }
+                catch { continue; }
+                for (int i = 0; i < files.Length; i++)
+                {
+                    if (IsReparsePoint(files[i])) return files[i];
+                }
+            }
+            return null;
+        }
+
+        private static bool HasAnyFileSystemEntries(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+            try
+            {
+                using (IEnumerator<string> e = Directory.EnumerateFileSystemEntries(dir).GetEnumerator())
+                {
+                    return e.MoveNext();
+                }
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static bool IsStudioPluginId(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id)) return false;
+            string trimmed = id.Trim();
+            return string.Equals(trimmed, "agy-claude-studio", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(trimmed, "claude-studio", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static PluginIdentityKind ReadJsonPluginIdentity(string jsonPath)
+        {
+            if (string.IsNullOrEmpty(jsonPath) || !File.Exists(jsonPath) || IsReparsePoint(jsonPath))
+            {
+                return PluginIdentityKind.None;
+            }
+            try
+            {
+                Dictionary<string, object> parsed = MiniJson.ParseObject(File.ReadAllText(jsonPath, Encoding.UTF8));
+                if (parsed == null) return PluginIdentityKind.None;
+                string[] keys = new string[] { "name", "id" };
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    object val;
+                    if (parsed.TryGetValue(keys[i], out val) && val is string)
+                    {
+                        string s = ((string)val).Trim();
+                        if (!string.IsNullOrEmpty(s))
+                        {
+                            return IsStudioPluginId(s) ? PluginIdentityKind.Studio : PluginIdentityKind.Foreign;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return PluginIdentityKind.None;
+        }
+
+        private static PluginIdentityKind InspectPluginManifestIdentity(string dir)
+        {
+            PluginIdentityKind pj = ReadJsonPluginIdentity(Path.Combine(dir, "plugin.json"));
+            if (pj != PluginIdentityKind.None) return pj;
+            PluginIdentityKind mj = ReadJsonPluginIdentity(Path.Combine(dir, "manifest.json"));
+            if (mj != PluginIdentityKind.None) return mj;
+            return PluginIdentityKind.None;
+        }
+
+        private static bool HasStudioLayoutMarkers(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+            string cdpPath = Path.Combine(dir, "src", "cdp.js");
+            string mcpPath = Path.Combine(dir, "plugin", "mcp-host.js");
+            string sidecarPath = Path.Combine(dir, "sidecars", "studio", "main.mjs");
+            bool hasCdp = File.Exists(cdpPath) && !IsReparsePoint(cdpPath);
+            bool hasMcp = File.Exists(mcpPath) && !IsReparsePoint(mcpPath);
+            bool hasSidecar = File.Exists(sidecarPath) && !IsReparsePoint(sidecarPath);
+            return hasCdp && (hasMcp || hasSidecar);
+        }
+
+        public static bool PathsEqual(string a, string b)
+        {
+            string na = NormalizePathForCompare(a);
+            string nb = NormalizePathForCompare(b);
+            if (string.IsNullOrEmpty(na) || string.IsNullOrEmpty(nb)) return false;
+            return string.Equals(na, nb, StringComparison.OrdinalIgnoreCase);
         }
 
         public static bool IsHostPluginEnabled(string pluginId)
@@ -299,29 +651,246 @@ namespace AgyClaudeStudio.Installer
         {
             if (string.IsNullOrEmpty(targetDir)) return false;
             string upstreamDir = GetLegacyStylePluginDir();
-            if (PathsEqual(targetDir, upstreamDir) ||
-                IsExecutableInsideDir(targetDir, upstreamDir) ||
-                IsExecutableInsideDir(upstreamDir, targetDir))
+            if (PathsOverlap(targetDir, upstreamDir))
             {
                 return true;
             }
             try
             {
-                string pj = Path.Combine(targetDir, "plugin.json");
-                if (File.Exists(pj))
+                string[] dirsToCheck = new string[] { targetDir, ResolveCanonicalPath(targetDir) };
+                for (int d = 0; d < dirsToCheck.Length; d++)
                 {
-                    Dictionary<string, object> parsed = MiniJson.ParseObject(File.ReadAllText(pj, Encoding.UTF8));
-                    if (parsed != null && parsed.ContainsKey("name") && parsed["name"] is string)
+                    string checkDir = dirsToCheck[d];
+                    if (string.IsNullOrEmpty(checkDir)) continue;
+                    string pj = Path.Combine(checkDir, "plugin.json");
+                    if (File.Exists(pj))
                     {
-                        if (string.Equals(((string)parsed["name"]).Trim(), "agy-claude-style", StringComparison.OrdinalIgnoreCase))
+                        Dictionary<string, object> parsed = MiniJson.ParseObject(File.ReadAllText(pj, Encoding.UTF8));
+                        if (parsed != null)
                         {
-                            return true;
+                            string[] keys = new string[] { "name", "id" };
+                            for (int k = 0; k < keys.Length; k++)
+                            {
+                                object val;
+                                if (parsed.TryGetValue(keys[k], out val) && val is string &&
+                                    string.Equals(((string)val).Trim(), "agy-claude-style", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    return true;
+                                }
+                            }
                         }
                     }
                 }
             }
             catch { }
             return false;
+        }
+
+        private static string ValidateCommonTargetSafety(string targetDir, bool isUninstall)
+        {
+            string opName = isUninstall ? "卸载" : "安装";
+            string norm = NormalizePathForCompare(targetDir);
+            if (string.IsNullOrEmpty(norm))
+            {
+                throw new InvalidOperationException("目标目录路径无效，已中止" + opName + "。");
+            }
+            string canon = ResolveCanonicalPath(norm);
+            if (string.IsNullOrEmpty(canon)) canon = norm;
+
+            string[] candidates = string.Equals(norm, canon, StringComparison.OrdinalIgnoreCase)
+                ? new string[] { norm }
+                : new string[] { norm, canon };
+
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                string cand = candidates[i];
+                string root = Path.GetPathRoot(cand);
+                if (!string.IsNullOrEmpty(root) && PathsEqual(cand, root))
+                {
+                    throw new InvalidOperationException("不允许将磁盘根目录作为目标目录，已中止" + opName + "。");
+                }
+                if (IsUpstreamStylePluginTarget(cand))
+                {
+                    throw new InvalidOperationException("目标目录属于独立上游插件 agy-claude-style，已中止" + opName + "以保护原插件。");
+                }
+                if (PathsOverlap(cand, GetPluginDataDir()) || PathsOverlap(cand, GetLegacyStylePluginDataDir()))
+                {
+                    throw new InvalidOperationException("目标目录与用户数据目录 plugin_data 重叠，已中止" + opName + "以保护个人配置与密钥。");
+                }
+                if (PathsOverlap(cand, GetUninstallerDir()))
+                {
+                    throw new InvalidOperationException("目标目录与安装器目录重叠，已中止" + opName + "。");
+                }
+                if (IsSameOrAncestorOf(cand, GetUserProfileDir()) ||
+                    IsSameOrAncestorOf(cand, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)) ||
+                    IsSameOrAncestorOf(cand, GetLocalAppDataDir()) ||
+                    IsSameOrAncestorOf(cand, GetDesktopDir()) ||
+                    IsSameOrAncestorOf(cand, GetStartMenuDir()) ||
+                    IsSameOrAncestorOf(cand, GetStartupDir()) ||
+                    IsStrictAncestorOf(cand, GetDefaultInstallDir()))
+                {
+                    throw new InvalidOperationException("目标目录指向受保护的用户目录或父级公共目录，已中止" + opName + "。");
+                }
+
+                string[] systemDirs = new string[]
+                {
+                    Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
+                };
+                for (int s = 0; s < systemDirs.Length; s++)
+                {
+                    if (!string.IsNullOrEmpty(systemDirs[s]) && PathsOverlap(cand, systemDirs[s]))
+                    {
+                        throw new InvalidOperationException("目标目录位于受保护的 Windows 系统目录范围内，已中止" + opName + "。");
+                    }
+                }
+            }
+
+            if (File.Exists(norm))
+            {
+                throw new InvalidOperationException("目标路径指向文件而非目录，已中止" + opName + "。");
+            }
+            if (Directory.Exists(norm) && IsReparsePoint(norm))
+            {
+                throw new InvalidOperationException("目标目录为符号链接或目录联接，已中止" + opName + "以防路径穿越或误操作外部目录。");
+            }
+            return norm;
+        }
+
+        public static string ValidateStudioInstallTarget(string targetDir)
+        {
+            string norm = ValidateCommonTargetSafety(targetDir, false);
+            if (Directory.Exists(norm))
+            {
+                PluginIdentityKind identity = InspectPluginManifestIdentity(norm);
+                if (identity == PluginIdentityKind.Foreign)
+                {
+                    throw new InvalidOperationException("目标目录属于其他插件而非 Claude Studio，已中止安装以防覆盖无关插件。");
+                }
+                if (!PathsEqual(norm, GetDefaultInstallDir()) &&
+                    identity != PluginIdentityKind.Studio &&
+                    !HasStudioLayoutMarkers(norm) &&
+                    HasAnyFileSystemEntries(norm))
+                {
+                    throw new InvalidOperationException("目标目录非空且无法确认属于 Claude Studio，已中止安装以防覆盖无关文件或后续卸载误删。");
+                }
+            }
+            return norm;
+        }
+
+        private static string OwnershipFile()
+        {
+            return Path.Combine(GetUninstallerDir(), "install-location.txt");
+        }
+
+        private static bool CanRetryUninstall(string norm)
+        {
+            try
+            {
+                string[] owner = File.ReadAllLines(OwnershipFile());
+                if (owner.Length < 2 || !PathsEqual(owner[0], norm) || owner[1] != "pending") return false;
+                // A reused path must not authorize deletion of unrelated new files.
+                HashSet<string> remaining = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 2; i < owner.Length; i++) remaining.Add(owner[i]);
+                foreach (string entry in Directory.GetFileSystemEntries(norm, "*", SearchOption.AllDirectories))
+                {
+                    if (!remaining.Contains(entry)) return false;
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static string ValidateStudioUninstallTarget(string targetDir)
+        {
+            string norm = ValidateCommonTargetSafety(targetDir, true);
+            if (!Directory.Exists(norm))
+            {
+                return norm;
+            }
+            string nestedRp = FindFirstReparsePointInside(norm);
+            if (!string.IsNullOrEmpty(nestedRp))
+            {
+                throw new InvalidOperationException("检测到目标目录内存在目录联接或符号链接，已中止卸载以防影响外部目录: " + nestedRp);
+            }
+            PluginIdentityKind identity = InspectPluginManifestIdentity(norm);
+            if (identity == PluginIdentityKind.Foreign)
+            {
+                throw new InvalidOperationException("目标目录属于其他插件而非 Claude Studio，已中止卸载。");
+            }
+            bool hasStudioOwnership = (identity == PluginIdentityKind.Studio) || HasStudioLayoutMarkers(norm);
+            if (!hasStudioOwnership)
+            {
+                bool isEmptyDefaultDir = !HasAnyFileSystemEntries(norm) && PathsEqual(norm, GetDefaultInstallDir());
+                if (!isEmptyDefaultDir && !CanRetryUninstall(norm))
+                {
+                    throw new InvalidOperationException("无法确认目标目录属于 Claude Studio（缺少有效 plugin.json 或核心插件文件），已中止卸载以防误删无关目录。");
+                }
+            }
+            return norm;
+        }
+
+        private static string AssertSafeExtractionPath(string installDirNorm, string canonicalInstallDir, string rawEntryName)
+        {
+            string installDirWithSep = installDirNorm.EndsWith("\\", StringComparison.Ordinal) ? installDirNorm : (installDirNorm + "\\");
+            string relPath = rawEntryName.Replace('/', '\\').TrimStart('\\');
+            if (string.IsNullOrEmpty(relPath) || Path.IsPathRooted(relPath))
+            {
+                throw new InvalidOperationException("检测到非法压缩包路径: " + rawEntryName);
+            }
+            string destPath = NormalizePathForCompare(Path.Combine(installDirNorm, relPath));
+            if (string.IsNullOrEmpty(destPath) || !destPath.StartsWith(installDirWithSep, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("检测到非法压缩包路径: " + rawEntryName);
+            }
+            string rp = FindFirstReparsePointInSubpath(installDirNorm, destPath);
+            if (!string.IsNullOrEmpty(rp))
+            {
+                throw new InvalidOperationException("检测到安装目录内存在目录联接或符号链接，已中止安装以防写入外部目录: " + rp);
+            }
+            string canonBase = !string.IsNullOrEmpty(canonicalInstallDir) ? canonicalInstallDir : installDirNorm;
+            string parentDir = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(parentDir))
+            {
+                string canonParent = ResolveCanonicalPath(parentDir);
+                if (!string.IsNullOrEmpty(canonParent) && !IsPathInsideOrEqualNormalized(canonParent, canonBase))
+                {
+                    throw new InvalidOperationException("检测到安装目标子目录解析至安装目录外部，已中止安装: " + parentDir);
+                }
+            }
+            if (File.Exists(destPath) || Directory.Exists(destPath))
+            {
+                string canonDest = ResolveCanonicalPath(destPath);
+                if (!string.IsNullOrEmpty(canonDest) && !IsPathStrictlyInsideNormalized(canonDest, canonBase))
+                {
+                    throw new InvalidOperationException("检测到目标文件解析至安装目录外部，已中止安装: " + destPath);
+                }
+            }
+            return destPath;
+        }
+
+        private static void PreValidateArchiveTargets(string installDirNorm)
+        {
+            string canonicalInstallDir = ResolveCanonicalPath(installDirNorm);
+            if (string.IsNullOrEmpty(canonicalInstallDir)) canonicalInstallDir = installDirNorm;
+            using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("AGY_PAYLOAD.zip"))
+            {
+                if (resStream == null) throw new InvalidOperationException("安装包内嵌资源 AGY_PAYLOAD.zip 缺失");
+                using (ZipArchive archive = new ZipArchive(resStream, ZipArchiveMode.Read))
+                {
+                    if (archive.GetEntry("manifest.json") == null)
+                    {
+                        throw new InvalidDataException("安装包内嵌资源缺少 manifest.json，已中止安装。");
+                    }
+                    foreach (ZipArchiveEntry entry in archive.Entries)
+                    {
+                        if (string.IsNullOrEmpty(entry.Name)) continue;
+                        AssertSafeExtractionPath(installDirNorm, canonicalInstallDir, entry.FullName);
+                    }
+                }
+            }
         }
 
         public static LegacyDetectSummary DetectLegacyInstalls(string targetInstallDir)
@@ -501,16 +1070,9 @@ namespace AgyClaudeStudio.Installer
         private static bool IsExecutableInsideDir(string exePath, string dir)
         {
             if (string.IsNullOrEmpty(exePath) || string.IsNullOrEmpty(dir)) return false;
-            try
-            {
-                string normExe = Path.GetFullPath(exePath);
-                string normDir = Path.GetFullPath(dir).TrimEnd('\\', '/') + "\\";
-                return normExe.StartsWith(normDir, StringComparison.OrdinalIgnoreCase);
-            }
-            catch
-            {
-                return false;
-            }
+            string normExe = NormalizePathForCompare(exePath);
+            string normDir = NormalizePathForCompare(dir);
+            return IsPathStrictlyInsideNormalized(normExe, normDir);
         }
 
         public static void StopProcessesInDirectory(string dir, Action<string> log)
@@ -828,6 +1390,151 @@ namespace AgyClaudeStudio.Installer
             }
         }
 
+        private static void WriteHostConfigAtomic(string cfgPath, Dictionary<string, object> root)
+        {
+            string parent = Path.GetDirectoryName(cfgPath);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            string serialized = MiniJson.Stringify(root, true) + "\n";
+            string tmpPath = cfgPath + ".tmp." + Process.GetCurrentProcess().Id;
+            try
+            {
+                File.WriteAllText(tmpPath, serialized, new UTF8Encoding(false));
+                if (File.Exists(cfgPath))
+                {
+                    try
+                    {
+                        File.Replace(tmpPath, cfgPath, null, true);
+                    }
+                    catch
+                    {
+                        File.Copy(tmpPath, cfgPath, true);
+                    }
+                }
+                else
+                {
+                    File.Move(tmpPath, cfgPath);
+                }
+            }
+            finally
+            {
+                try { File.Delete(tmpPath); } catch { }
+            }
+        }
+
+        private static HostPluginStateSnapshot CaptureHostPluginState()
+        {
+            HostPluginStateSnapshot snap = new HostPluginStateSnapshot();
+            string cfgPath = GetHostConfigPath();
+            snap.FileExisted = File.Exists(cfgPath);
+            if (!snap.FileExisted) return snap;
+            try
+            {
+                string raw = File.ReadAllText(cfgPath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return snap;
+                Dictionary<string, object> root = MiniJson.ParseObject(raw);
+                if (root == null || !root.ContainsKey("plugins") || !(root["plugins"] is Dictionary<string, object>))
+                {
+                    return snap;
+                }
+                Dictionary<string, object> plugins = (Dictionary<string, object>)root["plugins"];
+                if (plugins.ContainsKey("agy-claude-studio") && plugins["agy-claude-studio"] is Dictionary<string, object>)
+                {
+                    snap.HadStudioEntry = true;
+                    Dictionary<string, object> entry = (Dictionary<string, object>)plugins["agy-claude-studio"];
+                    if (entry.ContainsKey("enabled") && entry["enabled"] is bool)
+                    {
+                        snap.HadStudioEnabled = true;
+                        snap.StudioEnabled = (bool)entry["enabled"];
+                    }
+                }
+                if (plugins.ContainsKey("agy-claude-style") && plugins["agy-claude-style"] is Dictionary<string, object>)
+                {
+                    snap.HadStyleEntry = true;
+                    Dictionary<string, object> entry = (Dictionary<string, object>)plugins["agy-claude-style"];
+                    if (entry.ContainsKey("enabled") && entry["enabled"] is bool)
+                    {
+                        snap.HadStyleEnabled = true;
+                        snap.StyleEnabled = (bool)entry["enabled"];
+                    }
+                }
+            }
+            catch { }
+            return snap;
+        }
+
+        private static void RestoreHostPluginState(HostPluginStateSnapshot snap, Action<string> log)
+        {
+            if (snap == null) return;
+            string cfgPath = GetHostConfigPath();
+            try
+            {
+                if (!snap.FileExisted)
+                {
+                    if (!File.Exists(cfgPath)) return;
+                    string currentRaw = File.ReadAllText(cfgPath, Encoding.UTF8);
+                    if (!string.IsNullOrEmpty(snap.CreatedContent) &&
+                        string.Equals(currentRaw, snap.CreatedContent, StringComparison.Ordinal))
+                    {
+                        try
+                        {
+                            File.Delete(cfgPath);
+                            if (log != null) log("已回滚新创建的宿主配置文件 config.json");
+                            return;
+                        }
+                        catch { }
+                    }
+                    // Host concurrently wrote other settings into the newly created config.json;
+                    // fall through to surgically undo only our plugin keys without deleting the file.
+                }
+                if (!File.Exists(cfgPath)) return;
+                string raw = File.ReadAllText(cfgPath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                Dictionary<string, object> root = MiniJson.ParseObject(raw);
+                if (root == null || !root.ContainsKey("plugins") || !(root["plugins"] is Dictionary<string, object>))
+                {
+                    return;
+                }
+                Dictionary<string, object> plugins = (Dictionary<string, object>)root["plugins"];
+                if (snap.HadStudioEnabled)
+                {
+                    Dictionary<string, object> studioEntry;
+                    if (plugins.ContainsKey("agy-claude-studio") && plugins["agy-claude-studio"] is Dictionary<string, object>)
+                    {
+                        studioEntry = (Dictionary<string, object>)plugins["agy-claude-studio"];
+                    }
+                    else
+                    {
+                        studioEntry = new Dictionary<string, object>(StringComparer.Ordinal);
+                        plugins["agy-claude-studio"] = studioEntry;
+                    }
+                    studioEntry["enabled"] = snap.StudioEnabled;
+                }
+                else if (!snap.HadStudioEntry)
+                {
+                    plugins.Remove("agy-claude-studio");
+                }
+                else if (plugins.ContainsKey("agy-claude-studio") && plugins["agy-claude-studio"] is Dictionary<string, object>)
+                {
+                    ((Dictionary<string, object>)plugins["agy-claude-studio"]).Remove("enabled");
+                }
+
+                if (snap.HadStyleEnabled &&
+                    plugins.ContainsKey("agy-claude-style") &&
+                    plugins["agy-claude-style"] is Dictionary<string, object>)
+                {
+                    Dictionary<string, object> styleEntry = (Dictionary<string, object>)plugins["agy-claude-style"];
+                    styleEntry["enabled"] = snap.StyleEnabled;
+                }
+
+                WriteHostConfigAtomic(cfgPath, root);
+                if (log != null) log("已回滚宿主配置中的插件启用状态至安装前状态");
+            }
+            catch (Exception ex)
+            {
+                if (log != null) log("[!] 回滚宿主配置状态失败: " + ex.Message);
+            }
+        }
+
         public static bool SetHostPluginEnabled(bool enabled, bool disableLegacyStyle, Action<string> log)
         {
             string cfgPath = GetHostConfigPath();
@@ -839,6 +1546,11 @@ namespace AgyClaudeStudio.Installer
                     string raw = File.ReadAllText(cfgPath, Encoding.UTF8);
                     if (string.IsNullOrWhiteSpace(raw))
                     {
+                        if (!enabled)
+                        {
+                            if (log != null) log("宿主配置文件为空，无需禁用插件");
+                            return true;
+                        }
                         root = new Dictionary<string, object>(StringComparer.Ordinal);
                     }
                     else
@@ -848,7 +1560,11 @@ namespace AgyClaudeStudio.Installer
                 }
                 else
                 {
-                    if (!enabled) return false;
+                    if (!enabled)
+                    {
+                        if (log != null) log("未找到宿主配置文件，无需禁用插件");
+                        return true;
+                    }
                     root = new Dictionary<string, object>(StringComparer.Ordinal);
                 }
 
@@ -859,7 +1575,11 @@ namespace AgyClaudeStudio.Installer
                 }
                 else
                 {
-                    if (!enabled) return false;
+                    if (!enabled)
+                    {
+                        if (log != null) log("宿主配置中未包含插件项，无需禁用插件");
+                        return true;
+                    }
                     plugins = new Dictionary<string, object>(StringComparer.Ordinal);
                     root["plugins"] = plugins;
                 }
@@ -890,27 +1610,7 @@ namespace AgyClaudeStudio.Installer
                     }
                 }
 
-                string parent = Path.GetDirectoryName(cfgPath);
-                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-                string serialized = MiniJson.Stringify(root, true) + "\n";
-                string tmpPath = cfgPath + ".tmp." + Process.GetCurrentProcess().Id;
-                File.WriteAllText(tmpPath, serialized, new UTF8Encoding(false));
-                if (File.Exists(cfgPath))
-                {
-                    try
-                    {
-                        File.Replace(tmpPath, cfgPath, null, true);
-                    }
-                    catch
-                    {
-                        File.Copy(tmpPath, cfgPath, true);
-                        try { File.Delete(tmpPath); } catch { }
-                    }
-                }
-                else
-                {
-                    File.Move(tmpPath, cfgPath);
-                }
+                WriteHostConfigAtomic(cfgPath, root);
 
                 if (log != null)
                 {
@@ -1152,11 +1852,9 @@ namespace AgyClaudeStudio.Installer
 
             OperationResult result = new OperationResult();
             result.Mode = "install";
-            string installDir = Path.GetFullPath(string.IsNullOrEmpty(opts.InstallDir) ? GetDefaultInstallDir() : opts.InstallDir).TrimEnd('\\', '/');
-            if (IsUpstreamStylePluginTarget(installDir))
-            {
-                throw new InvalidOperationException("目标目录属于独立上游插件 agy-claude-style，已中止安装以保护原插件。");
-            }
+            string rawInstallDir = string.IsNullOrEmpty(opts.InstallDir) ? GetDefaultInstallDir() : opts.InstallDir;
+            string installDir = ValidateStudioInstallTarget(rawInstallDir);
+            PreValidateArchiveTargets(installDir);
             result.InstallDir = installDir;
 
             Action<int, string> report = (pct, msg) =>
@@ -1197,7 +1895,12 @@ namespace AgyClaudeStudio.Installer
             // Safeguard 2A: Extract complete Native Plugin payload into ~/.gemini/config/plugins/agy-claude-studio
             report(48, "正在释放完整原生插件文件至: " + installDir);
             Directory.CreateDirectory(installDir);
-            string installDirWithSep = installDir + "\\";
+            if (IsReparsePoint(installDir))
+            {
+                throw new InvalidOperationException("目标目录为符号链接或目录联接，已中止安装以防路径穿越。");
+            }
+            string canonicalInstallDir = ResolveCanonicalPath(installDir);
+            if (string.IsNullOrEmpty(canonicalInstallDir)) canonicalInstallDir = installDir;
 
             using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("AGY_PAYLOAD.zip"))
             {
@@ -1208,17 +1911,21 @@ namespace AgyClaudeStudio.Installer
                     {
                         if (string.IsNullOrEmpty(entry.Name)) continue;
                         string relPath = entry.FullName.Replace('/', '\\').TrimStart('\\');
-                        string destPath = Path.GetFullPath(Path.Combine(installDir, relPath));
-                        if (!destPath.StartsWith(installDirWithSep, StringComparison.OrdinalIgnoreCase))
-                        {
-                            throw new InvalidOperationException("检测到非法压缩包路径: " + entry.FullName);
-                        }
+                        string destPath = AssertSafeExtractionPath(installDir, canonicalInstallDir, entry.FullName);
                         if (IsProtectedUserScriptPath(relPath) && File.Exists(destPath))
                         {
                             continue;
                         }
                         string parent = Path.GetDirectoryName(destPath);
-                        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                        if (!string.IsNullOrEmpty(parent))
+                        {
+                            Directory.CreateDirectory(parent);
+                            string rpAfterCreate = FindFirstReparsePointInSubpath(installDir, parent);
+                            if (!string.IsNullOrEmpty(rpAfterCreate))
+                            {
+                                throw new InvalidOperationException("检测到安装目录内存在目录联接或符号链接，已中止安装: " + rpAfterCreate);
+                            }
+                        }
 
                         using (Stream inStream = entry.Open())
                         using (FileStream outStream = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -1258,65 +1965,90 @@ namespace AgyClaudeStudio.Installer
             catch { }
             result.UninstallerExePath = File.Exists(uninstallerExe) ? uninstallerExe : Assembly.GetExecutingAssembly().Location;
 
-            // Safeguard 2B: Enable native plugin in Antigravity host config.json
+            // Safeguard 2B: Enable native plugin in Antigravity host config.json (with rollback on subsequent critical failure)
+            HostPluginStateSnapshot hostSnapshot = CaptureHostPluginState();
             report(74, "正在启用 Antigravity 原生插件配置...");
-            result.HostPluginEnabled = SetHostPluginEnabled(true, true, (m) => report(76, m));
-
-            PluginManifest manifest = PluginManifest.Load(installDir);
-            Dictionary<string, object> activeCfg = CdpHelper.ReadConfig(result.PluginDataDir, manifest);
-            result.ConfigSummary = string.Format(
-                "语言={0} | 配色={1} | 圆环={2} | 思考滑块={3}",
-                activeCfg.ContainsKey("language") ? activeCfg["language"] : "zh-CN",
-                activeCfg.ContainsKey("palette") ? activeCfg["palette"] : "claude",
-                activeCfg.ContainsKey("ringMode") ? activeCfg["ringMode"] : "context",
-                activeCfg.ContainsKey("effortSliderStyle") ? activeCfg["effortSliderStyle"] : "claude"
-            );
-
-            // Safeguard 3: Gemini-girl icon + 100% verified direct Antigravity.exe shortcut
-            string iconPath = ResolveShortcutIconPath(installDir, ag.ExePath);
-            result.ShortcutIconPath = iconPath;
-
-            if (!opts.NoAutostart)
+            bool hostConfigUpdated = SetHostPluginEnabled(true, true, (m) => report(76, m));
+            if (hostConfigUpdated && !hostSnapshot.FileExisted)
             {
-                report(84, "正在配置 Gemini × Clawd 图标启动快捷方式与卸载入口...");
-                string startMenuLnk = GetStartMenuLauncherShortcutPath();
-                string desktopLnk = GetDesktopLauncherShortcutPath();
-
-                if (!string.IsNullOrEmpty(ag.ExePath) && File.Exists(ag.ExePath))
+                try
                 {
-                    if (CreateDirectAntigravityShortcut(startMenuLnk, ag.ExePath, iconPath))
+                    string cfgPath = GetHostConfigPath();
+                    if (File.Exists(cfgPath)) hostSnapshot.CreatedContent = File.ReadAllText(cfgPath, Encoding.UTF8);
+                }
+                catch { }
+            }
+            result.HostPluginEnabled = hostConfigUpdated;
+
+            try
+            {
+                PluginManifest manifest = PluginManifest.Load(installDir);
+                Dictionary<string, object> activeCfg = CdpHelper.ReadConfig(result.PluginDataDir, manifest);
+                result.ConfigSummary = string.Format(
+                    "语言={0} | 配色={1} | 圆环={2} | 思考滑块={3}",
+                    activeCfg.ContainsKey("language") ? activeCfg["language"] : "zh-CN",
+                    activeCfg.ContainsKey("palette") ? activeCfg["palette"] : "claude",
+                    activeCfg.ContainsKey("ringMode") ? activeCfg["ringMode"] : "context",
+                    activeCfg.ContainsKey("effortSliderStyle") ? activeCfg["effortSliderStyle"] : "claude"
+                );
+
+                // Safeguard 3: Gemini-girl icon + 100% verified direct Antigravity.exe shortcut
+                string iconPath = ResolveShortcutIconPath(installDir, ag.ExePath);
+                result.ShortcutIconPath = iconPath;
+
+                if (!opts.NoAutostart)
+                {
+                    report(84, "正在配置 Gemini × Clawd 图标启动快捷方式与卸载入口...");
+                    string startMenuLnk = GetStartMenuLauncherShortcutPath();
+                    string desktopLnk = GetDesktopLauncherShortcutPath();
+
+                    if (!string.IsNullOrEmpty(ag.ExePath) && File.Exists(ag.ExePath))
                     {
-                        result.LauncherShortcutPath = startMenuLnk;
-                        report(87, "已创建开始菜单快捷方式: " + startMenuLnk);
-                    }
-                    if (opts.DesktopShortcut && !opts.NoDesktopShortcut)
-                    {
-                        if (CreateDirectAntigravityShortcut(desktopLnk, ag.ExePath, iconPath))
+                        if (CreateDirectAntigravityShortcut(startMenuLnk, ag.ExePath, iconPath))
                         {
-                            result.DesktopShortcutPath = desktopLnk;
-                            report(89, "已创建桌面快捷方式（Gemini × Clawd 图标）: " + desktopLnk);
+                            result.LauncherShortcutPath = startMenuLnk;
+                            report(87, "已创建开始菜单快捷方式: " + startMenuLnk);
+                        }
+                        if (opts.DesktopShortcut && !opts.NoDesktopShortcut)
+                        {
+                            if (CreateDirectAntigravityShortcut(desktopLnk, ag.ExePath, iconPath))
+                            {
+                                result.DesktopShortcutPath = desktopLnk;
+                                report(89, "已创建桌面快捷方式（Gemini × Clawd 图标）: " + desktopLnk);
+                            }
                         }
                     }
+                    else
+                    {
+                        // Clean up stale broken v2.2.0 watcher shortcuts so user never hits "找不到 Antigravity Desktop".
+                        if (IsBrokenLegacyWatcherShortcut(startMenuLnk))
+                        {
+                            try { File.Delete(startMenuLnk); } catch { }
+                        }
+                        if (IsBrokenLegacyWatcherShortcut(desktopLnk))
+                        {
+                            try { File.Delete(desktopLnk); } catch { }
+                        }
+                        report(88, "[!] 因未找到 Antigravity.exe，已跳过创建快捷方式（不会生成失效链接）");
+                    }
+
+                    RegisterUninstallEntry(installDir, result.UninstallerExePath, iconPath);
                 }
                 else
                 {
-                    // Clean up stale broken v2.2.0 watcher shortcuts so user never hits "找不到 Antigravity Desktop".
-                    if (IsBrokenLegacyWatcherShortcut(startMenuLnk))
-                    {
-                        try { File.Delete(startMenuLnk); } catch { }
-                    }
-                    if (IsBrokenLegacyWatcherShortcut(desktopLnk))
-                    {
-                        try { File.Delete(desktopLnk); } catch { }
-                    }
-                    report(88, "[!] 因未找到 Antigravity.exe，已跳过创建快捷方式（不会生成失效链接）");
+                    report(85, "已按参数跳过快捷方式与系统卸载入口注册");
                 }
 
-                RegisterUninstallEntry(installDir, result.UninstallerExePath, iconPath);
+                Directory.CreateDirectory(uninstallerDir);
+                File.WriteAllText(OwnershipFile(), NormalizePathForCompare(installDir));
             }
-            else
+            catch
             {
-                report(85, "已按参数跳过快捷方式与系统卸载入口注册");
+                if (hostConfigUpdated)
+                {
+                    RestoreHostPluginState(hostSnapshot, (m) => report(78, m));
+                }
+                throw;
             }
 
             // Probe CDP status purely for helpful user guidance (never force-kill running Antigravity)
@@ -1338,6 +2070,16 @@ namespace AgyClaudeStudio.Installer
             bool isExplicitPort = opts.CdpPort.HasValue || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AG_CDP_PORT"));
             bool effectiveAgRunning = isExplicitPort ? false : ag.IsRunning;
             result.AntigravityRunningWithoutCdp = effectiveAgRunning && !cdpReachable;
+
+            if (!hostConfigUpdated)
+            {
+                result.Ok = false;
+                result.Error = "无法自动更新 Antigravity 宿主配置 (config.json)，原生插件尚未在宿主中启用。";
+                result.Headline = "安装未完全完成（宿主配置更新失败）";
+                result.Detail = "原生插件文件已部署至目标目录，但写入宿主 config.json 失败（文件可能被占用、只读或格式损坏）。请检查配置文件后重试安装，或在 Antigravity 插件管理中手动启用 Claude Studio。";
+                report(100, "[!] " + result.Headline);
+                return result;
+            }
 
             result.Ok = true;
             if (effectiveAgRunning)
@@ -1365,11 +2107,8 @@ namespace AgyClaudeStudio.Installer
         {
             OperationResult result = new OperationResult();
             result.Mode = "uninstall";
-            string installDir = Path.GetFullPath(string.IsNullOrEmpty(opts.InstallDir) ? GetDefaultInstallDir() : opts.InstallDir).TrimEnd('\\', '/');
-            if (IsUpstreamStylePluginTarget(installDir))
-            {
-                throw new InvalidOperationException("目标目录属于独立上游插件 agy-claude-style，已中止卸载以保护原插件。");
-            }
+            string rawInstallDir = string.IsNullOrEmpty(opts.InstallDir) ? GetDefaultInstallDir() : opts.InstallDir;
+            string installDir = ValidateStudioUninstallTarget(rawInstallDir);
             result.InstallDir = installDir;
             result.PluginDataDir = GetPluginDataDir();
 
@@ -1448,8 +2187,8 @@ namespace AgyClaudeStudio.Installer
             }
 
             report(62, "正在更新 Antigravity 插件配置...");
-            SetHostPluginEnabled(false, false, (m) => report(66, m));
-            result.HostPluginEnabled = false;
+            bool hostConfigUpdated = SetHostPluginEnabled(false, false, (m) => report(66, m));
+            result.HostPluginEnabled = hostConfigUpdated ? false : IsHostPluginEnabled("agy-claude-studio");
 
             if (!opts.NoAutostart)
             {
@@ -1465,25 +2204,61 @@ namespace AgyClaudeStudio.Installer
                     string lnk = Path.Combine(startupDir, LegacyStartupLnkNames[i]);
                     try { if (File.Exists(lnk)) File.Delete(lnk); } catch { }
                 }
+            }
 
+            string dirDeleteError = null;
+            report(84, "正在移除插件目录（已保留 plugin_data 用户配置）: " + installDir);
+            if (Directory.Exists(installDir))
+            {
+                try
+                {
+                    Directory.Delete(installDir, true);
+                }
+                catch (Exception ex)
+                {
+                    dirDeleteError = ex.Message;
+                    try
+                    {
+                        string[] owner = File.ReadAllLines(OwnershipFile());
+                        if (owner.Length > 0 && PathsEqual(owner[0], installDir))
+                        {
+                            List<string> pending = new List<string> { owner[0], "pending" };
+                            pending.AddRange(Directory.GetFileSystemEntries(installDir, "*", SearchOption.AllDirectories));
+                            File.WriteAllLines(OwnershipFile(), pending.ToArray());
+                        }
+                    }
+                    catch { }
+                    report(86, "[!] 无法完全移除插件目录 (" + installDir + "): " + ex.Message);
+                }
+            }
+            bool dirStillExists = Directory.Exists(installDir);
+
+            List<string> failures = new List<string>();
+            if (!hostConfigUpdated)
+            {
+                failures.Add("无法更新宿主配置 config.json");
+            }
+            if (dirStillExists || dirDeleteError != null)
+            {
+                failures.Add(string.IsNullOrEmpty(dirDeleteError)
+                    ? "插件目录未能完全删除"
+                    : "插件目录未能完全删除 (" + dirDeleteError + ")");
+            }
+
+            string uninstallerDir = GetUninstallerDir();
+            if (failures.Count == 0 && !opts.NoAutostart)
+            {
                 if (string.IsNullOrEmpty(GetTestSystemRoot()))
                 {
                     try { Registry.CurrentUser.DeleteSubKeyTree(UninstallRegSubKey, false); } catch { }
                     try { Registry.CurrentUser.DeleteSubKeyTree(LegacyStyleUninstallRegSubKey, false); } catch { }
                 }
             }
-
-            report(84, "正在移除插件目录（已保留 plugin_data 用户配置）: " + installDir);
-            if (Directory.Exists(installDir))
-            {
-                try { Directory.Delete(installDir, true); } catch { }
-            }
-
-            string uninstallerDir = GetUninstallerDir();
             string selfExe = Assembly.GetExecutingAssembly().Location;
             bool runningInsideUninstallerDir = IsExecutableInsideDir(selfExe, uninstallerDir);
-            if (Directory.Exists(uninstallerDir))
+            if (failures.Count == 0 && Directory.Exists(uninstallerDir))
             {
+                try { File.Delete(OwnershipFile()); } catch { }
                 if (!runningInsideUninstallerDir)
                 {
                     try { Directory.Delete(uninstallerDir, true); } catch { }
@@ -1492,6 +2267,16 @@ namespace AgyClaudeStudio.Installer
                 {
                     result.SelfDeleteScheduled = true;
                 }
+            }
+
+            if (failures.Count > 0)
+            {
+                result.Ok = false;
+                result.Error = string.Join("；", failures.ToArray());
+                result.Headline = "卸载未完全完成（存在未清理项）";
+                result.Detail = result.Error + "。请关闭占用文件或修复配置文件后重试，个人配置仍保留在 plugin_data 目录中。";
+                report(100, "[!] " + result.Headline);
+                return result;
             }
 
             result.Ok = true;
@@ -2377,19 +3162,36 @@ namespace AgyClaudeStudio.Installer
                     _agPathBox.Text = _antigravityExe;
                     _agPathBox.ForeColor = Color.FromArgb(31, 29, 26);
                 }
-                SetStatusDot(res.AntigravityRunning ? Color.FromArgb(196, 114, 24) : Color.FromArgb(34, 134, 78));
-                _statusHeadline.Text = res.Headline;
-                _statusHeadline.ForeColor = res.AntigravityRunning ? Color.FromArgb(154, 83, 17) : Color.FromArgb(28, 107, 62);
-                _statusDetail.Text = res.Detail;
-                _metaLabel.Text = "配置: " + res.ConfigSummary;
-                SetLegacyBannerStyle(
-                    Color.FromArgb(238, 247, 241),
-                    Color.FromArgb(199, 230, 210),
-                    Color.FromArgb(28, 107, 62),
-                    res.CleanedLegacyItems.Count > 0
-                        ? "已完成旧版清理 (" + res.CleanedLegacyItems.Count + " 项) 并保留全部个人配置"
-                        : "原生插件已部署并启用，全部个人配置安全保留"
-                );
+                if (res.Ok)
+                {
+                    SetStatusDot(res.AntigravityRunning ? Color.FromArgb(196, 114, 24) : Color.FromArgb(34, 134, 78));
+                    _statusHeadline.Text = res.Headline;
+                    _statusHeadline.ForeColor = res.AntigravityRunning ? Color.FromArgb(154, 83, 17) : Color.FromArgb(28, 107, 62);
+                    _statusDetail.Text = res.Detail;
+                    _metaLabel.Text = "配置: " + res.ConfigSummary;
+                    SetLegacyBannerStyle(
+                        Color.FromArgb(238, 247, 241),
+                        Color.FromArgb(199, 230, 210),
+                        Color.FromArgb(28, 107, 62),
+                        res.CleanedLegacyItems.Count > 0
+                            ? "已完成旧版清理 (" + res.CleanedLegacyItems.Count + " 项) 并保留全部个人配置"
+                            : "原生插件已部署并启用，全部个人配置安全保留"
+                    );
+                }
+                else
+                {
+                    SetStatusDot(Color.FromArgb(180, 35, 24));
+                    _statusHeadline.Text = res.Headline;
+                    _statusHeadline.ForeColor = Color.FromArgb(180, 35, 24);
+                    _statusDetail.Text = res.Detail;
+                    _metaLabel.Text = "配置: " + res.ConfigSummary;
+                    SetLegacyBannerStyle(
+                        Color.FromArgb(254, 242, 242),
+                        Color.FromArgb(245, 198, 198),
+                        Color.FromArgb(180, 35, 24),
+                        !string.IsNullOrEmpty(res.Error) ? res.Error : "安装未完全完成，请查看下方日志"
+                    );
+                }
                 _actionBtn.Text = "重新安装 / 更新";
                 _openDirBtn.Enabled = Directory.Exists(_activeInstallDir);
                 _uninstallBtn.Enabled = true;
@@ -2435,16 +3237,30 @@ namespace AgyClaudeStudio.Installer
             try
             {
                 OperationResult res = await Task.Run(() => InstallerCore.RunUninstall(_opts, UpdateProgress));
-                _selfDeleteOnClose = res.SelfDeleteScheduled;
-                SetStatusDot(Color.FromArgb(14, 116, 144));
-                _statusHeadline.Text = res.Headline;
-                _statusHeadline.ForeColor = Color.FromArgb(14, 116, 144);
-                _statusDetail.Text = res.Detail;
-                _metaLabel.Text = "已清理插件目录: " + res.InstallDir;
-                _actionBtn.Text = "一键安装原生插件";
-                _openDirBtn.Enabled = false;
-                _uninstallBtn.Enabled = false;
-                _launchAgBtn.Visible = false;
+                if (res.Ok)
+                {
+                    _selfDeleteOnClose = res.SelfDeleteScheduled;
+                    SetStatusDot(Color.FromArgb(14, 116, 144));
+                    _statusHeadline.Text = res.Headline;
+                    _statusHeadline.ForeColor = Color.FromArgb(14, 116, 144);
+                    _statusDetail.Text = res.Detail;
+                    _metaLabel.Text = "已清理插件目录: " + res.InstallDir;
+                    _actionBtn.Text = "一键安装原生插件";
+                    _openDirBtn.Enabled = false;
+                    _uninstallBtn.Enabled = false;
+                    _launchAgBtn.Visible = false;
+                }
+                else
+                {
+                    _selfDeleteOnClose = false;
+                    SetStatusDot(Color.FromArgb(180, 35, 24));
+                    _statusHeadline.Text = res.Headline;
+                    _statusHeadline.ForeColor = Color.FromArgb(180, 35, 24);
+                    _statusDetail.Text = res.Detail;
+                    _metaLabel.Text = "未完全清理目录: " + res.InstallDir;
+                    _openDirBtn.Enabled = Directory.Exists(res.InstallDir);
+                    _uninstallBtn.Enabled = true;
+                }
             }
             catch (Exception ex)
             {
@@ -2524,7 +3340,7 @@ namespace AgyClaudeStudio.Installer
                     WriteOutFile(opts.OutFile, res);
                     if (opts.Popup)
                     {
-                        MessageBox.Show(res.Detail, res.Headline, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        MessageBox.Show(res.Detail, res.Headline, MessageBoxButtons.OK, res.Ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
                     }
                     if (res.SelfDeleteScheduled)
                     {
@@ -2619,6 +3435,10 @@ namespace AgyClaudeStudio.Installer
             d["preservedExistingConfig"] = res.PreservedExistingConfig;
             d["migratedConfigFrom"] = res.MigratedConfigFrom;
             d["selfDeleteScheduled"] = res.SelfDeleteScheduled;
+            if (!string.IsNullOrEmpty(res.Error))
+            {
+                d["error"] = res.Error;
+            }
             File.WriteAllText(outFile, MiniJson.Stringify(d, true), new UTF8Encoding(false));
         }
     }

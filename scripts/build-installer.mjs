@@ -39,6 +39,7 @@ const PLUGIN_SRC_FILES = [
   'lifecycle.js',
   'watcher-core.js',
   'notify-core.js',
+  'smart-rename-core.js',
   'scripts-core.js',
   'periodic-sync.js',
   'i18n-sync.js',

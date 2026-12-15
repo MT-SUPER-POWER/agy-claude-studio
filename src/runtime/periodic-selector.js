@@ -3,7 +3,7 @@
   else (globalThis.__agCsRuntimeParts ||= []).push(factory);
 })(function createPeriodicSelector(runtime) {
   const {
-    usageCore, periodicCore, rememberOrchestratorPlanner, readOrchestratorPrefHint,
+    usageCore, periodicCore, effortCore, rememberOrchestratorPlanner, readOrchestratorPrefHint,
     syncOrRestoreOrchestratorPlanner, rememberStandardModel, setTimeout, clearTimeout,
     requestAnimationFrame, getLang, uiText, fmtBucketReset, isDarkTheme, isEffortSliderEnabled,
     syncWindowsTitleBarOverlay, closeContextPopover, syncPassiveQuotaCache, closeEffortPopover,
@@ -247,18 +247,260 @@
     return btn;
   }
 
+  // Hide the redundant "Orchestrator" text prefix of the model label while the Orch switch sits beside it.
+  // Attribute-only: the React-managed label text is never touched, CSS does the hiding.
+  function clearOrchCompact(modelBtn) {
+    if (modelBtn && modelBtn.hasAttribute('data-ag-cs-orch-compact')) modelBtn.removeAttribute('data-ag-cs-orch-compact');
+  }
+
+  function readDirectLabelPrefix(labelSpan) {
+    if (!labelSpan) return '';
+    const nodes = Array.from(labelSpan.childNodes || []);
+    const textNodes = nodes.filter((n) => n && n.nodeType === 3);
+    if (textNodes.length > 0) {
+      return textNodes.map((n) => String(n.textContent || '')).join('');
+    }
+    const full = String(labelSpan.textContent || '');
+    const childText = Array.from(labelSpan.children || [])
+      .map((ch) => String(ch?.textContent || ''))
+      .join('');
+    if (childText && full.endsWith(childText)) {
+      return full.slice(0, full.length - childText.length);
+    }
+    return childText ? '' : full;
+  }
+
+  function hasValidOrchCompactStructure(modelBtn) {
+    if (!modelBtn) return false;
+    const labelSpan = modelBtn.querySelector('[data-testid="model-selector-trigger-label"]');
+    if (!labelSpan || labelSpan.parentElement !== modelBtn) return false;
+    const directPrefix = readDirectLabelPrefix(labelSpan).replace(/[:：·•\-–—\s]+/g, ' ').trim();
+    if (!/^(?:orchestrator|编排(?:器|模式)?|編排(?:器|模式)?|オーケストレーター|오케스트레이터)$/i.test(directPrefix)) {
+      return false;
+    }
+    const childSpans = Array.from(labelSpan.children || []).filter((ch) => ch && ch.tagName === 'SPAN');
+    return childSpans.some((sp) => {
+      const txt = String(sp.textContent || '').trim();
+      if (!txt) return false;
+      const isEffortOnly = Boolean(
+        effortCore && typeof effortCore.parseEffortBadge === 'function' && effortCore.parseEffortBadge(txt)
+      );
+      return !isEffortOnly;
+    });
+  }
+
+  function syncOrchCompact(modelBtn, wanted) {
+    if (!wanted || !hasValidOrchCompactStructure(modelBtn)) {
+      const had = modelBtn.hasAttribute('data-ag-cs-orch-compact');
+      clearOrchCompact(modelBtn);
+      if (had && typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scheduleSync());
+      return;
+    }
+    if (modelBtn.getAttribute('data-ag-cs-orch-compact') !== '1') {
+      modelBtn.setAttribute('data-ag-cs-orch-compact', '1');
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => scheduleSync());
+    }
+  }
+
+  // Icons adapted from Lucide (https://lucide.dev), ISC License
+  const EFFORT_SWITCH_ICON_SVG =
+    '<svg class="ag-cs-effort-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>' +
+    '</svg>';
+
+  function buildEffortSwitchButton() {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ag-cs-effort-switch';
+    btn.setAttribute('data-ag-no-i18n', '');
+    btn.innerHTML =
+      EFFORT_SWITCH_ICON_SVG +
+      '<span class="ag-cs-effort-switch-val"></span>';
+    btn.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+    });
+    btn.addEventListener('mousedown', (ev) => {
+      ev.stopPropagation();
+    });
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const mBtn = btn._agCsModelBtn || btn.closest('.surface-composer-card')?.querySelector('[data-testid="model-selector-trigger"]') || null;
+      if (!mBtn || btn.getAttribute('aria-disabled') === 'true' || isModelButtonLocked(mBtn)) return;
+      if (typeof runtime.openEffortPopover === 'function') runtime.openEffortPopover(btn, mBtn);
+    });
+    return btn;
+  }
+
+  function clearDockedEffortHidden(modelBtn) {
+    if (!modelBtn) return;
+    for (const el of modelBtn.querySelectorAll('[data-ag-cs-effort-dock-hidden]')) {
+      el.removeAttribute('data-ag-cs-effort-dock-hidden');
+    }
+  }
+
+  function syncDockedEffortHidden(modelBtn, expectedTierKey = '') {
+    if (!modelBtn) return;
+    const targetSpan =
+      typeof runtime.findNativeEffortSuffixSpan === 'function'
+        ? runtime.findNativeEffortSuffixSpan(modelBtn, expectedTierKey)
+        : null;
+    for (const el of modelBtn.querySelectorAll('[data-ag-cs-effort-dock-hidden]')) {
+      if (el !== targetSpan) el.removeAttribute('data-ag-cs-effort-dock-hidden');
+    }
+    if (targetSpan && targetSpan.getAttribute('data-ag-cs-effort-dock-hidden') !== '1') {
+      targetSpan.setAttribute('data-ag-cs-effort-dock-hidden', '1');
+    }
+  }
+
+  function removeEffortSwitch(card, modelBtn) {
+    const existing = card ? card.querySelector('.ag-cs-effort-switch') : null;
+    const hadDocked = Boolean(modelBtn && modelBtn.getAttribute?.('data-ag-cs-effort-docked') === '1');
+    if (
+      typeof runtime.closeEffortPopover === 'function' &&
+      runtime.openEffortPop &&
+      ((existing && runtime.openEffortAnchor === existing) ||
+        (hadDocked && modelBtn && runtime.openEffortModelBtn === modelBtn) ||
+        (hadDocked && card && runtime.openEffortCard === card))
+    ) {
+      runtime.closeEffortPopover();
+    }
+    if (existing) existing.remove();
+    if (modelBtn) {
+      clearDockedEffortHidden(modelBtn);
+      if (modelBtn.hasAttribute && modelBtn.hasAttribute('data-ag-cs-effort-docked')) {
+        modelBtn.removeAttribute('data-ag-cs-effort-docked');
+      }
+    }
+  }
+
+  // Dock the effort slider trigger right after the Orch switch; the model name itself stays a plain,
+  // untouched native model switcher trigger.
+  function syncEffortSwitch(card, footer, modelBtn) {
+    if (!card) return;
+    if (
+      !footer || !modelBtn || runtime.cfg.effortDockPill !== true || runtime.cfg.composerRestyle === false || !isEffortSliderEnabled() ||
+      typeof runtime.resolveModelEffortContext !== 'function'
+    ) {
+      removeEffortSwitch(card, modelBtn);
+      return;
+    }
+    const ctx = runtime.resolveModelEffortContext(modelBtn, null);
+    if (
+      !ctx ||
+      !ctx.interactive ||
+      !ctx.hasRealVariants ||
+      !ctx.canCommitSelection ||
+      !Array.isArray(ctx.steps) ||
+      ctx.steps.length < 2
+    ) {
+      removeEffortSwitch(card, modelBtn);
+      return;
+    }
+    const step = ctx.steps[ctx.selectedIdx] || ctx.steps[0];
+    const lang = getLang();
+    const valText = typeof runtime.effortShortLabel === 'function'
+      ? runtime.effortShortLabel(step.id, lang, step.display)
+      : String(step.display || step.id || '');
+
+    if (modelBtn.getAttribute('data-ag-cs-effort-docked') !== '1') {
+      modelBtn.setAttribute('data-ag-cs-effort-docked', '1');
+    }
+    // Synchronously strip inline effort badge tags & hide native effort suffix in the same pass.
+    if (typeof runtime.clearInlineEffortBadge === 'function') {
+      runtime.clearInlineEffortBadge(modelBtn, { closeInlinePopover: true });
+    }
+    syncDockedEffortHidden(modelBtn, step.id);
+
+    const btn = card.querySelector('.ag-cs-effort-switch') || buildEffortSwitchButton();
+    const prevModelBtn = btn._agCsModelBtn || null;
+    btn._agCsModelBtn = modelBtn;
+    const isLocked = isModelButtonLocked(modelBtn);
+    const isPopForThisCard = Boolean(
+      runtime.openEffortPop &&
+        (runtime.openEffortAnchor === btn ||
+          runtime.openEffortCard === card ||
+          (prevModelBtn && runtime.openEffortModelBtn === prevModelBtn) ||
+          runtime.openEffortModelBtn === modelBtn)
+    );
+    if (isPopForThisCard) {
+      if (typeof runtime.syncOpenEffortPopoverFromLive === 'function') {
+        runtime.syncOpenEffortPopoverFromLive(modelBtn, ctx);
+      } else {
+        const modelBtnChanged = Boolean(runtime.openEffortModelBtn && runtime.openEffortModelBtn !== modelBtn);
+        const contextChanged = Boolean(
+          runtime.openEffortContextKey && ctx.contextKey && runtime.openEffortContextKey !== ctx.contextKey
+        );
+        const disconnected = Boolean(!modelBtn.isConnected || (runtime.openEffortAnchor && !runtime.openEffortAnchor.isConnected));
+        if (isLocked || modelBtnChanged || contextChanged || disconnected) {
+          if (typeof runtime.closeEffortPopover === 'function') runtime.closeEffortPopover();
+        }
+      }
+    }
+    if (btn.classList.contains('is-disabled') !== isLocked) btn.classList.toggle('is-disabled', isLocked);
+    if (isLocked) {
+      if (btn.getAttribute('aria-disabled') !== 'true') btn.setAttribute('aria-disabled', 'true');
+    } else if (btn.hasAttribute('aria-disabled')) {
+      btn.removeAttribute('aria-disabled');
+    }
+    if (btn.getAttribute('data-ag-cs-effort-tier') !== step.id) btn.setAttribute('data-ag-cs-effort-tier', step.id);
+    const staleLbl = btn.querySelector('.ag-cs-effort-switch-lbl');
+    if (staleLbl) staleLbl.remove();
+    const valEl = btn.querySelector('.ag-cs-effort-switch-val');
+    if (valEl && valEl.textContent !== valText) valEl.textContent = valText;
+    const isOpen = Boolean(runtime.openEffortPop && runtime.openEffortPop.isConnected && runtime.openEffortAnchor === btn);
+    if (btn.classList.contains('is-open') !== isOpen) btn.classList.toggle('is-open', isOpen);
+    const tip = isLocked
+      ? lang === 'zh-CN'
+        ? '智能体运行中无法调整推理强度'
+        : lang === 'zh-TW'
+        ? '代理執行中無法調整推理強度'
+        : lang === 'yue'
+        ? '代理行緊嗰陣唔可以調整推理強度'
+        : lang === 'ja'
+        ? 'エージェント実行中は推論レベルを変更できません'
+        : lang === 'ko'
+        ? '에이전트 실행 중에는 추론 강도를 변경할 수 없습니다'
+        : 'Reasoning effort cannot be changed while the agent is running'
+      : lang === 'zh-CN'
+        ? `推理强度：${valText} — 点击调整`
+        : lang === 'zh-TW'
+        ? `推理強度：${valText} — 點擊調整`
+        : lang === 'yue'
+        ? `推理強度：${valText} — 撳呢度調整`
+        : lang === 'ja'
+        ? `推論レベル：${valText} — クリックで調整`
+        : lang === 'ko'
+        ? `추론 강도: ${valText} — 클릭하여 조정`
+        : `Reasoning effort: ${valText} — click to adjust`;
+    if (btn.getAttribute('title') !== tip) {
+      btn.setAttribute('title', tip);
+      btn.setAttribute('aria-label', tip);
+    }
+    const orchBtn = footer.querySelector('.ag-cs-orch-switch');
+    if (orchBtn) {
+      if (btn.parentElement !== footer || orchBtn.nextSibling !== btn) {
+        footer.insertBefore(btn, orchBtn.nextSibling);
+      }
+    } else if (btn.parentElement !== footer) {
+      footer.appendChild(btn);
+    }
+  }
+
   function syncOrchestratorSwitch(card, footer, modelBtn) {
     if (!card) return;
     const existing = card.querySelector('.ag-cs-orch-switch');
     if ((runtime.cfg.orchestratorSwitch === false && runtime.cfg.periodicSelector === false && !isEffortSliderEnabled()) ||
         !modelBtn || !periodicCore || typeof periodicCore.resolveOrchestratorState !== 'function') {
       if (existing) existing.remove();
+      if (modelBtn && modelBtn.hasAttribute && modelBtn.hasAttribute('data-ag-cs-orch-compact')) modelBtn.removeAttribute('data-ag-cs-orch-compact');
       return;
     }
 
     const fp = getModelFiberProps(modelBtn);
     if (!fp || !Array.isArray(fp.modelOptions) || !fp.modelOptions.length) {
       if (existing) existing.remove();
+      clearOrchCompact(modelBtn);
       return;
     }
     if (fp.selectedModel) rememberStandardModel(fp.selectedModel);
@@ -272,6 +514,7 @@
 
     if (runtime.cfg.orchestratorSwitch === false || !state.available) {
       if (existing) existing.remove();
+      clearOrchCompact(modelBtn);
       return;
     }
 
@@ -306,9 +549,13 @@
     const lang = getLang();
     const isTrad = lang === 'zh-TW' || lang === 'yue';
     const isZh = lang === 'zh-CN' || isTrad;
-    const lblText = lang === 'zh-CN' ? '编排' : isTrad ? '編排' : lang === 'ja' ? '編成' : 'Orch';
+    const lblText = lang === 'zh-CN' ? '编排' : isTrad ? '編排' : lang === 'ja' ? '編成' : lang === 'ko' ? '편성' : 'Orch';
     const lblEl = btn.querySelector('.ag-cs-orch-lbl');
     if (lblEl && lblEl.textContent !== lblText) lblEl.textContent = lblText;
+    syncOrchCompact(
+      modelBtn,
+      Boolean(isOrch && !inlineMode && runtime.cfg.composerRestyle !== false && runtime.cfg.orchestratorCompactIcon === true)
+    );
 
     let targetSym = isOrch
       ? state.activeSymbol || state.matchingOrchestratorSymbol || ''
@@ -335,6 +582,8 @@
         ? '代理行緊嗰陣唔可以切換編排模式'
         : lang === 'ja'
         ? 'エージェント実行中はオーケストレーターを切り替えられません'
+        : lang === 'ko'
+        ? '에이전트 실행 중에는 오케스트레이터를 전환할 수 없습니다'
         : 'Orchestrator cannot be changed while the agent is running';
     const tip = isLocked
       ? lockedTip
@@ -1186,7 +1435,7 @@
 
   return {
     closePeriodicSelector, refreshOpenPeriodicSelector, isModelButtonLocked,
-    syncPeriodicTrigger, syncOrchestratorSwitch, openPeriodicSelector,
+    syncPeriodicTrigger, syncOrchestratorSwitch, syncEffortSwitch, openPeriodicSelector,
     get openPsDrawer() { return openPsDrawer; },
   };
 });

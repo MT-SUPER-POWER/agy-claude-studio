@@ -148,7 +148,7 @@ curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/ins
 | `pinRightPane` | `'studio'` | 最右侧独立三栏常驻控制室开关（`'studio'` \| `'off'`） |
 | `stepTimelineStyle` | `'card'` | 消息流思考与工具步骤风格（`'card'` \| `'guide'` \| `'off'`） |
 | `effortSliderStyle` | `'chatgpt'` | 思考强度滑块风格（`'chatgpt'` \| `'claude'` \| `'off'`） |
-| `compactPreset` | `'clean'` | `/compact` 默认预设（`'empty'` \| `'clean'` \| `'dev'` \| `'continue'` \| `'handoff'` \| `'custom'`） |
+| `compactPreset` | `'clean'` | `/compact` 默认预设（`'empty'` \| `'clean'` \| `'dev'` \| `'continue'` \| `'handoff'` \| `'ai'` \| `'custom'`） |
 | `ringMode` / `nativeContextRing` | `'quota'` / `'auto'` | 右下角双窗口配额/上下文圆环与宿主原生圆环互补策略 |
 | `thoughtTranslate` | `true` | 可展开的思考摘要按需翻译，默认点击触发 |
 | `quotaAutoRetry` | `true` | 配额耗尽自动退避重试与统一限额卡片 |
@@ -165,7 +165,7 @@ curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/ins
 - [常见问题与代理排障](docs/troubleshooting.md)
 - [系统架构与模块路牌](docs/ARCHITECTURE.md)
 - [更新日志](CHANGELOG.md)
-- [贡献指南](CONTRIBUTING.md) · [AI 协作约定](AGENTS.md)
+- [贡献指南](CONTRIBUTING.md) · [设计原则与维护共识](docs/DESIGN_PRINCIPLES.md) · [AI 协作约定](AGENTS.md)
 - [安全政策](SECURITY.md)
 
 ## 开发与测试
@@ -186,4 +186,12 @@ npm run build:installer  # 构建 Windows 单文件安装器
 - **上游原版仓库**：[0DNANCY/agy-claude-style](https://github.com/0DNANCY/agy-claude-style)（MIT）
 - **设计灵感与早期参考**：[Nwflower/dsh-claude-style](https://github.com/Nwflower/dsh-claude-style)、[SeredenFei/agy-claude-style](https://github.com/SeredenFei/agy-claude-style)、[Gruu6y/agy-claude-style](https://github.com/Gruu6y/agy-claude-style)、[MCRYII/antigravity-custom-themes](https://github.com/MCRYII/antigravity-custom-themes)、[Microqian2th/dsh-codex-effort-slider](https://github.com/Microqian2th/dsh-codex-effort-slider)
 - **推荐搭档插件**：[yuhuan-dev/antigravity-usage-monitor](https://github.com/yuhuan-dev/antigravity-usage-monitor)（GPLv3，独立解耦安装）
-- **社区贡献**：感谢 [@fexpopopoi](https://github.com/fexpopopoi) 贡献 Windows 进程级代理环境变量透传支持（PR #4）
+- **社区贡献**：
+  - [@fexpopopoi](https://github.com/fexpopopoi) — Windows 进程级代理环境变量透传支持（[#4](https://github.com/eosglyph/agy-claude-studio/pull/4)）
+  - [@M1nt-Ch0c0](https://github.com/M1nt-Ch0c0) — 配额冷启动同池合并展示与手动快照保护（[#18](https://github.com/eosglyph/agy-claude-studio/pull/18)）
+  - [@M47E1](https://github.com/M47E1) — 5h / 7d 双窗口同心圆环配额 HUD 与顶栏重置倒计时（[#25](https://github.com/eosglyph/agy-claude-studio/pull/25)、[#32](https://github.com/eosglyph/agy-claude-studio/pull/32)）
+  - [@Illusion53](https://github.com/Illusion53) — 长对话小螃蟹运行态兜底、首页用量持久化与手动增量同步历史（[#30](https://github.com/eosglyph/agy-claude-studio/pull/30)、[#31](https://github.com/eosglyph/agy-claude-studio/pull/31)）
+  - [@ycb678](https://github.com/ycb678) — 分叉会话继承用量去重（[#35](https://github.com/eosglyph/agy-claude-studio/pull/35)）
+  - [@NoFires](https://github.com/NoFires) — 季节积雪/冰霜对齐与小螃蟹雪脊抬升、底栏排布 / 单双环与 5 分钟缓存保鲜提示（[#36](https://github.com/eosglyph/agy-claude-studio/pull/36)、[#37](https://github.com/eosglyph/agy-claude-studio/pull/37)）
+  - [@Purfeather](https://github.com/Purfeather) — Hydrogen 驱动 AI 对话智能重命名（[#39](https://github.com/eosglyph/agy-claude-studio/pull/39)）
+  - [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) — Antigravity `v2.40.0` 模型选择器对齐、独立思考胶囊 / 紧凑编排图标 / HUD 打磨与 Claude 六态语义圆点动画（[#40](https://github.com/eosglyph/agy-claude-studio/pull/40)、[#41](https://github.com/eosglyph/agy-claude-studio/pull/41)、[#43](https://github.com/eosglyph/agy-claude-studio/pull/43)）
