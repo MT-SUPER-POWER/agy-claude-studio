@@ -2139,6 +2139,7 @@ test('cdp.isAllFeaturesDisabled has exact parity with ui-runtime.js isAllFeature
     toolbarPluginPin: false,
     quotaAutoRetry: false,
     geminiLoader: false,
+    workingDots: false,
   };
 
   assert.equal(cdp.isAllFeaturesDisabled(allOff), true);

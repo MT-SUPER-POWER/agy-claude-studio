@@ -123,7 +123,7 @@
         id: 'basics',
         iconKey: 'basics',
         titleKey: 'grpBasics',
-        keys: ['pinRightPane', 'palette', 'homeLayout', 'sidebarCompact'],
+        keys: ['pinRightPane', 'palette', 'homeLayout', 'sidebarCompact', 'workingDots'],
       },
       {
         id: 'appearance',

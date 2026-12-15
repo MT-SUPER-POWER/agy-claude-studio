@@ -169,7 +169,7 @@
         key === 'glassEffect' || key === 'orchestratorSwitch' || key === 'pluginPageTranslate' ||
         key === 'thoughtTranslate' || key === 'toolbarPluginPin' || key === 'workedForSummary' ||
         key === 'conversationFork' || key === 'quotaAutoRetry' || key === 'compactEnhance' ||
-        key === 'geminiLoader' || key === 'hudTopBarQuota' || key === 'smartRenameMenu'
+        key === 'geminiLoader' || key === 'workingDots' || key === 'hudTopBarQuota' || key === 'smartRenameMenu'
       ) return cfg[key] !== false;
       if (key === 'mascot') return cfg[key] === 'crab';
       if (key === 'pinRightPane') return getEffectivePinRightPane(cfg) === 'studio';

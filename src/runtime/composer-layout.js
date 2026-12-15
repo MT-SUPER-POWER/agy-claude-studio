@@ -9,7 +9,7 @@
     formatCompactK, syncPassiveQuotaCache, resolveEffectiveRingMode, isQuotaRingMode,
     getRingTelemetryForCard, teardownCompactGuideHints, syncCompactGuideHint, ringDasharray,
     singleRingSvg, dualRingSvg, renderContextPopoverContent, positionPopoverAboveAnchor,
-    openContextPopover, fetchActiveConvo, syncCrab, clearTurnBadges, syncTurnBadges,
+    openContextPopover, fetchActiveConvo, syncCrab, syncWorkingDots, clearTurnBadges, syncTurnBadges,
     hasAnySurroundHudEnabled, syncSurroundHud, closeEffortPopover, getModelFiberProps,
     stripEffortBadgeSuffix, findModelEffortBadgeSpan, clearInlineEffortBadge, isModelButtonLocked, syncPeriodicTrigger,
     syncOrchestratorSwitch, syncEffortSwitch, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
@@ -624,6 +624,7 @@
     syncNativeContext(ui);
 
     const primaryCard = pickPrimaryComposer(cards, home);
+    const hudSuppressed = !isUsageStatsEnabled();
 
     currentPrimaryCard = primaryCard;
     let activeInfoForCrab = null;
@@ -767,7 +768,6 @@
         const paneKey = inConvo ? cascadeId || (typeof location !== 'undefined' ? location.pathname : 'convo') : '';
         syncPinRightPane(paneKey);
       }
-      const hudSuppressed = !isUsageStatsEnabled();
 
       if (hudSuppressed || !footer) {
         card
@@ -781,14 +781,8 @@
         if (hudSuppressed) {
           if (card === primaryCard) clearTurnBadges();
           if (runtime.openPopover) closeContextPopover();
-          const cachedForCrab = inConvo && cascadeId ? activeTrajCache.get(cascadeId)?.data || null : null;
-          if (card === primaryCard) activeInfoForCrab = cachedForCrab;
-          if (runtime.cfg.mascot === 'crab' && inConvo && cascadeId && card === primaryCard) {
-            fetchActiveConvo(cascadeId, false, card).then((fresh) => {
-              if (!runtime.destroyed && card === currentPrimaryCard && fresh && fresh !== cachedForCrab && isCardStillInCascade(card, cascadeId)) {
-                syncCrab(card, fresh, cascadeId);
-              }
-            });
+          if (card === primaryCard && inConvo && cascadeId) {
+            activeInfoForCrab = activeTrajCache.get(cascadeId)?.data || null;
           }
         }
         syncSeasonalOverlays(card);
@@ -812,6 +806,7 @@
             syncSeasonalOverlays(card);
             if (isPrimary && card === currentPrimaryCard) {
               syncCrab(card, fresh, cascadeId);
+              syncWorkingDots(card, fresh, cascadeId);
             }
           }
           if (
@@ -831,6 +826,17 @@
 
     cleanupUsageMonitorFooterSplit();
     syncCrab(primaryCard, activeInfoForCrab, cascadeIdForCrab);
+    syncWorkingDots(primaryCard, activeInfoForCrab, cascadeIdForCrab);
+    // Without the HUD, only Clawd or an actually mounted status row needs fresh data.
+    if (hudSuppressed && primaryCard && cascadeIdForCrab && (runtime.cfg.mascot === 'crab' || runtime.workingDotsState?.host)) {
+      fetchActiveConvo(cascadeIdForCrab, false, primaryCard).then((fresh) => {
+        if (!runtime.destroyed && primaryCard === currentPrimaryCard && fresh &&
+            fresh !== activeInfoForCrab && isCardStillInCascade(primaryCard, cascadeIdForCrab)) {
+          syncCrab(primaryCard, fresh, cascadeIdForCrab);
+          syncWorkingDots(primaryCard, fresh, cascadeIdForCrab);
+        }
+      });
+    }
     syncSmoothCaret(false);
   }
 

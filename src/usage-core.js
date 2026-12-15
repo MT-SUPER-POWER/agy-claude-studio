@@ -1921,16 +1921,44 @@
       : 0;
     const truncationReason = Number(latestCw?.truncationReason || 0);
 
-    // Detect active/running or error state for mascot & status
+    // Detect active/running, active step metadata, or error state for mascot & status
     let isRunning = false;
     let isThinking = false;
     let hasError = false;
+    let activeStep = null;
     for (let i = 0; i < steps.length; i++) {
       const st = steps[i];
       if (!st) continue;
       if (st.status === 1 || st.status === 2) {
         isRunning = true;
-        if (st.step?.case === 'plannerResponse' && !st.step?.value?.response) isThinking = true;
+        const stepCase = typeof st.step?.case === 'string' ? st.step.case : '';
+        const toolName = typeof st.metadata?.toolCall?.name === 'string' ? st.metadata.toolCall.name.trim() : '';
+        const sri = st.step?.value?.result?.stepRenderInfo;
+        const icon = typeof sri?.icon === 'string' ? sri.icon : '';
+        const aggregationKey = typeof sri?.aggregationKey === 'string' ? sri.aggregationKey : '';
+        const hasResponse =
+          stepCase === 'plannerResponse' &&
+          typeof st.step?.value?.response === 'string' &&
+          st.step.value.response.trim().length > 0;
+        const stepIsThinking = stepCase === 'thinking' || (stepCase === 'plannerResponse' && !hasResponse);
+        if (stepCase === 'plannerResponse' && !st.step?.value?.response) isThinking = true;
+        const isHiddenMetaTool =
+          stepCase === 'generic' &&
+          (sri?.hidden === true ||
+            toolName === 'update_focus' ||
+            toolName === 'update_steps' ||
+            toolName === 'set_focus' ||
+            toolName === 'todo_list');
+        if (!isHiddenMetaTool || !activeStep) {
+          activeStep = {
+            stepCase,
+            toolName,
+            icon,
+            aggregationKey,
+            isThinking: stepIsThinking,
+            hasResponse,
+          };
+        }
       }
       if (i >= Math.max(0, steps.length - 8) && (st.status === 4 || st.status === 6)) {
         hasError = true;
@@ -2322,6 +2350,7 @@
       isRunning,
       isThinking,
       hasError,
+      activeStep,
     };
 
     if (Array.isArray(opts.subagents) && opts.subagents.length > 0) {

@@ -10,6 +10,7 @@
   const rippleCore = globalThis.__agCsRippleCore;
   const mascotCore = globalThis.__agCsMascotCore;
   const crabAssets = globalThis.__agCsCrabAssets;
+  const cornerDotsCore = globalThis.__agCsCornerDotsCore;
   const effortCore = globalThis.__agCsEffortCore;
   const periodicCore = globalThis.__agCsPeriodicCore;
   const quotaRetryCore = globalThis.__agCsQuotaRetryCore;
@@ -784,6 +785,7 @@
     }
     setHtmlAttr('data-ag-cs-logo-ink', runtime.cfg.logoInk === 'host' ? 'host' : runtime.cfg.logoInk === 'foreground' ? 'foreground' : 'accent');
     setHtmlAttr('data-ag-cs-gemini-loader', runtime.cfg.geminiLoader === false ? 'off' : 'on');
+    setHtmlAttr('data-ag-cs-working-dots', runtime.cfg.workingDots === false ? 'off' : 'on');
     setHtmlAttr('data-ag-cs-sidebar', runtime.cfg.sidebarRestyle === false ? 'off' : 'on');
     setHtmlAttr('data-ag-cs-sidebar-compact', runtime.cfg.sidebarCompact === true ? 'on' : 'off');
     const sidebarGlassOpacity = Number.isInteger(runtime.cfg.sidebarGlassOpacity)
@@ -892,7 +894,7 @@
   }
 
   return {
-    usageCore, rippleCore, mascotCore, crabAssets, effortCore, periodicCore, quotaRetryCore,
+    usageCore, rippleCore, mascotCore, crabAssets, cornerDotsCore, effortCore, periodicCore, quotaRetryCore,
     streamStepsCore, forkCore, nodeContains, getEffectivePalette, isUsageStatsEnabled,
     domTranslator, STORAGE_USAGE_CACHE_KEY, rememberOrchestratorPlanner,
     readOrchestratorPrefHint, syncOrRestoreOrchestratorPlanner, rememberStandardModel,

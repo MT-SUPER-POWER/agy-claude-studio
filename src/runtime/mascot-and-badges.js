@@ -3,7 +3,8 @@
   else (globalThis.__agCsRuntimeParts ||= []).push(factory);
 })(function createMascotAndBadges(runtime) {
   const {
-    usageCore, mascotCore, crabAssets, isUsageStatsEnabled, setTimeout, clearTimeout, getLang,
+    usageCore, mascotCore, crabAssets, cornerDotsCore, isUsageStatsEnabled, setTimeout, clearTimeout,
+    requestAnimationFrame, cancelAnimationFrame, getLang,
     uiText, fmtBucketReset, fmtBucketResetCompact, sameCascadeId, motionReduced, activeTrajCache,
     getKnownMaxContextForCard, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
     formatCompactK, escapeHtml, getRingTelemetryForCard, fillCompactCommand, ringDasharray,
@@ -354,6 +355,441 @@
       needsStep = true;
     }
     if (needsStep || !crabState.stage.current) stepCrab();
+  }
+
+  // ── Claude Semantic Working Dots (Live Conversation Status Row) ────────
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const DOTS_HIDDEN_ANCESTOR_SEL = '[hidden], [inert], [aria-hidden="true"], [data-visible="false"], .hidden';
+  const DOTS_SECONDARY_VIEW_SEL = '[data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"]';
+  const DOTS_FORBIDDEN_HOST_SEL =
+    '[data-testid="conversation-view"], [data-step-rows="true"], [data-step-index], [data-testid="agent-response"], [data-testid="planner-response-text"], .planner-response-text, .select-text, .prose, .markdown-body, ol, ul, li, pre, code';
+  const DOTS_FORBIDDEN_ANCESTOR_SEL =
+    '[data-testid="planner-response-text"], .planner-response-text, .prose, .markdown-body, pre, code';
+
+  let workingDotsState = {
+    root: null,
+    svg: null,
+    dotEls: [],
+    host: null,
+    hiddenNativeIcon: null,
+    engine: null,
+    rafId: null,
+    lastTs: 0,
+    cascadeId: '',
+    lastActiveInfo: null,
+  };
+  let hasMountedWorkingDots = false;
+
+  function dotsNowMs() {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
+  function isNodeHiddenForDots(el) {
+    if (!el || el.isConnected === false) return true;
+    if (typeof el.closest === 'function' && el.closest(DOTS_HIDDEN_ANCESTOR_SEL)) return true;
+    if (typeof runtime.isHostViewHidden === 'function' && runtime.isHostViewHidden(el)) return true;
+    return false;
+  }
+
+  function isInsideForbiddenDotsAncestor(el) {
+    return Boolean(el && typeof el.closest === 'function' && el.closest(DOTS_FORBIDDEN_ANCESTOR_SEL));
+  }
+
+  function isForbiddenDotsHost(el, view) {
+    if (!el || el === view || el === document.body || el === document.documentElement) return true;
+    if (runtime.isOwnPluginNode(el)) return true;
+    if (typeof el.matches === 'function' && el.matches(DOTS_FORBIDDEN_HOST_SEL)) return true;
+    if (isInsideForbiddenDotsAncestor(el)) return true;
+    return false;
+  }
+
+  function resolveDotsConversationView(activeCard) {
+    const cardView =
+      activeCard && typeof activeCard.closest === 'function'
+        ? activeCard.closest('[data-testid="conversation-view"]')
+        : null;
+    if (cardView) return cardView;
+    if (typeof document.querySelectorAll !== 'function') return null;
+    const views = document.querySelectorAll('[data-testid="conversation-view"]');
+    for (let i = 0; i < views.length; i += 1) {
+      const v = views[i];
+      if (!v || isNodeHiddenForDots(v) || runtime.isHostViewHidden?.(v)) continue;
+      if (typeof v.closest === 'function' && v.closest(DOTS_SECONDARY_VIEW_SEL)) continue;
+      return v;
+    }
+    return null;
+  }
+
+  function hasVisibleShimmerInHost(host) {
+    if (!host) return false;
+    if (typeof host.querySelectorAll === 'function') {
+      const shimmers = host.querySelectorAll('.animate-shimmer-text');
+      for (let i = 0; i < shimmers.length; i += 1) {
+        if (!isNodeHiddenForDots(shimmers[i]) && !runtime.isOwnPluginNode(shimmers[i]) && !isInsideForbiddenDotsAncestor(shimmers[i])) {
+          return true;
+        }
+      }
+      return false;
+    }
+    const first = host.querySelector?.('.animate-shimmer-text');
+    return Boolean(first && !isNodeHiddenForDots(first) && !runtime.isOwnPluginNode(first) && !isInsideForbiddenDotsAncestor(first));
+  }
+
+  function findWorkingDotsHost(activeCard) {
+    const view = resolveDotsConversationView(activeCard);
+    if (!view || isNodeHiddenForDots(view) || runtime.isHostViewHidden?.(view) || typeof view.querySelectorAll !== 'function') {
+      return null;
+    }
+
+    const inSubagent = Boolean(
+      (activeCard && typeof activeCard.closest === 'function' && activeCard.closest('[data-testid="subagent-tab-conversation"]')) ||
+      (typeof view.closest === 'function' && view.closest('[data-testid="subagent-tab-conversation"]'))
+    );
+    const inSidePanel = Boolean(
+      (activeCard && typeof activeCard.closest === 'function' && activeCard.closest('[data-testid="side-panel-v2"]')) ||
+      (typeof view.closest === 'function' && view.closest('[data-testid="side-panel-v2"]'))
+    );
+    const inScope = (el) => {
+      if (!el || isNodeHiddenForDots(el) || runtime.isOwnPluginNode(el)) return false;
+      if (typeof el.closest === 'function') {
+        if (el.closest('[data-testid="conversation-view"]') !== view) return false;
+        if (!inSubagent && el.closest('[data-testid="subagent-tab-conversation"]')) return false;
+        if (!inSidePanel && el.closest('[data-testid="side-panel-v2"]')) return false;
+      }
+      return true;
+    };
+
+    const resolveStepRowHost = (shimmer) => {
+      const stepEl = typeof shimmer.closest === 'function' ? shimmer.closest('[data-step-index]') : null;
+      if (!stepEl || !inScope(stepEl)) return null;
+      const tagged = shimmer.closest('[data-ag-cs-step-icon]');
+      if (tagged && tagged !== stepEl && tagged.closest?.('[data-step-index]') === stepEl) {
+        return tagged;
+      }
+      const groupRow = shimmer.closest('.group.flex.items-center');
+      if (groupRow && groupRow !== stepEl && groupRow.closest?.('[data-step-index]') === stepEl) {
+        return groupRow;
+      }
+      const header = typeof runtime.findStepHeader === 'function' ? runtime.findStepHeader(stepEl) : null;
+      if (header && header !== stepEl) {
+        const containsShimmer =
+          typeof header.contains === 'function'
+            ? header.contains(shimmer)
+            : Boolean(runtime.nodeContains?.(header, shimmer));
+        if (containsShimmer) return header;
+      }
+      return null;
+    };
+
+    const shimmers = view.querySelectorAll('.animate-shimmer-text');
+    for (let i = shimmers.length - 1; i >= 0; i -= 1) {
+      const shimmer = shimmers[i];
+      if (!inScope(shimmer) || isInsideForbiddenDotsAncestor(shimmer)) continue;
+      const host =
+        (typeof shimmer.closest === 'function' &&
+          shimmer.closest(
+            'button[data-testid="tool-group-collapsible"], button[data-testid="thinking-collapsible-trigger"], [data-testid="agent-loading"]'
+          )) ||
+        resolveStepRowHost(shimmer) ||
+        shimmer.parentElement;
+      if (host && inScope(host) && !isForbiddenDotsHost(host, view)) {
+        return {
+          host,
+          shimmerText: String(shimmer.textContent || '').trim(),
+          hostTestId: typeof host.getAttribute === 'function' ? host.getAttribute('data-testid') || '' : '',
+        };
+      }
+    }
+
+    const loadings = view.querySelectorAll('[data-testid="agent-loading"]');
+    for (let i = loadings.length - 1; i >= 0; i -= 1) {
+      const el = loadings[i];
+      if (!inScope(el) || isForbiddenDotsHost(el, view)) continue;
+      return {
+        host: el,
+        shimmerText: String(el.textContent || '').trim(),
+        hostTestId: 'agent-loading',
+      };
+    }
+
+    return null;
+  }
+
+  function createSvgEl(tag) {
+    if (typeof document.createElementNS === 'function') {
+      return document.createElementNS(SVG_NS, tag);
+    }
+    return document.createElement(tag);
+  }
+
+  function buildWorkingDotsNode() {
+    const root = document.createElement('span');
+    root.className = 'ag-cs-working-dots';
+    root.setAttribute('aria-hidden', 'true');
+    root.setAttribute('data-ag-no-i18n', '');
+    const svg = createSvgEl('svg');
+    svg.setAttribute('viewBox', '0 0 48 48');
+    svg.setAttribute('width', '22');
+    svg.setAttribute('height', '22');
+    svg.setAttribute('class', 'ag-cs-working-dots-svg');
+    svg.setAttribute('aria-hidden', 'true');
+    const dotEls = [];
+    for (let i = 0; i < 4; i += 1) {
+      const el = createSvgEl('ellipse');
+      el.setAttribute('fill', 'currentColor');
+      svg.appendChild(el);
+      dotEls.push(el);
+    }
+    root.appendChild(svg);
+    return { root, svg, dotEls };
+  }
+
+  function renderWorkingDotsPose() {
+    if (!workingDotsState.engine || !workingDotsState.dotEls.length || !cornerDotsCore) return;
+    const pose = workingDotsState.engine.currentPose();
+    const hub = cornerDotsCore.HUB;
+    const unused = workingDotsState.dotEls.length - pose.length;
+    for (let i = 0; i < workingDotsState.dotEls.length; i += 1) {
+      const el = workingDotsState.dotEls[i];
+      const sample = i < unused ? { cx: hub.cx, cy: hub.cy, rx: 0, ry: 0, opacity: 0 } : pose[i - unused];
+      el.setAttribute('cx', sample.cx.toFixed(2));
+      el.setAttribute('cy', sample.cy.toFixed(2));
+      el.setAttribute('rx', sample.rx.toFixed(2));
+      el.setAttribute('ry', sample.ry.toFixed(2));
+      el.setAttribute('opacity', sample.opacity.toFixed(3));
+    }
+    workingDotsState.root?.setAttribute?.('data-dot-state', workingDotsState.engine.getState());
+  }
+
+  function stopWorkingDotsLoop() {
+    if (workingDotsState.rafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(workingDotsState.rafId);
+      }
+      workingDotsState.rafId = null;
+    }
+  }
+
+  function startWorkingDotsLoop() {
+    if (runtime.destroyed || !workingDotsState.root || !workingDotsState.engine || document.hidden) return;
+    if (motionReduced()) {
+      stopWorkingDotsLoop();
+      const targetState = workingDotsState.engine.getQueuedState() || workingDotsState.engine.getState();
+      workingDotsState.engine.showStatic(targetState);
+      renderWorkingDotsPose();
+      return;
+    }
+    if (workingDotsState.rafId !== null || typeof requestAnimationFrame !== 'function') return;
+    workingDotsState.lastTs = dotsNowMs();
+    const tick = (ts) => {
+      if (runtime.destroyed || !workingDotsState.root || !workingDotsState.engine || document.hidden || motionReduced()) {
+        workingDotsState.rafId = null;
+        return;
+      }
+      workingDotsState.rafId = requestAnimationFrame(tick);
+      const nowTs = Number.isFinite(ts) ? ts : dotsNowMs();
+      const dt = Math.min(0.1, Math.max(0, (nowTs - workingDotsState.lastTs) / 1000));
+      workingDotsState.lastTs = nowTs;
+      workingDotsState.engine.step(dt);
+      renderWorkingDotsPose();
+    };
+    workingDotsState.rafId = requestAnimationFrame(tick);
+  }
+
+  function syncWorkingDotsVisibility() {
+    if (document.hidden) {
+      stopWorkingDotsLoop();
+      return;
+    }
+    if (runtime.destroyed || runtime.cfg.workingDots === false) {
+      if (hasMountedWorkingDots || workingDotsState.root || workingDotsState.rafId !== null) unmountWorkingDots();
+      return;
+    }
+    if (!workingDotsState.root && !workingDotsState.host) return;
+    const host = workingDotsState.host;
+    const stillActive = Boolean(
+      host &&
+      host.isConnected !== false &&
+      !isNodeHiddenForDots(host) &&
+      (host.getAttribute?.('data-testid') === 'agent-loading' || hasVisibleShimmerInHost(host))
+    );
+    if (!stillActive) {
+      unmountWorkingDots();
+      return;
+    }
+    startWorkingDotsLoop();
+    runtime.scheduleSync?.();
+  }
+
+  function findLeadingNativeIconForDotsHost(host) {
+    if (!host || host.getAttribute?.('data-testid') === 'agent-loading') return null;
+    const isIconTag = (el) => el && (el.tagName === 'SVG' || el.tagName === 'svg' || el.tagName === 'IMG');
+    const isInteractiveEl = (el) => {
+      if (!el) return true;
+      const tag = String(el.tagName || '').toUpperCase();
+      if (tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return true;
+      const role = String(el.getAttribute?.('role') || '').toLowerCase();
+      if (role === 'button' || role === 'link' || role === 'menuitem' || role === 'tab' || role === 'checkbox' || role === 'switch') {
+        return true;
+      }
+      const tabIndex = el.getAttribute?.('tabindex');
+      if (tabIndex !== null && tabIndex !== undefined && String(tabIndex).trim() !== '' && Number(tabIndex) >= 0) {
+        return true;
+      }
+      return false;
+    };
+    const isNonInteractiveContainer = (el) => {
+      if (!el || (el.tagName !== 'DIV' && el.tagName !== 'SPAN')) return false;
+      return !isInteractiveEl(el);
+    };
+    const nextHostChild = (el) => {
+      let cur = el?.nextElementSibling || null;
+      while (cur && runtime.isOwnPluginNode(cur)) cur = cur.nextElementSibling;
+      return cur;
+    };
+    const firstHostChild = (el) => {
+      let cur = el?.firstElementChild || null;
+      while (cur && runtime.isOwnPluginNode(cur)) cur = cur.nextElementSibling;
+      return cur;
+    };
+
+    let container = host;
+    for (let depth = 0; depth < 3 && container; depth += 1) {
+      const first = firstHostChild(container);
+      if (!first) return null;
+      const next = nextHostChild(first);
+      if (isIconTag(first)) {
+        return next && !isInteractiveEl(first) ? first : null;
+      }
+      if (!isNonInteractiveContainer(first)) return null;
+      if (next) {
+        // Dedicated non-interactive icon wrapper (e.g. <span><svg/></span>) followed by label sibling
+        if (!String(first.textContent || '').trim()) {
+          const inner = firstHostChild(first);
+          if (isIconTag(inner) && !isInteractiveEl(inner) && !nextHostChild(inner)) return first;
+        }
+        return null;
+      }
+      // Single non-interactive wrapper (e.g. <div class="flex"><svg/><span>Running</span></div>): descend
+      container = first;
+    }
+    return null;
+  }
+
+  function clearHiddenNativeIconForDots() {
+    if (workingDotsState.hiddenNativeIcon) {
+      try {
+        workingDotsState.hiddenNativeIcon.removeAttribute?.('data-ag-cs-working-dots-native-icon');
+      } catch {}
+      workingDotsState.hiddenNativeIcon = null;
+    }
+  }
+
+  function syncHiddenNativeIconForDots(host) {
+    const nextIcon = findLeadingNativeIconForDotsHost(host);
+    if (workingDotsState.hiddenNativeIcon === nextIcon) {
+      if (nextIcon && nextIcon.getAttribute?.('data-ag-cs-working-dots-native-icon') !== '1') {
+        nextIcon.setAttribute?.('data-ag-cs-working-dots-native-icon', '1');
+      }
+      return;
+    }
+    clearHiddenNativeIconForDots();
+    if (nextIcon) {
+      nextIcon.setAttribute?.('data-ag-cs-working-dots-native-icon', '1');
+      workingDotsState.hiddenNativeIcon = nextIcon;
+    }
+  }
+
+  function clearWorkingDotsHostAttr(host) {
+    if (!host) return;
+    try {
+      host.removeAttribute?.('data-ag-cs-working-dots-host');
+    } catch {}
+  }
+
+  function unmountWorkingDots() {
+    stopWorkingDotsLoop();
+    if (workingDotsState.root && workingDotsState.root.parentElement) {
+      try {
+        workingDotsState.root.parentElement.removeChild(workingDotsState.root);
+      } catch {}
+    }
+    clearHiddenNativeIconForDots();
+    clearWorkingDotsHostAttr(workingDotsState.host);
+    if (hasMountedWorkingDots && typeof document.querySelectorAll === 'function') {
+      try {
+        document.querySelectorAll('[data-ag-cs-working-dots-host]').forEach((el) => clearWorkingDotsHostAttr(el));
+        document.querySelectorAll('[data-ag-cs-working-dots-native-icon]').forEach((el) => {
+          try {
+            el.removeAttribute?.('data-ag-cs-working-dots-native-icon');
+          } catch {}
+        });
+      } catch {}
+    }
+    hasMountedWorkingDots = false;
+    workingDotsState.root = null;
+    workingDotsState.svg = null;
+    workingDotsState.dotEls = [];
+    workingDotsState.host = null;
+    workingDotsState.hiddenNativeIcon = null;
+    workingDotsState.engine = null;
+    workingDotsState.lastTs = 0;
+    workingDotsState.cascadeId = '';
+    workingDotsState.lastActiveInfo = null;
+  }
+
+  function syncWorkingDots(activeCard, activeInfo, cascadeId = '') {
+    if (runtime.destroyed || runtime.cfg.workingDots === false || !cornerDotsCore) {
+      if (hasMountedWorkingDots || workingDotsState.root || workingDotsState.rafId !== null) unmountWorkingDots();
+      return;
+    }
+    const target = findWorkingDotsHost(activeCard);
+    if (!target) {
+      if (hasMountedWorkingDots || workingDotsState.root || workingDotsState.rafId !== null) unmountWorkingDots();
+      return;
+    }
+    if (cascadeId && workingDotsState.cascadeId && workingDotsState.cascadeId !== cascadeId) {
+      unmountWorkingDots();
+    }
+    if (activeInfo !== undefined) {
+      workingDotsState.lastActiveInfo = activeInfo;
+    }
+    if (cascadeId) {
+      workingDotsState.cascadeId = cascadeId;
+    }
+    const nextState = cornerDotsCore.resolveWorkingDotState({
+      activeInfo: workingDotsState.lastActiveInfo,
+      shimmerText: target.shimmerText,
+      hostTestId: target.hostTestId,
+    });
+    if (!workingDotsState.root || !workingDotsState.engine) {
+      const built = buildWorkingDotsNode();
+      workingDotsState.root = built.root;
+      workingDotsState.svg = built.svg;
+      workingDotsState.dotEls = built.dotEls;
+      workingDotsState.engine = cornerDotsCore.createCornerDotsEngine({ state: nextState });
+      renderWorkingDotsPose();
+    } else {
+      workingDotsState.engine.setState(nextState);
+      if (motionReduced()) {
+        workingDotsState.engine.showStatic(nextState);
+        renderWorkingDotsPose();
+      }
+    }
+    if (workingDotsState.host !== target.host || workingDotsState.root.parentElement !== target.host) {
+      if (workingDotsState.host && workingDotsState.host !== target.host) {
+        clearHiddenNativeIconForDots();
+        clearWorkingDotsHostAttr(workingDotsState.host);
+      }
+      target.host.setAttribute('data-ag-cs-working-dots-host', '1');
+      target.host.appendChild(workingDotsState.root);
+      workingDotsState.host = target.host;
+    }
+    syncHiddenNativeIconForDots(target.host);
+    hasMountedWorkingDots = true;
+    startWorkingDotsLoop();
   }
 
   // ── Per-Turn Token Badges (.ag-cs-turn-bar) & Surround HUD Bars ────────
@@ -1242,9 +1678,11 @@
   }
 
   return {
-    stepCrab, clearCrabPress, syncCrabVisibility, unmountCrab, syncCrab, clearTurnBadges,
+    stepCrab, clearCrabPress, syncCrabVisibility, unmountCrab, syncCrab,
+    syncWorkingDotsVisibility, unmountWorkingDots, syncWorkingDots, clearTurnBadges,
     extractFiberTurnContainer, syncTurnBadges, hasAnySurroundHudEnabled, hideQuotaTip,
     closeDetachedHudOverlays, syncSurroundHud,
     get crabState() { return crabState; },
+    get workingDotsState() { return workingDotsState; },
   };
 });

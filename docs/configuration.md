@@ -99,6 +99,7 @@ Each run sends a short conversation digest and title instructions to Hydrogen (`
 | `quotaAutoRetry` | `boolean` | `true` | 配额耗尽自动重试（支持退避重试与 Claude 风格限额卡片） / Quota exhaustion auto-retry & unified card |
 | `smoothCaret` | `boolean` | `true` | 中文输入法友好的丝滑打字光标 / CJK-friendly smooth typing caret |
 | `mascot` | `'crab'` \| `'off'` | `'crab'` | 像素小螃蟹 Clawd 桌面挂件 / Pixel Clawd mascot |
+| `workingDots` | `boolean` | `true` | 对话运行状态行显示 Claude 六态语义圆点动画 / Claude 6-state semantic dot animation on live conversation status rows |
 
 ### 3. 侧栏、顶栏与用量配额 / Dock, Titlebar & Usage HUD
 
@@ -158,3 +159,20 @@ Selecting or saving a provider doesn’t test it. **Test** sends a fixed sample 
 | 拎起 / Pick up | 按住鼠标左键拖拽 | 悬空挣扎，松手轻落（`drag`） |
 | 小憩 / Nap | 界面安静 60 秒以上 | 自动打盹（`sleeping`），点击或发消息伸懒腰唤醒（`waking`） |
 | 状态跟随 / Live state | AI 思考 / 输出 / 报错 / 完成 | 实时切换对应动作，并在问答卡片或排队栏弹出时主动避让 |
+
+---
+
+## Claude 语义圆点状态速览 / Claude Working Dots States
+
+可在 **设置 → 基础设置 → Claude 语义圆点**（**Settings → Basic Settings → Claude Working Dots**）开关。圆点挂载在对话流实时运行状态行左侧（与输入框右上角像素小螃蟹 `mascot` 相互独立、默认共存），通过 `seam → out → hub → in → loop` 状态机在不同动作间平滑过渡；对话空闲、窗口隐藏时零 `requestAnimationFrame` 占用，`prefers-reduced-motion` 下退化为静止姿态。参数化模型与过渡状态机改编自 `sentacraft/corner-dots`（MIT License）。
+
+| 状态 / State | 圆点数 / Dots | 周期 / Period | 动效形态 / Motion | 对应 Antigravity 运行步骤与状态文案 / Triggers |
+| --- | --- | --- | --- | --- |
+| `think` | 3 | 3.67 s | 3D 俯仰陀螺仪轨道旋转 | `thinking`、输出正文前的 `plannerResponse`、思考折叠头与「已思考 / Thinking」微光状态行 |
+| `read` | 3 | 2.00 s | 沿三条 60° 星形轴线伸缩摆动 | `read_file`、`view_file`、`view_file_outline`、`view_code_item`、`read_resource`、`read_url_content` 及阅读/查看/分析文案 |
+| `search` | 3 | 0.67 s | 前后景深水平轮播扫描 | `grep_search`、`find_by_name`、`list_dir`、`search_web`、`search_marketplace`、`codegraph_explore`、`list_resources` 及搜索/探索文案 |
+| `write` | 3 | 2.00 s | 顺次双跳弹压（键帽式拉伸与着地压缩） | 流式输出中的 `plannerResponse`、`edit_file`、`write_file`、`replace_file_content`、`multi_replace_file_content`、`write_to_file`、`delete_file` 及编写/编辑文案 |
+| `code` | 4 | 2.50 s | 2×2 方阵对角圆点弧线换位 | `run_command`、`manage_task`、`command_status`、`terminal_command`、`mcp_*`、`run_workflow`、子代理/蜂群工具及运行/构建/测试文案 |
+| `default` | 3 | 1.33 s | 水平景深呼吸脉冲 | `/compact` 会话压缩、通用 `agent-loading` 状态及初始等待兜底 |
+
+> 内部状态同步工具（`update_focus`、`update_steps`、`set_focus`、`todo_list`）不会覆盖当前正在展示的语义状态。

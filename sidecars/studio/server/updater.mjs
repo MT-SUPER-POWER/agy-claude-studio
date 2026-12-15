@@ -552,6 +552,7 @@ const NON_BACKEND_EXEMPT_EXACT = new Set([
   'src/i18n-core.js',
   'src/ripple-core.js',
   'src/mascot-core.js',
+  'src/corner-dots-core.js',
   'sidecars/studio/index.html',
 ]);
 
