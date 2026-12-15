@@ -1092,6 +1092,11 @@
           openContextPopover(bar, latest, 'turns');
         });
         host.appendChild(bar);
+      } else {
+        const lastChild = host.lastElementChild ?? (host.children ? host.children[host.children.length - 1] : null);
+        if (bar.parentElement !== host || (lastChild && lastChild !== bar)) {
+          host.appendChild(bar);
+        }
       }
       hasMountedTurnBadges = true;
       activeSet.add(bar);

@@ -587,6 +587,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  order: 9999;
   margin-top: 8px;
   padding: 3px 9px;
   border-radius: 8px;
