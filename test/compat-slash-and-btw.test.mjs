@@ -5,6 +5,13 @@ import cdp from '../src/cdp.js';
 import { readStudioHtml } from '../sidecars/studio/main.mjs';
 import { matchesSelector } from './helpers/mock-dom.mjs';
 
+// Parallel test workers can delay chained menu/submit timers. Wait for the
+// same UI signal we assert below, with a deadline for genuine failures.
+async function waitForCompactUi(ready) {
+  const deadline = Date.now() + 3000;
+  while (!ready() && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+}
+
 test('ui-runtime shows inline compact guide hint only when standalone compact pill is active and clears on typing, IME, or remove', async () => {
   const timers = new Set();
   const makeEl = (tag, opts = {}) => {
@@ -502,7 +509,7 @@ test('ui-runtime clicks inner mention row (not outer option) when filling /compa
     assert.ok(hudCompactBtn, 'Top HUD bar /compact button must be rendered');
     hudCompactBtn.click();
 
-    await new Promise((r) => setTimeout(r, 260));
+    await waitForCompactUi(() => wrap.querySelector('.ag-cs-compact-hint'));
 
     assert.equal(innerRowClicks, 1, 'tryAutoSelectCompactMenu must click inner cursor-pointer row rather than outer [role="option"]');
     assert.equal(outerOptionClicks, 0, 'Outer [role="option"] mock had no bubble trigger; inner row must handle conversion');
@@ -2402,7 +2409,7 @@ test('compact plan card enforces cross-conversation isolation, strict full-conte
     convoA.ed.textContent = '';
     convoA.lexParas = [];
     runBtnA.click();
-    await new Promise((r) => setTimeout(r, 900));
+    await waitForCompactUi(() => !runBtnA.disabled);
     assert.equal(runBtnA.disabled, false, 'menu_timeout must unlock buttons');
     assert.ok(statusA.textContent.includes('命令菜单'), 'menu_timeout must display accurate menu failure message');
     assert.ok(!statusA.textContent.includes('已填入 /compact，请手动按 Enter 发送'));
@@ -2413,7 +2420,7 @@ test('compact plan card enforces cross-conversation isolation, strict full-conte
     convoA.lexParas = [];
     convoA.sendBtn.disabled = true;
     runBtnA.click();
-    await new Promise((r) => setTimeout(r, 950));
+    await waitForCompactUi(() => !runBtnA.disabled);
     assert.equal(convoA.sendClicks, 1);
     assert.equal(runBtnA.disabled, false);
     assert.equal(statusA.textContent, '已填入 /compact，请手动按 Enter 发送');
@@ -2513,7 +2520,8 @@ test('compact plan card enforces cross-conversation isolation, strict full-conte
     convoA.lexParas = [];
     allowMenuMount = false;
     fillBtnA3.click();
-    await new Promise((r) => setTimeout(r, 900));
+    await waitForCompactUi(() => !fillBtnA3.disabled);
+    assert.equal(fillBtnA3.disabled, false);
     assert.ok(statusA3.textContent.includes('命令菜单'), 'menu_timeout status expected');
     allowMenuMount = true;
     // User manually types /compact + failedPlanText; switching to another plan must NOT treat it as plugin-filled
