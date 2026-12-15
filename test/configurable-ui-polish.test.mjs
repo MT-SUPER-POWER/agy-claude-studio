@@ -928,6 +928,9 @@ test('hudPolish preserves narrow-width @container rules, centered effort order, 
   assert.match(composerCss, /\[data-ag-cs-footer-layout="centered"\] \.agy-composer-footer \.ag-cs-effort-switch\s*\{\s*order:\s*6\s*!important;/);
   assert.match(composerCss, /\[data-testid="model-selector-trigger"\]\[data-ag-cs-effort-docked="1"\] \[data-ag-cs-effort-dock-hidden="1"\]\s*\{\s*display:\s*none\s*!important;/);
   assert.match(composerCss, /\[data-ag-cs-orch-compact="1"\] > \[data-testid="model-selector-trigger-label"\]/);
+  const compactLabel = composerCss.match(/\[data-ag-cs-orch-compact="1"\] > \[data-testid="model-selector-trigger-label"\] > span\s*\{([^}]+)\}/)?.[1] || '';
+  assert.match(compactLabel, /line-height:\s*inherit\s*!important;/, 'the clipped inner label needs the full parent line height');
+  assert.match(compactLabel, /text-overflow:\s*ellipsis;/);
   assert.match(composerCss, /\[data-testid="model-selector-trigger"\] > svg:not\(\[data-testid="model-selector-icon"\]\)\s*\{/);
 
   // Real heatPct (0%/1%/5% vs 8% min visual bar width) + cacheTtlHint + yue/zh-TW/ko locale check
