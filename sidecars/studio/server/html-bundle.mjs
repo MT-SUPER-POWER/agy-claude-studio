@@ -65,11 +65,12 @@ export function assembleStudioHtml(template, stylesText, scriptsText) {
   );
 }
 
-export function readStudioHtml(palette) {
-  // This attribute is public HTML. Only interpolate a known palette, never the config object.
+export function readStudioHtml(palette, followSystem = false) {
+  // Only expose a known palette and a boolean in public HTML.
   const initial = ['claude', 'claude-dark', 'obsidian', 'obsidian-dark'].includes(palette) ? palette : 'host';
+  const follow = initial !== 'host' && followSystem === true ? ' data-initial-follow-system="1"' : '';
   return assembleStudioHtml(
-    readPart(STUDIO_TEMPLATE_PATH).replace('data-initial-palette="host"', `data-initial-palette="${initial}"`),
+    readPart(STUDIO_TEMPLATE_PATH).replace('data-initial-palette="host"', `data-initial-palette="${initial}"${follow}`),
     STUDIO_STYLE_PARTS.map(readPart).join(''),
     STUDIO_SCRIPT_PARTS.map(readPart).join('')
   );

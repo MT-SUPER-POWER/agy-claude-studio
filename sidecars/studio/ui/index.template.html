@@ -8,9 +8,12 @@
   <script id="studio-first-paint">
     (() => {
       const root = document.documentElement;
-      const palette = root.getAttribute('data-initial-palette');
+      let palette = root.getAttribute('data-initial-palette');
       let theme;
       if (palette !== 'host') {
+        if (root.getAttribute('data-initial-follow-system') === '1' && typeof window.matchMedia === 'function') {
+          palette = palette.replace(/-dark$/, '') + (window.matchMedia('(prefers-color-scheme: dark)').matches ? '-dark' : '');
+        }
         root.setAttribute('data-palette', palette);
         theme = palette.endsWith('-dark') ? 'dark' : 'light';
       } else {

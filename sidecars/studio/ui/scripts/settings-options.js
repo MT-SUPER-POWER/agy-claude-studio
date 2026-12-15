@@ -123,6 +123,14 @@
       return found ? found[1] : String(value || '');
     }
 
+    function paletteFamily(palette) {
+      return (palette || 'claude').replace(/-dark$/, '');
+    }
+
+    function paletteMode(palette) {
+      return palette?.endsWith('-dark') ? 'dark' : 'light';
+    }
+
     function hasSmartRenameControls() {
       return typeof smartRenameState !== 'undefined' && !smartRenameState.unavailable &&
         typeof updateSmartRenameConfig === 'function' && typeof formatSmartRenameSummary === 'function' &&
@@ -131,7 +139,10 @@
 
     function getGroupBadgeInfo(groupId, cfg, t, statsOn) {
       if (groupId === 'basics') {
-        const pal = getOptionLabel(t.items, 'palette', cfg.palette || 'claude');
+        const family = getOptionLabel(t.items, 'palette', paletteFamily(cfg.palette));
+        const mode = cfg.paletteFollowSystem === true
+          ? t.items.paletteFollowSystem[0] : getOptionLabel(t.items, 'paletteMode', paletteMode(cfg.palette));
+        const pal = cfg.palette === 'host' ? family : `${family} · ${mode}`;
         const homeLbl = getOptionLabel(t.items, 'homeLayout', cfg.homeLayout || 'studio');
         return { text: `${pal} · ${homeLbl}`, cls: '' };
       }

@@ -1659,6 +1659,7 @@
     coreTornDown = true;
     cancelReady();
     runtime.destroyed = true;
+    runtime.syncSystemPaletteListener();
     runtime.teardownWindowUnreadBadge();
     for (const finish of snapshotWaiters) finish();
     for (const clear of clockCleanups) clear();
