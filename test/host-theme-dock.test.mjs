@@ -575,6 +575,29 @@ test('host runtime forwards genuine host CSS variables to docked Studio iframes 
     assert.equal(afterBackToHost[afterBackToHost.length - 1].payload.cssVariables['--background'], '#101218');
     assert.equal(afterBackToHost[afterBackToHost.length - 1].payload.hostTheme, 'dark');
 
+    // 4b. System appearance mode bridges hostTheme hint WITHOUT leaking Studio CSS variables
+    dom.setHostTheme({ '--background': '#fafafa', '--foreground': '#111827' }, 'theme-light', 'light');
+    dom.win.__agClaudeStudio.refreshConfig({
+      ...cdp.DEFAULT_CONFIG,
+      palette: 'claude',
+      paletteFollowSystem: true,
+      pinRightPane: 'studio',
+      homeRipple: false,
+      mascot: 'off',
+    });
+    const followMsgs1 = convo2.messages.filter((m) => m.payload?.type === 'ag-cs:host-theme');
+    assert.equal(followMsgs1.length, countBeforeDark + 2);
+    assert.equal(followMsgs1[followMsgs1.length - 1].payload.hostTheme, 'light');
+    assert.equal(followMsgs1[followMsgs1.length - 1].payload.cssVariables, undefined);
+
+    dom.setHostTheme({ '--background': '#101218', '--foreground': '#f1f5f9' }, 'theme-dark', 'dark');
+    hostThemeObs.trigger();
+    dom.win.flushRaf();
+    const followMsgs2 = convo2.messages.filter((m) => m.payload?.type === 'ag-cs:host-theme');
+    assert.equal(followMsgs2.length, countBeforeDark + 3);
+    assert.equal(followMsgs2[followMsgs2.length - 1].payload.hostTheme, 'dark');
+    assert.equal(followMsgs2[followMsgs2.length - 1].payload.cssVariables, undefined);
+
     // 5. Clean teardown removes window message listener, iframe load listeners, and disconnects hostThemeObserver
     assert.ok(dom.win.windowListenerCount('message') >= 1);
     assert.ok(convo2.iframe.listenerCount('load') >= 1);
