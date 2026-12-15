@@ -138,7 +138,8 @@
       return (palette || 'claude').replace(/-dark$/, '');
     }
 
-    function paletteMode(palette) {
+    function paletteMode(palette, followSystem = false) {
+      if (followSystem) return 'system';
       return palette?.endsWith('-dark') ? 'dark' : 'light';
     }
 
@@ -151,8 +152,7 @@
     function getGroupBadgeInfo(groupId, cfg, t, statsOn) {
       if (groupId === 'basics') {
         const family = getOptionLabel(t.items, 'palette', paletteFamily(cfg.palette));
-        const mode = cfg.paletteFollowSystem === true
-          ? t.items.paletteFollowSystem[0] : getOptionLabel(t.items, 'paletteMode', paletteMode(cfg.palette));
+        const mode = getOptionLabel(t.items, 'paletteMode', paletteMode(cfg.palette, cfg.paletteFollowSystem));
         const pal = cfg.palette === 'host' ? family : `${family} · ${mode}`;
         const homeLbl = getOptionLabel(t.items, 'homeLayout', cfg.homeLayout || 'studio');
         return { text: `${pal} · ${homeLbl}`, cls: '' };

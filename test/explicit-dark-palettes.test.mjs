@@ -421,8 +421,8 @@ test('Studio separates theme families and appearance in all locales and respects
       expectedIds,
       `PALETTE_OPTS[${lang}] contains themes only`
     );
-    assert.deepEqual(Array.from(texts[lang].items.paletteMode[2], ([id]) => id), ['light', 'dark']);
-    assert.ok(texts[lang].items.paletteFollowSystem[0]);
+    assert.deepEqual(Array.from(texts[lang].items.paletteMode[2], ([id]) => id), ['system', 'light', 'dark']);
+    assert.ok(texts[lang].items.paletteMode[2].every(([, label]) => label.trim()));
   }
 
   // Verify Studio CSS defines explicit light & dark variables and overrides inline body colors

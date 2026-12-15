@@ -68,7 +68,7 @@
       return btn;
     }
 
-    function buildSubSegControl(key, options, currentVal, ariaLabel, { disabled = false, onSelect = null } = {}) {
+    function buildSubSegControl(key, options, currentVal, ariaLabel, { disabled = false } = {}) {
       const wrap = document.createElement('div');
       wrap.className = 'sub-seg-control' + (options.length === 3 ? ' is-3col' : '');
       wrap.setAttribute('role', 'group');
@@ -87,7 +87,6 @@
         btn.addEventListener('click', () => {
           if (disabled || btn.disabled) return;
           const latestCfg = typeof getEffectiveConfig === 'function' ? getEffectiveConfig() : currentConfig;
-          if (onSelect) return onSelect(val, latestCfg);
           if ((latestCfg?.[key] ?? currentVal) === val) return;
           void saveOne(key, val);
         });
@@ -181,7 +180,7 @@
 
     function getSelectCurrentValue(key, cfg) {
       if (key === 'palette') return paletteFamily(cfg.palette);
-      if (key === 'paletteMode') return paletteMode(cfg.palette);
+      if (key === 'paletteMode') return paletteMode(cfg.palette, cfg.paletteFollowSystem);
       if (key === 'compactPreset') return cfg.compactPreset || 'clean';
       if (key === 'stepTimelineStyle') return cfg.stepTimelineStyle || 'card';
       if (key === 'footerLayout') return cfg.footerLayout === 'centered' ? 'centered' : 'compact';
@@ -244,7 +243,7 @@
         row.appendChild(buildDepthControl(options, cfg.translationDepth || 'full', labelText));
       } else if (segmented && Array.isArray(options)) {
         row.classList.add('is-stacked');
-        row.appendChild(buildSubSegControl(key, options, getSelectCurrentValue(key, cfg), labelText, { disabled: dimmed, onSelect }));
+        row.appendChild(buildSubSegControl(key, options, getSelectCurrentValue(key, cfg), labelText, { disabled: dimmed }));
       } else if (!options) {
         const customOnChange = key === 'sidebarExtensionsSection'
           ? (cb) => {
@@ -258,7 +257,6 @@
           : null;
         row.appendChild(buildSwitchControl(key, isSwitchChecked(key, cfg, statsOn), dimmed, {
           small: smallSwitch,
-          ariaLabel: labelText,
           onChange: customOnChange,
         }));
       } else {
@@ -291,25 +289,29 @@
     // overwrites the user's manual appearance, even while changing families.
     function appendPaletteRows(body, cfg, t, statsOn) {
       const native = cfg.palette === 'host';
-      const selectPalette = (family, mode, current) => {
-        const next = family !== 'host' && mode === 'dark' ? family + '-dark' : family;
-        if (next !== current) void saveOne('palette', next);
-      };
+      const paletteId = (family, mode) => family !== 'host' && mode === 'dark' ? family + '-dark' : family;
       body.appendChild(buildStandardRow('palette', cfg, t, statsOn, {
-        segmented: true, hideDesc: !native,
-        onSelect: (family, latest) => {
+        hideDesc: !native,
+        onSelect: family => {
+          const latest = getEffectiveConfig();
           const mode = latest.palette === 'host' ? document.documentElement.getAttribute('data-theme') : paletteMode(latest.palette);
-          selectPalette(family, mode, latest.palette);
+          const next = paletteId(family, mode);
+          if (next !== latest.palette) void saveOne('palette', next);
         },
       }));
       if (native) return;
-      body.appendChild(buildStandardRow('paletteFollowSystem', cfg, t, statsOn));
-      if (cfg.paletteFollowSystem) return;
       body.appendChild(buildStandardRow('paletteMode', cfg, t, statsOn, {
-        segmented: true,
-        onSelect: (mode, latest) => {
-          if (latest.palette === 'host' || latest.paletteFollowSystem) return;
-          selectPalette(paletteFamily(latest.palette), mode, latest.palette);
+        onSelect: mode => {
+          const latest = getEffectiveConfig();
+          if (latest.palette === 'host') return;
+          const follow = mode === 'system';
+          const updates = {};
+          if (!follow) {
+            const next = paletteId(paletteFamily(latest.palette), mode);
+            if (next !== latest.palette) updates.palette = next;
+          }
+          if (follow !== Boolean(latest.paletteFollowSystem)) updates.paletteFollowSystem = follow;
+          if (Object.keys(updates).length) void saveMany(updates, 'paletteMode');
         },
       }));
     }

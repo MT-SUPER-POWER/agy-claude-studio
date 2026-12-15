@@ -105,7 +105,7 @@ flowchart TD
 
 两个 Node watcher 都通过 `quotaCache` 接收请求 ID，校验主文档、执行上下文与配置后才读写私有数据目录。快照按账号标识摘要分组，最多保留 8 个账号，最长有效期为 6 小时，遇到更早的额度重置点即失效。只保存额度和判断变化所需的字段。没有可写的私有目录或 watcher 时，降级到当前来源的 `localStorage`。这个流程独立于首页用量统计。
 
-主题选择保留原有 `palette` 值。主窗口与控制室按 `paletteFollowSystem` 解析系统明暗，切换时不回写固定配色。控制室首帧只接收允许的配色名和跟随开关。原生模式继续由 Antigravity 提供配色。
+主题选择保留原有 `palette` 值。控制室把「外观」的跟随系统、浅色、深色三项映射到 `palette` 和 `paletteFollowSystem`，一次提交变更的字段。主窗口与控制室跟随系统明暗时不回写固定配色。控制室首帧只接收允许的配色名和跟随标记。原生模式继续由 Antigravity 提供配色。
 
 ### 渲染层配置差量刷新协议 (`RendererConfigDeltaV1`)
 
