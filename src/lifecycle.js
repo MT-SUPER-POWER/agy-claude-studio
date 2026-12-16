@@ -1672,81 +1672,225 @@ function extractProcessProxyEnv(env = {}) {
   return out;
 }
 
-function psSingleQuote(val) {
-  return `'${String(val ?? '').replace(/'/g, "''")}'`;
+function buildWindowsRelaunchPayload(executablePath, stalePortFiles = [], kind = 'desktop', env = null) {
+  return {
+    exe: String(executablePath || '').trim(),
+    procName: kind === 'ide' ? 'Antigravity IDE' : 'Antigravity',
+    stalePortFiles: (Array.isArray(stalePortFiles) ? stalePortFiles : [])
+      .map((p) => String(p || '').trim())
+      .filter(Boolean),
+    proxyEnv: extractProcessProxyEnv(env),
+    args: [REMOTE_DEBUG_LAUNCH_FLAG],
+  };
 }
 
-function buildWindowsRelaunchInnerScript(executablePath, stalePortFiles = [], kind = 'desktop', env = null) {
-  const procName = kind === 'ide' ? 'Antigravity IDE' : 'Antigravity';
-  const portLiterals = (Array.isArray(stalePortFiles) ? stalePortFiles : [])
-    .map((p) => String(p || '').trim())
-    .filter(Boolean)
-    .map(psSingleQuote)
-    .join(', ');
-  const proxyEnv = extractProcessProxyEnv(env);
-  const proxyEnvLines = Object.entries(proxyEnv).map(
-    ([key, val]) => `    [System.Environment]::SetEnvironmentVariable(${psSingleQuote(key)}, ${psSingleQuote(val)}, 'Process')`
-  );
-  const proxyEnvBlock = proxyEnvLines.length > 0 ? `${proxyEnvLines.join('\n')}\n` : '';
+function buildWindowsRelaunchEnv(payload, { ps1Path = '', configPath = '' } = {}) {
+  const safe = payload && typeof payload === 'object' ? payload : buildWindowsRelaunchPayload('');
+  const out = {
+    AGY_RELAUNCH_EXE: String(safe.exe || ''),
+    AGY_RELAUNCH_PROC_NAME: String(safe.procName || ''),
+    AGY_RELAUNCH_STALE_FILES_JSON: JSON.stringify(Array.isArray(safe.stalePortFiles) ? safe.stalePortFiles : []),
+    AGY_RELAUNCH_PROXY_ENV_JSON: JSON.stringify(
+      safe.proxyEnv && typeof safe.proxyEnv === 'object' ? safe.proxyEnv : {}
+    ),
+    AGY_RELAUNCH_ARGS_JSON: JSON.stringify(
+      Array.isArray(safe.args) && safe.args.length > 0 ? safe.args : [REMOTE_DEBUG_LAUNCH_FLAG]
+    ),
+  };
+  if (ps1Path) out.AGY_RELAUNCH_PS1 = String(ps1Path);
+  if (configPath) out.AGY_RELAUNCH_CONFIG = String(configPath);
+  return out;
+}
 
-  return `
+// Static Windows PowerShell 5.1+ relaunch script.
+// Never interpolate dynamic paths, arguments, or env values into PowerShell syntax:
+// PowerShell treats Unicode curly single quotes (U+2018..U+201B) as string delimiters.
+// All dynamic values are read strictly from AGY_RELAUNCH_* environment variables and/or
+// the adjacent UTF-8 JSON config file (preserving values across Explorer ShellExecute).
+const WIN_RELAUNCH_INNER_PS = `
+$ErrorActionPreference = 'SilentlyContinue'
+$cfgPath = $null
+function Format-Win32Arg([string]$a) {
+  if ($null -eq $a -or $a.Length -eq 0) { return '""' }
+  if ($a -notmatch '[\\s"]') { return $a }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append([char]'"')
+  $bs = 0
+  for ($ci = 0; $ci -lt $a.Length; $ci++) {
+    $ch = $a[$ci]
+    if ($ch -eq [char]'\\') {
+      $bs++
+    } elseif ($ch -eq [char]'"') {
+      [void]$sb.Append([char]'\\', ($bs * 2 + 1))
+      [void]$sb.Append([char]'"')
+      $bs = 0
+    } else {
+      if ($bs -gt 0) { [void]$sb.Append([char]'\\', $bs); $bs = 0 }
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($bs -gt 0) { [void]$sb.Append([char]'\\', ($bs * 2)) }
+  [void]$sb.Append([char]'"')
+  return $sb.ToString()
+}
+function ConvertFrom-JsonStringList($raw) {
+  if ($null -eq $raw) { return }
+  $parsed = if ($raw -is [string]) {
+    if (-not $raw) { return }
+    $raw | ConvertFrom-Json
+  } else {
+    $raw
+  }
+  if ($null -eq $parsed) { return }
+  if ($parsed -is [System.Array]) {
+    foreach ($item in $parsed) {
+      if ($null -ne $item) { [string]$item }
+    }
+  } else {
+    [string]$parsed
+  }
+}
 try {
-  Start-Sleep -Milliseconds 480
-  $exe = ${psSingleQuote(executablePath)}
-  $procName = ${psSingleQuote(procName)}
-  $staleList = @(${portLiterals})
+  $cfg = $null
+  if ($env:AGY_RELAUNCH_CONFIG -and (Test-Path -LiteralPath $env:AGY_RELAUNCH_CONFIG)) {
+    $cfgPath = $env:AGY_RELAUNCH_CONFIG
+  } elseif ($PSCommandPath) {
+    $candidateCfg = [System.IO.Path]::ChangeExtension($PSCommandPath, '.json')
+    if ($candidateCfg -and (Test-Path -LiteralPath $candidateCfg)) {
+      $cfgPath = $candidateCfg
+    }
+  }
+  if ($cfgPath) {
+    try {
+      $rawCfg = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
+      if ($rawCfg) { $cfg = $rawCfg | ConvertFrom-Json }
+    } catch { $cfg = $null }
+  }
+
+  $delayMs = 480
+  if ($env:AGY_RELAUNCH_DELAY_MS -and ($env:AGY_RELAUNCH_DELAY_MS -match '^\\d+$')) {
+    $parsedDelay = [int]$env:AGY_RELAUNCH_DELAY_MS
+    if ($parsedDelay -ge 0 -and $parsedDelay -le 5000) { $delayMs = $parsedDelay }
+  }
+  if ($delayMs -gt 0) {
+    Start-Sleep -Milliseconds $delayMs
+  }
+
+  $exe = if ($env:AGY_RELAUNCH_EXE) { [string]$env:AGY_RELAUNCH_EXE } elseif ($cfg -and $cfg.exe) { [string]$cfg.exe } else { '' }
+  $procName = if ($env:AGY_RELAUNCH_PROC_NAME) { [string]$env:AGY_RELAUNCH_PROC_NAME } elseif ($cfg -and $cfg.procName) { [string]$cfg.procName } else { '' }
+
+  $staleList = @()
+  if ($env:AGY_RELAUNCH_STALE_FILES_JSON) {
+    try { $staleList = @(ConvertFrom-JsonStringList $env:AGY_RELAUNCH_STALE_FILES_JSON) } catch { $staleList = @() }
+  } elseif ($cfg -and $null -ne $cfg.stalePortFiles) {
+    $staleList = @(ConvertFrom-JsonStringList $cfg.stalePortFiles)
+  }
+
+  $proxyObj = $null
+  if ($env:AGY_RELAUNCH_PROXY_ENV_JSON) {
+    try { $proxyObj = $env:AGY_RELAUNCH_PROXY_ENV_JSON | ConvertFrom-Json } catch { $proxyObj = $null }
+  } elseif ($cfg -and $null -ne $cfg.proxyEnv) {
+    $proxyObj = $cfg.proxyEnv
+  }
+
+  $launchArgs = @('--remote-debugging-port=0')
+  if ($env:AGY_RELAUNCH_ARGS_JSON) {
+    try {
+      $parsedArgs = @(ConvertFrom-JsonStringList $env:AGY_RELAUNCH_ARGS_JSON)
+      if ($parsedArgs.Count -gt 0) { $launchArgs = $parsedArgs }
+    } catch {}
+  } elseif ($cfg -and $null -ne $cfg.args) {
+    $parsedArgs = @(ConvertFrom-JsonStringList $cfg.args)
+    if ($parsedArgs.Count -gt 0) { $launchArgs = $parsedArgs }
+  }
+
   $mySid = (Get-Process -Id $PID).SessionId
 
-  if (-not $exe -or -not (Test-Path -LiteralPath $exe)) {
+  if ($procName -and (-not $exe -or -not (Test-Path -LiteralPath $exe))) {
     $livePath = Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySid -and $_.Path } | Select-Object -First 1 -ExpandProperty Path
     if ($livePath) { $exe = [string]$livePath }
   }
 
-  $findTargets = {
-    @(Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object {
-      $_.SessionId -eq $mySid -and (-not $_.Path -or -not $exe -or [string]::Equals($_.Path, $exe, [System.StringComparison]::OrdinalIgnoreCase))
-    })
-  }
+  if ($procName) {
+    $findTargets = {
+      @(Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object {
+        $_.SessionId -eq $mySid -and (-not $_.Path -or -not $exe -or [string]::Equals($_.Path, $exe, [System.StringComparison]::OrdinalIgnoreCase))
+      })
+    }
 
-  $initial = & $findTargets
-  foreach ($p in $initial) {
-    try {
-      if ($p.MainWindowHandle -ne 0) { [void]$p.CloseMainWindow() }
-    } catch {}
-  }
-  Start-Sleep -Milliseconds 850
+    $initial = & $findTargets
+    if ($initial.Count -gt 0) {
+      foreach ($p in $initial) {
+        try {
+          if ($p.MainWindowHandle -ne 0) { [void]$p.CloseMainWindow() }
+        } catch {}
+      }
+      Start-Sleep -Milliseconds 850
+    }
 
-  $remaining = & $findTargets
-  foreach ($p in $remaining) {
-    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
-  }
+    $remaining = & $findTargets
+    foreach ($p in $remaining) {
+      try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+    }
 
-  for ($i = 0; $i -lt 30; $i++) {
-    if ((& $findTargets).Count -eq 0) { break }
-    Start-Sleep -Milliseconds 200
+    for ($i = 0; $i -lt 30; $i++) {
+      if ((& $findTargets).Count -eq 0) { break }
+      Start-Sleep -Milliseconds 200
+    }
   }
 
   foreach ($fp in $staleList) {
-    if ($fp -and (Test-Path -LiteralPath $fp)) {
-      try { Remove-Item -LiteralPath $fp -Force -ErrorAction SilentlyContinue } catch {}
+    $fpStr = [string]$fp
+    if ($fpStr -and (Test-Path -LiteralPath $fpStr)) {
+      try { Remove-Item -LiteralPath $fpStr -Force -ErrorAction SilentlyContinue } catch {}
     }
   }
 
   if ($exe -and (Test-Path -LiteralPath $exe)) {
-    $workDir = Split-Path -Parent $exe
-${proxyEnvBlock}    Start-Process -FilePath $exe -ArgumentList '--remote-debugging-port=0' -WorkingDirectory $workDir
+    $workDir = [System.IO.Path]::GetDirectoryName($exe)
+    $allowedProxyKeys = @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NODE_USE_ENV_PROXY')
+    if ($null -ne $proxyObj) {
+      foreach ($prop in $proxyObj.PSObject.Properties) {
+        $k = ([string]$prop.Name).ToUpperInvariant()
+        if ($allowedProxyKeys -contains $k) {
+          $v = [string]$prop.Value
+          if ($v -and ($v.IndexOfAny([char[]]@([char]13, [char]10, [char]0)) -lt 0)) {
+            [System.Environment]::SetEnvironmentVariable($k, $v, 'Process')
+          }
+        }
+      }
+    }
+    foreach ($rk in @('AGY_RELAUNCH_PS1', 'AGY_RELAUNCH_CONFIG', 'AGY_RELAUNCH_EXE', 'AGY_RELAUNCH_PROC_NAME', 'AGY_RELAUNCH_STALE_FILES_JSON', 'AGY_RELAUNCH_PROXY_ENV_JSON', 'AGY_RELAUNCH_ARGS_JSON', 'AGY_RELAUNCH_DELAY_MS')) {
+      [System.Environment]::SetEnvironmentVariable($rk, $null, 'Process')
+    }
+    $argLine = (@($launchArgs | ForEach-Object { Format-Win32Arg ([string]$_) })) -join ' '
+    if ($workDir) {
+      Start-Process -FilePath $exe -ArgumentList $argLine -WorkingDirectory $workDir
+    } else {
+      Start-Process -FilePath $exe -ArgumentList $argLine
+    }
   }
 } finally {
+  if ($cfgPath -and (Test-Path -LiteralPath $cfgPath)) {
+    Remove-Item -LiteralPath $cfgPath -Force -ErrorAction SilentlyContinue
+  }
   if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
     Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
   }
 }
 `.trim();
+
+function buildWindowsRelaunchInnerScript() {
+  return WIN_RELAUNCH_INNER_PS;
 }
 
 const WIN_OUT_OF_JOB_DISPATCH_PS = `
 $ErrorActionPreference = 'Stop'
-$innerArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $env:AGY_RELAUNCH_PS1 + '"'
+$ps1Path = [string]$env:AGY_RELAUNCH_PS1
+if (-not $ps1Path -or $ps1Path.IndexOfAny([char[]]@([char]'"', [char]13, [char]10, [char]0)) -ge 0) {
+  throw 'Invalid AGY_RELAUNCH_PS1 path'
+}
+$innerArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $ps1Path + '"'
 try {
   $shellApp = New-Object -ComObject Shell.Application
   $shellApp.ShellExecute('powershell.exe', $innerArgs, '', 'open', 0)
@@ -1797,18 +1941,38 @@ async function triggerDesktopHostRelaunch({
     .filter(Boolean);
 
   if (platform === 'win32') {
-    const innerScript = buildWindowsRelaunchInnerScript(
+    const payload = buildWindowsRelaunchPayload(
       hostInfo.executablePath,
       cleanStaleFiles,
       hostInfo.kind,
       cleanEnv
     );
+    const innerScript = buildWindowsRelaunchInnerScript();
     const resolvedTempDir = String(tempDir || env?.TEMP || env?.TMP || os.tmpdir()).trim();
     mkdirFn(resolvedTempDir, { recursive: true });
-    const relaunchPs1Path = path.join(resolvedTempDir, `agy-cs-relaunch-${process.pid}-${randomUUID()}.ps1`);
-    // UTF-8 BOM lets Windows PowerShell 5.1 handle non-ASCII install paths reliably.
+    const relaunchId = randomUUID();
+    const relaunchCfgPath = path.join(resolvedTempDir, `agy-cs-relaunch-${process.pid}-${relaunchId}.json`);
+    const relaunchPs1Path = path.join(resolvedTempDir, `agy-cs-relaunch-${process.pid}-${relaunchId}.ps1`);
+    if (/["\r\n\0]/.test(relaunchPs1Path) || /["\r\n\0]/.test(relaunchCfgPath)) {
+      throw new Error('Invalid characters in Windows relaunch temporary directory path');
+    }
     const writeOpts = writeFileFn === fs.writeFileSync ? { encoding: 'utf8', flag: 'wx' } : 'utf8';
-    writeFileFn(relaunchPs1Path, `\uFEFF${innerScript}\r\n`, writeOpts);
+    const cleanupTempFiles = () => {
+      try {
+        unlinkFn(relaunchPs1Path);
+      } catch {}
+      try {
+        unlinkFn(relaunchCfgPath);
+      } catch {}
+    };
+    try {
+      writeFileFn(relaunchCfgPath, `${JSON.stringify(payload)}\n`, writeOpts);
+      // UTF-8 BOM ensures Windows PowerShell 5.1 parses the static script as UTF-8 cleanly.
+      writeFileFn(relaunchPs1Path, `\uFEFF${innerScript}\r\n`, writeOpts);
+    } catch (err) {
+      cleanupTempFiles();
+      throw err;
+    }
 
     const runner = execFileFn || runLauncherExecFile;
     try {
@@ -1827,14 +1991,15 @@ async function triggerDesktopHostRelaunch({
           timeoutMs: 6000,
           env: {
             ...cleanEnv,
-            AGY_RELAUNCH_PS1: relaunchPs1Path,
+            ...buildWindowsRelaunchEnv(payload, {
+              ps1Path: relaunchPs1Path,
+              configPath: relaunchCfgPath,
+            }),
           },
         }
       );
     } catch (err) {
-      try {
-        unlinkFn(relaunchPs1Path);
-      } catch {}
+      cleanupTempFiles();
       throw err;
     }
     return {
@@ -2142,6 +2307,9 @@ module.exports = {
   extractProcessProxyEnv,
   buildSanitizedDesktopRelaunchEnv,
   resolveDesktopHostExecutable,
+  WIN_RELAUNCH_INNER_PS,
+  buildWindowsRelaunchPayload,
+  buildWindowsRelaunchEnv,
   buildWindowsRelaunchInnerScript,
   triggerDesktopHostRelaunch,
   LEGACY_FLAT_ROOT_SHA256,
