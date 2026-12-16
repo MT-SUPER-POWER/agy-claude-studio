@@ -538,6 +538,10 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
           error: clearErr && clearErr.message ? clearErr.message : String(clearErr),
         };
       }
+      if (!isCommittedAllowed()) {
+        await clearBootstrapScript();
+        return { status: 'paused' };
+      }
       return await entry.session.evaluate(effectiveExpr);
     }
   }
@@ -566,6 +570,10 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
         status: 'error',
         error: clearErr && clearErr.message ? clearErr.message : String(clearErr),
       };
+    }
+    if (!isCommittedAllowed()) {
+      await clearBootstrapScript();
+      return { status: 'paused' };
     }
   }
   return await entry.session.evaluate(effectiveExpr);
@@ -819,7 +827,11 @@ async function watch({
       const res = await apply(entry);
       if (res.status === 'paused') {
         session.onClose = null;
-        await retirePageScripts(entry);
+        if (generationGuard.isDrifted()) {
+          await unregisterPageScripts(entry);
+        } else {
+          await retirePageScripts(entry);
+        }
         session.close();
         attached.delete(page.id);
         return;

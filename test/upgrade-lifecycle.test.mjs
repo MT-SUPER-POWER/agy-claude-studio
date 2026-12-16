@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -35,6 +37,7 @@ import {
 const require = createRequire(import.meta.url);
 const cdp = require('../src/cdp.js');
 const injectMod = require('../src/inject.js');
+const watcherCore = require('../src/watcher-core.js');
 
 function makeTempDir(prefix) {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -667,6 +670,234 @@ test('P1-3: unregisterPageScripts removes OnNewDocument scripts without running 
   assert.equal(stepRes.status, 'paused');
   assert.equal(stepCalls.includes('Runtime.evaluate'), false, 'must not evaluate after mid-step drift');
   assert.equal(entry2.bootstrapScriptId, null, 'must clean up just-registered bootstrap on mid-step drift');
+
+  // P1-3b Path A: empty configExpr === '' flips canCommit false during delete __agCsOverrideConfig
+  let allowPathA = true;
+  const evalsA = [];
+  const removedA = [];
+  const entryA = {
+    bootstrapScriptId: null,
+    configScriptId: null,
+    session: {
+      async send(method, params) {
+        if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'boot-path-a' };
+        if (method === 'Page.removeScriptToEvaluateOnNewDocument') removedA.push(params.identifier);
+        return {};
+      },
+      async evaluate(expr) {
+        evalsA.push(expr);
+        if (expr === 'delete globalThis.__agCsOverrideConfig') {
+          allowPathA = false;
+        }
+        return { status: 'ok' };
+      },
+    },
+  };
+  const resA = await injectMod.applyPageScripts(entryA, {
+    expr: 'V1_EFFECTIVE_EXPR_A',
+    configExpr: '',
+    canCommit: () => allowPathA,
+  });
+  assert.equal(resA.status, 'paused');
+  assert.equal(evalsA.includes('V1_EFFECTIVE_EXPR_A'), false, 'Path A must never evaluate V1 effectiveExpr after drift');
+  assert.deepEqual(removedA, ['boot-path-a']);
+  assert.equal(entryA.bootstrapScriptId, null);
+
+  // P1-3b Path B: config registration failure fallback rebuilt bootstrap flips canCommit false during delete __agCsOverrideConfig
+  let allowPathB = true;
+  let addCountB = 0;
+  const evalsB = [];
+  const removedB = [];
+  const entryB = {
+    bootstrapScriptId: null,
+    configScriptId: null,
+    session: {
+      async send(method, params) {
+        if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+          addCountB += 1;
+          if (addCountB === 2) throw new Error('simulated config script add failure');
+          return { identifier: `boot-path-b-${addCountB}` };
+        }
+        if (method === 'Page.removeScriptToEvaluateOnNewDocument') removedB.push(params.identifier);
+        return {};
+      },
+      async evaluate(expr) {
+        evalsB.push(expr);
+        if (expr === 'delete globalThis.__agCsOverrideConfig') {
+          allowPathB = false;
+        }
+        return { status: 'ok' };
+      },
+    },
+  };
+  const resB = await injectMod.applyPageScripts(entryB, {
+    expr: 'V1_INITIAL_EXPR_B',
+    configExpr: 'V1_CFG_EXPR_B',
+    buildFreshExpr: () => 'V1_REBUILT_EXPR_B',
+    canCommit: () => allowPathB,
+  });
+  assert.equal(resB.status, 'paused');
+  assert.equal(evalsB.includes('V1_REBUILT_EXPR_B'), false, 'Path B must never evaluate rebuilt V1 effectiveExpr after drift');
+  assert.equal(evalsB.includes('V1_INITIAL_EXPR_B'), false);
+  assert.ok(removedB.includes('boot-path-b-3'), 'Path B must unregister rebuilt bootstrap on drift');
+  assert.equal(entryB.bootstrapScriptId, null);
+});
+
+test('P1-3a: watcher attach() paused due to drift unregisters scripts without running REMOVE_EXPRESSION and closes session cleanly', async () => {
+  const dir = makeTempDir('agy-cs-attach-drift-');
+  const sockets = new Set();
+  const cdpEvents = [];
+  let removeExprCount = 0;
+  let driftedFlag = false;
+  let sessionClosed = false;
+
+  const encodeWsTextFrame = (str) => {
+    const payload = Buffer.from(str, 'utf8');
+    const len = payload.length;
+    let header;
+    if (len < 126) {
+      header = Buffer.alloc(2);
+      header[0] = 0x81;
+      header[1] = len;
+    } else if (len < 65536) {
+      header = Buffer.alloc(4);
+      header[0] = 0x81;
+      header[1] = 126;
+      header.writeUInt16BE(len, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[0] = 0x81;
+      header[1] = 127;
+      header.writeBigUInt64BE(BigInt(len), 2);
+    }
+    return Buffer.concat([header, payload]);
+  };
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/json/list') {
+      const { port } = server.address();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{
+        id: 'PAGE_DRIFT',
+        type: 'page',
+        title: 'Antigravity',
+        url: 'https://127.0.0.1:9999/',
+        webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/PAGE_DRIFT`,
+      }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    sockets.add(socket);
+    socket.on('close', () => { sessionClosed = true; sockets.delete(socket); });
+    socket.on('error', () => sockets.delete(socket));
+
+    let buf = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const b0 = buf[0];
+        const b1 = buf[1];
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let payloadLen = b1 & 0x7f;
+        let offset = 2;
+        if (payloadLen === 126) {
+          if (buf.length < 4) return;
+          payloadLen = buf.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (buf.length < 10) return;
+          payloadLen = Number(buf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < offset + maskLen + payloadLen) return;
+        let payload = buf.subarray(offset + maskLen, offset + maskLen + payloadLen);
+        if (masked) {
+          const mask = buf.subarray(offset, offset + 4);
+          const unmasked = Buffer.allocUnsafe(payloadLen);
+          for (let i = 0; i < payloadLen; i++) unmasked[i] = payload[i] ^ mask[i & 3];
+          payload = unmasked;
+        }
+        buf = buf.subarray(offset + maskLen + payloadLen);
+        if (opcode === 0x8) { socket.end(); return; }
+        if (opcode === 0x1) {
+          const msg = JSON.parse(payload.toString('utf8'));
+          cdpEvents.push({ method: msg.method, id: msg.params?.identifier });
+          let result = {};
+          if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
+            // Simulate backend drift arriving right as attach() registers its first bootstrap script
+            driftedFlag = true;
+            result = { identifier: 'drift-boot-1' };
+          } else if (msg.method === 'Runtime.evaluate') {
+            if (msg.params?.expression === cdp.REMOVE_EXPRESSION) removeExprCount += 1;
+            result = { result: { type: 'object', value: { status: 'ok' } } };
+          }
+          if (!socket.destroyed) {
+            socket.write(encodeWsTextFrame(JSON.stringify({ id: msg.id, result })));
+          }
+        }
+      }
+    });
+  });
+
+  const prevPortEnv = process.env.AG_CDP_PORT;
+  let ctrl = null;
+  try {
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    process.env.AG_CDP_PORT = String(server.address().port);
+    const hostCfg = path.join(dir, 'host-config.json');
+    fs.writeFileSync(hostCfg, JSON.stringify({ plugins: { 'agy-claude-studio': { enabled: true } } }), 'utf8');
+
+    const fakeGuard = {
+      checkDrift: () => driftedFlag,
+      canWriteConfig: () => !driftedFlag,
+      isDrifted: () => driftedFlag,
+      getStatus: () => ({ drifted: driftedFlag, reason: driftedFlag ? 'backend_file_changed' : '' }),
+    };
+
+    ctrl = await watcherCore.startWatchController({
+      mode: 'test-drift',
+      stateDir: dir,
+      logFile: path.join(dir, 'watch.log'),
+      antigravityConfigPath: hostCfg,
+      watchHostExit: false,
+      installWatchdog: false,
+      enableConsole: false,
+      tickIntervalMs: 60000,
+      generationGuard: fakeGuard,
+    });
+
+    assert.equal(driftedFlag, true);
+    assert.equal(ctrl.getAttachedCount(), 0, 'drifted attach must not remain attached');
+    assert.equal(removeExprCount, 0, 'drift paused branch must NEVER execute REMOVE_EXPRESSION');
+    const removedIds = cdpEvents
+      .filter((e) => e.method === 'Page.removeScriptToEvaluateOnNewDocument')
+      .map((e) => e.id);
+    assert.ok(removedIds.includes('drift-boot-1'), 'registered bootstrap script must be unregistered');
+    // Wait briefly for socket close event propagation
+    for (let i = 0; i < 20 && !sessionClosed; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sessionClosed, true, 'CDP session must close cleanly on drift pause');
+  } finally {
+    if (ctrl) await ctrl.stop({ removeFromPages: false }).catch(() => {});
+    if (prevPortEnv === undefined) delete process.env.AG_CDP_PORT;
+    else process.env.AG_CDP_PORT = prevPortEnv;
+    for (const s of sockets) s.destroy();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('ZIP rollback integrity: clean rollback returns to ready while incomplete rollback locks into restart_required', async () => {
@@ -1369,4 +1600,26 @@ test('Studio UI persistent pending-restart banner renders in all 5 locales, lock
   vm.runInContext('renderPendingRestartState()', ctx);
   assert.equal(dynEditBtn.disabled, true);
   assert.equal(dynEditBtn.getAttribute('aria-disabled'), 'true');
+
+  // P2-4: Async sync buttons stay disabled after finally when restart_required engages mid-flight
+  vm.runInContext(`
+    upgradeState = { phase: 'ready', runningVersion: '2.6.0', installedVersion: '2.6.0', restartRequired: false, updating: false };
+    document.getElementById('btn-sync-i18n-pack').disabled = false;
+    document.getElementById('btn-reset-i18n-pack').disabled = false;
+    document.getElementById('btn-sync-compat').disabled = false;
+  `, ctx);
+  await vm.runInContext(`triggerSyncI18nPack('zh-CN')`, ctx);
+  assert.equal(elements.get('btn-sync-i18n-pack').disabled, true, 'btn-sync-i18n-pack stays disabled after restart_required');
+  vm.runInContext(`
+    upgradeState = { phase: 'ready', runningVersion: '2.6.0', installedVersion: '2.6.0', restartRequired: false, updating: false };
+    document.getElementById('btn-reset-i18n-pack').disabled = false;
+  `, ctx);
+  await vm.runInContext(`triggerResetI18nPack('zh-CN')`, ctx);
+  assert.equal(elements.get('btn-reset-i18n-pack').disabled, true, 'btn-reset-i18n-pack stays disabled after restart_required');
+  vm.runInContext(`
+    upgradeState = { phase: 'ready', runningVersion: '2.6.0', installedVersion: '2.6.0', restartRequired: false, updating: false };
+    document.getElementById('btn-sync-compat').disabled = false;
+  `, ctx);
+  await vm.runInContext(`triggerSyncCompat()`, ctx);
+  assert.equal(elements.get('btn-sync-compat').disabled, true, 'btn-sync-compat stays disabled after restart_required');
 });

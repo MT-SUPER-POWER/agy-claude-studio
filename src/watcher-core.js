@@ -357,7 +357,11 @@ async function startWatchController(options = {}) {
         // stop() may already be retiring this session; let that cleanup finish.
         if (!stopped) {
           session.onClose = null;
-          await retirePageScripts(entry);
+          if (generationGuard.isDrifted()) {
+            await unregisterPageScripts(entry);
+          } else {
+            await retirePageScripts(entry);
+          }
           session.close();
           attached.delete(page.id);
         }

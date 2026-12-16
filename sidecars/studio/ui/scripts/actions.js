@@ -503,6 +503,10 @@
     }
 
     async function triggerSyncI18nPack(targetLang, triggerBtn) {
+      if (typeof isRestartRequiredState === 'function' && isRestartRequiredState()) {
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return;
+      }
       const langToSync = typeof targetLang === 'string' && targetLang ? targetLang : (currentConfig?.language || 'zh-CN');
       const btn = triggerBtn || document.getElementById('btn-sync-i18n-pack');
       if (btn) btn.disabled = true;
@@ -511,6 +515,7 @@
           body: JSON.stringify({ lang: langToSync }),
         });
         const data = await res.json();
+        if (handleUpgradeGuardResponse(data)) return;
         const t = getT();
         if (!res.ok || !data?.ok) {
           throw new Error(data?.error || 'Error');
@@ -527,10 +532,15 @@
         showToast(getT().i18nPackSyncFail(err.message));
       } finally {
         if (btn) btn.disabled = false;
+        if (typeof renderPendingRestartState === 'function') renderPendingRestartState();
       }
     }
 
     async function triggerResetI18nPack(targetLang, triggerBtn) {
+      if (typeof isRestartRequiredState === 'function' && isRestartRequiredState()) {
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return;
+      }
       const langToReset = typeof targetLang === 'string' && targetLang ? targetLang : (currentConfig?.language || 'zh-CN');
       const btn = triggerBtn || document.getElementById('btn-reset-i18n-pack');
       if (btn) btn.disabled = true;
@@ -539,6 +549,7 @@
           body: JSON.stringify({ lang: langToReset }),
         });
         const data = await res.json();
+        if (handleUpgradeGuardResponse(data)) return;
         if (!res.ok || !data?.ok) {
           throw new Error(data?.error || 'Error');
         }
@@ -548,15 +559,21 @@
         showToast(getT().i18nPackSyncFail(err.message));
       } finally {
         if (btn) btn.disabled = false;
+        if (typeof renderPendingRestartState === 'function') renderPendingRestartState();
       }
     }
 
     async function triggerSyncCompat() {
+      if (typeof isRestartRequiredState === 'function' && isRestartRequiredState()) {
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return;
+      }
       const btn = document.getElementById('btn-sync-compat');
       if (btn) btn.disabled = true;
       try {
         const res = await apiFetch('/api/sync-i18n-compat', {});
         const data = await res.json();
+        if (handleUpgradeGuardResponse(data)) return;
         const t = getT();
         if (!res.ok || !data?.ok) {
           throw new Error(data?.error || 'Error');
@@ -571,6 +588,7 @@
         showToast(getT().compatSyncFail(err.message));
       } finally {
         if (btn) btn.disabled = false;
+        if (typeof renderPendingRestartState === 'function') renderPendingRestartState();
       }
     }
 
