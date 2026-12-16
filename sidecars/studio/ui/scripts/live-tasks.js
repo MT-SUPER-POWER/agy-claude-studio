@@ -543,11 +543,14 @@
             showToast(c.btwDraftToast || c.btwFailedToast, 'err');
           } else {
             showToast(c.btwFailedToast, 'err');
+            if (reason === 'side_question_not_found') {
+              void loadLiveTasks({ fresh: true });
+            }
           }
           return;
         }
         setTimeout(() => {
-          loadLiveTasks().catch(() => {});
+          loadLiveTasks({ fresh: true }).catch(() => {});
         }, 350);
       } catch {
         showToast(c.btwFailedToast, 'err');

@@ -88,15 +88,27 @@ async function collectSortedCdpCandidates(cdpClient = cdp, preferredConversation
   return all;
 }
 
-const SIDE_QUESTIONS_CACHE_TTL_MS = 4500;
+const SIDE_QUESTIONS_CACHE_TTL_MS = 1500;
 const sideQuestionsCache = new Map();
 const sideQuestionsInFlight = new Map();
 let sideQuestionsCacheGen = 0;
 
-function clearSideQuestionsCache() {
+function invalidateSideQuestionsCache(conversationId = '') {
+  const reqId = String(conversationId || '').trim();
   sideQuestionsCacheGen += 1;
-  sideQuestionsCache.clear();
-  sideQuestionsInFlight.clear();
+  if (!reqId) {
+    sideQuestionsCache.clear();
+    sideQuestionsInFlight.clear();
+    return;
+  }
+  sideQuestionsCache.delete(reqId);
+  sideQuestionsInFlight.delete(reqId);
+  sideQuestionsCache.delete('');
+  sideQuestionsInFlight.delete('');
+}
+
+function clearSideQuestionsCache() {
+  invalidateSideQuestionsCache('');
 }
 
 async function queryHostSideQuestionsUncached(reqId, cdpClient) {
@@ -124,37 +136,55 @@ async function queryHostSideQuestionsUncached(reqId, cdpClient) {
 
 async function queryHostSideQuestions(
   preferredConversationId = '',
-  { cdpClient = cdp, cacheTtlMs = SIDE_QUESTIONS_CACHE_TTL_MS, forceRefresh = false } = {}
+  {
+    cdpClient = cdp,
+    cacheTtlMs = SIDE_QUESTIONS_CACHE_TTL_MS,
+    forceRefresh = false,
+    cacheVersion = '',
+    onCacheHit = null,
+    useCache: useCacheOpt,
+  } = {}
 ) {
   const reqId = String(preferredConversationId || '').trim();
-  const useCache = cdpClient === cdp && Number(cacheTtlMs) > 0;
+  const version = String(cacheVersion || '');
+  const useCache = (useCacheOpt === undefined ? cdpClient === cdp : Boolean(useCacheOpt)) && Number(cacheTtlMs) > 0;
   if (!useCache) {
     return queryHostSideQuestionsUncached(reqId, cdpClient);
   }
   const now = Date.now();
   if (!forceRefresh) {
     const cached = sideQuestionsCache.get(reqId);
-    if (reqId && cached && now < cached.expiresAt) {
+    if (reqId && cached && now < cached.expiresAt && (!version || cached.version === version)) {
+      if (typeof onCacheHit === 'function') onCacheHit();
       return cached.value;
     }
     const pending = sideQuestionsInFlight.get(reqId);
-    if (pending) return pending;
+    if (pending && (!version || pending.version === version)) {
+      if (typeof onCacheHit === 'function') onCacheHit();
+      return pending.promise;
+    }
+  } else {
+    sideQuestionsCacheGen += 1;
+    if (reqId) sideQuestionsCache.delete(reqId);
+    sideQuestionsInFlight.delete(reqId);
   }
   const gen = sideQuestionsCacheGen;
+  const entry = { version, promise: null };
   const job = queryHostSideQuestionsUncached(reqId, cdpClient)
     .then((res) => {
       if (reqId && gen === sideQuestionsCacheGen) {
         if (sideQuestionsCache.size >= 24) sideQuestionsCache.clear();
-        sideQuestionsCache.set(reqId, { value: res, expiresAt: Date.now() + Number(cacheTtlMs) });
+        sideQuestionsCache.set(reqId, { value: res, expiresAt: Date.now() + Number(cacheTtlMs), version });
       }
       return res;
     })
     .finally(() => {
-      if (sideQuestionsInFlight.get(reqId) === job) {
+      if (sideQuestionsInFlight.get(reqId) === entry) {
         sideQuestionsInFlight.delete(reqId);
       }
     });
-  sideQuestionsInFlight.set(reqId, job);
+  entry.promise = job;
+  sideQuestionsInFlight.set(reqId, entry);
   return job;
 }
 
@@ -265,6 +295,8 @@ async function getLiveTasksCdpFallback(cdpClient = cdp) {
 }
 
 export {
+  SIDE_QUESTIONS_CACHE_TTL_MS,
+  invalidateSideQuestionsCache,
   openUsageMonitorPaneInHost,
   showScriptOutputInHostChat,
   queryHostSideQuestions,
