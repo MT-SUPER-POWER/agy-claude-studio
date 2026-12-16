@@ -952,8 +952,22 @@
     return { cssVariables, count };
   }
 
+  function shouldBridgeHostTheme() {
+    if (runtime.destroyed) return false;
+    return getEffectivePalette() === 'host' || runtime.cfg?.paletteFollowSystem === true;
+  }
+
   function buildHostThemeBridgeSnapshot() {
-    if (runtime.destroyed || getEffectivePalette() !== 'host') return null;
+    if (!shouldBridgeHostTheme()) return null;
+    const resolvedPalette = getEffectivePalette();
+    if (resolvedPalette !== 'host') {
+      const hostTheme = readExplicitHostThemeHint() || (resolvedPalette.endsWith('-dark') ? 'dark' : 'light');
+      return {
+        hostTheme,
+        cssVariables: undefined,
+        sig: `hint|${hostTheme}`,
+      };
+    }
     const collected = readHostThemeCssVariables();
     if (!collected) return null;
     const hostTheme = readExplicitHostThemeHint();
@@ -986,11 +1000,7 @@
   }
 
   function syncStudioIframeHostTheme(iframe, { force = false, snapshot = null } = {}) {
-    if (runtime.destroyed || !iframe) return false;
-    if (getEffectivePalette() !== 'host') {
-      if (iframe._agCsPostedThemeSig) iframe._agCsPostedThemeSig = '';
-      return false;
-    }
+    if (!shouldBridgeHostTheme() || !iframe) return false;
     try {
       const slot = typeof iframe.closest === 'function' ? iframe.closest('[data-testid="sidecar-iframe-slot"]') : null;
       if (!slot) return false;
@@ -1016,14 +1026,12 @@
       if (!snap) return false;
       if (!force && iframe._agCsPostedThemeSig === snap.sig) return false;
       iframe._agCsPostedThemeSig = snap.sig;
-      win.postMessage(
-        {
-          type: 'ag-cs:host-theme',
-          hostTheme: snap.hostTheme,
-          cssVariables: snap.cssVariables,
-        },
-        targetOrigin
-      );
+      const payload = {
+        type: 'ag-cs:host-theme',
+        hostTheme: snap.hostTheme,
+      };
+      if (snap.cssVariables) payload.cssVariables = snap.cssVariables;
+      win.postMessage(payload, targetOrigin);
       return true;
     } catch {
       return false;
@@ -1040,7 +1048,7 @@
       if (!iframe.isConnected) detachHostFocusIframe(iframe);
     }
     for (const iframe of iframes) bindHostFocusIframe(iframe);
-    if (getEffectivePalette() !== 'host') {
+    if (!shouldBridgeHostTheme()) {
       for (let i = 0; i < iframes.length; i += 1) {
         if (iframes[i]?._agCsPostedThemeSig) iframes[i]._agCsPostedThemeSig = '';
       }
@@ -1089,11 +1097,15 @@
     if (runtime.destroyed) return;
     const html = document.documentElement;
     const nextHostTheme = detectHostTheme();
-    if (html && html.getAttribute('data-ag-cs-host-theme') !== nextHostTheme) {
+    const nextPalette = getEffectivePalette();
+    if (html && (
+      html.getAttribute('data-ag-cs-host-theme') !== nextHostTheme ||
+      html.getAttribute('data-ag-cs-palette') !== nextPalette
+    )) {
       applyRootAttrs();
       return;
     }
-    if (getEffectivePalette() === 'host') {
+    if (shouldBridgeHostTheme()) {
       syncAllStudioIframesHostTheme();
     }
   }
@@ -1273,7 +1285,7 @@
     if (runtime.destroyed || !ev || !ev.data || typeof ev.data !== 'object') return;
     if (ev.data.type !== 'ag-cs:request-host-theme') return;
     if (!ev.source || ev.source === window) return;
-    if (getEffectivePalette() !== 'host') return;
+    if (!shouldBridgeHostTheme()) return;
     const iframes = findAllStudioSidecarIframes();
     for (let i = 0; i < iframes.length; i += 1) {
       const iframe = iframes[i];

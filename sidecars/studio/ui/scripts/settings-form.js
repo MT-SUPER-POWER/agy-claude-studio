@@ -179,6 +179,8 @@
     }
 
     function getSelectCurrentValue(key, cfg) {
+      if (key === 'palette') return paletteFamily(cfg.palette);
+      if (key === 'paletteMode') return paletteMode(cfg.palette, cfg.paletteFollowSystem);
       if (key === 'compactPreset') return cfg.compactPreset || 'clean';
       if (key === 'stepTimelineStyle') return cfg.stepTimelineStyle || 'card';
       if (key === 'footerLayout') return cfg.footerLayout === 'centered' ? 'centered' : 'compact';
@@ -281,6 +283,41 @@
         row.appendChild(sel);
       }
       return row;
+    }
+
+    // Keep the existing fixed palette IDs in config. Following the system never
+    // overwrites the user's manual appearance, even while changing families.
+    function appendPaletteRows(body, cfg, t, statsOn) {
+      const native = cfg.palette === 'host';
+      const paletteId = (family, mode) => family !== 'host' && mode === 'dark' ? family + '-dark' : family;
+      body.appendChild(buildStandardRow('palette', cfg, t, statsOn, {
+        hideDesc: !native,
+        onSelect: family => {
+          const latest = getEffectiveConfig();
+          const mode = latest.palette === 'host' ? document.documentElement.getAttribute('data-theme') : paletteMode(latest.palette);
+          const next = paletteId(family, mode);
+          if (next !== latest.palette) void saveOne('palette', next);
+        },
+      }));
+      if (native) return;
+      body.appendChild(buildStandardRow('paletteMode', cfg, t, statsOn, {
+        onSelect: mode => {
+          const latest = getEffectiveConfig();
+          if (latest.palette === 'host') return;
+          const currentMode = paletteMode(latest.palette, latest.paletteFollowSystem);
+          if (mode === currentMode) return;
+          if (mode === 'system') {
+            void saveMany({ paletteFollowSystem: true }, 'paletteMode');
+            return;
+          }
+          if (mode === 'light' || mode === 'dark') {
+            void saveMany({
+              palette: paletteId(paletteFamily(latest.palette), mode),
+              paletteFollowSystem: false,
+            }, 'paletteMode');
+          }
+        },
+      }));
     }
 
     let activeRiskModalTrigger = null;
@@ -1021,6 +1058,11 @@
             } else {
               body.appendChild(mainRow);
             }
+            continue;
+          }
+
+          if (key === 'palette') {
+            appendPaletteRows(body, cfg, t, statsOn);
             continue;
           }
 

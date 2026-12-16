@@ -8,11 +8,21 @@
   <script id="studio-first-paint">
     (() => {
       const root = document.documentElement;
-      const palette = root.getAttribute('data-initial-palette');
+      let palette = root.getAttribute('data-initial-palette');
       let theme;
       if (palette !== 'host') {
+        if (root.getAttribute('data-initial-follow-system') === '1') {
+          try { theme = sessionStorage.getItem('agCsStudioHostScheme'); } catch {}
+          if (theme === 'dark' || theme === 'light') {
+            root.setAttribute('data-initial-host-theme', theme);
+          } else {
+            theme = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          }
+          palette = palette.replace(/-dark$/, '') + (theme === 'dark' ? '-dark' : '');
+        } else {
+          theme = palette.endsWith('-dark') ? 'dark' : 'light';
+        }
         root.setAttribute('data-palette', palette);
-        theme = palette.endsWith('-dark') ? 'dark' : 'light';
       } else {
         // Per-window hint only; never persist conversation IDs, content or host CSS.
         try { theme = sessionStorage.getItem('agCsStudioHostScheme'); } catch {}

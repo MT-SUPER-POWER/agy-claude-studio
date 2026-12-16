@@ -11,7 +11,9 @@
       if (data?.config) currentConfig = data.config;
       if (typeof afterApply === 'function') afterApply();
       syncHostThemeAttr();
-      if (currentConfig?.palette === 'host') requestHostThemeFromParent();
+      if (currentConfig?.palette === 'host' || currentConfig?.paletteFollowSystem === true) {
+        requestHostThemeFromParent();
+      }
       renderStaticChrome();
       if (myEpoch === configSaveEpoch) {
         renderForm(currentConfig, { force: true, preserveCompactDraft: toastKey === 'smartRenameMenu' });
@@ -209,6 +211,8 @@
         applyHostCssVariables(cssVars, { trackBridged: false, clearBridgedOwnership: true });
       }
       const bg = typeof rawBg === 'string' ? rawBg.trim().slice(0, 64) : undefined;
+      const lum = bg && typeof parseColorLuminance === 'function' ? parseColorLuminance(bg) : null;
+      if (lum !== null) lastHostThemeHint = lum < 140 ? 'dark' : 'light';
       syncHostThemeAttr(bg);
       if (typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => syncHostThemeAttr());
@@ -226,6 +230,7 @@
       const rawBg = cssVars?.['--background'];
       if (rawBg !== undefined && typeof rawBg !== 'string') return;
       if (rawHint === 'dark' || rawHint === 'light') {
+        lastBridgedHostThemeHint = rawHint;
         lastHostThemeHint = rawHint;
       }
       if (cssVars && typeof applyHostCssVariables === 'function') {

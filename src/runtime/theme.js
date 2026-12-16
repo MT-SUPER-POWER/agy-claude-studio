@@ -51,8 +51,42 @@
     return 'obsidian';
   }
 
+  let systemPaletteQuery = null;
+  function syncSystemPaletteListener() {
+    const enabled = !destroyed && runtime.cfg?.paletteFollowSystem === true && runtime.cfg.palette !== 'host';
+    if (enabled && !systemPaletteQuery && typeof window.matchMedia === 'function') {
+      systemPaletteQuery = window.matchMedia('(prefers-color-scheme: dark)');
+      systemPaletteQuery?.addEventListener?.('change', scheduleSync);
+    } else if (!enabled && systemPaletteQuery) {
+      systemPaletteQuery.removeEventListener?.('change', scheduleSync);
+      systemPaletteQuery = null;
+    }
+  }
+
+  function readExplicitHostTheme() {
+    const b = document.body?.classList;
+    const h = document.documentElement?.classList;
+    if (b?.contains('theme-light') || b?.contains('light-theme') || b?.contains('light')) return 'light';
+    if (b?.contains('theme-dark') || b?.contains('dark') || b?.contains('dark-theme')) return 'dark';
+    if (h?.contains('theme-light') || h?.contains('light-theme') || h?.contains('light')) return 'light';
+    if (h?.contains('theme-dark') || h?.contains('dark') || h?.contains('dark-theme')) return 'dark';
+    const bTheme = String(document.body?.getAttribute?.('data-theme') || '').trim().toLowerCase();
+    if (bTheme === 'light' || bTheme === 'dark') return bTheme;
+    const hTheme = String(document.documentElement?.getAttribute?.('data-theme') || '').trim().toLowerCase();
+    if (hTheme === 'light' || hTheme === 'dark') return hTheme;
+    return '';
+  }
+
   function getEffectivePalette() {
-    return normalizePaletteId(runtime.cfg && runtime.cfg.palette);
+    const palette = normalizePaletteId(runtime.cfg?.palette);
+    if (palette === 'host' || runtime.cfg?.paletteFollowSystem !== true) return palette;
+    const hostTheme = readExplicitHostTheme();
+    const isDark = hostTheme
+      ? hostTheme === 'dark'
+      : systemPaletteQuery
+        ? systemPaletteQuery.matches
+        : typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    return palette.replace(/-dark$/, '') + (isDark ? '-dark' : '');
   }
 
   function getPaletteDisplayName(val, lang) {
@@ -344,13 +378,7 @@
   }
 
   function detectHostTheme() {
-    const b = document.body?.classList;
-    const h = document.documentElement?.classList;
-    if (b?.contains('theme-light') || b?.contains('light-theme') || b?.contains('light')) return 'light';
-    if (b?.contains('theme-dark') || b?.contains('dark') || b?.contains('dark-theme')) return 'dark';
-    if (h?.contains('theme-light') || h?.contains('light-theme') || h?.contains('light')) return 'light';
-    if (h?.contains('theme-dark') || h?.contains('dark') || h?.contains('dark-theme')) return 'dark';
-    return 'dark';
+    return readExplicitHostTheme() || 'dark';
   }
 
   function isDarkTheme() {
@@ -734,6 +762,7 @@
       const has = typeof html.hasAttribute === 'function' ? html.hasAttribute(name) : html.getAttribute(name) !== null;
       if (has) html.removeAttribute(name);
     };
+    syncSystemPaletteListener();
     applyPeriodicOverride(runtime.cfg.periodicOverride || null);
     const palette = getEffectivePalette();
     const lang = getLang();
@@ -902,7 +931,7 @@
     cancelAnimationFrame, snapshotWaiters, saveSetting, getLang, uiText, fmtBucketReset,
     detectHostTheme, isDarkTheme, cleanupLegacyAuroraArtifacts, effortCutCache,
     invalidateEffortCutCache, cancelPendingEffortBadgeRaf, isEffortSliderEnabled,
-    syncWindowsTitleBarOverlay, onWindowFocusTitleBar, applyRootAttrs,
+    syncWindowsTitleBarOverlay, onWindowFocusTitleBar, applyRootAttrs, syncSystemPaletteListener,
     get lastStandardModelMeta() { return lastStandardModelMeta; },
     get destroyed() { return destroyed; },
     set destroyed(value) { destroyed = value; },
