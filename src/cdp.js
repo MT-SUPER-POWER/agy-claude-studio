@@ -642,9 +642,19 @@ function resolveExtraI18nOptOutSelectors(config = {}, pluginDataDir = PLUGIN_DAT
   );
 }
 
+let pinnedPeriodicSync = null;
+try {
+  pinnedPeriodicSync = require('./periodic-sync.js');
+} catch {}
+
+let pinnedI18nSync = null;
+try {
+  pinnedI18nSync = require('./i18n-sync.js');
+} catch {}
+
 function readPeriodicOverride(pluginDataDir = PLUGIN_DATA_DIR || STATE_DIR) {
   try {
-    const periodicSync = require('./periodic-sync.js');
+    const periodicSync = pinnedPeriodicSync || require('./periodic-sync.js');
     return periodicSync.readPeriodicOverride(pluginDataDir);
   } catch {
     return null;
@@ -653,7 +663,7 @@ function readPeriodicOverride(pluginDataDir = PLUGIN_DATA_DIR || STATE_DIR) {
 
 function readCloudLocalePackOverride(lang, pluginDataDir = PLUGIN_DATA_DIR || STATE_DIR) {
   try {
-    const i18nSync = require('./i18n-sync.js');
+    const i18nSync = pinnedI18nSync || require('./i18n-sync.js');
     return i18nSync.readCloudLocalePackOverride(lang, pluginDataDir);
   } catch {
     return null;
@@ -665,7 +675,13 @@ async function syncRemoteI18nCompat({
   pluginDataDir = PLUGIN_DATA_DIR,
   fetchFn = typeof fetch === 'function' ? fetch : null,
   timeoutMs = 8000,
+  canCommit = null,
 } = {}) {
+  if (typeof canCommit === 'function' && !canCommit()) {
+    const err = new Error('restart_required');
+    err.code = 'RESTART_REQUIRED';
+    throw err;
+  }
   if (!fetchFn) throw new Error('fetch is unavailable');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -681,6 +697,11 @@ async function syncRemoteI18nCompat({
     }
     const parsed = parseI18nCompatJson(await res.json());
     if (!parsed) throw new Error('Invalid i18n-compat.json payload');
+    if (typeof canCommit === 'function' && !canCommit()) {
+      const err = new Error('restart_required');
+      err.code = 'RESTART_REQUIRED';
+      throw err;
+    }
     if (pluginDataDir) {
       const target = path.join(pluginDataDir, 'i18n-compat-remote.json');
       atomicWriteFileSync(target, JSON.stringify(parsed, null, 2) + '\n');
@@ -715,8 +736,14 @@ function ensureMigratedPluginConfig({
     try {
       if (!fs.existsSync(cand)) continue;
       const raw = fs.readFileSync(cand, 'utf8');
-      const { config: upgraded } = upgradePersistedConfig(parseJsonText(raw));
-      atomicWriteFileSync(configFile, JSON.stringify(upgraded, null, 2) + '\n');
+      const parsed = parseJsonText(raw);
+      if (isFutureConfigSchema(parsed)) return false;
+      const { config: upgraded } = upgradePersistedConfig(parsed);
+      const persisted = {
+        ...extractUnknownConfigKeys(parsed, { excludeLegacy: true }),
+        ...upgraded,
+      };
+      atomicWriteFileSync(configFile, JSON.stringify(persisted, null, 2) + '\n');
       return true;
     } catch {
       // try next candidate
@@ -773,7 +800,7 @@ function updateConfigSetting(key, value, configPath = CONFIG_FILE) {
   const raw = readRawConfigObject(configPath);
   if (isFutureConfigSchema(raw)) return false;
   backupCorruptConfig(configPath);
-  const unknownExtras = extractUnknownConfigKeys(raw);
+  const unknownExtras = extractUnknownConfigKeys(raw, { excludeLegacy: true });
   const next = { ...unknownExtras, ...readConfig(configPath), [key]: value };
   writeFileAtomic(configPath, JSON.stringify(next, null, 2) + '\n');
   return true;
@@ -784,7 +811,9 @@ function resetConfigFile(configPath = CONFIG_FILE) {
   if (isFutureConfigSchema(raw)) {
     return { ok: false, reason: 'future_config_schema' };
   }
-  atomicWriteFileSync(configPath, JSON.stringify(DEFAULT_CONFIG, null, 2) + '\n');
+  const unknownExtras = extractUnknownConfigKeys(raw, { excludeLegacy: true });
+  const next = { ...unknownExtras, ...DEFAULT_CONFIG };
+  atomicWriteFileSync(configPath, JSON.stringify(next, null, 2) + '\n');
   return { ok: true, config: readConfig(configPath) };
 }
 
@@ -796,17 +825,71 @@ const BACKEND_GENERATION_FILES = Object.freeze([
   'src/usage-core.js',
   'src/ui-runtime.js',
   'src/remove.js',
+  'src/ai-translate-core.js',
+  'src/periodic-sync.js',
+  'src/periodic-core.js',
+  'src/i18n-sync.js',
+  'src/i18n-locales.js',
+  'src/sidecar-core.js',
   'plugin/mcp-host.js',
 ]);
 
-function readManifestVersionSafe(filePath) {
+const PACKAGE_RUNTIME_MANIFEST_KEYS = Object.freeze([
+  'main',
+  'bin',
+  'type',
+  'exports',
+  'imports',
+  'scripts',
+  'dependencies',
+  'optionalDependencies',
+  'peerDependencies',
+  'engines',
+]);
+
+function readManifestRuntimeFingerprint(filePath, kind) {
   try {
     if (!fs.existsSync(filePath)) return null;
     const parsed = parseJsonText(fs.readFileSync(filePath, 'utf8'));
-    return typeof parsed?.version === 'string' && parsed.version.trim() ? parsed.version.trim() : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '__invalid__';
+    if (kind === 'plugin') {
+      const copy = { ...parsed };
+      delete copy.version;
+      return JSON.stringify(copy);
+    }
+    const picked = {};
+    for (const k of PACKAGE_RUNTIME_MANIFEST_KEYS) {
+      picked[k] = parsed[k] ?? null;
+    }
+    return JSON.stringify(picked);
   } catch {
-    return null;
+    return '__invalid__';
   }
+}
+
+function listFilesSortedSafe(dirPath, predicate) {
+  if (!fs.existsSync(dirPath)) return null;
+  const out = [];
+  const visit = (cur, prefix) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        visit(full, rel);
+      } else if (ent.isFile() && (!predicate || predicate(rel))) {
+        out.push(rel.toLowerCase());
+      }
+    }
+  };
+  visit(dirPath, '');
+  out.sort();
+  return out.join('\n');
 }
 
 const crypto = require('crypto');
@@ -828,14 +911,20 @@ function createBackendGenerationGuard({
   const resolvedRoot = path.resolve(rootDir);
   const pkgPath = path.join(resolvedRoot, 'package.json');
   const pluginPath = path.join(resolvedRoot, 'plugin.json');
-  const startupPkgVersion = readManifestVersionSafe(pkgPath);
-  const startupPluginVersion = readManifestVersionSafe(pluginPath);
+  const startupPkgFingerprint = readManifestRuntimeFingerprint(pkgPath, 'package');
+  const startupPluginFingerprint = readManifestRuntimeFingerprint(pluginPath, 'plugin');
   const startupFileHashes = new Map();
   for (const rel of BACKEND_GENERATION_FILES) {
     const abs = path.join(resolvedRoot, rel);
     const hash = hashFileContentSafe(abs);
     if (hash !== null) startupFileHashes.set(rel, hash);
   }
+  const runtimeDir = path.join(resolvedRoot, 'src', 'runtime');
+  const stylesDir = path.join(resolvedRoot, 'src', 'styles');
+  const studioUiDir = path.join(resolvedRoot, 'sidecars', 'studio', 'ui');
+  const startupRuntimeMembers = listFilesSortedSafe(runtimeDir, (r) => r.toLowerCase().endsWith('.js'));
+  const startupStyleMembers = listFilesSortedSafe(stylesDir, (r) => r.toLowerCase().endsWith('.css'));
+  const startupStudioUiMembers = listFilesSortedSafe(studioUiDir);
   const knownSrcParts = new Set([
     ...RUNTIME_PARTS.map((p) => String(p).replace(/\\/g, '/').toLowerCase()),
     ...STYLE_PARTS.map((p) => String(p).replace(/\\/g, '/').toLowerCase()),
@@ -843,27 +932,38 @@ function createBackendGenerationGuard({
 
   let drifted = false;
   let driftReason = '';
-  let detectedVersion = startupPkgVersion || startupPluginVersion || startupVersion;
+  let detectedVersion = startupVersion;
 
-  function markDrifted(reason, nextVer = null) {
+  function readAnyDiskVersion() {
+    for (const p of [pkgPath, pluginPath]) {
+      try {
+        if (!fs.existsSync(p)) continue;
+        const parsed = parseJsonText(fs.readFileSync(p, 'utf8'));
+        if (typeof parsed?.version === 'string' && parsed.version.trim()) return parsed.version.trim();
+      } catch {}
+    }
+    return startupVersion;
+  }
+
+  function markDrifted(reason) {
     if (!drifted) {
       drifted = true;
       driftReason = reason;
     }
-    if (nextVer) detectedVersion = nextVer;
+    detectedVersion = readAnyDiskVersion();
     return true;
   }
 
   function checkDrift({ changedFilename = '' } = {}) {
     if (drifted) return true;
 
-    const curPkgVer = readManifestVersionSafe(pkgPath);
-    if (curPkgVer !== null && ((startupPkgVersion !== null && curPkgVer !== startupPkgVersion) || (startupPkgVersion === null && curPkgVer !== startupVersion))) {
-      return markDrifted('version_changed', curPkgVer);
+    const curPkgFp = readManifestRuntimeFingerprint(pkgPath, 'package');
+    if (curPkgFp !== startupPkgFingerprint) {
+      return markDrifted('manifest_runtime_changed');
     }
-    const curPluginVer = readManifestVersionSafe(pluginPath);
-    if (curPluginVer !== null && ((startupPluginVersion !== null && curPluginVer !== startupPluginVersion) || (startupPluginVersion === null && curPluginVer !== startupVersion))) {
-      return markDrifted('version_changed', curPluginVer);
+    const curPluginFp = readManifestRuntimeFingerprint(pluginPath, 'plugin');
+    if (curPluginFp !== startupPluginFingerprint) {
+      return markDrifted('manifest_runtime_changed');
     }
 
     const normChanged = String(changedFilename || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
@@ -896,6 +996,25 @@ function createBackendGenerationGuard({
       }
     }
 
+    // Check newly added backend files that did not exist at startup.
+    for (const rel of BACKEND_GENERATION_FILES) {
+      if (startupFileHashes.has(rel)) continue;
+      if (fs.existsSync(path.join(resolvedRoot, rel))) {
+        return markDrifted('backend_file_changed');
+      }
+    }
+
+    // Check manifest-listed part directory membership (added/removed files in runtime/styles/studio ui).
+    if (startupRuntimeMembers !== null && listFilesSortedSafe(runtimeDir, (r) => r.toLowerCase().endsWith('.js')) !== startupRuntimeMembers) {
+      return markDrifted('runtime_manifest_changed');
+    }
+    if (startupStyleMembers !== null && listFilesSortedSafe(stylesDir, (r) => r.toLowerCase().endsWith('.css')) !== startupStyleMembers) {
+      return markDrifted('runtime_manifest_changed');
+    }
+    if (startupStudioUiMembers !== null && listFilesSortedSafe(studioUiDir) !== startupStudioUiMembers) {
+      return markDrifted('runtime_manifest_changed');
+    }
+
     return false;
   }
 
@@ -915,7 +1034,7 @@ function createBackendGenerationGuard({
     getStatus: () => ({
       drifted,
       reason: driftReason,
-      startupVersion: startupPkgVersion || startupPluginVersion || startupVersion,
+      startupVersion,
       detectedVersion,
     }),
   };

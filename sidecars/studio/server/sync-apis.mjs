@@ -40,23 +40,26 @@ const remoteLocaleManifestCache = createRemoteLocaleManifestCache(() => i18nSync
 async function syncPeriodicElementsApi({
   fetchFn = typeof fetch === 'function' ? fetch : null,
   pluginDataDir = cdp.PLUGIN_DATA_DIR || cdp.STATE_DIR,
-  reinjectFn = () => injectOnce({ log: () => {} }),
+  reinjectFn = null,
   canCommit = null,
 } = {}) {
-  if (typeof canCommit === 'function' && !canCommit()) {
+  const isAllowed = () => typeof canCommit !== 'function' || Boolean(canCommit());
+  if (!isAllowed()) {
     return { ok: false, error: 'restart_required', reason: 'restart_required' };
   }
+  const runReinject = reinjectFn || (() => injectOnce({ log: () => {}, canCommit: isAllowed }));
   try {
     const syncRes = await periodicSync.syncAndSavePeriodicElements({
       pluginDataDir,
       fetchFn,
       timeoutMs: 25000,
+      canCommit: isAllowed,
     });
-    if (typeof canCommit === 'function' && !canCommit()) {
+    if (!isAllowed()) {
       return { ok: false, error: 'restart_required', reason: 'restart_required' };
     }
     try {
-      await reinjectFn();
+      await runReinject();
     } catch {}
     return {
       ok: true,
@@ -67,6 +70,9 @@ async function syncPeriodicElementsApi({
       updatedSymbols: syncRes.updatedSymbols,
     };
   } catch (err) {
+    if (err?.code === 'RESTART_REQUIRED' || err?.message === 'restart_required') {
+      return { ok: false, error: 'restart_required', reason: 'restart_required' };
+    }
     return {
       ok: false,
       error: err?.message || 'periodic_sync_failed',
@@ -77,25 +83,30 @@ async function syncPeriodicElementsApi({
 async function syncI18nCompatWhitelist({
   fetchFn = typeof fetch === 'function' ? fetch : null,
   pluginDataDir = cdp.PLUGIN_DATA_DIR,
-  reinjectFn = () => injectOnce({ log: () => {} }),
+  reinjectFn = null,
   canCommit = null,
 } = {}) {
-  if (typeof canCommit === 'function' && !canCommit()) {
+  const isAllowed = () => typeof canCommit !== 'function' || Boolean(canCommit());
+  if (!isAllowed()) {
     return { ok: false, error: 'restart_required', reason: 'restart_required' };
   }
+  const runReinject = reinjectFn || (() => injectOnce({ log: () => {}, canCommit: isAllowed }));
   try {
-    const syncRes = await cdp.syncRemoteI18nCompat({ fetchFn, pluginDataDir });
-    if (typeof canCommit === 'function' && !canCommit()) {
+    const syncRes = await cdp.syncRemoteI18nCompat({ fetchFn, pluginDataDir, canCommit: isAllowed });
+    if (!isAllowed()) {
       return { ok: false, error: 'restart_required', reason: 'restart_required' };
     }
     try {
-      await reinjectFn();
+      await runReinject();
     } catch {}
     return {
       ok: true,
       ...syncRes,
     };
   } catch (err) {
+    if (err?.code === 'RESTART_REQUIRED' || err?.message === 'restart_required') {
+      return { ok: false, error: 'restart_required', reason: 'restart_required' };
+    }
     if (err?.status === 404) {
       const local = cdp.readI18nCompatData(pluginDataDir);
       return {
@@ -119,12 +130,14 @@ async function syncI18nPackApi({
   lang,
   fetchFn = typeof fetch === 'function' ? fetch : null,
   pluginDataDir = cdp.PLUGIN_DATA_DIR || cdp.STATE_DIR,
-  reinjectFn = () => injectOnce({ log: () => {} }),
+  reinjectFn = null,
   canCommit = null,
 } = {}) {
-  if (typeof canCommit === 'function' && !canCommit()) {
+  const isAllowed = () => typeof canCommit !== 'function' || Boolean(canCommit());
+  if (!isAllowed()) {
     return { ok: false, error: 'restart_required', reason: 'restart_required' };
   }
+  const runReinject = reinjectFn || (() => injectOnce({ log: () => {}, canCommit: isAllowed }));
   const cfg = cdp.readConfig();
   const targetLang = lang || cfg.language || 'zh-CN';
   const norm = i18nSync.normalizePackLang(targetLang);
@@ -141,19 +154,23 @@ async function syncI18nPackApi({
       pluginDataDir,
       fetchFn,
       userAgent: `agy-claude-studio/${cdp.PLUGIN_VERSION}`,
+      canCommit: isAllowed,
     });
-    if (typeof canCommit === 'function' && !canCommit()) {
+    if (!isAllowed()) {
       return { ok: false, error: 'restart_required', reason: 'restart_required' };
     }
     remoteLocaleManifestCache.recordSuccess(syncRes.remoteManifest);
     try {
-      await reinjectFn();
+      await runReinject();
     } catch {}
     return {
       ok: true,
       ...syncRes,
     };
   } catch (err) {
+    if (err?.code === 'RESTART_REQUIRED' || err?.message === 'restart_required') {
+      return { ok: false, error: 'restart_required', reason: 'restart_required' };
+    }
     if (err?.status === 404) {
       const local = i18nSync.getLocalePackStatus(norm, pluginDataDir);
       return {
@@ -173,27 +190,32 @@ async function syncI18nPackApi({
 async function resetI18nPackApi({
   lang,
   pluginDataDir = cdp.PLUGIN_DATA_DIR || cdp.STATE_DIR,
-  reinjectFn = () => injectOnce({ log: () => {} }),
+  reinjectFn = null,
   canCommit = null,
 } = {}) {
-  if (typeof canCommit === 'function' && !canCommit()) {
+  const isAllowed = () => typeof canCommit !== 'function' || Boolean(canCommit());
+  if (!isAllowed()) {
     return { ok: false, error: 'restart_required', reason: 'restart_required' };
   }
+  const runReinject = reinjectFn || (() => injectOnce({ log: () => {}, canCommit: isAllowed }));
   const cfg = cdp.readConfig();
   const targetLang = lang || cfg.language || 'zh-CN';
   const norm = i18nSync.normalizePackLang(targetLang);
+  if (!isAllowed()) {
+    return { ok: false, error: 'restart_required', reason: 'restart_required' };
+  }
   const res = i18nSync.resetLocalePack({ lang: targetLang, pluginDataDir });
   let switchedToLang = null;
   if (norm && !i18nSync.isBundledLang(norm) && cfg.language === norm) {
-    if (updateConfigSetting('language', 'zh-CN')) {
+    if (isAllowed() && updateConfigSetting('language', 'zh-CN')) {
       switchedToLang = 'zh-CN';
     }
   }
-  if (typeof canCommit === 'function' && !canCommit()) {
+  if (!isAllowed()) {
     return { ok: false, error: 'restart_required', reason: 'restart_required' };
   }
   try {
-    await reinjectFn();
+    await runReinject();
   } catch {}
   const nextCfg = cdp.readConfig();
   return {

@@ -20,7 +20,11 @@ const {
   REMOVE_EXPRESSION,
   createBackendGenerationGuard,
 } = cdpMod;
-const { applyPageScripts, retirePageScripts, handleThoughtTranslateBinding } = require('./inject');
+const { applyPageScripts, retirePageScripts, unregisterPageScripts, handleThoughtTranslateBinding } = require('./inject');
+let pinnedPeriodicSync = null;
+try {
+  pinnedPeriodicSync = require('./periodic-sync.js');
+} catch {}
 const {
   createSafeLogger,
   createIdleHostTracker,
@@ -149,14 +153,24 @@ async function startWatchController(options = {}) {
     configPath: CDP_CONFIG_FILE,
   });
   let driftLogged = false;
+  let driftUnregisterStarted = false;
+  function unregisterAttachedOnDrift() {
+    if (driftUnregisterStarted) return;
+    driftUnregisterStarted = true;
+    const activeEntries = Array.from(attached.values()).filter((e) => e && e.session && !e.session.closed);
+    if (activeEntries.length) {
+      void Promise.allSettled(activeEntries.map((e) => unregisterPageScripts(e)));
+    }
+  }
   function checkGenerationDrift(changedFilename = '') {
     if (!generationGuard.checkDrift({ changedFilename })) return false;
     if (!driftLogged) {
       driftLogged = true;
       const st = generationGuard.getStatus();
       logger.log(
-        `[*] 检测到后端版本变更 (${st.reason || 'drift'})，已冻结旧守护进程的配置写入与自动重注入，等待宿主重启`
+        `[*] 检测到后端版本变更 (${st.reason || 'drift'})，已冻结旧守护进程的配置写入与自动重注入并注销旧版注册脚本，等待宿主重启`
       );
+      unregisterAttachedOnDrift();
     }
     return true;
   }
@@ -196,6 +210,7 @@ async function startWatchController(options = {}) {
       configExpr,
       refreshOnly,
       enabled: () => !stopped && !generationGuard.isDrifted() && enabled(),
+      canCommit: () => !stopped && !checkGenerationDrift(),
       buildFreshExpr: () => {
         expr = cdpMod.buildInjectExpression(currentConfig);
         return expr;
@@ -234,6 +249,7 @@ async function startWatchController(options = {}) {
         if (name !== SETTING_BINDING || entry.retired) return;
         try {
           const msg = JSON.parse(payload);
+          if (msg?.action !== 'fileLinkAction' && checkGenerationDrift()) return;
           if (msg?.action === 'translateText') {
             await handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId);
             return;
@@ -275,11 +291,12 @@ async function startWatchController(options = {}) {
             periodicSyncInFlight = true;
             (async () => {
               try {
-                const periodicSync = require('./periodic-sync.js');
+                const periodicSync = pinnedPeriodicSync || require('./periodic-sync.js');
                 const dataDir = cdpMod.PLUGIN_DATA_DIR || cdpMod.STATE_DIR;
                 const syncRes = await periodicSync.syncAndSavePeriodicElements({
                   pluginDataDir: dataDir,
                   timeoutMs: 25000,
+                  canCommit: () => !stopped && !checkGenerationDrift(),
                 });
                 if (checkGenerationDrift()) return;
                 logger.log(

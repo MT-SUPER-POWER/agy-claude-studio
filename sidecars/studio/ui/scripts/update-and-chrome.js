@@ -566,10 +566,13 @@
         }
       }
       if (restartRequired) {
-        for (const containerId of ['sections', 'notify-section-body']) {
+        for (const containerId of ['sections', 'notify-section-body', 'scripts-list']) {
           const box = document.getElementById(containerId);
           if (!box || typeof box.querySelectorAll !== 'function') continue;
-          for (const ctrl of box.querySelectorAll('input, select, textarea, button.sub-seg-btn, button.custom-select-trigger, button.compact-preset-save, button.smart-rename-save')) {
+          const selector = containerId === 'scripts-list'
+            ? 'button[data-script-write="1"]'
+            : 'input, select, textarea, button.sub-seg-btn, button.custom-select-trigger, button.compact-preset-save, button.smart-rename-save';
+          for (const ctrl of box.querySelectorAll(selector)) {
             ctrl.disabled = true;
             ctrl.setAttribute?.('aria-disabled', 'true');
           }

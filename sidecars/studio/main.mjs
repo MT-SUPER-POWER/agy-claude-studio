@@ -102,7 +102,7 @@ function registerStudioApis(app, ResponseClass = globalThis.Response, options = 
   const upgradeState = options.upgradeState || createUpgradeState({ runningVersion: cdp.PLUGIN_VERSION });
   const htmlSnapshot = options.htmlSnapshot || null;
   const performSelfUpdateFn = options.performSelfUpdateFn || performStudioSelfUpdate;
-  const reinjectOnceFn = options.reinjectOnceFn || (() => injectOnce({ log: () => {} }));
+  const reinjectOnceFn = options.reinjectOnceFn || (({ canCommit: allow } = {}) => injectOnce({ log: () => {}, canCommit: allow }));
   const relaunchFn = options.relaunchFn || relaunchDesktopHost;
   const configPath = options.configPath || cdp.CONFIG_FILE;
 
@@ -129,7 +129,15 @@ function registerStudioApis(app, ResponseClass = globalThis.Response, options = 
   api('/api/reinject', guardWrite(async () => {
     const blocked = upgradeState.getGuardError();
     if (blocked) return blocked;
-    const res = await reinjectOnceFn();
+    const res = await reinjectOnceFn({ canCommit });
+    if (res?.aborted || res?.ok === false) {
+      return upgradeState.getGuardError() || {
+        ok: false,
+        error: res?.reason || 'restart_required',
+        reason: res?.reason || 'restart_required',
+        upgradeState: upgradeState.getState(),
+      };
+    }
     return { ok: true, ...res };
   }));
   api('/api/remove', async () => {
@@ -260,7 +268,8 @@ function registerStudioApis(app, ResponseClass = globalThis.Response, options = 
   api('/api/ai-translate/models', async (data) => listOpenAiModelsApi(data));
   api('/api/smart-rename/read', () => getSmartRenameConfigApi());
   api('/api/smart-rename/save', guardWrite(async (data) => saveSmartRenameConfigApi(data)));
-  api('/api/smart-rename/run', createManualRunHandler());
+  const manualSmartRenameHandler = createManualRunHandler();
+  api('/api/smart-rename/run', guardWrite(async (data) => manualSmartRenameHandler(data)));
   api('/api/live-tasks', async (data) =>
     getLiveTasksApi({
       conversationId: String(data?.conversationId || '').trim(),
@@ -283,7 +292,10 @@ function registerStudioApis(app, ResponseClass = globalThis.Response, options = 
   api('/api/relaunch', async () => {
     const blocked = upgradeState.getGuardError({ allowInRestartRequired: true });
     if (blocked) return blocked;
-    const res = await relaunchFn();
+    const res = await relaunchFn({ canLaunch: () => !upgradeState.isUpdating() });
+    if (res?.reason === 'update_in_progress') {
+      return upgradeState.getGuardError({ allowInRestartRequired: true }) || res;
+    }
     if (!res?.ok) {
       return new ResponseClass(JSON.stringify(res), {
         status: res?.status || 500,

@@ -11,6 +11,16 @@
 const fs = require('fs');
 const path = require('path');
 const cdpApi = require('./cdp');
+// Eagerly pin sibling backend helpers at process startup so post-upgrade disk replacements
+// can never trigger a first-time lazy require() of a mismatched generation.
+let pinnedAiTranslateCore = null;
+try {
+  pinnedAiTranslateCore = require('./ai-translate-core.js');
+} catch {}
+let pinnedPeriodicSync = null;
+try {
+  pinnedPeriodicSync = require('./periodic-sync.js');
+} catch {}
 const {
   PID_FILE,
   CONFIG_FILE,
@@ -80,7 +90,7 @@ function shortTitle(page) {
 }
 
 // Both standalone --watch and the MCP watcher use this bridge. Provider settings stay in Node.
-async function handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId, host = require('./cdp')) {
+async function handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId, host = cdpApi) {
   const requestId = String(msg.requestId || '').slice(0, 100);
   if (!requestId) return;
   const origin = await (host.captureBindingDocument || cdpApi.captureBindingDocument)(session, trustedSource, executionContextId);
@@ -95,7 +105,8 @@ async function handleThoughtTranslateBinding(session, msg, trustedSource, execut
     if (!host.isThoughtTranslateAllowed(cfg)) return reply({ ok: false, error: 'thought_translate_disabled' });
     if (!await reply({ ack: true })) return;
     // Only accept translation input from the host. Ignore any renderer-supplied endpoint or key.
-    const result = await require('./ai-translate-core.js').translateText({
+    const aiCore = pinnedAiTranslateCore || require('./ai-translate-core.js');
+    const result = await aiCore.translateText({
       text: typeof msg.text === 'string' ? msg.text.slice(0, 12000) : '',
       targetLang: typeof msg.targetLang === 'string' && msg.targetLang.trim()
         ? msg.targetLang.trim().slice(0, 32) : cfg.language || 'zh-CN',
@@ -110,7 +121,11 @@ async function handleThoughtTranslateBinding(session, msg, trustedSource, execut
   }
 }
 
-async function injectOnce({ log: outLog = log, cdp = cdpApi } = {}) {
+async function injectOnce({ log: outLog = log, cdp = cdpApi, canCommit = null } = {}) {
+  const isAllowed = () => typeof canCommit !== 'function' || Boolean(canCommit());
+  if (!isAllowed()) {
+    return { ok: false, aborted: true, reason: 'restart_required', port: null, injected: 0, skipped: 0 };
+  }
   const enabled = cdp.createWatcherEnabledReader();
   if (!enabled()) {
     outLog('[*] 宿主已禁用 Claude Studio，跳过注入');
@@ -124,12 +139,18 @@ async function injectOnce({ log: outLog = log, cdp = cdpApi } = {}) {
   let port = null;
   let pages = null;
   for (const cand of ports) {
+    if (!isAllowed()) {
+      return { ok: false, aborted: true, reason: 'restart_required', port: null, injected: 0, skipped: 0 };
+    }
     try {
       const list = await cdp.listPages(cand);
       port = cand;
       pages = list;
       if (pages.length > 0) break;
     } catch {}
+  }
+  if (!isAllowed()) {
+    return { ok: false, aborted: true, reason: 'restart_required', port, injected: 0, skipped: 0 };
   }
   if (!pages) {
     const proc = cdp.detectAntigravityProcess();
@@ -144,11 +165,20 @@ async function injectOnce({ log: outLog = log, cdp = cdpApi } = {}) {
   let failed = 0;
   let lastError = null;
   for (const page of pages) {
+    if (!isAllowed()) {
+      return { ok: false, aborted: true, reason: 'restart_required', port, injected, skipped };
+    }
     let session;
     try {
       session = await cdp.CdpSession.connect(page.webSocketDebuggerUrl);
+      if (!isAllowed()) {
+        return { ok: false, aborted: true, reason: 'restart_required', port, injected, skipped };
+      }
       if (!enabled()) break;
       await session.evaluate('delete globalThis.__agCsOverrideConfig');
+      if (!isAllowed()) {
+        return { ok: false, aborted: true, reason: 'restart_required', port, injected, skipped };
+      }
       const res = await session.evaluate(expr);
       if (res && res.status === 'skipped-non-host') {
         skipped += 1;
@@ -324,14 +354,23 @@ function acquireLock(opts = {}) {
 function applyPageScripts(entry, options = {}) {
   // Attach, hot reload and config sync share the script IDs for this target.
   const next = (entry.pending || Promise.resolve()).then(() =>
-    entry.retired || options.enabled?.() === false ? { status: 'paused' } : writePageScripts(entry, options));
+    entry.retired || options.enabled?.() === false || options.canCommit?.() === false
+      ? { status: 'paused' }
+      : writePageScripts(entry, options));
   entry.pending = next.catch(() => {});
   return next;
 }
 
 function retirePageScripts(entry) {
   entry.retired = true;
-  return entry.cleanup ||= removePageScripts(entry);
+  return entry.cleanup ||= removePageScripts(entry, { runRemoveExpression: true });
+}
+
+// Unregister previously registered OnNewDocument scripts (e.g. on cross-gen drift)
+// WITHOUT running REMOVE_EXPRESSION, so a newly upgraded V2 UI on the page is never wiped.
+function unregisterPageScripts(entry) {
+  entry.retired = true;
+  return entry.unregister ||= removePageScripts(entry, { runRemoveExpression: false });
 }
 
 function isScriptNotFoundError(err) {
@@ -370,16 +409,19 @@ async function drainStaleScripts(entry) {
   return allRemoved;
 }
 
-async function removePageScripts(entry) {
+async function removePageScripts(entry, { runRemoveExpression = true } = {}) {
   await entry.pending;
   const ids = new Set([entry.configScriptId, entry.bootstrapScriptId, ...(entry.staleScriptIds || [])].filter(Boolean));
   for (const identifier of ids) {
     await tryRemoveRegisteredScript(entry, identifier);
   }
-  await entry.session.evaluate(cdpApi.REMOVE_EXPRESSION).catch(() => {});
+  if (runRemoveExpression) {
+    await entry.session.evaluate(cdpApi.REMOVE_EXPRESSION).catch(() => {});
+  }
 }
 
-async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, buildFreshExpr = null } = {}) {
+async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, buildFreshExpr = null, canCommit = null } = {}) {
+  const isCommittedAllowed = () => typeof canCommit !== 'function' || Boolean(canCommit());
   const wrapRegisteredBootstrap = (source) => `(()=>{const __agCsWaitForConfig=true;return ${source}})()`;
   const hasStaleScripts = () => Boolean(entry.staleScriptIds && entry.staleScriptIds.size > 0);
 
@@ -392,15 +434,22 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
     return await tryRemoveRegisteredScript(entry, entry.bootstrapScriptId);
   };
 
+  if (!isCommittedAllowed()) return { status: 'paused' };
+
   if (refreshOnly && configExpr && entry.bootstrapScriptId) {
     const staleOk = await drainStaleScripts(entry);
     const oldCfgRemoved = await clearConfigScript();
+    if (!isCommittedAllowed()) return { status: 'paused' };
     if (staleOk && oldCfgRemoved && !hasStaleScripts()) {
       try {
         const { identifier } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
           source: configExpr,
         });
         entry.configScriptId = identifier;
+        if (!isCommittedAllowed()) {
+          await clearConfigScript();
+          return { status: 'paused' };
+        }
         const fastRes = await entry.session.evaluate(configExpr);
         if (fastRes && fastRes.status === 'refreshed') return fastRes;
       } catch {
@@ -412,18 +461,25 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
   await clearConfigScript();
   await clearBootstrapScript();
   await drainStaleScripts(entry);
+  if (!isCommittedAllowed()) return { status: 'paused' };
 
   let effectiveExpr = expr;
   const registerBootstrap = async (source) => {
     await clearBootstrapScript();
+    if (!isCommittedAllowed()) return false;
     const { identifier } = await entry.session.send('Page.addScriptToEvaluateOnNewDocument', {
       source: wrapRegisteredBootstrap(source),
     });
     entry.bootstrapScriptId = identifier;
+    return true;
   };
 
-  await registerBootstrap(effectiveExpr);
+  if (!await registerBootstrap(effectiveExpr)) return { status: 'paused' };
   await drainStaleScripts(entry);
+  if (!isCommittedAllowed()) {
+    await clearBootstrapScript();
+    return { status: 'paused' };
+  }
 
   if (configExpr) {
     let configErr = null;
@@ -432,6 +488,11 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
         source: configExpr,
       });
       entry.configScriptId = cfgId;
+      if (!isCommittedAllowed()) {
+        await clearConfigScript();
+        await clearBootstrapScript();
+        return { status: 'paused' };
+      }
       // Apply latest config override before evaluating (possibly cached) full bootstrap expr.
       await entry.session.evaluate(configExpr);
     } catch (err) {
@@ -441,11 +502,15 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
     if (configErr) {
       await clearConfigScript();
       await drainStaleScripts(entry);
+      if (!isCommittedAllowed()) {
+        await clearBootstrapScript();
+        return { status: 'paused' };
+      }
       // Always rebuild a fresh full bootstrap whenever buildFreshExpr is provided,
       // even when refreshOnly is false (e.g., new-window attach with stale cached expr).
       if (typeof buildFreshExpr === 'function') {
         effectiveExpr = buildFreshExpr();
-        await registerBootstrap(effectiveExpr);
+        if (!await registerBootstrap(effectiveExpr)) return { status: 'paused' };
         await drainStaleScripts(entry);
       } else if (refreshOnly) {
         await entry.session.evaluate('delete globalThis.__agCsOverrideConfig').catch(() => {});
@@ -460,6 +525,10 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
           status: 'error',
           error: 'Failed to remove stale registered script during fallback',
         };
+      }
+      if (!isCommittedAllowed()) {
+        await clearBootstrapScript();
+        return { status: 'paused' };
       }
       try {
         await entry.session.evaluate('delete globalThis.__agCsOverrideConfig');
@@ -481,6 +550,12 @@ async function writePageScripts(entry, { expr, configExpr, refreshOnly = false, 
       status: 'error',
       error: 'Failed to remove stale registered script',
     };
+  }
+
+  if (!isCommittedAllowed()) {
+    await clearConfigScript();
+    await clearBootstrapScript();
+    return { status: 'paused' };
   }
 
   if (configExpr === '') {
@@ -521,14 +596,24 @@ async function watch({
     configPath: CONFIG_FILE,
   });
   let driftLogged = false;
+  let driftUnregisterStarted = false;
+  function unregisterAttachedOnDrift() {
+    if (driftUnregisterStarted) return;
+    driftUnregisterStarted = true;
+    const activeEntries = Array.from(attached.values()).filter((e) => e && e.session && !e.session.closed);
+    if (activeEntries.length) {
+      void Promise.allSettled(activeEntries.map((e) => unregisterPageScripts(e)));
+    }
+  }
   function checkGenerationDrift(changedFilename = '') {
     if (!generationGuard.checkDrift({ changedFilename })) return false;
     if (!driftLogged) {
       driftLogged = true;
       const st = generationGuard.getStatus();
       log(
-        `[*] 检测到后端版本变更 (${st.reason || 'drift'})，已冻结旧守护进程的配置写入与自动重注入，等待宿主重启`
+        `[*] 检测到后端版本变更 (${st.reason || 'drift'})，已冻结旧守护进程的配置写入与自动重注入并注销旧版注册脚本，等待宿主重启`
       );
+      unregisterAttachedOnDrift();
     }
     return true;
   }
@@ -610,6 +695,7 @@ async function watch({
       expr,
       configExpr,
       enabled: () => !shuttingDown && !generationGuard.isDrifted() && enabled(),
+      canCommit: () => !shuttingDown && !checkGenerationDrift(),
       refreshOnly: opts.refreshOnly,
       buildFreshExpr: () => {
         expr = cdpApi.buildInjectExpression(currentConfig);
@@ -639,6 +725,7 @@ async function watch({
         if (name !== SETTING_BINDING || entry.retired) return;
         try {
           const msg = JSON.parse(payload);
+          if (msg?.action !== 'fileLinkAction' && checkGenerationDrift()) return;
           if (msg?.action === 'translateText') {
             await handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId);
             return;
@@ -667,11 +754,12 @@ async function watch({
             periodicSyncInFlight = true;
             (async () => {
               try {
-                const periodicSync = require('./periodic-sync.js');
+                const periodicSync = pinnedPeriodicSync || require('./periodic-sync.js');
                 const dataDir = cdpApi.PLUGIN_DATA_DIR || cdpApi.STATE_DIR;
                 const syncRes = await periodicSync.syncAndSavePeriodicElements({
                   pluginDataDir: dataDir,
                   timeoutMs: 25000,
+                  canCommit: () => !shuttingDown && !checkGenerationDrift(),
                 });
                 if (checkGenerationDrift()) return;
                 log(`[↻] AI Studio 元素周期表同步完成: ${syncRes.totalElements} 个元素`);
@@ -952,6 +1040,7 @@ module.exports = {
   acquireLock,
   applyPageScripts,
   retirePageScripts,
+  unregisterPageScripts,
   handleThoughtTranslateBinding,
   updateConfigSetting: cdpApi.updateConfigSetting,
   injectOnce,

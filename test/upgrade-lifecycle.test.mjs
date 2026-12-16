@@ -22,6 +22,7 @@ import {
   registerStudioApis,
   applyConfigUpdate,
   resetStudioConfig,
+  relaunchDesktopHost,
   syncPeriodicElementsApi,
   syncI18nCompatWhitelist,
   syncI18nPackApi,
@@ -33,6 +34,7 @@ import {
 
 const require = createRequire(import.meta.url);
 const cdp = require('../src/cdp.js');
+const injectMod = require('../src/inject.js');
 
 function makeTempDir(prefix) {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -192,6 +194,7 @@ test('config write protection preserves unknown keys and blocks writes/migration
       JSON.stringify({
         configSchemaVersion: cdp.CURRENT_CONFIG_SCHEMA_VERSION,
         palette: 'claude',
+        sidebarGlass: true, // obsolete legacy key should not be re-persisted by updateConfigSetting
         futureAwesomeFlag: true,
         futureNested: { mode: 'turbo', count: 3 },
       }, null, 2) + '\n',
@@ -202,6 +205,31 @@ test('config write protection preserves unknown keys and blocks writes/migration
     assert.equal(afterUnknown.palette, 'obsidian');
     assert.equal(afterUnknown.futureAwesomeFlag, true);
     assert.deepEqual(afterUnknown.futureNested, { mode: 'turbo', count: 3 });
+    assert.equal('sidebarGlass' in afterUnknown, false, 'legacy migrated key must not be re-persisted');
+
+    // P2-1: resetConfigFile resets known keys to defaults while preserving unknown keys
+    const resetKnown = cdp.resetConfigFile(unknownCfgPath);
+    assert.equal(resetKnown.ok, true);
+    const afterResetUnknown = JSON.parse(fs.readFileSync(unknownCfgPath, 'utf8'));
+    assert.equal(afterResetUnknown.palette, cdp.DEFAULT_CONFIG.palette);
+    assert.equal(afterResetUnknown.futureAwesomeFlag, true);
+    assert.deepEqual(afterResetUnknown.futureNested, { mode: 'turbo', count: 3 });
+
+    // P2-1: ensureMigratedPluginConfig preserves unknown keys and skips future schema legacy files
+    const migDataDir = path.join(dir, 'mig-data');
+    const migTarget = path.join(migDataDir, 'config.json');
+    const migLegacy = path.join(dir, 'legacy-v2.json');
+    fs.writeFileSync(migLegacy, JSON.stringify({ configSchemaVersion: 2, palette: 'obsidian', futureKeep: 'yes' }), 'utf8');
+    assert.equal(cdp.ensureMigratedPluginConfig({ pluginDataDir: migDataDir, configFile: migTarget, legacyConfigFile: migLegacy, explicitConfig: false }), true);
+    const migratedParsed = JSON.parse(fs.readFileSync(migTarget, 'utf8'));
+    assert.equal(migratedParsed.futureKeep, 'yes');
+    assert.equal(migratedParsed.configSchemaVersion, cdp.CURRENT_CONFIG_SCHEMA_VERSION);
+
+    const migFutureTarget = path.join(dir, 'mig-future', 'config.json');
+    const migFutureLegacy = path.join(dir, 'legacy-future.json');
+    fs.writeFileSync(migFutureLegacy, JSON.stringify({ configSchemaVersion: cdp.CURRENT_CONFIG_SCHEMA_VERSION + 2, futureOnly: 1 }), 'utf8');
+    assert.equal(cdp.ensureMigratedPluginConfig({ pluginDataDir: path.join(dir, 'mig-future'), configFile: migFutureTarget, legacyConfigFile: migFutureLegacy, explicitConfig: false }), false);
+    assert.equal(fs.existsSync(migFutureTarget), false, 'future schema must not be migrated/rewritten');
 
     // 2. Future configSchemaVersion > CURRENT_CONFIG_SCHEMA_VERSION
     const futureCfgPath = path.join(dir, 'future-schema.json');
@@ -346,7 +374,7 @@ test('Sidecar route guards block concurrent saves during await reinject, serve s
     assert.equal(dupUpdate.ok, false);
     assert.equal(dupUpdate.reason, 'restart_required');
 
-    for (const blockedRoute of ['/api/notify', '/api/ai-translate/save', '/api/smart-rename/save', '/api/scripts', '/api/scripts/delete', '/api/sync-i18n-compat', '/api/i18n-pack/sync', '/api/i18n-pack/reset', '/api/periodic-sync']) {
+    for (const blockedRoute of ['/api/notify', '/api/ai-translate/save', '/api/smart-rename/save', '/api/smart-rename/run', '/api/scripts', '/api/scripts/delete', '/api/sync-i18n-compat', '/api/i18n-pack/sync', '/api/i18n-pack/reset', '/api/periodic-sync']) {
       const r = await app.apis.get(blockedRoute).handler({});
       assert.equal(r.ok, false, `${blockedRoute} must be rejected in restart_required`);
       assert.equal(r.reason, 'restart_required', `${blockedRoute} reason`);
@@ -386,7 +414,7 @@ test('Sidecar route guards block concurrent saves during await reinject, serve s
     assert.equal(relaunchRes.ok, true);
     assert.equal(relaunchCalls, 1);
 
-    // /api/relaunch IS blocked while in UPDATING (before disk commit)
+    // /api/relaunch IS blocked while in UPDATING (before disk commit) and relaunchDesktopHost checks canLaunch
     const updatingState = createUpgradeState({ runningVersion: '2.6.0' });
     updatingState.beginUpdate();
     const app2 = createFakeApp();
@@ -394,14 +422,21 @@ test('Sidecar route guards block concurrent saves during await reinject, serve s
     const relaunchDuringUpdate = await app2.apis.get('/api/relaunch').handler({});
     assert.equal(relaunchDuringUpdate.ok, false);
     assert.equal(relaunchDuringUpdate.reason, 'update_in_progress');
+    const relaunchBlockedDirectly = await relaunchDesktopHost({ canLaunch: () => false });
+    assert.equal(relaunchBlockedDirectly.ok, false);
+    assert.equal(relaunchBlockedDirectly.reason, 'update_in_progress');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('sync APIs re-check upgrade state after async await before running reinject', async () => {
+test('sync APIs re-check upgrade state before disk write and reinject (zero disk writes when locked mid-fetch)', async () => {
   const dir = makeTempDir('agy-cs-sync-recheck-');
   try {
+    const compatPath = path.join(dir, 'i18n-compat-remote.json');
+    const packPath = path.join(dir, 'i18n-packs', 'zh-CN.json');
+    const periodicPath = path.join(dir, 'periodic-override.json');
+
     let allow = true;
     let reinjectCalls = 0;
     const resCompat = await syncI18nCompatWhitelist({
@@ -420,6 +455,7 @@ test('sync APIs re-check upgrade state after async await before running reinject
     assert.equal(resCompat.ok, false);
     assert.equal(resCompat.reason, 'restart_required');
     assert.equal(reinjectCalls, 0);
+    assert.equal(fs.existsSync(compatPath), false, 'i18n-compat-remote.json must not be written after lock');
 
     allow = true;
     const resPack = await syncI18nPackApi({
@@ -462,18 +498,175 @@ test('sync APIs re-check upgrade state after async await before running reinject
     assert.equal(resPack.ok, false);
     assert.equal(resPack.reason, 'restart_required');
     assert.equal(reinjectCalls, 0);
+    assert.equal(fs.existsSync(packPath), false, 'locale pack file must not be written after lock');
 
+    // Periodic sync mid-fetch lock: even if existing periodic-override.json exists, bytes remain untouched
+    const origPeriodic = JSON.stringify({ version: 1, syncedAt: '2026-01-01T00:00:00Z', specs: {}, themes: {} });
+    fs.writeFileSync(periodicPath, origPeriodic, 'utf8');
+    allow = true;
     const resPeriodic = await syncPeriodicElementsApi({
       pluginDataDir: dir,
-      canCommit: () => false,
+      canCommit: () => allow,
       reinjectFn: async () => { reinjectCalls += 1; },
+      fetchFn: async (url) => {
+        allow = false; // Upgrade commits while periodic fetch is in flight
+        const u = String(url);
+        if (u.includes('models')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => [
+              '{% card description="Ultra-light helium model." title="Gemini 4 Helium" variant="model-card" %}',
+              '{% section class="model-specs" %}',
+              '* *Model code* **gemini-4-helium**',
+              '* *Context* **2M tokens**',
+              '{% /section %}',
+              '{% /card %}',
+            ].join('\n'),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '' };
+      },
     });
     assert.equal(resPeriodic.ok, false);
     assert.equal(resPeriodic.reason, 'restart_required');
     assert.equal(reinjectCalls, 0);
+    assert.equal(fs.readFileSync(periodicPath, 'utf8'), origPeriodic, 'periodic-override.json must stay untouched');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('P1-2: in-flight injectOnce aborts with 0 CDP mutations when upgrade commits mid-flight', async () => {
+  let allow = true;
+  let releaseListPages;
+  let listPagesEntered;
+  const entered = new Promise((r) => { listPagesEntered = r; });
+  const gate = new Promise((r) => { releaseListPages = r; });
+
+  let buildCalls = 0;
+  let connectCalls = 0;
+  let evaluateCalls = 0;
+  const mockCdp = {
+    createWatcherEnabledReader: () => () => true,
+    readActivePorts: () => [9222],
+    async listPages() {
+      listPagesEntered();
+      await gate;
+      return [{ id: 'p1', title: 'Antigravity', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/p1' }];
+    },
+    buildInjectExpression() {
+      buildCalls += 1;
+      return '/* v1 payload */';
+    },
+    CdpSession: {
+      async connect() {
+        connectCalls += 1;
+        return {
+          async evaluate() { evaluateCalls += 1; return { status: 'ok' }; },
+          close() {},
+        };
+      },
+    },
+  };
+
+  const pending = injectMod.injectOnce({ log: () => {}, cdp: mockCdp, canCommit: () => allow });
+  await entered;
+  // Upgrade commits while injectOnce is suspended inside await listPages()
+  allow = false;
+  releaseListPages();
+  const res = await pending;
+  assert.equal(res.aborted, true);
+  assert.equal(res.reason, 'restart_required');
+  assert.equal(buildCalls, 0, 'must not build V1 inject expression after upgrade commit');
+  assert.equal(connectCalls, 0, 'must not connect CDP after upgrade commit');
+  assert.equal(evaluateCalls, 0, 'must not evaluate V1 payload after upgrade commit');
+
+  // Also verify abort right after CdpSession.connect() before session.evaluate()
+  allow = true;
+  let closed = false;
+  const mockCdp2 = {
+    createWatcherEnabledReader: () => () => true,
+    readActivePorts: () => [9222],
+    async listPages() {
+      return [{ id: 'p2', title: 'Antigravity', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/p2' }];
+    },
+    buildInjectExpression: () => '/* v1 */',
+    CdpSession: {
+      async connect() {
+        allow = false; // Upgrade commits during connect await
+        return {
+          async evaluate() { evaluateCalls += 1; return { status: 'ok' }; },
+          close() { closed = true; },
+        };
+      },
+    },
+  };
+  const res2 = await injectMod.injectOnce({ log: () => {}, cdp: mockCdp2, canCommit: () => allow });
+  assert.equal(res2.aborted, true);
+  assert.equal(evaluateCalls, 0, 'must not call session.evaluate after post-connect abort');
+  assert.equal(closed, true, 'must close CDP session on abort');
+});
+
+test('P1-3: unregisterPageScripts removes OnNewDocument scripts without running REMOVE_EXPRESSION, and applyPageScripts aborts on drift', async () => {
+  const calls = [];
+  const entry = {
+    bootstrapScriptId: 'boot-v1',
+    configScriptId: 'cfg-v1',
+    staleScriptIds: new Set(['stale-v0']),
+    session: {
+      async send(method, params) {
+        calls.push({ method, params });
+        return { identifier: 'new-id' };
+      },
+      async evaluate(expr) {
+        calls.push({ method: 'Runtime.evaluate', isRemove: expr === cdp.REMOVE_EXPRESSION });
+        return { status: 'ok' };
+      },
+    },
+  };
+
+  await injectMod.unregisterPageScripts(entry);
+  assert.equal(entry.retired, true);
+  assert.equal(entry.bootstrapScriptId, null);
+  assert.equal(entry.configScriptId, null);
+  assert.equal(entry.staleScriptIds.size, 0);
+  const removedIds = calls
+    .filter((c) => c.method === 'Page.removeScriptToEvaluateOnNewDocument')
+    .map((c) => c.params.identifier)
+    .sort();
+  assert.deepEqual(removedIds, ['boot-v1', 'cfg-v1', 'stale-v0']);
+  assert.equal(calls.some((c) => c.method === 'Runtime.evaluate'), false, 'must never run REMOVE_EXPRESSION on drift unregister');
+
+  // Verify applyPageScripts aborts mid-step when canCommit flips false after bootstrap add
+  let allowCommit = true;
+  const stepCalls = [];
+  const entry2 = {
+    bootstrapScriptId: null,
+    configScriptId: null,
+    session: {
+      async send(method, params) {
+        stepCalls.push(method);
+        if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+          allowCommit = false; // Drift detected mid-writePageScripts
+          return { identifier: 'boot-mid' };
+        }
+        return {};
+      },
+      async evaluate() {
+        stepCalls.push('Runtime.evaluate');
+        return { status: 'ok' };
+      },
+    },
+  };
+  const stepRes = await injectMod.applyPageScripts(entry2, {
+    expr: 'boot',
+    configExpr: 'cfg',
+    canCommit: () => allowCommit,
+  });
+  assert.equal(stepRes.status, 'paused');
+  assert.equal(stepCalls.includes('Runtime.evaluate'), false, 'must not evaluate after mid-step drift');
+  assert.equal(entry2.bootstrapScriptId, null, 'must clean up just-registered bootstrap on mid-step drift');
 });
 
 test('ZIP rollback integrity: clean rollback returns to ready while incomplete rollback locks into restart_required', async () => {
@@ -549,6 +742,58 @@ test('ZIP rollback integrity: clean rollback returns to ready while incomplete r
     assert.equal(stateB.getState().phase, UPGRADE_PHASES.RESTART_REQUIRED);
     assert.equal(stateB.getState().incompleteRollback, true);
     assert.equal(stateB.getState().reason, 'incomplete_rollback');
+
+    // P2-2: Git merge failure distinguishes clean working tree (ready) vs dirty/partial merge (restart_required)
+    const gitTmp = makeTempDir('agy-cs-git-merge-err-');
+    try {
+      const gitDir = path.join(gitTmp, 'repo');
+      fs.mkdirSync(path.join(gitDir, '.git'), { recursive: true });
+      fs.writeFileSync(path.join(gitDir, 'package.json'), JSON.stringify({ name: 'agy-claude-studio', version: '2.6.0' }));
+      fs.writeFileSync(path.join(gitDir, 'plugin.json'), JSON.stringify({ name: 'agy-claude-studio', version: '2.6.0' }));
+      const headSha = 'a'.repeat(40);
+      const targetSha = 'b'.repeat(40);
+
+      // Clean failure: HEAD unchanged, status clean, files unchanged -> incompleteRollback: false
+      const cleanFail = await performStudioSelfUpdate({
+        pluginDir: gitDir,
+        pluginDataDir,
+        execFn(_cmd, args) {
+          if (args[0] === 'status') return '';
+          if (args[0] === 'fetch') return '';
+          if (args[0] === 'rev-parse') return args[1] === '--verify' ? targetSha : args[1] === 'HEAD' ? headSha : 'main';
+          if (args[0] === 'diff') return 'package.json\0';
+          if (args[0] === 'merge') throw new Error('fatal: Not possible to fast-forward');
+          return '';
+        },
+      });
+      assert.equal(cleanFail.ok, false);
+      assert.equal(cleanFail.incompleteRollback, false);
+      assert.equal(cleanFail.reason, 'git_pull_failed');
+
+      // Dirty failure: merge mutated file and left dirty status -> incompleteRollback: true
+      let dirtyMerged = false;
+      const dirtyFail = await performStudioSelfUpdate({
+        pluginDir: gitDir,
+        pluginDataDir,
+        execFn(_cmd, args) {
+          if (args[0] === 'status') return dirtyMerged ? ' M package.json\n' : '';
+          if (args[0] === 'fetch') return '';
+          if (args[0] === 'rev-parse') return args[1] === '--verify' ? targetSha : args[1] === 'HEAD' ? headSha : 'main';
+          if (args[0] === 'diff') return 'package.json\0';
+          if (args[0] === 'merge') {
+            dirtyMerged = true;
+            throw new Error('error: unable to write file');
+          }
+          return '';
+        },
+      });
+      assert.equal(dirtyFail.ok, false);
+      assert.equal(dirtyFail.incompleteRollback, true);
+      assert.equal(dirtyFail.needsRestart, true);
+      assert.equal(dirtyFail.reason, 'git_merge_incomplete');
+    } finally {
+      fs.rmSync(gitTmp, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -692,7 +937,7 @@ test('Git and ZIP produce identical backendChanged/needsRestart decisions for eq
   }
 });
 
-test('pinned backend modules and watcher generation guard prevent partial cache reload and cross-gen writes', () => {
+test('pinned backend modules and watcher generation guard prevent partial cache reload and cross-gen writes', async () => {
   // Static check: shared.mjs, watcher-core.js, and inject.js must not call delete require.cache
   for (const rel of ['sidecars/studio/server/shared.mjs', 'src/watcher-core.js', 'src/inject.js']) {
     const src = fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -728,16 +973,110 @@ test('pinned backend modules and watcher generation guard prevent partial cache 
     assert.equal(guard.getStatus().reason, 'backend_file_changed');
     assert.equal(guard.canWriteConfig(cfgPath), false);
 
-    // Separate guard: version bump in package.json triggers sticky drift & blocks config writes
-    const guardVer = cdp.createBackendGenerationGuard({ rootDir: dir, startupVersion: '2.6.0', configPath: cfgPath });
-    assert.equal(guardVer.checkDrift(), false);
-    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'agy-claude-studio', version: '2.7.0' }));
-    assert.equal(guardVer.checkDrift(), true);
-    assert.equal(guardVer.getStatus().reason, 'version_changed');
-    assert.equal(guardVer.getStatus().detectedVersion, '2.7.0');
-    assert.equal(guardVer.canWriteConfig(cfgPath), false);
+    // P1-4: Joint updater + watcher lifecycle — pure UI version bump does NOT freeze watcher while Sidecar stays ready
+    const jointDir = makeTempDir('agy-cs-joint-ui-');
+    try {
+      const pDir = path.join(jointDir, 'plugin');
+      const dDir = path.join(jointDir, 'data');
+      fs.mkdirSync(path.join(pDir, 'src', 'runtime'), { recursive: true });
+      fs.mkdirSync(path.join(pDir, 'src', 'styles'), { recursive: true });
+      fs.mkdirSync(path.join(pDir, 'sidecars', 'studio', 'ui', 'scripts'), { recursive: true });
+      fs.mkdirSync(dDir, { recursive: true });
+      fs.writeFileSync(path.join(pDir, 'package.json'), JSON.stringify({ name: 'agy-claude-studio', version: '2.6.0', main: 'src/cdp.js' }));
+      fs.writeFileSync(path.join(pDir, 'plugin.json'), JSON.stringify({ name: 'agy-claude-studio', version: '2.6.0' }));
+      fs.writeFileSync(path.join(pDir, 'src', 'cdp.js'), '// cdp v2.6.0\n');
+      fs.writeFileSync(path.join(pDir, 'src', 'runtime', 'theme.js'), '// theme v2.6.0\n');
+      fs.writeFileSync(path.join(pDir, 'sidecars', 'studio', 'ui', 'scripts', 'tabs.js'), '// tabs v2.6.0\n');
+      const jointCfg = path.join(dDir, 'config.json');
+      fs.writeFileSync(jointCfg, JSON.stringify({ configSchemaVersion: cdp.CURRENT_CONFIG_SCHEMA_VERSION, palette: 'claude' }));
+
+      const jointGuard = cdp.createBackendGenerationGuard({ rootDir: pDir, startupVersion: '2.6.0', configPath: jointCfg });
+      const uiOnlyZip = buildZip([
+        { name: 'agy-claude-studio/package.json', data: JSON.stringify({ name: 'agy-claude-studio', version: '2.7.0', main: 'src/cdp.js' }) },
+        { name: 'agy-claude-studio/plugin.json', data: JSON.stringify({ name: 'agy-claude-studio', version: '2.7.0' }) },
+        { name: 'agy-claude-studio/src/cdp.js', data: '// cdp v2.6.0\n' },
+        { name: 'agy-claude-studio/src/runtime/theme.js', data: '// theme v2.7.0\n' },
+        { name: 'agy-claude-studio/sidecars/studio/ui/scripts/tabs.js', data: '// tabs v2.7.0\n' },
+      ]);
+      const uiUpd = await performArchiveSelfUpdate({
+        pluginDir: pDir,
+        pluginDataDir: dDir,
+        targetTag: 'v2.7.0',
+        fetchFn: async (url) => (url.endsWith('.zip') ? { ok: true, status: 200, arrayBuffer: async () => uiOnlyZip } : { ok: false, status: 404 }),
+        reinjectFn: async () => ({ ok: true }),
+      });
+      assert.equal(uiUpd.ok, true);
+      assert.equal(uiUpd.needsRestart, false);
+      assert.equal(jointGuard.checkDrift({ changedFilename: 'runtime/theme.js' }), false, 'pure UI version bump must not freeze watcher');
+      assert.equal(jointGuard.canWriteConfig(jointCfg), true);
+
+      // Adding a new Studio UI script or changing package.json runtime field DOES trigger drift
+      fs.writeFileSync(path.join(pDir, 'package.json'), JSON.stringify({ name: 'agy-claude-studio', version: '2.7.0', main: 'src/entry-v2.js' }));
+      assert.equal(jointGuard.checkDrift(), true);
+      assert.equal(jointGuard.getStatus().reason, 'manifest_runtime_changed');
+      assert.equal(jointGuard.canWriteConfig(jointCfg), false);
+    } finally {
+      fs.rmSync(jointDir, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-5: replacing only src/ai-translate-core.js without version bump triggers drift and never lazy-loads V2 into V1 process', () => {
+  const tmp = makeTempDir('agy-cs-ai-core-pin-');
+  try {
+    const copyRel = (rel) => {
+      const src = path.resolve(import.meta.dirname, '..', rel);
+      const dst = path.join(tmp, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+    };
+    for (const rel of [
+      'package.json',
+      'plugin.json',
+      'i18n-compat.json',
+      'src/cdp.js',
+      'src/inject.js',
+      'src/ai-translate-core.js',
+      'src/periodic-sync.js',
+      'src/periodic-core.js',
+      'src/i18n-sync.js',
+      'src/i18n-locales.js',
+      'src/i18n-core.js',
+      'src/usage-core.js',
+      'src/ui-runtime.js',
+    ]) {
+      copyRel(rel);
+    }
+    const probe = path.join(tmp, 'probe-ai.cjs');
+    fs.writeFileSync(
+      probe,
+      [
+        "const fs = require('fs');",
+        "const path = require('path');",
+        "const cdp = require('./src/cdp.js');",
+        "const inject = require('./src/inject.js');",
+        "const guard = cdp.createBackendGenerationGuard({ rootDir: process.cwd() });",
+        "const beforeDrift = guard.checkDrift();",
+        "// Overwrite ONLY src/ai-translate-core.js (unchanged version) BEFORE first translate call",
+        "fs.writeFileSync(path.join(process.cwd(), 'src/ai-translate-core.js'), 'throw new Error(\"V2_AI_CORE_LOADED_IN_V1\");\\n');",
+        "const afterDrift = guard.checkDrift();",
+        "const reason = guard.getStatus().reason;",
+        "// Confirm cached module is pinned (require returns V1 exports, does not execute V2 disk file)",
+        "const cached = require('./src/ai-translate-core.js');",
+        "console.log(JSON.stringify({ beforeDrift, afterDrift, reason, hasTranslateText: typeof cached.translateText === 'function', hasHandle: typeof inject.handleThoughtTranslateBinding === 'function' }));",
+      ].join('\n'),
+      'utf8'
+    );
+    const parsed = JSON.parse(execFileSync(process.execPath, [probe], { cwd: tmp, encoding: 'utf8' }).trim());
+    assert.equal(parsed.beforeDrift, false);
+    assert.equal(parsed.afterDrift, true);
+    assert.equal(parsed.reason, 'backend_file_changed');
+    assert.equal(parsed.hasTranslateText, true);
+    assert.equal(parsed.hasHandle, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -1012,4 +1351,22 @@ test('Studio UI persistent pending-restart banner renders in all 5 locales, lock
   elements.get('btn-restart-relaunch').fire('click');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(relaunchTriggered, 1);
+
+  // P2-4: Stale ready/updating status payload cannot clobber sticky restart_required metadata
+  vm.runInContext(`
+    applyUpgradeStatePatch({ phase: 'ready', runningVersion: '2.6.0', installedVersion: '2.6.0', reason: '' });
+  `, ctx);
+  const stAfterStale = vm.runInContext('upgradeState', ctx);
+  assert.equal(stAfterStale.phase, 'restart_required');
+  assert.equal(stAfterStale.installedVersion, '2.7.0');
+  assert.equal(stAfterStale.reason, 'backend_updated');
+
+  // P2-4: Dynamic script edit/delete buttons are locked when restart_required
+  const scriptsList = makeEl('scripts-list');
+  const dynEditBtn = makeEl('dyn-edit', 'button');
+  dynEditBtn.setAttribute('data-script-write', '1');
+  scriptsList.querySelectorAll = (sel) => (sel === 'button[data-script-write="1"]' ? [dynEditBtn] : []);
+  vm.runInContext('renderPendingRestartState()', ctx);
+  assert.equal(dynEditBtn.disabled, true);
+  assert.equal(dynEditBtn.getAttribute('aria-disabled'), 'true');
 });

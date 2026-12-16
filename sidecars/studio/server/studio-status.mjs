@@ -205,8 +205,14 @@ async function getStudioStatus({ upgradeState = null } = {}) {
   };
 }
 
-async function relaunchDesktopHost() {
+async function relaunchDesktopHost({ canLaunch = null } = {}) {
+  if (typeof canLaunch === 'function' && !canLaunch()) {
+    return { ok: false, error: 'update_in_progress', reason: 'update_in_progress', status: 409 };
+  }
   await lifecycle.ensureDesktopRemoteDebuggingLaunchers({ enabled: true }).catch(() => null);
+  if (typeof canLaunch === 'function' && !canLaunch()) {
+    return { ok: false, error: 'update_in_progress', reason: 'update_in_progress', status: 409 };
+  }
   launcherDiagCache = { at: 0, value: null };
   return lifecycle.triggerDesktopHostRelaunch({
     stalePortFiles: cdp.resolvePortCandidates(),
@@ -257,7 +263,7 @@ async function applyConfigUpdate(data, { canCommit = null, getGuardError = null,
   }
   if (applied.length > 0 && !watcherAlive && (typeof canCommit !== 'function' || canCommit())) {
     try {
-      await injectOnce({ log: () => {} });
+      await injectOnce({ log: () => {}, canCommit });
     } catch {}
   }
 
@@ -284,7 +290,7 @@ async function resetStudioConfig({ canCommit = null, getGuardError = null, confi
   const watcherLock = lifecycle.readWatcherLockInfo(cdp.PID_FILE, cdp.LOCK_FILE);
   if ((!watcherLock || !watcherLock.alive) && (typeof canCommit !== 'function' || canCommit())) {
     try {
-      await injectOnce({ log: () => {} });
+      await injectOnce({ log: () => {}, canCommit });
     } catch {}
   }
   return { ok: true, config: resetRes.config };

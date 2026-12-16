@@ -1696,6 +1696,7 @@ async function performStudioSelfUpdate({
     if (changes.some((file) => isProtected(resolve(installRoot, file), true))) {
       return { ...UPDATE_NOT_APPLIED, reason: 'protected_data_path', releaseUrl: LATEST_RELEASE_WEB_URL };
     }
+    const beforeHead = String(execFn('git', ['rev-parse', 'HEAD'], options)).trim();
     const beforeSnapshot = new Map();
     for (const file of changes) {
       const abs = resolve(installRoot, file);
@@ -1708,7 +1709,57 @@ async function performStudioSelfUpdate({
       }
       beforeSnapshot.set(file, { existedBefore, prevBuf });
     }
-    const pullOut = String(execFn('git', ['merge', '--ff-only', '--no-overwrite-ignore', target], options)).trim();
+    let pullOut = '';
+    try {
+      pullOut = String(execFn('git', ['merge', '--ff-only', '--no-overwrite-ignore', target], options)).trim();
+    } catch (mergeErr) {
+      let diskVerifiedClean = true;
+      try {
+        const afterHead = String(execFn('git', ['rev-parse', 'HEAD'], options)).trim();
+        const statusOut = String(execFn('git', ['status', '--porcelain'], options)).trim();
+        if (afterHead !== beforeHead || statusOut.length > 0) {
+          diskVerifiedClean = false;
+        } else {
+          for (const [file, snap] of beforeSnapshot.entries()) {
+            const abs = resolve(installRoot, file);
+            const existsNow = existsSync(abs);
+            if (existsNow !== snap.existedBefore) {
+              diskVerifiedClean = false;
+              break;
+            }
+            if (existsNow && snap.prevBuf && !readFileSync(abs).equals(snap.prevBuf)) {
+              diskVerifiedClean = false;
+              break;
+            }
+          }
+        }
+      } catch {
+        diskVerifiedClean = false;
+      }
+      if (!diskVerifiedClean) {
+        return {
+          ok: false,
+          filesUpdated: true,
+          backendChanged: true,
+          reinjectOk: false,
+          reinjectError: mergeErr?.message || String(mergeErr),
+          needsRestart: true,
+          incompleteRollback: true,
+          rollbackComplete: false,
+          reason: 'git_merge_incomplete',
+          error: mergeErr?.message || String(mergeErr),
+          releaseUrl: LATEST_RELEASE_WEB_URL,
+        };
+      }
+      return {
+        ...UPDATE_NOT_APPLIED,
+        rollbackComplete: true,
+        incompleteRollback: false,
+        reason: 'git_pull_failed',
+        error: mergeErr?.message || String(mergeErr),
+        releaseUrl: LATEST_RELEASE_WEB_URL,
+      };
+    }
     const updated = !/already up[ -]to[ -]date/i.test(pullOut);
     let backendChanged = false;
     let uiFilesChanged = false;
