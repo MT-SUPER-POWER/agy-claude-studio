@@ -245,6 +245,25 @@
         requestAnimationFrame(() => syncHostThemeAttr());
       }
     });
+    window.addEventListener('message', (ev) => {
+      if (ev.source !== window.parent) return;
+      if (!isAllowedParentOrigin(ev.origin)) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'ag-cs:upgrade-pill-hosted') {
+        if (typeof setUpgradePillHostedByDock === 'function') {
+          setUpgradePillHostedByDock(Boolean(msg.hosted));
+        }
+        return;
+      }
+      if (msg.type === 'ag-cs:open-upgrade-modal') {
+        if (typeof openUpgradeNotesModal === 'function') {
+          openUpgradeNotesModal();
+        } else {
+          void triggerSelfUpdate();
+        }
+      }
+    });
     requestHostThemeFromParent();
     if (typeof window.matchMedia === 'function') {
       try {
@@ -292,17 +311,31 @@
       }
     }
 
-    async function triggerSelfUpdate() {
+    async function triggerSelfUpdate(confirmedTarget = null) {
       if (isUpgradingNow) return;
       const t = getT();
-      const canAuto = Boolean(lastUpdateCheck?.canAutoUpdate ?? lastStatus?.update?.canAutoUpdate);
-      const releaseUrl = lastUpdateCheck?.releaseUrl || lastStatus?.update?.releaseUrl || 'https://github.com/eosglyph/agy-claude-studio/releases/latest';
+      const hasSnap = Boolean(confirmedTarget && typeof confirmedTarget === 'object');
+      const canAuto = hasSnap
+        ? Boolean(confirmedTarget.canAutoUpdate)
+        : Boolean(lastUpdateCheck?.canAutoUpdate ?? lastStatus?.update?.canAutoUpdate);
+      const rawUrl = (hasSnap ? confirmedTarget.releaseUrl : '')
+        || lastUpdateCheck?.releaseUrl
+        || lastStatus?.update?.releaseUrl
+        || 'https://github.com/eosglyph/agy-claude-studio/releases/latest';
+      const releaseUrl = typeof resolveSafeReleaseUrl === 'function'
+        ? resolveSafeReleaseUrl(rawUrl)
+        : 'https://github.com/eosglyph/agy-claude-studio/releases/latest';
+      const targetTag = String((hasSnap ? confirmedTarget.targetTag : lastUpdateCheck?.latestTag) || '').trim();
+      const targetVer = String((hasSnap ? confirmedTarget.latestVersion : lastUpdateCheck?.latestVersion) || '').trim();
       if (!canAuto) {
-        const mode = lastUpdateCheck?.updateMode || lastStatus?.update?.updateMode;
+        const mode = (hasSnap ? confirmedTarget.updateMode : '') || lastUpdateCheck?.updateMode || lastStatus?.update?.updateMode;
         showToast(mode === 'dirty_git' ? t.upgradeDirtyGit : t.upgradeManual);
         try {
           window.open(releaseUrl, '_blank', 'noopener,noreferrer');
         } catch {}
+        return;
+      }
+      if (hasSnap && !targetTag) {
         return;
       }
 
@@ -313,7 +346,7 @@
       showToast(t.updateRunning);
       try {
         const res = await apiFetch('/api/self-update', {
-          body: JSON.stringify({ targetTag: lastUpdateCheck?.latestTag || '' }),
+          body: JSON.stringify({ targetTag }),
         });
         const data = await res.json();
         if (!res.ok || !data?.ok) {
@@ -332,7 +365,7 @@
           }
           throw new Error(data?.error || data?.reason || 'Error');
         }
-        const nextVer = data.version || lastUpdateCheck?.latestVersion || '';
+        const nextVer = data.version || targetVer || '';
         lastUpdateCheck = { hasUpdate: false, currentVersion: nextVer };
         if (data.reinjectOk === false || data.needsRestart === true) {
           showToast(t.upgradeNeedsRestart);
@@ -436,7 +469,8 @@
         setActiveTab(tab);
       });
     }
-    document.getElementById('btn-header-upgrade')?.addEventListener('click', triggerSelfUpdate);
+    const handleUpgradeTrigger = () => (typeof openUpgradeNotesModal === 'function' ? openUpgradeNotesModal() : triggerSelfUpdate());
+    document.getElementById('btn-header-upgrade')?.addEventListener('click', handleUpgradeTrigger);
 
     const updateSecEl = document.getElementById('update-section');
     const updateHeadEl = document.getElementById('update-section-head');
@@ -526,7 +560,7 @@
 
     document.getElementById('btn-relaunch').addEventListener('click', triggerRelaunch);
     document.getElementById('btn-check-update').addEventListener('click', triggerCheckUpdate);
-    document.getElementById('btn-self-update').addEventListener('click', triggerSelfUpdate);
+    document.getElementById('btn-self-update').addEventListener('click', handleUpgradeTrigger);
     document.getElementById('chk-receive-prerelease')?.addEventListener('change', async (ev) => {
       const enabled = Boolean(ev.target.checked);
       await saveOne('receivePrerelease', enabled);
