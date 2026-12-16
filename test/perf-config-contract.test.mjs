@@ -343,6 +343,10 @@ test('C1 & C4: disabled thoughtTranslate, compactEnhance, quotaAutoRetry, toolba
     assert.equal(countOf('.ag-cs-quota-retry-wrap, .ag-cs-quota-chat-card'), 0, 'C4: zero quota retry scans when disabled');
     assert.equal(countOf('.ag-cs-quota-chat-card, .ag-cs-quota-retry-wrap'), 0, 'C4: zero quota retry teardown scans when never mounted');
     assert.equal(countOf('.ag-cs-menu-pin-btn'), 0, 'C4: zero submenu pin teardown scans when toolbarPluginPin=false');
+    const orchMenuScans = Array.from(dom.queryCounts.entries())
+      .filter(([sel]) => sel.includes('model-selector-menu'))
+      .reduce((sum, [, n]) => sum + n, 0);
+    assert.equal(orchMenuScans, 0, 'C1: zero model menu container scans when orchestratorCompactIcon=false');
     assert.equal(countOf('#id:ag-usage-monitor-capsule'), 0, 'C4: legacy UM footer split cleanup runs once, not on every sync');
 
     // Toggle thoughtTranslate ON (even with receivePrerelease=false) -> mounts button -> toggle OFF -> cleans up once -> returns to 0 scans

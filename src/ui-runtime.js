@@ -246,7 +246,7 @@
       data-ag-cs-fx-glass data-ag-cs-fx-glow data-ag-cs-fx-media data-ag-cs-fx-scrollbar data-ag-cs-fx-terminal
       data-ag-cs-fx-voice data-ag-cs-gemini-loader data-ag-cs-gemini-loader-host data-ag-cs-glass
       data-ag-cs-glass-search data-ag-cs-has-effort data-ag-cs-has-glyph data-ag-cs-has-hud-widgets
-      data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-orch-compact data-ag-cs-orch-icon data-ag-cs-effort-docked data-ag-cs-effort-dock-hidden data-ag-cs-effort-tier data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
+      data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-orch-compact data-ag-cs-orch-trigger-icon data-ag-cs-orch-menu-icon data-ag-cs-orch-menu-item data-ag-cs-orch-icon data-ag-cs-effort-docked data-ag-cs-effort-dock-hidden data-ag-cs-effort-tier data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
       data-ag-cs-home-ripple data-ag-cs-home-sheet data-ag-cs-host-theme data-ag-cs-hud-compact data-ag-cs-hud-polish data-ag-cs-turn-heat
       data-ag-cs-i18n-ignore data-ag-cs-in-home data-ag-cs-inline-model-wrap data-ag-cs-lang
       data-ag-cs-logo-ink data-ag-cs-native-quiet data-ag-cs-native-ctx-pct data-ag-cs-native-ctx-level data-ag-cs-native-ctx-ring data-ag-cs-quota-ring-style data-ag-cs-palette data-ag-cs-periodic
@@ -293,7 +293,7 @@
       strip(el);
       // React owns the slot's inline style. Only the parent holds our overlay variables.
       if (el.getAttribute?.('data-testid') === 'sidecar-iframe-slot') return;
-      for (const prop of ['--ag-cs-rim-color', '--ag-cs-crab-lift', '--ag-cs-effort-cut',
+      for (const prop of ['--ag-cs-rim-color', '--ag-cs-crab-lift', '--ag-cs-effort-cut', '--ag-cs-orch-ico-left',
         '--ag-cs-snow-top', '--ag-cs-snow-bottom', '--ag-cs-frost-top', '--ag-cs-frost-bottom',
         '--ag-cs-dock-w', '--ag-cs-dock-solo-pr', '--ag-cs-dock-inset-top', '--ag-cs-split-w',
         '--ag-cs-dock-slot-left', '--ag-cs-dock-slot-top', '--ag-cs-dock-slot-width', '--ag-cs-dock-slot-height',
@@ -544,6 +544,7 @@
     closeDetachedHudOverlays, closeEffortPopover, refreshOpenEffortPopover,
     positionEffortPopover, openEffortPopover, closePeriodicSelector,
     refreshOpenPeriodicSelector, isModelButtonLocked, openPeriodicSelector,
+    syncOrchestratorMenuIcons, clearOrchMenuIcons,
     teardownSmoothCarets, queueSmoothCaret, cleanupUsageMonitorFooterSplit,
     openRightSidecarPane, openStudioPane, pinnedDock, detachAllThemeSyncIframes,
     detachAllConvoSyncIframes, teardownPinnedStudioDock, syncAllStudioIframesHostFocus,
@@ -799,6 +800,7 @@
     syncStreamStepVisuals();
     syncWorkedForSummaries();
     syncComposers(home);
+    syncOrchestratorMenuIcons();
     syncCompactPlanCards();
     // A composer or its top bar may disappear in this very sync.
     closeDetachedHudOverlays();
@@ -1047,8 +1049,11 @@
       return;
     }
     const modelBtn = ev?.target?.closest ? ev.target.closest('[data-testid="model-selector-trigger"]') : null;
-    if (modelBtn && runtime.openEffortPop) {
-      closeEffortPopover();
+    if (modelBtn) {
+      if (runtime.openEffortPop) closeEffortPopover();
+      if (cfg.composerRestyle !== false && cfg.orchestratorSwitch !== false && cfg.orchestratorCompactIcon === true) {
+        scheduleSync();
+      }
     }
     const submitBtn = ev?.target?.closest ? ev.target.closest('button') : null;
     if (submitBtn && !runtime.quotaRetryInternalClick) {
@@ -1444,6 +1449,9 @@
     if (m.type === 'attributes' && m.target !== document.body && m.target !== document.documentElement) {
       if (m.attributeName === 'aria-expanded' && cfg.smartRenameMenu !== false &&
           targetEl?.getAttribute?.('data-testid') === 'conversation-kebab') return false;
+      if ((m.attributeName === 'aria-expanded' || m.attributeName === 'data-state') &&
+          cfg.composerRestyle !== false && cfg.orchestratorSwitch !== false && cfg.orchestratorCompactIcon === true &&
+          targetEl?.getAttribute?.('data-testid') === 'model-selector-trigger') return false;
       if (m.attributeName === 'aria-expanded' && cfg.stepTimelineStyle !== 'off' &&
           targetEl?.getAttribute?.('data-testid') === 'worked-for-collapsible') return false;
       if (isViewVisibilityMutation(m) || isDockStateAttrMutation(m)) return false;
@@ -1662,6 +1670,7 @@
     runtime.destroyed = true;
     runtime.syncSystemPaletteListener();
     runtime.teardownWindowUnreadBadge();
+    clearOrchMenuIcons?.();
     for (const finish of snapshotWaiters) finish();
     for (const clear of clockCleanups) clear();
     cancelScheduledSync();
