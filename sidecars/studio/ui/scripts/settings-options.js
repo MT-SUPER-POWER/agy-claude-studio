@@ -31,6 +31,8 @@
       'quotaRingStyle',
       'nativeContextRing',
       'ringOrder',
+      'turnBadgeHeatBar',
+      'turnBadgeHeatMode',
       'hudTopBarMode',
       'hudTopBarQuota',
       'hudTopBarQuotaLabel',
@@ -68,6 +70,8 @@
           || cfg?.nativeContextRing === 'hide'
           || cfg?.nativeContextRing === false;
       }
+      if (key === 'turnBadgeHeatBar') return cfg?.turnBadges === false;
+      if (key === 'turnBadgeHeatMode') return cfg?.turnBadges === false || cfg?.turnBadgeHeatBar !== true;
       if (key === 'hudTopBarMode' || key === 'hudTopBarQuota') return cfg?.hudTopBar !== true;
       if (key === 'hudTopBarQuotaLabel') return cfg?.hudTopBar !== true || cfg?.hudTopBarQuota === false;
       if (key === 'thoughtAutoExpand') return cfg?.thoughtTranslate === false || !cfg?.thoughtAutoTranslate;
@@ -110,6 +114,8 @@
           cfg.nativeContextRing === 'hide' ||
           cfg.nativeContextRing === false)
       ) return true;
+      if (key === 'turnBadgeHeatBar' && cfg?.turnBadges === false) return true;
+      if (key === 'turnBadgeHeatMode' && (cfg?.turnBadges === false || cfg?.turnBadgeHeatBar !== true)) return true;
       if ((key === 'hudTopBarMode' || key === 'hudTopBarQuota') && cfg.hudTopBar !== true) return true;
       if (key === 'hudTopBarQuotaLabel') return cfg?.hudTopBar !== true || cfg?.hudTopBarQuota === false;
       if (key === 'thoughtAutoExpand' && (cfg.thoughtTranslate === false || !cfg.thoughtAutoTranslate)) return true;
