@@ -42,6 +42,7 @@
   let postSwitchProvenanceActive = false;
   const quarantinedHostQueries = new Map(); // cacheKey -> { dataRef, requestId, fulfilledTimeStamp, startedTimeStamp, switchAtMs }
   const pendingQueryRequestIdsForCurrentAccount = new Set();
+  let expiredWindowTombstones = new Map(); // poolKey -> Map<window, expiredAtFetchTs>
   let lastObservedHostQueries = new Map(); // cacheKey -> { dataRef, requestId, fulfilledTimeStamp, startedTimeStamp }
   let lastIngestedHostSig = null; // { accountKey, sessionKey, cacheKey, sourceRawRef, updatedAt, activeWindowSig }
   let cancelNativeQuotaRequest = null;
@@ -463,6 +464,33 @@
     return accountKey || `anon:${quotaAccountEpoch}`;
   }
 
+  function tombstonesSignature(map) {
+    if (!(map instanceof Map) || map.size === 0) return '';
+    return Array.from(map.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([pk, wm]) => `${pk}:${Array.from(wm.entries()).sort((a, b) => a[0].localeCompare(b[0])).map(([w, t]) => `${w}=${t}`).join(',')}`)
+      .join('|');
+  }
+
+  function clearSupersededTombstones(groups, fallbackFetchedAt) {
+    if (!(expiredWindowTombstones instanceof Map) || expiredWindowTombstones.size === 0) return;
+    for (const g of groups || []) {
+      const pk = typeof usageCore?.resolveQuotaPoolKey === 'function' ? usageCore.resolveQuotaPoolKey(g) : (g?.poolKey || '');
+      const winMap = expiredWindowTombstones.get(pk);
+      if (!winMap) continue;
+      for (const b of g?.buckets || []) {
+        if (!b || b.disabled) continue;
+        const w = String(b.window || '');
+        const tombTs = winMap.get(w) || 0;
+        const bTs = typeof b.fetchedAt === 'number' && b.fetchedAt > 0 ? b.fetchedAt : fallbackFetchedAt;
+        if (tombTs > 0 && bTs > tombTs) {
+          winMap.delete(w);
+        }
+      }
+      if (winMap.size === 0) expiredWindowTombstones.delete(pk);
+    }
+  }
+
   function resetQuotaSnapshotState() {
     activeQuotaSnapshot = null;
     lastQuotaAccountKey = null;
@@ -476,6 +504,7 @@
     lastIngestedHostSig = null;
     quarantinedHostQueries.clear();
     pendingQueryRequestIdsForCurrentAccount.clear();
+    expiredWindowTombstones = new Map();
     lastObservedHostQueries.clear();
   }
 
@@ -515,12 +544,14 @@
         ? usageCore.mergeQuotaSnapshots(prevForSession, sanitized, nowMs, QUOTA_SNAPSHOT_TTL_MS)
         : sanitized;
     if (!merged) return null;
+    clearSupersededTombstones(merged.groups, merged.fetchedAt);
     activeQuotaSnapshot = {
       ...merged,
       accountKey,
       sessionKey,
       store,
       sourceRawRef: hit.sourceRawRef || hit.raw,
+      expiredWindowTombstones,
       restored: false,
     };
     lastQuotaAccountKey = accountKey;
@@ -595,6 +626,7 @@
         postSwitchProvenanceActive = true;
       }
       pendingQueryRequestIdsForCurrentAccount.clear();
+      expiredWindowTombstones = new Map();
       activeQuotaSnapshot = null;
       hydratedQuotaAccountKey = null;
       lastIngestedHostSig = null;
@@ -618,15 +650,36 @@
           ? usageCore.loadPersistedQuotaSnapshot(getQuotaStorage(), accountKey, nowMs, QUOTA_SNAPSHOT_TTL_MS)
           : null;
       if (loaded) {
+        if (
+          loaded.expiredWindowTombstones instanceof Map &&
+          loaded.expiredWindowTombstones.size > 0 &&
+          typeof usageCore.mergeExpiredWindowTombstones === 'function'
+        ) {
+          expiredWindowTombstones = usageCore.mergeExpiredWindowTombstones(
+            expiredWindowTombstones,
+            loaded.expiredWindowTombstones,
+            nowMs,
+            QUOTA_SNAPSHOT_TTL_MS,
+          );
+        }
         activeQuotaSnapshot = {
           ...loaded,
           accountKey,
           sessionKey,
           store,
           sourceRawRef: null,
+          expiredWindowTombstones,
           restored: true,
         };
       }
+    }
+
+    if (typeof usageCore.pruneExpiredWindowTombstones === 'function') {
+      expiredWindowTombstones = usageCore.pruneExpiredWindowTombstones(
+        expiredWindowTombstones,
+        nowMs,
+        QUOTA_SNAPSHOT_TTL_MS,
+      );
     }
 
     // Apply unified TTL + per-window resetTime expiry to activeQuotaSnapshot (single-window expiry keeps valid window).
@@ -665,6 +718,7 @@
             nowMs,
             ttlMs: QUOTA_SNAPSHOT_TTL_MS,
             isEntryExcluded: (key, entry) => isHostQueryQuarantined(key, entry),
+            expiredWindowTombstones,
           })
         : { raw: null, sourceRawRef: null, requestId: '', activeWindowSig: '', source: 'none', updatedAt: 0, readFailed: false, cacheKey: '' };
 
@@ -677,25 +731,42 @@
     if (!hasUserStatus && !accountKey && hostCache.source === 'none') {
       activeQuotaSnapshot = null;
       lastIngestedHostSig = null;
+      expiredWindowTombstones = new Map();
     }
 
     const hostIsApi = hostCache.source === 'modelQuotaApi';
     const hostEntryStatus = hostIsApi ? (rawHostEntry?.status || 'fulfilled') : '';
     const hostFulfilled = hostIsApi && hostEntryStatus === 'fulfilled';
 
-    // Propagate explicit window expirations from any non-quarantined fulfilled host query
-    // into activeQuotaSnapshot (both when another older host query is usable AND when all
-    // incoming host queries expired), comparing per-bucket timestamps.
+    // Persist per-account/session explicit window expiry tombstones so Redux evicting a newer
+    // expired query cannot let an older concurrent query resurrect the expired window.
+    let tombstonesChanged = false;
     if (
-      activeQuotaSnapshot &&
       hostCache.expiredWindowTsByPool instanceof Map &&
       hostCache.expiredWindowTsByPool.size > 0 &&
+      typeof usageCore.mergeExpiredWindowTombstones === 'function'
+    ) {
+      const prevTombSig = tombstonesSignature(expiredWindowTombstones);
+      expiredWindowTombstones = usageCore.mergeExpiredWindowTombstones(
+        expiredWindowTombstones,
+        hostCache.expiredWindowTsByPool,
+        nowMs,
+        QUOTA_SNAPSHOT_TTL_MS,
+      );
+      tombstonesChanged = tombstonesSignature(expiredWindowTombstones) !== prevTombSig;
+    }
+
+    // Propagate explicit window expirations (including persisted tombstones) into activeQuotaSnapshot
+    // per-bucket timestamp without bumping surviving sibling windows' fetchedAt.
+    if (
+      activeQuotaSnapshot &&
+      expiredWindowTombstones.size > 0 &&
       typeof usageCore.pruneWindowsFromQuotaSnapshot === 'function'
     ) {
       const expiredForSnap = new Map();
       for (const g of activeQuotaSnapshot.groups || []) {
         const pk = typeof usageCore.resolveQuotaPoolKey === 'function' ? usageCore.resolveQuotaPoolKey(g) : (g.poolKey || '');
-        const winMap = hostCache.expiredWindowTsByPool.get(pk);
+        const winMap = expiredWindowTombstones.get(pk);
         if (!winMap) continue;
         for (const b of g.buckets || []) {
           const w = String(b?.window || '');
@@ -716,7 +787,7 @@
               usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, null, nowMs, QUOTA_SNAPSHOT_TTL_MS);
             }
           } else {
-            activeQuotaSnapshot = res.snapshot;
+            activeQuotaSnapshot = { ...res.snapshot, expiredWindowTombstones };
             if (lastIngestedHostSig && lastIngestedHostSig.accountKey === accountKey && lastIngestedHostSig.sessionKey === sessionKey) {
               lastIngestedHostSig = { ...lastIngestedHostSig, activeWindowSig: res.snapshot.activeWindowSig };
             }
@@ -724,6 +795,16 @@
               usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, activeQuotaSnapshot, nowMs, QUOTA_SNAPSHOT_TTL_MS);
             }
           }
+        } else if (tombstonesChanged) {
+          activeQuotaSnapshot = { ...activeQuotaSnapshot, expiredWindowTombstones };
+          if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
+            usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, activeQuotaSnapshot, nowMs, QUOTA_SNAPSHOT_TTL_MS);
+          }
+        }
+      } else if (tombstonesChanged) {
+        activeQuotaSnapshot = { ...activeQuotaSnapshot, expiredWindowTombstones };
+        if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
+          usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, activeQuotaSnapshot, nowMs, QUOTA_SNAPSHOT_TTL_MS);
         }
       }
     }
@@ -977,6 +1058,7 @@
           nowMs,
           ttlMs: QUOTA_SNAPSHOT_TTL_MS,
           isEntryExcluded: (key, entry) => isHostQueryQuarantined(key, entry),
+          expiredWindowTombstones,
         });
         if (hit.source !== 'modelQuotaApi' || hit.updatedAt < startedAt) return;
         const entry = state.modelQuotaApi.queries[hit.cacheKey];
