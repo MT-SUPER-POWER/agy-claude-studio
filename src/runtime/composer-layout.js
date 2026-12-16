@@ -729,7 +729,7 @@
           modelBtn._agCsHasEffortTagged = true;
           const winW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
           const effortAttr = activeEffortSpan.getAttribute ? activeEffortSpan.getAttribute('data-ag-cs-effort') || '' : '';
-          const cutSig = `${runtime.effortCutEpoch}|${winW}|${String(modelBtn.textContent || '')}|${modelBtn.getAttribute('data-ag-cs-orch-compact') || ''}|${String(activeEffortSpan.textContent || '')}|${effortAttr}|${runtime.cfg.effortSliderStyle || ''}|${runtime.cfg.effortAccent !== false ? '1' : '0'}`;
+          const cutSig = `${runtime.effortCutEpoch}|${winW}|${String(modelBtn.textContent || '')}|${modelBtn.getAttribute('data-ag-cs-orch-compact') || ''}|${modelBtn.getAttribute('data-ag-cs-orch-trigger-icon') || ''}|${String(activeEffortSpan.textContent || '')}|${effortAttr}|${runtime.cfg.effortSliderStyle || ''}|${runtime.cfg.effortAccent !== false ? '1' : '0'}`;
           const cachedCut = effortCutCache.get(modelBtn);
           let cutVal;
           if (cachedCut && cachedCut.sig === cutSig && cachedCut.span === activeEffortSpan) {
