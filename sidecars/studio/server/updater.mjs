@@ -28,9 +28,90 @@ const MAX_ZIP_PATH_BYTES = 1024;
 
 const LATEST_RELEASE_API_URL = 'https://api.github.com/repos/eosglyph/agy-claude-studio/releases/latest';
 const RELEASES_LIST_API_URL = 'https://api.github.com/repos/eosglyph/agy-claude-studio/releases?per_page=10';
+const RELEASE_TAG_API_BASE = 'https://api.github.com/repos/eosglyph/agy-claude-studio/releases/tags/';
 const LATEST_RELEASE_WEB_URL = 'https://github.com/eosglyph/agy-claude-studio/releases/latest';
 const RELEASES_LIST_WEB_URL = 'https://github.com/eosglyph/agy-claude-studio/releases';
 const LATEST_PACKAGE_RAW_URL = 'https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/package.json';
+const RAW_CHANGELOG_URL_BASE = 'https://raw.githubusercontent.com/eosglyph/agy-claude-studio/';
+const MAX_RELEASE_NOTES_CHARS = 65536;
+const RELEASE_TAG_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const RELEASE_NOTES_CACHE_TTL_MS = 10 * 60 * 1000;
+const RELEASE_NOTES_CACHE_MAX = 20;
+
+function normalizeReleaseNotesText(raw) {
+  const s = String(raw || '').replace(/\r\n?/g, '\n').trim();
+  if (!s) return '';
+  return s.length > MAX_RELEASE_NOTES_CHARS ? s.slice(0, MAX_RELEASE_NOTES_CHARS).trimEnd() : s;
+}
+
+function stripReleaseInstallTail(raw) {
+  let s = normalizeReleaseNotesText(raw);
+  if (!s) return '';
+  // Strip leading bilingual jump links such as `> [中文](#...) · [English](#...)`
+  s = s.replace(/^(?:>\s*\[[^\]]+\]\(#[^)]+\)(?:\s*[·|]\s*\[[^\]]+\]\(#[^)]+\))*\s*\n+)+/i, '');
+  // Strip trailing installation section appended by release workflow
+  s = s.replace(/(?:^|\n)##\s+(?:下载与安装|下載與安裝|Downloads?\s*(?:&|and)\s*Install)(?=\s|\/|·|$)[\s\S]*$/i, '');
+  // Strip trailing horizontal rules and Full Changelog link in either order
+  s = s.replace(/(?:\n---+\s*)+$/g, '').trimEnd();
+  s = s.replace(/(?:^|\n)\*\*Full Changelog\*\*:[^\n]*\s*$/i, '').trimEnd();
+  s = s.replace(/(?:\n---+\s*)+$/g, '');
+  return s.trim();
+}
+
+function extractChangelogSection(changelogMd, targetTag) {
+  const cleanTag = String(targetTag || '').trim();
+  const bareVer = cleanTag.replace(/^v/i, '');
+  if (!bareVer || !RELEASE_TAG_RE.test(cleanTag)) return '';
+  const text = String(changelogMd || '').replace(/\r\n?/g, '\n');
+  if (!text) return '';
+  const wantVer = bareVer.toLowerCase();
+  const headingRe = /^##\s+(?:\[(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]|(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?))(?:\s|$)/i;
+  const lines = text.split('\n');
+  let startIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(headingRe);
+    const token = (m?.[1] || m?.[2] || '').replace(/^v/i, '').toLowerCase();
+    if (token && token === wantVer) {
+      startIdx = i + 1;
+      break;
+    }
+  }
+  if (startIdx < 0) return '';
+  let endIdx = lines.length;
+  for (let i = startIdx; i < lines.length; i += 1) {
+    if (/^##\s+/.test(lines[i])) {
+      endIdx = i;
+      break;
+    }
+  }
+  return stripReleaseInstallTail(lines.slice(startIdx, endIdx).join('\n'));
+}
+
+function selectLocalizedReleaseNotes(rawNotes, lang = 'zh-CN') {
+  const clean = stripReleaseInstallTail(rawNotes);
+  if (!clean) return '';
+  const zhRe = /^#{2,3}\s+(?:v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\s*(?:更新亮点|更新亮點|更新说明|更新說明)|中文(?:更新说明|更新說明|说明|說明)?)\s*$/im;
+  const enRe = /^#{2,3}\s+(?:What'?s\s+New(?:\s+in\s+v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)?|English(?:\s+Notes)?)\s*$/im;
+  const zhMatch = zhRe.exec(clean);
+  const enMatch = enRe.exec(clean);
+  const wantZh = lang === 'zh-CN' || lang === 'zh-TW' || lang === 'yue';
+  if (zhMatch && enMatch) {
+    const zhStart = zhMatch.index;
+    const enStart = enMatch.index;
+    let slice = '';
+    if (wantZh) {
+      slice = zhStart < enStart
+        ? clean.slice(zhStart + zhMatch[0].length, enStart)
+        : clean.slice(zhStart + zhMatch[0].length);
+    } else {
+      slice = enStart < zhStart
+        ? clean.slice(enStart + enMatch[0].length, zhStart)
+        : clean.slice(enStart + enMatch[0].length);
+    }
+    return slice.replace(/(?:\n---+\s*)+$/g, '').trim();
+  }
+  return clean;
+}
 
 function parseSemver(raw) {
   const clean = String(raw || '').trim().replace(/^v/i, '').split('+')[0];
@@ -144,9 +225,11 @@ async function inspectGitRepoStateAsyncCached(pluginDir = PLUGIN_ROOT_DIR) {
 
 const UPDATE_CHECK_CACHE_TTL_MS = 10 * 60 * 1000;
 let updateCheckCache = { at: 0, channel: '', value: null };
+const releaseNotesCache = new Map();
 
 function clearUpdateCheckCache() {
   updateCheckCache = { at: 0, channel: '', value: null };
+  releaseNotesCache.clear();
 }
 
 function isValidStudioPluginDir(pluginDir) {
@@ -212,10 +295,11 @@ async function checkStudioUpdate({
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const ua = `agy-claude-studio/${currentVersion}`;
 
-  const buildOkResult = ({ latestTag, releaseName, publishedAt, releaseUrl, source, isPrerelease = false }) => {
+  const buildOkResult = ({ latestTag, releaseName, publishedAt, releaseUrl, source, isPrerelease = false, releaseNotes = '' }) => {
     const cleanTag = String(latestTag || '').trim();
     const latestVersion = cleanTag.replace(/^v/i, '');
     const hasUpdate = Boolean(latestVersion && compareSemver(latestVersion, currentVersion) > 0);
+    const cleanedNotes = stripReleaseInstallTail(releaseNotes);
     const result = {
       ok: true,
       source,
@@ -227,10 +311,17 @@ async function checkStudioUpdate({
       releaseName: String(releaseName || cleanTag || ''),
       publishedAt: String(publishedAt || ''),
       releaseUrl: String(releaseUrl || LATEST_RELEASE_WEB_URL),
+      releaseNotes: cleanedNotes,
       ...extraState,
     };
     if (isDefaultCall) {
       updateCheckCache = { at: Date.now(), channel, value: result };
+      if (cleanedNotes && result.latestTag) {
+        releaseNotesCache.set(result.latestTag.toLowerCase(), {
+          at: Date.now(),
+          value: { ok: true, tag: result.latestTag, releaseNotes: cleanedNotes, source },
+        });
+      }
     }
     return result;
   };
@@ -264,6 +355,7 @@ async function checkStudioUpdate({
                 releaseUrl: best.html_url || RELEASES_LIST_WEB_URL,
                 source: 'github-releases-api',
                 isPrerelease: Boolean(best.prerelease || isPrereleaseTag(best.tag_name)),
+                releaseNotes: best.body || '',
               });
             }
           }
@@ -324,6 +416,7 @@ async function checkStudioUpdate({
             publishedAt: data?.published_at || '',
             releaseUrl: data?.html_url || LATEST_RELEASE_WEB_URL,
             source: 'github-api',
+            releaseNotes: data?.body || '',
           });
         }
       } else {
@@ -393,6 +486,124 @@ async function checkStudioUpdate({
       currentVersion,
       ...extraState,
       releaseUrl: LATEST_RELEASE_WEB_URL,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchReleaseNotes({
+  tag = '',
+  fetchFn = typeof fetch === 'function' ? fetch : null,
+  currentVersion = cdp.PLUGIN_VERSION,
+  timeoutMs = 8000,
+  forceRefresh = false,
+} = {}) {
+  const cleanTag = String(tag || '').trim();
+  if (!cleanTag || !RELEASE_TAG_RE.test(cleanTag)) {
+    return { ok: false, tag: cleanTag, releaseNotes: '', error: 'invalid_tag' };
+  }
+  const canonicalTag = /^v/i.test(cleanTag) ? `v${cleanTag.slice(1)}` : `v${cleanTag}`;
+  const cacheKey = canonicalTag.toLowerCase();
+  const isDefaultCall = fetchFn === fetch || fetchFn === null;
+
+  if (isDefaultCall && !forceRefresh) {
+    if (
+      updateCheckCache.value?.latestTag &&
+      String(updateCheckCache.value.latestTag).toLowerCase() === cacheKey &&
+      updateCheckCache.value.releaseNotes
+    ) {
+      return {
+        ok: true,
+        tag: canonicalTag,
+        releaseNotes: updateCheckCache.value.releaseNotes,
+        source: 'update-cache',
+      };
+    }
+    const cached = releaseNotesCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < RELEASE_NOTES_CACHE_TTL_MS) {
+      return cached.value;
+    }
+  }
+
+  if (!fetchFn) {
+    return { ok: false, tag: canonicalTag, releaseNotes: '', error: 'fetch_unavailable' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const ua = `agy-claude-studio/${currentVersion}`;
+
+  const saveAndReturn = (notes, source) => {
+    const res = { ok: true, tag: canonicalTag, releaseNotes: notes, source };
+    if (isDefaultCall) {
+      if (releaseNotesCache.size >= RELEASE_NOTES_CACHE_MAX) {
+        const firstKey = releaseNotesCache.keys().next().value;
+        if (firstKey !== undefined) releaseNotesCache.delete(firstKey);
+      }
+      releaseNotesCache.set(cacheKey, { at: Date.now(), value: res });
+    }
+    return res;
+  };
+
+  let lastErr = '';
+  try {
+    // 1. Primary: Raw CHANGELOG.md at exact release tag (no GitHub REST API 60/hr limit)
+    try {
+      const res = await fetchFn(`${RAW_CHANGELOG_URL_BASE}${encodeURIComponent(canonicalTag)}/CHANGELOG.md`, {
+        headers: { 'User-Agent': ua },
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        const section = extractChangelogSection(await res.text(), canonicalTag);
+        if (section) return saveAndReturn(section, 'raw-changelog-tag');
+      } else {
+        lastErr = `HTTP ${res.status}`;
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      lastErr = err?.message || 'network error';
+    }
+
+    // 2. Secondary: GitHub Releases tag API (covers pre-releases whose notes live only on Release body)
+    try {
+      const apiRes = await fetchFn(`${RELEASE_TAG_API_BASE}${encodeURIComponent(canonicalTag)}`, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': ua },
+        signal: controller.signal,
+      });
+      if (apiRes.ok) {
+        const data = await apiRes.json();
+        const body = stripReleaseInstallTail(data?.body || '');
+        if (body) return saveAndReturn(body, 'github-release-tag-api');
+      } else {
+        lastErr = `HTTP ${apiRes.status}`;
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      lastErr = err?.message || 'network error';
+    }
+
+    // 3. Tertiary: Raw CHANGELOG.md on main branch
+    try {
+      const mainRes = await fetchFn(`${RAW_CHANGELOG_URL_BASE}main/CHANGELOG.md`, {
+        headers: { 'User-Agent': ua },
+        signal: controller.signal,
+      });
+      if (mainRes.ok) {
+        const section = extractChangelogSection(await mainRes.text(), canonicalTag);
+        if (section) return saveAndReturn(section, 'raw-changelog-main');
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+    }
+
+    return { ok: false, tag: canonicalTag, releaseNotes: '', error: lastErr || 'release_notes_unavailable' };
+  } catch (err) {
+    return {
+      ok: false,
+      tag: canonicalTag,
+      releaseNotes: '',
+      error: err?.name === 'AbortError' ? 'timeout' : err?.message || 'network error',
     };
   } finally {
     clearTimeout(timer);
@@ -1423,7 +1634,11 @@ export {
   compareSemver,
   inspectGitRepoStateAsyncCached,
   clearUpdateCheckCache,
+  stripReleaseInstallTail,
+  extractChangelogSection,
+  selectLocalizedReleaseNotes,
   checkStudioUpdate,
+  fetchReleaseNotes,
   buildSafeChildEnv,
   runSubprocessReinject,
   requiresBackendRestart,

@@ -9,25 +9,527 @@
     }
 
     let isUpgradingNow = false;
+    let upgradePillHostedByDock = false;
+    let upgradeModalBound = false;
+    let upgradeModalFetchSeq = 0;
+    let pendingUpgradeConfirmTarget = null;
+    const DEFAULT_GITHUB_RELEASE_URL = 'https://github.com/eosglyph/agy-claude-studio/releases/latest';
 
-    function renderHeaderUpgradePill() {
+    function formatReleaseDate(raw) {
+      if (!raw) return '';
+      const d = new Date(String(raw).trim());
+      if (Number.isNaN(d.getTime())) return '';
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    }
+
+    function isSafeGithubReleaseUrl(raw) {
+      try {
+        const u = new URL(String(raw || '').trim());
+        if (u.protocol !== 'https:') return false;
+        const host = u.hostname.toLowerCase();
+        return host === 'github.com' || host === 'www.github.com';
+      } catch {
+        return false;
+      }
+    }
+
+    function resolveSafeReleaseUrl(raw) {
+      return isSafeGithubReleaseUrl(raw) ? String(raw).trim() : DEFAULT_GITHUB_RELEASE_URL;
+    }
+
+    function selectClientLocalizedReleaseNotes(rawNotes, lang) {
+      let clean = String(rawNotes || '').replace(/\r\n?/g, '\n').trim();
+      if (!clean) return '';
+      clean = clean.replace(/^(?:>\s*\[[^\]]+\]\(#[^)]+\)(?:\s*[·|]\s*\[[^\]]+\]\(#[^)]+\))*\s*\n+)+/i, '');
+      clean = clean.replace(/(?:^|\n)##\s+(?:下载与安装|下載與安裝|Downloads?\s*(?:&|and)\s*Install)(?=\s|\/|·|$)[\s\S]*$/i, '');
+      clean = clean.replace(/(?:\n---+\s*)+$/g, '').trimEnd();
+      clean = clean.replace(/(?:^|\n)\*\*Full Changelog\*\*:[^\n]*\s*$/i, '').trimEnd();
+      clean = clean.replace(/(?:\n---+\s*)+$/g, '').trim();
+      if (!clean) return '';
+      const zhRe = /^#{2,3}\s+(?:v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\s*(?:更新亮点|更新亮點|更新说明|更新說明)|中文(?:更新说明|更新說明|说明|說明)?)\s*$/im;
+      const enRe = /^#{2,3}\s+(?:What'?s\s+New(?:\s+in\s+v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)?|English(?:\s+Notes)?)\s*$/im;
+      const zhMatch = zhRe.exec(clean);
+      const enMatch = enRe.exec(clean);
+      const wantZh = lang === 'zh-CN' || lang === 'zh-TW' || lang === 'yue';
+      if (zhMatch && enMatch) {
+        const zhStart = zhMatch.index;
+        const enStart = enMatch.index;
+        const slice = wantZh
+          ? (zhStart < enStart ? clean.slice(zhStart + zhMatch[0].length, enStart) : clean.slice(zhStart + zhMatch[0].length))
+          : (enStart < zhStart ? clean.slice(enStart + enMatch[0].length, zhStart) : clean.slice(enStart + enMatch[0].length));
+        return slice.replace(/(?:\n---+\s*)+$/g, '').trim();
+      }
+      // Strip a single redundant top-level version wrapper heading (e.g. `### v2.6.0 更新亮点`)
+      return clean
+        .replace(/^#{2,3}\s+(?:v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\s*(?:更新亮点|更新亮點|更新说明|更新說明)|What'?s\s+New(?:\s+in\s+v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)?)\s*\n+/i, '')
+        .trim();
+    }
+
+    function appendSafeInlineMarkdown(parent, rawText, depth = 0) {
+      const text = String(rawText || '');
+      if (depth > 2) {
+        parent.appendChild(document.createTextNode(text));
+        return;
+      }
+      const tokenRe = /(\*\*([^*\n]+?)\*\*|`([^`\n]+?)`|\[([^\]\n]+?)\]\((https?:\/\/[^\s)]+)\))/g;
+      let cursor = 0;
+      let match;
+      while ((match = tokenRe.exec(text)) !== null) {
+        if (match.index > cursor) {
+          parent.appendChild(document.createTextNode(text.slice(cursor, match.index)));
+        }
+        if (match[2] !== undefined) {
+          const strong = document.createElement('strong');
+          appendSafeInlineMarkdown(strong, match[2], depth + 1);
+          parent.appendChild(strong);
+        } else if (match[3] !== undefined) {
+          const code = document.createElement('code');
+          code.textContent = match[3];
+          parent.appendChild(code);
+        } else if (match[4] !== undefined && match[5] !== undefined) {
+          if (isSafeGithubReleaseUrl(match[5])) {
+            const a = document.createElement('a');
+            a.href = match[5];
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.textContent = match[4];
+            a.addEventListener?.('click', (ev) => ev.stopPropagation?.());
+            parent.appendChild(a);
+          } else {
+            parent.appendChild(document.createTextNode(match[4]));
+          }
+        }
+        cursor = tokenRe.lastIndex;
+      }
+      if (cursor < text.length) {
+        parent.appendChild(document.createTextNode(text.slice(cursor)));
+      }
+    }
+
+    function splitStructuredBulletItem(rawText) {
+      const text = String(rawText || '').trim();
+      const match = text.match(/^\*\*([^*\n]+?)\*\*\s*[:：]\s*(.+)$/);
+      if (!match) return null;
+      const title = match[1].trim();
+      const detail = match[2].trim();
+      if (!title || !detail) return null;
+      return { title, detail };
+    }
+
+    function renderReleaseNotesMarkdown(container, rawMarkdown, emptyText) {
+      if (!container) return;
+      container.textContent = '';
+      const localized = selectClientLocalizedReleaseNotes(rawMarkdown, currentConfig?.language || 'zh-CN');
+      if (!localized) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'upgrade-notes-state';
+        emptyEl.textContent = emptyText || '';
+        container.appendChild(emptyEl);
+        return;
+      }
+
+      // First pass: parse into structured blocks so verbose releases can render as a compact scannable checklist
+      const blocks = [];
+      const lines = localized.split('\n');
+      let curList = null;
+      let paraLines = [];
+      let inCodeBlock = false;
+      let codeLines = [];
+
+      const flushPara = () => {
+        if (!paraLines.length) return;
+        blocks.push({ type: 'para', text: paraLines.join(' ') });
+        paraLines = [];
+      };
+      const flushList = () => {
+        curList = null;
+      };
+      const flushCode = () => {
+        if (!codeLines.length) return;
+        blocks.push({ type: 'code', text: codeLines.join('\n') });
+        codeLines = [];
+      };
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (/^```/.test(line)) {
+          if (inCodeBlock) {
+            flushCode();
+            inCodeBlock = false;
+          } else {
+            flushPara();
+            flushList();
+            inCodeBlock = true;
+          }
+          continue;
+        }
+        if (inCodeBlock) {
+          codeLines.push(rawLine);
+          continue;
+        }
+        if (!line || /^---+$/.test(line)) {
+          flushPara();
+          flushList();
+          continue;
+        }
+        const headingMatch = line.match(/^#{1,4}\s+(.+)$/);
+        if (headingMatch) {
+          flushPara();
+          flushList();
+          blocks.push({ type: 'heading', text: headingMatch[1].trim() });
+          continue;
+        }
+        const bulletMatch = line.match(/^(?:[-*+]\s+|\d+\.\s+)(.+)$/);
+        if (bulletMatch) {
+          flushPara();
+          if (!curList) {
+            curList = { type: 'list', items: [] };
+            blocks.push(curList);
+          }
+          curList.items.push(bulletMatch[1].trim());
+          continue;
+        }
+        const quoteMatch = line.match(/^>\s*(.+)$/);
+        if (quoteMatch) {
+          flushPara();
+          flushList();
+          blocks.push({ type: 'quote', text: quoteMatch[1].trim() });
+          continue;
+        }
+        flushList();
+        paraLines.push(line);
+      }
+      if (inCodeBlock) flushCode();
+      flushPara();
+
+      const firstHeadingIdx = blocks.findIndex((b) => b.type === 'heading');
+      let structuredBulletCount = 0;
+      let totalBulletCount = 0;
+      for (const b of blocks) {
+        if (b.type !== 'list') continue;
+        for (const item of b.items) {
+          totalBulletCount += 1;
+          if (splitStructuredBulletItem(item)) structuredBulletCount += 1;
+        }
+      }
+      // Collapse detailed `**Title**: long body` items into crisp 1-line expandable rows when notes are lengthy
+      const useCompactExpandable = structuredBulletCount >= 3 || (structuredBulletCount >= 1 && localized.length > 360);
+      const dropLeadSummary = useCompactExpandable && firstHeadingIdx > 0 && totalBulletCount >= 3;
+
+      for (let i = 0; i < blocks.length; i += 1) {
+        const block = blocks[i];
+        if (dropLeadSummary && i < firstHeadingIdx && block.type === 'para') continue;
+
+        if (block.type === 'heading') {
+          const h = document.createElement('h2');
+          h.className = 'upgrade-notes-sec';
+          h.textContent = block.text;
+          container.appendChild(h);
+          continue;
+        }
+        if (block.type === 'para') {
+          const p = document.createElement('p');
+          p.className = 'upgrade-notes-p';
+          appendSafeInlineMarkdown(p, block.text);
+          container.appendChild(p);
+          continue;
+        }
+        if (block.type === 'quote') {
+          const q = document.createElement('p');
+          q.className = 'upgrade-notes-quote';
+          appendSafeInlineMarkdown(q, block.text);
+          container.appendChild(q);
+          continue;
+        }
+        if (block.type === 'code') {
+          const pre = document.createElement('pre');
+          pre.className = 'upgrade-notes-code';
+          const code = document.createElement('code');
+          code.textContent = block.text;
+          pre.appendChild(code);
+          container.appendChild(pre);
+          continue;
+        }
+        if (block.type === 'list') {
+          const ul = document.createElement('ul');
+          ul.className = useCompactExpandable ? 'upgrade-notes-list is-compact' : 'upgrade-notes-list';
+          for (const itemText of block.items) {
+            const li = document.createElement('li');
+            const split = useCompactExpandable ? splitStructuredBulletItem(itemText) : null;
+            if (split) {
+              const det = document.createElement('details');
+              det.className = 'upgrade-notes-item';
+              const sum = document.createElement('summary');
+              sum.className = 'upgrade-notes-summary';
+              const titleSpan = document.createElement('span');
+              titleSpan.className = 'upgrade-notes-item-title';
+              appendSafeInlineMarkdown(titleSpan, split.title);
+              const chev = document.createElement('span');
+              chev.className = 'upgrade-notes-item-chev';
+              chev.setAttribute('aria-hidden', 'true');
+              chev.textContent = '›';
+              sum.append(titleSpan, chev);
+              const detailDiv = document.createElement('div');
+              detailDiv.className = 'upgrade-notes-detail';
+              appendSafeInlineMarkdown(detailDiv, split.detail);
+              det.append(sum, detailDiv);
+              li.appendChild(det);
+            } else {
+              appendSafeInlineMarkdown(li, itemText);
+            }
+            ul.appendChild(li);
+          }
+          container.appendChild(ul);
+        }
+      }
+
+      if (!container.childNodes.length) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'upgrade-notes-state';
+        emptyEl.textContent = emptyText || '';
+        container.appendChild(emptyEl);
+      }
+    }
+
+    function isUpgradeModalOpen(modal) {
+      return Boolean(modal && (modal.open === true || (typeof modal.hasAttribute === 'function' && modal.hasAttribute('open'))));
+    }
+
+    function closeUpgradeNotesModal(result = 'cancel') {
+      const modal = document.getElementById('upgrade-notes-modal');
+      if (!modal || !isUpgradeModalOpen(modal)) return;
+      upgradeModalFetchSeq += 1;
+      if (typeof modal.close === 'function') {
+        modal.close(result);
+      } else {
+        modal.returnValue = result;
+        modal.open = false;
+        modal.hidden = true;
+        if (typeof modal.dispatchEvent === 'function' && typeof Event === 'function') {
+          modal.dispatchEvent(new Event('close'));
+        }
+      }
+    }
+
+    function bindUpgradeNotesModalOnce(modal) {
+      if (upgradeModalBound || !modal) return;
+      upgradeModalBound = true;
+      const closeBtn = document.getElementById('btn-upgrade-notes-close');
+      const cancelBtn = document.getElementById('btn-upgrade-notes-cancel');
+      const confirmBtn = document.getElementById('btn-upgrade-notes-confirm');
+      closeBtn?.addEventListener('click', () => closeUpgradeNotesModal('cancel'));
+      cancelBtn?.addEventListener('click', () => closeUpgradeNotesModal('cancel'));
+      confirmBtn?.addEventListener('click', () => closeUpgradeNotesModal('confirm'));
+      modal.addEventListener('close', () => {
+        const action = String(modal.returnValue || '');
+        modal.returnValue = '';
+        upgradeModalFetchSeq += 1;
+        const confirmed = pendingUpgradeConfirmTarget;
+        pendingUpgradeConfirmTarget = null;
+        if (action === 'confirm' && confirmed && typeof triggerSelfUpdate === 'function') {
+          void triggerSelfUpdate(confirmed);
+        }
+      });
+      // Progressive fallback for browsers without <dialog closedby="any">
+      const supportsClosedBy = typeof HTMLDialogElement !== 'undefined'
+        && HTMLDialogElement.prototype
+        && 'closedBy' in HTMLDialogElement.prototype;
+      if (!supportsClosedBy) {
+        const isOutsideDialog = (ev) => {
+          if (typeof modal.getBoundingClientRect !== 'function') return false;
+          const r = modal.getBoundingClientRect();
+          return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+        };
+        let pressedOutside = false;
+        modal.addEventListener('pointerdown', (ev) => {
+          pressedOutside = isOutsideDialog(ev);
+        });
+        modal.addEventListener('pointerup', (ev) => {
+          if (pressedOutside && isOutsideDialog(ev)) {
+            pressedOutside = false;
+            closeUpgradeNotesModal('cancel');
+          } else {
+            pressedOutside = false;
+          }
+        });
+      }
+    }
+
+    function openUpgradeNotesModal() {
+      if (isUpgradingNow) return;
+      const modal = document.getElementById('upgrade-notes-modal');
+      if (!modal) {
+        if (typeof triggerSelfUpdate === 'function') void triggerSelfUpdate();
+        return;
+      }
+      bindUpgradeNotesModalOnce(modal);
+
+      const t = getT();
+      const copy = t.upgradeModal || TEXTS['zh-CN'].upgradeModal;
+      const info = lastUpdateCheck || {};
+      const curVer = String(info.currentVersion || lastStatus?.version || '').replace(/^v/i, '');
+      const latestVer = String(info.latestVersion || '').replace(/^v/i, '');
+      const targetTag = String(info.latestTag || (latestVer ? `v${latestVer}` : '')).trim();
+      const canAuto = Boolean(info.canAutoUpdate ?? lastStatus?.update?.canAutoUpdate);
+      const updateMode = info.updateMode || lastStatus?.update?.updateMode || '';
+      const rawReleaseUrl = info.releaseUrl || lastStatus?.update?.releaseUrl || DEFAULT_GITHUB_RELEASE_URL;
+      const safeReleaseUrl = resolveSafeReleaseUrl(rawReleaseUrl);
+      pendingUpgradeConfirmTarget = {
+        targetTag,
+        latestVersion: latestVer,
+        canAutoUpdate: canAuto,
+        updateMode,
+        releaseUrl: safeReleaseUrl,
+      };
+
+      const verEl = document.getElementById('upgrade-notes-ver');
+      const betaEl = document.getElementById('upgrade-notes-beta');
+      const titleEl = document.getElementById('upgrade-notes-title');
+      const metaEl = document.getElementById('upgrade-notes-meta');
+      const bodyEl = document.getElementById('upgrade-notes-body');
+      const linkEl = document.getElementById('upgrade-notes-link');
+      const closeBtn = document.getElementById('btn-upgrade-notes-close');
+      const cancelBtn = document.getElementById('btn-upgrade-notes-cancel');
+      const confirmBtn = document.getElementById('btn-upgrade-notes-confirm');
+
+      if (verEl) {
+        verEl.textContent = curVer && latestVer && curVer !== latestVer
+          ? `v${curVer} → v${latestVer}`
+          : latestVer
+          ? `v${latestVer}`
+          : targetTag || 'Update';
+      }
+      if (betaEl) betaEl.hidden = !info.isPrerelease;
+      if (titleEl) titleEl.textContent = copy.title;
+      if (closeBtn) closeBtn.setAttribute('aria-label', copy.closeLabel || 'Close');
+      if (cancelBtn) cancelBtn.textContent = copy.cancel;
+      if (confirmBtn) {
+        confirmBtn.textContent = canAuto ? copy.confirm : copy.openRelease;
+        confirmBtn.disabled = Boolean(canAuto && !targetTag);
+      }
+      if (linkEl) {
+        linkEl.href = safeReleaseUrl;
+        linkEl.textContent = copy.openGithub;
+      }
+      if (metaEl) {
+        metaEl.classList.remove('is-warn');
+        if (!canAuto) {
+          metaEl.textContent = updateMode === 'dirty_git' ? copy.dirtyGitHint : copy.manualHint;
+          metaEl.classList.add('is-warn');
+          metaEl.hidden = false;
+        } else {
+          const pubDate = formatReleaseDate(info.publishedAt);
+          if (pubDate) {
+            metaEl.textContent = copy.publishedAt(pubDate);
+            metaEl.hidden = false;
+          } else {
+            metaEl.textContent = '';
+            metaEl.hidden = true;
+          }
+        }
+      }
+
+      const inlineNotes = String(info.releaseNotes || '').trim();
+      const canFetchNotes = Boolean(!inlineNotes && targetTag && typeof apiFetch === 'function');
+      const seq = ++upgradeModalFetchSeq;
+      if (inlineNotes) {
+        renderReleaseNotesMarkdown(bodyEl, inlineNotes, copy.empty);
+      } else if (canFetchNotes && bodyEl) {
+        bodyEl.textContent = '';
+        const loadEl = document.createElement('div');
+        loadEl.className = 'upgrade-notes-state';
+        loadEl.textContent = copy.loading;
+        bodyEl.appendChild(loadEl);
+      } else {
+        renderReleaseNotesMarkdown(bodyEl, '', copy.empty);
+      }
+
+      modal.returnValue = '';
+      if (!isUpgradeModalOpen(modal)) {
+        if (typeof modal.showModal === 'function') {
+          modal.showModal();
+        } else {
+          modal.hidden = false;
+          modal.open = true;
+        }
+      }
+      if (bodyEl) bodyEl.scrollTop = 0;
+
+      if (canFetchNotes) {
+        void (async () => {
+          try {
+            const res = await apiFetch('/api/release-notes', {
+              body: JSON.stringify({ tag: targetTag }),
+            });
+            const data = res?.ok ? await res.json() : null;
+            if (seq !== upgradeModalFetchSeq || !isUpgradeModalOpen(modal)) return;
+            const fetchedNotes = String(data?.releaseNotes || '').trim();
+            if (data?.ok && fetchedNotes) {
+              if (lastUpdateCheck && String(lastUpdateCheck.latestTag || '').toLowerCase() === targetTag.toLowerCase()) {
+                lastUpdateCheck.releaseNotes = fetchedNotes;
+              }
+              renderReleaseNotesMarkdown(bodyEl, fetchedNotes, copy.empty);
+            } else {
+              renderReleaseNotesMarkdown(bodyEl, '', copy.empty);
+            }
+          } catch {
+            if (seq !== upgradeModalFetchSeq || !isUpgradeModalOpen(modal)) return;
+            renderReleaseNotesMarkdown(bodyEl, '', copy.empty);
+          }
+        })();
+      }
+    }
+
+    function postUpgradePillToHost(state) {
+      try {
+        if (typeof window !== 'undefined' && window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {
+          window.parent.postMessage({
+            type: 'ag-cs:upgrade-pill',
+            visible: Boolean(state?.visible),
+            text: String(state?.text || ''),
+            title: String(state?.title || ''),
+            disabled: Boolean(state?.disabled),
+          }, '*');
+        }
+      } catch {}
+    }
+
+    function setUpgradePillHostedByDock(hosted) {
+      const next = Boolean(hosted);
+      const changed = next !== upgradePillHostedByDock;
+      upgradePillHostedByDock = next;
+      // Sync current state back once when Dock attaches so late-attached Docks show the pill immediately
+      renderHeaderUpgradePill({ syncHost: changed && next });
+    }
+
+    function renderHeaderUpgradePill({ syncHost = true } = {}) {
       const t = getT();
       const pill = document.getElementById('btn-header-upgrade');
-      if (!pill) return;
       const hasUpdate = Boolean(lastUpdateCheck?.hasUpdate && lastUpdateCheck?.latestVersion);
-      if (!hasUpdate && !isUpgradingNow) {
+      const visible = hasUpdate || isUpgradingNow;
+      const text = isUpgradingNow
+        ? t.upgradeRunning
+        : hasUpdate
+        ? t.upgradePill(lastUpdateCheck.latestVersion)
+        : '';
+      const title = isUpgradingNow
+        ? t.updateRunning
+        : hasUpdate
+        ? t.updateAvailableTitle(lastUpdateCheck.latestVersion)
+        : '';
+      if (syncHost) {
+        postUpgradePillToHost({ visible, text, title, disabled: isUpgradingNow });
+      }
+      if (!pill) return;
+      if (!visible || upgradePillHostedByDock) {
         pill.hidden = true;
         return;
       }
       pill.hidden = false;
       pill.disabled = isUpgradingNow;
-      if (isUpgradingNow) {
-        pill.textContent = t.upgradeRunning;
-        pill.title = t.updateRunning;
-      } else {
-        pill.textContent = t.upgradePill(lastUpdateCheck.latestVersion);
-        pill.title = t.updateAvailableTitle(lastUpdateCheck.latestVersion);
-      }
+      pill.textContent = text;
+      pill.title = title;
     }
 
     function renderUpdateCard() {
@@ -165,7 +667,7 @@
         verSub.classList.remove('is-available');
         if (lastUpdateCheck?.hasUpdate) {
           verSub.classList.add('is-available');
-          const url = lastUpdateCheck.releaseUrl || lastStatus?.update?.releaseUrl || 'https://github.com/eosglyph/agy-claude-studio/releases/latest';
+          const url = resolveSafeReleaseUrl(lastUpdateCheck.releaseUrl || lastStatus?.update?.releaseUrl);
           verSub.innerHTML = '';
           const preTag = lastUpdateCheck.isPrerelease
             ? (lang === 'en' ? ' (Pre-release)' : lang === 'ja' ? '（テスト版）' : '（测试版）')

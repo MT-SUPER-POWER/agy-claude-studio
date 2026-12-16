@@ -10,10 +10,16 @@ import { buildZip } from '../scripts/build-common.mjs';
 import {
   DEFAULT_ARCHIVE_TOTAL_TIMEOUT_MS,
   DEFAULT_ARCHIVE_IDLE_TIMEOUT_MS,
+  stripReleaseInstallTail,
+  extractChangelogSection,
+  selectLocalizedReleaseNotes,
+  checkStudioUpdate,
+  fetchReleaseNotes,
   extractZipArchive,
   parseSha256Sums,
   performArchiveSelfUpdate,
 } from '../sidecars/studio/server/updater.mjs';
+import { readStudioHtml } from '../sidecars/studio/server/html-bundle.mjs';
 
 const require = createRequire(import.meta.url);
 const lifecycle = require('../src/lifecycle.js');
@@ -856,4 +862,330 @@ test('Issue #49 hardening: extractZipArchive enforces CD/Local header parity, ZI
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('release notes parser strips install boilerplate, extracts CHANGELOG tag sections, and localizes zh/en', () => {
+  const realChangelog = fs.readFileSync(path.resolve('CHANGELOG.md'), 'utf8');
+  const v260 = extractChangelogSection(realChangelog, 'v2.6.0');
+  assert.ok(v260.includes('### v2.6.0 更新亮点'));
+  assert.ok(v260.includes("### What's New in v2.6.0"));
+  assert.ok(!v260.includes('## [v2.5.1]'));
+  assert.ok(!v260.includes('Full Changelog'));
+
+  const zh = selectLocalizedReleaseNotes(v260, 'zh-CN');
+  assert.ok(zh.includes('#### 新功能'));
+  assert.ok(!zh.includes('#### New Features'));
+
+  const en = selectLocalizedReleaseNotes(v260, 'en');
+  assert.ok(en.includes('#### New Features'));
+  assert.ok(!en.includes('#### 新功能'));
+
+  const ja = selectLocalizedReleaseNotes(v260, 'ja');
+  assert.ok(ja.includes('#### New Features'));
+  assert.ok(!ja.includes('#### 新功能'));
+
+  const withInstallTail = `${v260}\n\n## 下载与安装 / Downloads & Install\n\n\`\`\`text\n帮我装一下\n\`\`\`\n`;
+  const stripped = stripReleaseInstallTail(withInstallTail);
+  assert.ok(!stripped.includes('下载与安装'));
+  assert.ok(!stripped.includes('帮我装一下'));
+
+  const singleLang = '#### Beta Fixes\n- **Fast ZIP**: fixed timeout';
+  assert.equal(selectLocalizedReleaseNotes(singleLang, 'zh-CN'), singleLang);
+
+  // P2-3 regression: stable lookup must not match a prerelease heading sharing the same core prefix
+  const mixedChangelog = [
+    '# Changelog',
+    '## [v2.7.0-beta.1] - 2026-12-16',
+    'BETA_ONLY',
+    '## [v2.7.0] - 2026-12-17',
+    'STABLE_ONLY',
+  ].join('\n');
+  assert.equal(extractChangelogSection(mixedChangelog, 'v2.7.0'), 'STABLE_ONLY');
+  assert.equal(extractChangelogSection(mixedChangelog, 'v2.7.0-beta.1'), 'BETA_ONLY');
+});
+
+test('checkStudioUpdate surfaces cleaned releaseNotes and fetchReleaseNotes falls back cleanly across raw CHANGELOG and tag API', async () => {
+  const sampleBody = '> [中文](#zh) · [English](#en)\n\n### v2.7.0 更新亮点\n\n- **更新说明弹窗**：升级前可查看说明。\n\n---\n\n### What\'s New in v2.7.0\n\n- **Upgrade Notes Modal**: Preview changes before updating.\n\n## 下载与安装 / Downloads & Install\nInstall guide';
+  const stableRes = await checkStudioUpdate({
+    currentVersion: '2.6.0',
+    includePrerelease: false,
+    execFn: () => '',
+    fetchFn: async (url) => {
+      assert.ok(String(url).includes('/releases/latest'));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          tag_name: 'v2.7.0',
+          name: 'v2.7.0',
+          published_at: '2026-12-16T00:00:00Z',
+          html_url: 'https://github.com/eosglyph/agy-claude-studio/releases/tag/v2.7.0',
+          body: sampleBody,
+        }),
+      };
+    },
+  });
+  assert.equal(stableRes.ok, true);
+  assert.equal(stableRes.hasUpdate, true);
+  assert.ok(stableRes.releaseNotes.includes('更新说明弹窗'));
+  assert.ok(!stableRes.releaseNotes.includes('下载与安装'));
+
+  // Reject unsafe tag input
+  const badTag = await fetchReleaseNotes({ tag: '../etc/passwd', fetchFn: async () => { throw new Error('should not fetch'); } });
+  assert.equal(badTag.ok, false);
+  assert.equal(badTag.error, 'invalid_tag');
+
+  // Primary raw CHANGELOG at tag -> fallback to GitHub tag API when tag changelog is missing (e.g. beta)
+  const seenUrls = [];
+  const betaNotes = await fetchReleaseNotes({
+    tag: 'v2.7.0-beta.1',
+    fetchFn: async (url) => {
+      seenUrls.push(String(url));
+      if (String(url).includes('raw.githubusercontent.com')) {
+        return { ok: false, status: 404, text: async () => '' };
+      }
+      if (String(url).includes('/releases/tags/v2.7.0-beta.1')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ body: '### Beta Preview\n- **Test item**\n\n## 下载与安装\nskip' }),
+        };
+      }
+      return { ok: false, status: 404 };
+    },
+  });
+  assert.equal(betaNotes.ok, true);
+  assert.equal(betaNotes.source, 'github-release-tag-api');
+  assert.ok(betaNotes.releaseNotes.includes('Test item'));
+  assert.ok(!betaNotes.releaseNotes.includes('下载与安装'));
+  assert.ok(seenUrls[0].includes('raw.githubusercontent.com/eosglyph/agy-claude-studio/v2.7.0-beta.1/CHANGELOG.md'));
+
+  // Raw CHANGELOG extraction on tag
+  const changelogNotes = await fetchReleaseNotes({
+    tag: '2.7.0',
+    fetchFn: async (url) => {
+      if (String(url).includes('/v2.7.0/CHANGELOG.md')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '# Changelog\n\n## [v2.7.0] - 2026-12-16\n\n### v2.7.0 更新亮点\n\n- **新增更新说明**\n\n## [v2.6.0] - 2026-12-15\n\nOld\n',
+        };
+      }
+      return { ok: false, status: 404 };
+    },
+  });
+  assert.equal(changelogNotes.ok, true);
+  assert.equal(changelogNotes.source, 'raw-changelog-tag');
+  assert.ok(changelogNotes.releaseNotes.includes('新增更新说明'));
+  assert.ok(!changelogNotes.releaseNotes.includes('Old'));
+});
+
+test('Studio UI upgrade confirmation modal previews notes safely, preserves header pill on cancel, and upgrades on confirm', async () => {
+  const html = readStudioHtml('claude', false);
+  assert.match(html, /<dialog\s+id="upgrade-notes-modal"[^>]*closedby="any"[^>]*aria-labelledby="upgrade-notes-title"/);
+  assert.match(html, /const handleUpgradeTrigger\s*=\s*\(\)\s*=>\s*\(typeof openUpgradeNotesModal === 'function'\s*\?\s*openUpgradeNotesModal\(\)\s*:\s*triggerSelfUpdate\(\)\)/);
+  assert.match(html, /btn-header-upgrade'\)\?\.addEventListener\('click',\s*handleUpgradeTrigger\)/);
+  assert.match(html, /btn-self-update'\)\.addEventListener\('click',\s*handleUpgradeTrigger\)/);
+
+  // Extract and exercise the update-and-chrome.js modal & safe markdown renderer in isolation
+  const localizationSrc = fs.readFileSync(path.resolve('sidecars/studio/ui/scripts/localization.js'), 'utf8');
+  const updateChromeSrc = fs.readFileSync(path.resolve('sidecars/studio/ui/scripts/update-and-chrome.js'), 'utf8');
+
+  class FakeElement {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.childNodes = this.children;
+      this.attrs = {};
+      this.listeners = {};
+      this.className = '';
+      this.textContent = '';
+      this.hidden = false;
+      this.disabled = false;
+      this.open = false;
+      this.returnValue = '';
+      this.scrollTop = 0;
+      this.style = {};
+      this.classList = {
+        set: new Set(),
+        add: (...cls) => cls.forEach((c) => this.classList.set.add(c)),
+        remove: (...cls) => cls.forEach((c) => this.classList.set.delete(c)),
+        toggle: (c, force) => {
+          if (force === undefined) {
+            if (this.classList.set.has(c)) this.classList.set.delete(c);
+            else this.classList.set.add(c);
+          } else if (force) this.classList.set.add(c);
+          else this.classList.set.delete(c);
+        },
+        contains: (c) => this.classList.set.has(c),
+      };
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return this.attrs[k]; }
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+    appendChild(child) { this.children.push(child); return child; }
+    append(...nodes) { nodes.forEach((n) => this.appendChild(n)); }
+    addEventListener(type, fn) {
+      if (!this.listeners[type]) this.listeners[type] = [];
+      this.listeners[type].push(fn);
+    }
+    dispatch(type, ev = {}) {
+      for (const fn of this.listeners[type] || []) fn(ev);
+    }
+    showModal() {
+      this.open = true;
+      this.hidden = false;
+    }
+    close(val = '') {
+      this.returnValue = val;
+      this.open = false;
+      this.dispatch('close', {});
+    }
+  }
+  // Reset children when textContent is cleared
+  Object.defineProperty(FakeElement.prototype, 'textContent', {
+    get() {
+      if (this._text !== undefined) return this._text;
+      return this.children.map((c) => c.textContent || '').join('');
+    },
+    set(v) {
+      this._text = String(v);
+      this.children.length = 0;
+    },
+  });
+
+  const ids = [
+    'btn-header-upgrade', 'upgrade-notes-modal', 'upgrade-notes-ver', 'upgrade-notes-beta',
+    'upgrade-notes-title', 'upgrade-notes-meta', 'upgrade-notes-body', 'upgrade-notes-link',
+    'btn-upgrade-notes-close', 'btn-upgrade-notes-cancel', 'btn-upgrade-notes-confirm',
+  ];
+  const byId = Object.fromEntries(ids.map((id) => [id, new FakeElement(id === 'upgrade-notes-modal' ? 'dialog' : 'div')]));
+  const fakeDoc = {
+    getElementById: (id) => byId[id] || null,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+  };
+
+  let selfUpdateCalls = 0;
+  let lastConfirmedTarget = null;
+  let notesApiCalls = 0;
+  const ctx = {
+    document: fakeDoc,
+    URL,
+    currentConfig: { language: 'zh-CN' },
+    lastStatus: { version: '2.6.0', update: { canAutoUpdate: true, updateMode: 'archive' } },
+    lastUpdateCheck: {
+      ok: true,
+      hasUpdate: true,
+      currentVersion: '2.6.0',
+      latestVersion: '2.7.0',
+      latestTag: 'v2.7.0',
+      isPrerelease: false,
+      canAutoUpdate: true,
+      updateMode: 'archive',
+      publishedAt: '2026-12-16T08:00:00Z',
+      releaseUrl: 'https://github.com/eosglyph/agy-claude-studio/releases/tag/v2.7.0',
+      releaseNotes: '### v2.7.0 更新亮点\n\n#### 新功能\n- **更新预览（[#50](https://github.com/eosglyph/agy-claude-studio/pull/50)）**：支持 `safe` 渲染与 [bad](javascript:alert(1)) 过滤。\n\n---\n\n### What\'s New in v2.7.0\n\n#### New Features\n- English only',
+    },
+    getT: () => ctx.TEXTS['zh-CN'],
+    triggerSelfUpdate: async (confirmedTarget) => {
+      selfUpdateCalls += 1;
+      lastConfirmedTarget = confirmedTarget || null;
+    },
+    apiFetch: async (path) => {
+      if (path === '/api/release-notes') {
+        notesApiCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({ ok: true, tag: 'v2.7.0', releaseNotes: '#### 新功能\n- **延迟拉取成功**' }),
+        };
+      }
+      return { ok: false };
+    },
+  };
+
+  const fn = new Function(
+    'ctx',
+    `with (ctx) {\n${localizationSrc}\nctx.TEXTS = TEXTS;\n${updateChromeSrc}\nreturn { openUpgradeNotesModal, closeUpgradeNotesModal, renderHeaderUpgradePill, setUpgradePillHostedByDock };\n}`,
+  );
+  const api = fn(ctx);
+
+  // 1. Header pill is shown; opening modal renders Chinese notes safely and strips javascript: link
+  api.renderHeaderUpgradePill();
+  assert.equal(byId['btn-header-upgrade'].hidden, false);
+  // When Dock hosts the upgrade pill, inner iframe pill hides cleanly; when Dock releases, it restores
+  api.setUpgradePillHostedByDock(true);
+  assert.equal(byId['btn-header-upgrade'].hidden, true);
+  api.setUpgradePillHostedByDock(false);
+  assert.equal(byId['btn-header-upgrade'].hidden, false);
+
+  api.openUpgradeNotesModal();
+  assert.equal(byId['upgrade-notes-modal'].open, true);
+  assert.equal(byId['upgrade-notes-ver'].textContent, 'v2.6.0 → v2.7.0');
+  assert.equal(byId['btn-upgrade-notes-confirm'].textContent, '继续更新');
+  assert.equal(selfUpdateCalls, 0);
+
+  const collectText = (node) => (node.children?.length ? node.children.map(collectText).join('') : (node.textContent || ''));
+  const collectLinks = (node, out = []) => {
+    if (node.tagName === 'A') out.push(node.href);
+    for (const c of node.children || []) collectLinks(c, out);
+    return out;
+  };
+  const collectTags = (node, tag, out = []) => {
+    if (node.tagName === tag) out.push(node);
+    for (const c of node.children || []) collectTags(c, tag, out);
+    return out;
+  };
+  const bodyText = collectText(byId['upgrade-notes-body']);
+  assert.ok(bodyText.includes('新功能'));
+  assert.ok(bodyText.includes('更新预览'));
+  assert.ok(!bodyText.includes('English only'));
+  const links = collectLinks(byId['upgrade-notes-body']);
+  assert.deepEqual(links, ['https://github.com/eosglyph/agy-claude-studio/pull/50']);
+
+  // 1b. Verbose multi-item release notes render as compact expandable <details> and drop redundant lead paragraph
+  byId['btn-upgrade-notes-cancel'].dispatch('click');
+  ctx.lastUpdateCheck.releaseNotes = [
+    '### v2.7.0 更新亮点',
+    '',
+    '这是一段会被精简掉的冗余导语。',
+    '',
+    '#### 新功能',
+    '- **功能一（[#51](https://github.com/eosglyph/agy-claude-studio/pull/51)）**：这里是第一条很长的详细说明。',
+    '- **功能二**：这里是第二条很长的详细说明。',
+    '- **功能三**：这里是第三条很长的详细说明。',
+  ].join('\n');
+  api.openUpgradeNotesModal();
+  const detailsEls = collectTags(byId['upgrade-notes-body'], 'DETAILS');
+  assert.equal(detailsEls.length, 3);
+  const compactText = collectText(byId['upgrade-notes-body']);
+  assert.ok(!compactText.includes('这是一段会被精简掉的冗余导语'));
+  assert.ok(compactText.includes('功能一'));
+
+  // 2. Canceling modal keeps header upgrade pill visible and does NOT trigger upgrade
+  byId['btn-upgrade-notes-cancel'].dispatch('click');
+  assert.equal(byId['upgrade-notes-modal'].open, false);
+  assert.equal(selfUpdateCalls, 0);
+  assert.equal(ctx.lastUpdateCheck.hasUpdate, true);
+  api.renderHeaderUpgradePill();
+  assert.equal(byId['btn-header-upgrade'].hidden, false);
+
+  // 3. On-demand /api/release-notes fetch when releaseNotes was empty, then confirm installs the reviewed tag even if lastUpdateCheck mutates while open (P1-1)
+  ctx.lastUpdateCheck.releaseNotes = '';
+  ctx.lastUpdateCheck.releaseUrl = 'https://evil.example/phish';
+  api.openUpgradeNotesModal();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(notesApiCalls, 1);
+  assert.ok(collectText(byId['upgrade-notes-body']).includes('延迟拉取成功'));
+  // Mutate global lastUpdateCheck to a different beta release while modal is still open
+  ctx.lastUpdateCheck = {
+    ...ctx.lastUpdateCheck,
+    latestVersion: '2.8.0-beta.1',
+    latestTag: 'v2.8.0-beta.1',
+  };
+  byId['btn-upgrade-notes-confirm'].dispatch('click');
+  assert.equal(byId['upgrade-notes-modal'].open, false);
+  assert.equal(selfUpdateCalls, 1);
+  assert.equal(lastConfirmedTarget?.targetTag, 'v2.7.0');
+  assert.equal(lastConfirmedTarget?.releaseUrl, 'https://github.com/eosglyph/agy-claude-studio/releases/latest');
 });

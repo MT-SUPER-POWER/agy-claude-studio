@@ -21,7 +21,7 @@ import {
   showScriptOutputInHostChat,
   openSideQuestionInHost,
 } from './server/cdp-bridge.mjs';
-import { checkStudioUpdate, performStudioSelfUpdate } from './server/updater.mjs';
+import { checkStudioUpdate, fetchReleaseNotes, performStudioSelfUpdate } from './server/updater.mjs';
 import {
   getScriptsApi,
   upsertScriptApi,
@@ -69,6 +69,10 @@ function registerStudioApis(app, ResponseClass = globalThis.Response) {
   });
   api('/api/open-usage-monitor', async () => openUsageMonitorPaneInHost());
   api('/api/check-update', (data) => checkStudioUpdate({ forceRefresh: data?.force === true }));
+  api('/api/release-notes', (data) => fetchReleaseNotes({
+    tag: String(data?.tag || '').trim(),
+    forceRefresh: data?.force === true,
+  }));
   api('/api/self-update', async (data) => {
     if (updating) return { ok: false, reason: 'update_in_progress' };
     updating = true;
@@ -242,7 +246,11 @@ export {
   buildSafeChildEnv,
   requiresBackendRestart,
   compareSemver,
+  stripReleaseInstallTail,
+  extractChangelogSection,
+  selectLocalizedReleaseNotes,
   checkStudioUpdate,
+  fetchReleaseNotes,
   runSubprocessReinject,
   performArchiveSelfUpdate,
   performStudioSelfUpdate,
