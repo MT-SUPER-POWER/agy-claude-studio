@@ -1004,6 +1004,100 @@ test('Issue #45 regression: restart preserves merged weekly window when host hol
   assert.equal(h2.hud.cachedQuotaData.groups[0].bWeek.remainingPct, 80);
   const persistedAfterT2 = JSON.parse(h2.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY)).accounts[keyA2];
   assert.equal(persistedAfterT2.expiredWindows, undefined, 'cleared tombstone is pruned from storage');
+
+  // Single-window tombstone-only persistence across eviction and restart:
+  // T0 (5h 20% only) -> T1 (`all` expires 5h) falls back to userStatus AND persists tombstone-only expiredWindows ->
+  // T1 + 1s evicts `all` (leaving only T0 query) stays fallen back -> simulated restart with T0 query still suppresses 5h ->
+  // T2 fresh 5h 95% restores cleanly and clears expiredWindows!
+  const h3 = quotaHarness(t);
+  const t3Start = h3.now;
+  const keyA3 = usageCore.resolveQuotaAccountKey(h3.user);
+  const single5hAtT0 = {
+    groups: [{
+      displayName: 'Gemini',
+      buckets: [{ window: '5h', remainingPct: 20, resetTime: { seconds: Math.floor((t3Start + 3600_000) / 1000) } }],
+    }],
+  };
+  h3.set({
+    queries: {
+      'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: t3Start, data: single5hAtT0 },
+    },
+  }, h3.user);
+  assert.equal(h3.hud.quotaCacheSource, 'modelQuotaApi');
+  assert.equal(h3.hud.cachedQuotaData.groups[0].b5h.remainingPct, 20);
+
+  h3.advance(60_000);
+  const expPast3 = { seconds: Math.floor((h3.now - 5_000) / 1000) };
+  h3.set({
+    queries: {
+      all: {
+        status: 'fulfilled',
+        endpointName: 'getModelQuota',
+        fulfilledTimeStamp: h3.now,
+        data: { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 15, resetTime: expPast3 }] }] },
+      },
+      'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: t3Start, data: single5hAtT0 },
+    },
+  }, h3.user);
+  assert.equal(h3.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h3.hud.activeQuotaSnapshot, null);
+  assert.equal(h3.hud.cachedQuotaData.groups[0].b5h, null);
+  const persistedTombOnly = JSON.parse(h3.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY)).accounts[keyA3];
+  assert.deepEqual(persistedTombOnly.groups, []);
+  assert.ok(persistedTombOnly.expiredWindows, 'tombstone-only entry persisted when last window expires');
+  // Default loadPersistedQuotaSnapshot caller without includeTombstoneOnly must see null (not displayable quota)
+  assert.equal(usageCore.loadPersistedQuotaSnapshot(h3.quotaStorage, keyA3, h3.now), null);
+
+  // T1 + 1s evicts `all`, leaving only T0 query -> stays fallen back!
+  h3.advance(1000);
+  h3.set({
+    queries: {
+      'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: t3Start, data: single5hAtT0 },
+    },
+  }, h3.user);
+  assert.equal(h3.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h3.hud.activeQuotaSnapshot, null);
+  assert.equal(h3.hud.cachedQuotaData.groups[0].b5h, null);
+
+  // Simulated restart while Redux still holds stale T0 query -> tombstone-only entry suppresses 5h resurrection!
+  const restartState3 = {
+    userStatus: { userStatus: h3.user },
+    modelQuotaApi: {
+      queries: {
+        'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: t3Start, data: single5hAtT0 },
+      },
+    },
+  };
+  const restartHud3 = factory({
+    usageCore,
+    quotaStorage: h3.quotaStorage,
+    getLang: () => 'en',
+    ensureHooks: () => ({ store: { getState: () => restartState3, subscribe: () => () => {} } }),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  });
+  restartHud3.syncPassiveQuotaCache();
+  assert.equal(restartHud3.quotaCacheSource, 'userStatus');
+  assert.equal(restartHud3.activeQuotaSnapshot, null);
+  assert.equal(restartHud3.cachedQuotaData.groups[0].b5h, null, 'restarted instance must suppress stale T0 5h via tombstone-only persistence');
+
+  // T2 fresh 5h 95% restores cleanly and clears expiredWindows from storage
+  h3.advance(1000);
+  h3.set({
+    queries: {
+      all: {
+        status: 'fulfilled',
+        endpointName: 'getModelQuota',
+        fulfilledTimeStamp: h3.now,
+        data: { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 95, resetTime: { seconds: Math.floor((h3.now + 5 * 3600_000) / 1000) } }] }] },
+      },
+      'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: t3Start, data: single5hAtT0 },
+    },
+  }, h3.user);
+  assert.equal(h3.hud.quotaCacheSource, 'modelQuotaApi');
+  assert.equal(h3.hud.cachedQuotaData.groups[0].b5h.remainingPct, 95);
+  const persistedAfterT2Single = JSON.parse(h3.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY)).accounts[keyA3];
+  assert.equal(persistedAfterT2Single.expiredWindows, undefined, 'fresh T2 clears tombstone-only expiredWindows');
 });
 
 test('Issue #45 regression: anonymous sessions omit deltaPct even when two updates share the same userTier', t => {

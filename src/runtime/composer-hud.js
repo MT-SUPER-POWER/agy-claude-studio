@@ -464,6 +464,45 @@
     return accountKey || `anon:${quotaAccountEpoch}`;
   }
 
+  function maxTombstoneTimestamp(map) {
+    let maxTs = 0;
+    if (!(map instanceof Map)) return 0;
+    for (const winMap of map.values()) {
+      for (const ts of winMap.values()) {
+        if (typeof ts === 'number' && Number.isFinite(ts) && ts > maxTs) maxTs = ts;
+      }
+    }
+    return maxTs;
+  }
+
+  function persistQuotaStateForAccount(accountKey, snapshot, nowMs) {
+    if (!accountKey || typeof usageCore?.savePersistedQuotaSnapshot !== 'function') return;
+    if (snapshot) {
+      usageCore.savePersistedQuotaSnapshot(
+        getQuotaStorage(),
+        accountKey,
+        { ...snapshot, expiredWindowTombstones },
+        nowMs,
+        QUOTA_SNAPSHOT_TTL_MS,
+      );
+      return;
+    }
+    if (expiredWindowTombstones instanceof Map && expiredWindowTombstones.size > 0) {
+      const tombTs = maxTombstoneTimestamp(expiredWindowTombstones);
+      if (tombTs > 0) {
+        usageCore.savePersistedQuotaSnapshot(
+          getQuotaStorage(),
+          accountKey,
+          { fetchedAt: tombTs, origin: 'native', groups: [], expiredWindowTombstones },
+          nowMs,
+          QUOTA_SNAPSHOT_TTL_MS,
+        );
+        return;
+      }
+    }
+    usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, null, nowMs, QUOTA_SNAPSHOT_TTL_MS);
+  }
+
   function tombstonesSignature(map) {
     if (!(map instanceof Map) || map.size === 0) return '';
     return Array.from(map.entries())
@@ -647,7 +686,13 @@
       hydratedQuotaAccountKey = accountKey;
       const loaded =
         typeof usageCore.loadPersistedQuotaSnapshot === 'function'
-          ? usageCore.loadPersistedQuotaSnapshot(getQuotaStorage(), accountKey, nowMs, QUOTA_SNAPSHOT_TTL_MS)
+          ? usageCore.loadPersistedQuotaSnapshot(
+              getQuotaStorage(),
+              accountKey,
+              nowMs,
+              QUOTA_SNAPSHOT_TTL_MS,
+              { includeTombstoneOnly: true },
+            )
           : null;
       if (loaded) {
         if (
@@ -662,24 +707,30 @@
             QUOTA_SNAPSHOT_TTL_MS,
           );
         }
-        activeQuotaSnapshot = {
-          ...loaded,
-          accountKey,
-          sessionKey,
-          store,
-          sourceRawRef: null,
-          expiredWindowTombstones,
-          restored: true,
-        };
+        if (!loaded.tombstoneOnly && Array.isArray(loaded.groups) && loaded.groups.length > 0) {
+          activeQuotaSnapshot = {
+            ...loaded,
+            accountKey,
+            sessionKey,
+            store,
+            sourceRawRef: null,
+            expiredWindowTombstones,
+            restored: true,
+          };
+        }
       }
     }
 
     if (typeof usageCore.pruneExpiredWindowTombstones === 'function') {
+      const prevTombSig = tombstonesSignature(expiredWindowTombstones);
       expiredWindowTombstones = usageCore.pruneExpiredWindowTombstones(
         expiredWindowTombstones,
         nowMs,
         QUOTA_SNAPSHOT_TTL_MS,
       );
+      if (prevTombSig && tombstonesSignature(expiredWindowTombstones) !== prevTombSig && !activeQuotaSnapshot) {
+        persistQuotaStateForAccount(accountKey, null, nowMs);
+      }
     }
 
     // Apply unified TTL + per-window resetTime expiry to activeQuotaSnapshot (single-window expiry keeps valid window).
@@ -692,9 +743,7 @@
       );
       if (!prunedSnap.usable) {
         activeQuotaSnapshot = null;
-        if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
-          usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, null, nowMs, QUOTA_SNAPSHOT_TTL_MS);
-        }
+        persistQuotaStateForAccount(accountKey, null, nowMs);
       } else if (prunedSnap.prunedWindows > 0) {
         activeQuotaSnapshot = {
           ...activeQuotaSnapshot,
@@ -702,13 +751,12 @@
           raw: prunedSnap.raw,
           dualPools: prunedSnap.dualPools,
           activeWindowSig: prunedSnap.activeWindowSig,
+          expiredWindowTombstones,
         };
         if (lastIngestedHostSig && lastIngestedHostSig.accountKey === accountKey && lastIngestedHostSig.sessionKey === sessionKey) {
           lastIngestedHostSig = { ...lastIngestedHostSig, activeWindowSig: prunedSnap.activeWindowSig };
         }
-        if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
-          usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, activeQuotaSnapshot, nowMs, QUOTA_SNAPSHOT_TTL_MS);
-        }
+        persistQuotaStateForAccount(accountKey, activeQuotaSnapshot, nowMs);
       }
     }
 
@@ -783,30 +831,24 @@
         if (res.changed) {
           if (!res.usable) {
             activeQuotaSnapshot = null;
-            if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
-              usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, null, nowMs, QUOTA_SNAPSHOT_TTL_MS);
-            }
+            persistQuotaStateForAccount(accountKey, null, nowMs);
           } else {
             activeQuotaSnapshot = { ...res.snapshot, expiredWindowTombstones };
             if (lastIngestedHostSig && lastIngestedHostSig.accountKey === accountKey && lastIngestedHostSig.sessionKey === sessionKey) {
               lastIngestedHostSig = { ...lastIngestedHostSig, activeWindowSig: res.snapshot.activeWindowSig };
             }
-            if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
-              usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, activeQuotaSnapshot, nowMs, QUOTA_SNAPSHOT_TTL_MS);
-            }
+            persistQuotaStateForAccount(accountKey, activeQuotaSnapshot, nowMs);
           }
         } else if (tombstonesChanged) {
           activeQuotaSnapshot = { ...activeQuotaSnapshot, expiredWindowTombstones };
-          if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
-            usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, activeQuotaSnapshot, nowMs, QUOTA_SNAPSHOT_TTL_MS);
-          }
+          persistQuotaStateForAccount(accountKey, activeQuotaSnapshot, nowMs);
         }
       } else if (tombstonesChanged) {
         activeQuotaSnapshot = { ...activeQuotaSnapshot, expiredWindowTombstones };
-        if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
-          usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, activeQuotaSnapshot, nowMs, QUOTA_SNAPSHOT_TTL_MS);
-        }
+        persistQuotaStateForAccount(accountKey, activeQuotaSnapshot, nowMs);
       }
+    } else if (!activeQuotaSnapshot && tombstonesChanged && !hostFulfilled) {
+      persistQuotaStateForAccount(accountKey, null, nowMs);
     }
 
     // Redux replaces clientModelConfigs after ordinary turns. Its identity is

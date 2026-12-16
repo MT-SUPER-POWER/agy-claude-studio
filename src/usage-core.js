@@ -3595,6 +3595,24 @@
     return { tombstones: out, hadInvalid };
   }
 
+  function maxExpiredWindowTombstoneTs(tombstones) {
+    let maxTs = 0;
+    if (!tombstones) return 0;
+    const entries = tombstones instanceof Map
+      ? tombstones.values()
+      : (typeof tombstones === 'object' && !Array.isArray(tombstones) ? Object.values(tombstones) : []);
+    for (const winVal of entries) {
+      if (!winVal) continue;
+      const vals = winVal instanceof Map
+        ? winVal.values()
+        : (typeof winVal === 'object' && !Array.isArray(winVal) ? Object.values(winVal) : []);
+      for (const ts of vals) {
+        if (typeof ts === 'number' && Number.isFinite(ts) && ts > maxTs) maxTs = ts;
+      }
+    }
+    return maxTs;
+  }
+
   function serializeExpiredWindowTombstones(tombstones) {
     if (!tombstones) return undefined;
     const entries = tombstones instanceof Map
@@ -3787,7 +3805,32 @@
           sanitizedGroups.push({ poolKey: g.poolKey, displayName, buckets });
         }
 
-        if (entryMalformed || !usable || sanitizedGroups.length === 0) {
+        if (entryMalformed) {
+          hadInvalidOrExpired = true;
+          continue;
+        }
+        if (!usable || sanitizedGroups.length === 0) {
+          if (tombstones.size > 0) {
+            if (entry.groups.length > 0) hadInvalidOrExpired = true;
+            const tombTs = maxExpiredWindowTombstoneTs(tombstones);
+            validEntries.push([
+              acctKey,
+              {
+                version: 1,
+                accountKey: acctKey,
+                sessionKey: acctKey,
+                fetchedAt: tombTs > 0 ? tombTs : fetchedAt,
+                origin: 'native',
+                tombstoneOnly: true,
+                hadDualPools: false,
+                dualPools: [],
+                activeWindowSig: '',
+                expiredWindowTombstones: tombstones,
+                groups: [],
+              },
+            ]);
+            continue;
+          }
           hadInvalidOrExpired = true;
           continue;
         }
@@ -3799,6 +3842,7 @@
             sessionKey: acctKey,
             fetchedAt,
             origin,
+            tombstoneOnly: false,
             hadDualPools: dualPools.length > 0,
             dualPools,
             activeWindowSig: computeActiveWindowSig(sanitizedGroups),
@@ -3855,18 +3899,27 @@
       }
       if (buckets.length > 0) groups.push({ poolKey, buckets });
     }
-    if (groups.length === 0) return null;
+    const serTombstones = serializeExpiredWindowTombstones(snapshot.expiredWindowTombstones || snapshot.expiredWindows);
+    if (groups.length === 0) {
+      if (!serTombstones) return null;
+      const tombTs = maxExpiredWindowTombstoneTs(serTombstones);
+      return {
+        fetchedAt: tombTs > 0 ? tombTs : fetchedAt,
+        origin: 'native',
+        groups: [],
+        expiredWindows: serTombstones,
+      };
+    }
     const out = {
       fetchedAt,
       origin,
       groups,
     };
-    const serTombstones = serializeExpiredWindowTombstones(snapshot.expiredWindowTombstones || snapshot.expiredWindows);
     if (serTombstones) out.expiredWindows = serTombstones;
     return out;
   }
 
-  function loadPersistedQuotaSnapshot(storage, accountKey, nowMs = Date.now(), ttlMs = QUOTA_SNAPSHOT_TTL_MS) {
+  function loadPersistedQuotaSnapshot(storage, accountKey, nowMs = Date.now(), ttlMs = QUOTA_SNAPSHOT_TTL_MS, opts = {}) {
     if (!storage || typeof storage.getItem !== 'function' || typeof accountKey !== 'string' || !QUOTA_ACCOUNT_KEY_RE.test(accountKey)) {
       return null;
     }
@@ -3896,6 +3949,10 @@
     }
     const hit = Object.prototype.hasOwnProperty.call(env.accounts, accountKey) ? env.accounts[accountKey] : null;
     if (!hit) return null;
+    if (hit.tombstoneOnly) {
+      if (!opts || !opts.includeTombstoneOnly) return null;
+      return { ...hit, raw: null };
+    }
     return { ...hit, raw: { groups: hit.groups } };
   }
 
@@ -3917,17 +3974,26 @@
       if (ser) nextAccounts[k] = ser;
     }
     if (snapshot) {
+      const cleanTombstones = pruneExpiredWindowTombstones(
+        snapshot.expiredWindowTombstones || snapshot.expiredWindows,
+        nowMs,
+        ttlMs,
+      );
       const pruned = pruneExpiredQuotaData(snapshot.raw || snapshot, snapshot.fetchedAt, nowMs, ttlMs);
       if (pruned.usable) {
-        const cleanTombstones = pruneExpiredWindowTombstones(
-          snapshot.expiredWindowTombstones || snapshot.expiredWindows,
-          nowMs,
-          ttlMs,
-        );
         const ser = serializeQuotaSnapshotForStorage({
           fetchedAt: snapshot.fetchedAt,
           origin: snapshot.origin,
           groups: pruned.groups,
+          expiredWindowTombstones: cleanTombstones,
+        });
+        if (ser) nextAccounts[accountKey] = ser;
+      } else if (cleanTombstones.size > 0) {
+        const tombTs = maxExpiredWindowTombstoneTs(cleanTombstones);
+        const ser = serializeQuotaSnapshotForStorage({
+          fetchedAt: tombTs,
+          origin: 'native',
+          groups: [],
           expiredWindowTombstones: cleanTombstones,
         });
         if (ser) nextAccounts[accountKey] = ser;
