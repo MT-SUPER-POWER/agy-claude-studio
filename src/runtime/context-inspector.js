@@ -65,10 +65,17 @@
     return `var(--ag-cs-quota-${ink})`;
   }
 
+  function quotaDeltaHtml(bucket) {
+    const deltaStr = typeof usageCore?.fmtQuotaDelta === 'function' ? usageCore.fmtQuotaDelta(bucket?.deltaPct) : '';
+    if (!deltaStr) return '';
+    const dir = bucket.deltaPct > 0 ? 'up' : 'down';
+    return ` <span class="ag-cs-ctx-quota-delta is-${dir}" data-quota-delta="${escapeHtml(deltaStr)}">${escapeHtml(deltaStr)}</span>`;
+  }
+
   function quotaBucketBar(bucket, label, lang) {
     const reset = fmtBucketReset(bucket, lang);
     return `<div class="ag-cs-ctx-quota-bucket" data-quota-window="${bucket.window}">
-      <div class="ag-cs-ctx-quota-sub"><strong>${escapeHtml(label)}: ${bucket.remainingPct.toFixed(1)}%</strong>${reset ? `<span>${escapeHtml(reset)}</span>` : ''}</div>
+      <div class="ag-cs-ctx-quota-sub"><strong>${escapeHtml(label)}: ${bucket.remainingPct.toFixed(1)}%${quotaDeltaHtml(bucket)}</strong>${reset ? `<span>${escapeHtml(reset)}</span>` : ''}</div>
       <div class="ag-cs-ctx-quota-bar"><span style="width:${bucket.remainingPct}%;background:${quotaAccent(bucket.remainingPct, bucket.window)}"></span></div>
     </div>`;
   }
@@ -388,12 +395,20 @@
           ? ui.quotaSourceHost || 'Local cache'
           : runtime.quotaCacheSource === 'manual'
           ? ui.quotaSourceManual || 'Refreshed'
+          : runtime.quotaCacheSource === 'snapshot'
+          ? ui.quotaSourceSnapshot || 'Cached'
           : '';
+      const freshnessAge =
+        runtime.quotaCacheUpdatedAt > 0 && typeof usageCore?.fmtQuotaAge === 'function'
+          ? usageCore.fmtQuotaAge(runtime.quotaCacheUpdatedAt, Date.now(), lang)
+          : '';
+      const sourceMetaText =
+        sourceLabel && freshnessAge ? `${sourceLabel} · ${freshnessAge}` : sourceLabel || freshnessAge;
       tabBodyHtml = `
         <div class="ag-cs-ctx-sec-head">
           <div class="ag-cs-ctx-sec-title">${escapeHtml(ui.quotaPoolsTitle || 'Model Quota Pools Remaining')}</div>
           <div class="ag-cs-ctx-sec-meta">
-            ${sourceLabel ? `<span class="ag-cs-ctx-quota-source">${escapeHtml(sourceLabel)}</span>` : ''}
+            ${sourceMetaText ? `<span class="ag-cs-ctx-quota-source" data-quota-source="${escapeHtml(runtime.quotaCacheSource || 'none')}">${escapeHtml(sourceMetaText)}</span>` : ''}
             <button type="button" class="ag-cs-ctx-act-btn ag-cs-ctx-quota-refresh-btn${cd.inCooldown ? ' is-cooldown' : ''}" data-ctx-act="refresh-quota" title="${escapeHtml(refreshQuotaTitle)}">${escapeHtml(refreshQuotaLabel)}</button>
           </div>
         </div>
@@ -431,7 +446,7 @@
                           ? `<div class="ag-cs-ctx-quota-buckets">${quotaBucketBar(windows.inner, ui.quota5hTag, lang)}${quotaBucketBar(windows.outer, ui.weeklyLabel, lang)}</div>${membersBadge ? `<div class="ag-cs-ctx-quota-sub">${membersBadge}</div>` : ''}`
                           : `<div class="ag-cs-ctx-quota-bar"><span style="width:${Math.max(0, Math.min(100, qPct)).toFixed(1)}%;background:${qCol}"></span></div>
                         <div class="ag-cs-ctx-quota-sub">
-                          <span>${typeof single?.remainingPct === 'number' ? `${escapeHtml(singleLabel)}: ${single.remainingPct.toFixed(1)}%${reset ? ` (${escapeHtml(reset)})` : ''}` : ''}</span>${membersBadge}
+                          <span>${typeof single?.remainingPct === 'number' ? `${escapeHtml(singleLabel)}: ${single.remainingPct.toFixed(1)}%${quotaDeltaHtml(single)}${reset ? ` (${escapeHtml(reset)})` : ''}` : ''}</span>${membersBadge}
                         </div>`}
                       </div>
                     `;

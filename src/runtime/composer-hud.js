@@ -26,12 +26,27 @@
   const expandedHudGroups = new Set();
   const QUOTA_MANUAL_REFRESH_COOLDOWN_MS =
     Number(usageCore?.QUOTA_MANUAL_REFRESH_COOLDOWN_MS) || 180000;
+  const QUOTA_SNAPSHOT_TTL_MS =
+    Number(usageCore?.QUOTA_SNAPSHOT_TTL_MS) || 30 * 60 * 1000;
   let cachedQuotaData = null;
   let quotaFetchPromise = null;
   let lastManualQuotaRefreshAt = 0;
-  let manualQuotaSnapshot = null; // last verified native result, retained briefly across RTK eviction
+  let activeQuotaSnapshot = null; // unified snapshot from passive native reads, manual refreshes, or persisted storage
+  let lastQuotaAccountKey = null;
+  let hydratedQuotaAccountKey = null;
+  let quotaAccountEpoch = 0;
+  let lastQuotaStoreRef = null;
+  let lastAnonSessionSig = '';
+  let lastQuotaHadUserStatus = false;
+  let lastQuotaSwitchAtMs = 0;
+  let postSwitchProvenanceActive = false;
+  const quarantinedHostQueries = new Map(); // cacheKey -> { dataRef, requestId, fulfilledTimeStamp, startedTimeStamp, switchAtMs }
+  const pendingQueryRequestIdsForCurrentAccount = new Set();
+  let expiredWindowTombstones = new Map(); // poolKey -> Map<window, expiredAtFetchTs>
+  let lastObservedHostQueries = new Map(); // cacheKey -> { dataRef, requestId, fulfilledTimeStamp, startedTimeStamp }
+  let lastIngestedHostSig = null; // { accountKey, sessionKey, cacheKey, sourceRawRef, updatedAt, activeWindowSig }
   let cancelNativeQuotaRequest = null;
-  let quotaCacheSource = 'none'; // 'modelQuotaApi' | 'userStatus' | 'manual' | 'none'
+  let quotaCacheSource = 'none'; // 'modelQuotaApi' | 'userStatus' | 'manual' | 'snapshot' | 'none'
   let quotaCacheUpdatedAt = 0;
   let quotaPassiveSig = null;
   let quotaFeedback = null; // { text, kind, until }
@@ -295,12 +310,315 @@
     return m > 0 ? (s > 0 ? `${m}m ${s}s` : `${m}m`) : `${s}s`;
   }
 
+  function getQuotaStorage() {
+    try {
+      if (runtime && Object.prototype.hasOwnProperty.call(runtime, 'quotaStorage')) {
+        return runtime.quotaStorage || null;
+      }
+      return typeof localStorage !== 'undefined' ? localStorage : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveAnonSessionSig(userStatusObj) {
+    if (!userStatusObj || typeof userStatusObj !== 'object') return '';
+    const parts = [];
+    for (const k of ['name', 'displayName', 'username', 'sub', 'login', 'handle', 'teamId', 'organizationId', 'orgId', 'workspaceId', 'sessionId']) {
+      const v = userStatusObj[k];
+      if (typeof v === 'string' && v.trim()) parts.push(`${k}:${v.trim()}`);
+      else if (typeof v === 'number' && Number.isFinite(v)) parts.push(`${k}:${v}`);
+    }
+    const tier = userStatusObj.userTier;
+    if (tier && typeof tier === 'object') {
+      if (typeof tier.id === 'string' && tier.id.trim()) parts.push(`tid:${tier.id.trim()}`);
+      if (typeof tier.name === 'string' && tier.name.trim()) parts.push(`tnm:${tier.name.trim()}`);
+    }
+    const plan = userStatusObj.planStatus?.planInfo;
+    if (plan && typeof plan === 'object') {
+      if (typeof plan.planName === 'string' && plan.planName.trim()) parts.push(`pn:${plan.planName.trim()}`);
+      if (typeof plan.teamsTier === 'string' && plan.teamsTier.trim()) parts.push(`tt:${plan.teamsTier.trim()}`);
+    }
+    return parts.join('|');
+  }
+
+  function hasAnyUserStatusData(userStatusObj, accountKey, anonSig) {
+    if (!userStatusObj || typeof userStatusObj !== 'object') return false;
+    return Boolean(
+      accountKey ||
+      anonSig ||
+      userStatusObj.cascadeModelConfigData?.clientModelConfigs ||
+      userStatusObj.userTier ||
+      userStatusObj.planStatus
+    );
+  }
+
+  function recordObservedPendingQueries(st) {
+    const queries = st?.modelQuotaApi?.queries;
+    if (!queries || typeof queries !== 'object') return;
+    for (const [key, entry] of Object.entries(queries)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const reqId = typeof entry.requestId === 'string' ? entry.requestId : '';
+      if (entry.status !== 'pending' || !reqId) continue;
+      const startedTs = typeof entry.startedTimeStamp === 'number' && Number.isFinite(entry.startedTimeStamp)
+        ? entry.startedTimeStamp
+        : 0;
+      const q = quarantinedHostQueries.get(key);
+      const matchesPreSwitch =
+        (startedTs > 0 && lastQuotaSwitchAtMs > 0 && startedTs < lastQuotaSwitchAtMs) ||
+        Boolean(q && q.requestId && q.requestId === reqId);
+      if (!matchesPreSwitch) {
+        pendingQueryRequestIdsForCurrentAccount.add(reqId);
+      }
+    }
+  }
+
+  function recordObservedHostQueries(st) {
+    lastObservedHostQueries = new Map();
+    const queries = st?.modelQuotaApi?.queries;
+    if (!queries || typeof queries !== 'object') return;
+    recordObservedPendingQueries(st);
+    for (const [key, entry] of Object.entries(queries)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const ts = typeof entry.fulfilledTimeStamp === 'number' && Number.isFinite(entry.fulfilledTimeStamp)
+        ? entry.fulfilledTimeStamp
+        : 0;
+      const startedTs = typeof entry.startedTimeStamp === 'number' && Number.isFinite(entry.startedTimeStamp)
+        ? entry.startedTimeStamp
+        : 0;
+      const reqId = typeof entry.requestId === 'string' ? entry.requestId : '';
+      lastObservedHostQueries.set(key, {
+        dataRef: entry.data || null,
+        requestId: reqId,
+        fulfilledTimeStamp: ts,
+        startedTimeStamp: startedTs,
+      });
+    }
+  }
+
+  function quarantineObservedHostQueries(nowMs = Date.now()) {
+    for (const [key, snap] of lastObservedHostQueries.entries()) {
+      quarantinedHostQueries.set(key, { ...snap, switchAtMs: nowMs });
+    }
+  }
+
+  function quarantineHostQueriesFromState(st, nowMs = Date.now()) {
+    const queries = st?.modelQuotaApi?.queries;
+    if (!queries || typeof queries !== 'object') return;
+    for (const [key, entry] of Object.entries(queries)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const ts = typeof entry.fulfilledTimeStamp === 'number' && Number.isFinite(entry.fulfilledTimeStamp)
+        ? entry.fulfilledTimeStamp
+        : 0;
+      const startedTs = typeof entry.startedTimeStamp === 'number' && Number.isFinite(entry.startedTimeStamp)
+        ? entry.startedTimeStamp
+        : 0;
+      const reqId = typeof entry.requestId === 'string' ? entry.requestId : '';
+      quarantinedHostQueries.set(key, {
+        dataRef: entry.data || null,
+        requestId: reqId,
+        fulfilledTimeStamp: ts,
+        startedTimeStamp: startedTs,
+        switchAtMs: nowMs,
+      });
+    }
+  }
+
+  function isHostQueryQuarantined(cacheKey, entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    const startedTs = typeof entry.startedTimeStamp === 'number' && Number.isFinite(entry.startedTimeStamp)
+      ? entry.startedTimeStamp
+      : 0;
+    const ts = typeof entry.fulfilledTimeStamp === 'number' && Number.isFinite(entry.fulfilledTimeStamp)
+      ? entry.fulfilledTimeStamp
+      : 0;
+    const reqId = typeof entry.requestId === 'string' ? entry.requestId : '';
+    if (startedTs > 0 && lastQuotaSwitchAtMs > 0 && startedTs < lastQuotaSwitchAtMs) {
+      return true;
+    }
+    if (cacheKey && quarantinedHostQueries.has(cacheKey)) {
+      const q = quarantinedHostQueries.get(cacheKey);
+      if (q.dataRef && entry.data === q.dataRef) return true;
+      if (q.requestId && reqId && reqId === q.requestId) return true;
+      if (startedTs > 0 && q.switchAtMs > 0 && startedTs < q.switchAtMs) return true;
+      if (ts <= q.fulfilledTimeStamp) {
+        const hasNewReq = Boolean(reqId && reqId !== q.requestId);
+        const hasNewData = Boolean(entry.data && entry.data !== q.dataRef);
+        if (!(hasNewReq && hasNewData)) return true;
+      }
+    }
+    if (postSwitchProvenanceActive) {
+      const provenByStartTs = startedTs > 0 && lastQuotaSwitchAtMs > 0 && startedTs >= lastQuotaSwitchAtMs;
+      const provenByPending = Boolean(reqId && pendingQueryRequestIdsForCurrentAccount.has(reqId));
+      if (!provenByStartTs && !provenByPending) {
+        return true;
+      }
+    }
+    if (cacheKey && quarantinedHostQueries.has(cacheKey)) {
+      quarantinedHostQueries.delete(cacheKey);
+    }
+    return false;
+  }
+
+  function currentQuotaSessionKey(accountKey) {
+    return accountKey || `anon:${quotaAccountEpoch}`;
+  }
+
+  function maxTombstoneTimestamp(map) {
+    let maxTs = 0;
+    if (!(map instanceof Map)) return 0;
+    for (const winMap of map.values()) {
+      for (const ts of winMap.values()) {
+        if (typeof ts === 'number' && Number.isFinite(ts) && ts > maxTs) maxTs = ts;
+      }
+    }
+    return maxTs;
+  }
+
+  function persistQuotaStateForAccount(accountKey, snapshot, nowMs) {
+    if (!accountKey || typeof usageCore?.savePersistedQuotaSnapshot !== 'function') return;
+    if (snapshot) {
+      usageCore.savePersistedQuotaSnapshot(
+        getQuotaStorage(),
+        accountKey,
+        { ...snapshot, expiredWindowTombstones },
+        nowMs,
+        QUOTA_SNAPSHOT_TTL_MS,
+      );
+      return;
+    }
+    if (expiredWindowTombstones instanceof Map && expiredWindowTombstones.size > 0) {
+      const tombTs = maxTombstoneTimestamp(expiredWindowTombstones);
+      if (tombTs > 0) {
+        usageCore.savePersistedQuotaSnapshot(
+          getQuotaStorage(),
+          accountKey,
+          { fetchedAt: tombTs, origin: 'native', groups: [], expiredWindowTombstones },
+          nowMs,
+          QUOTA_SNAPSHOT_TTL_MS,
+        );
+        return;
+      }
+    }
+    usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, null, nowMs, QUOTA_SNAPSHOT_TTL_MS);
+  }
+
+  function tombstonesSignature(map) {
+    if (!(map instanceof Map) || map.size === 0) return '';
+    return Array.from(map.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([pk, wm]) => `${pk}:${Array.from(wm.entries()).sort((a, b) => a[0].localeCompare(b[0])).map(([w, t]) => `${w}=${t}`).join(',')}`)
+      .join('|');
+  }
+
+  function clearSupersededTombstones(groups, fallbackFetchedAt) {
+    if (!(expiredWindowTombstones instanceof Map) || expiredWindowTombstones.size === 0) return;
+    for (const g of groups || []) {
+      const pk = typeof usageCore?.resolveQuotaPoolKey === 'function' ? usageCore.resolveQuotaPoolKey(g) : (g?.poolKey || '');
+      const winMap = expiredWindowTombstones.get(pk);
+      if (!winMap) continue;
+      for (const b of g?.buckets || []) {
+        if (!b || b.disabled) continue;
+        const w = String(b.window || '');
+        const tombTs = winMap.get(w) || 0;
+        const bTs = typeof b.fetchedAt === 'number' && b.fetchedAt > 0 ? b.fetchedAt : fallbackFetchedAt;
+        if (tombTs > 0 && bTs > tombTs) {
+          winMap.delete(w);
+        }
+      }
+      if (winMap.size === 0) expiredWindowTombstones.delete(pk);
+    }
+  }
+
+  function resetQuotaSnapshotState() {
+    activeQuotaSnapshot = null;
+    lastQuotaAccountKey = null;
+    hydratedQuotaAccountKey = null;
+    quotaAccountEpoch = 0;
+    lastQuotaStoreRef = null;
+    lastAnonSessionSig = '';
+    lastQuotaHadUserStatus = false;
+    lastQuotaSwitchAtMs = 0;
+    postSwitchProvenanceActive = false;
+    lastIngestedHostSig = null;
+    quarantinedHostQueries.clear();
+    pendingQueryRequestIdsForCurrentAccount.clear();
+    expiredWindowTombstones = new Map();
+    lastObservedHostQueries.clear();
+  }
+
+  function ingestQuotaSnapshot(hit, store, userStatusObj, origin = 'native', nowMs = Date.now()) {
+    if (!hit || !hit.raw) return null;
+    if (typeof usageCore?.isValidQuotaTimestamp === 'function' &&
+        !usageCore.isValidQuotaTimestamp(hit.updatedAt, nowMs, QUOTA_SNAPSHOT_TTL_MS)) {
+      return null;
+    }
+    const accountKey =
+      typeof usageCore?.resolveQuotaAccountKey === 'function'
+        ? usageCore.resolveQuotaAccountKey(userStatusObj)
+        : '';
+    const sessionKey = currentQuotaSessionKey(accountKey);
+    const prevForSession =
+      activeQuotaSnapshot &&
+      activeQuotaSnapshot.accountKey === accountKey &&
+      (activeQuotaSnapshot.sessionKey || activeQuotaSnapshot.accountKey || '') === sessionKey
+        ? activeQuotaSnapshot
+        : null;
+    const sanitized =
+      typeof usageCore?.sanitizeQuotaSnapshotFromRaw === 'function'
+        ? usageCore.sanitizeQuotaSnapshotFromRaw(hit.raw, {
+            fetchedAt: hit.updatedAt,
+            origin,
+            accountKey,
+            sessionKey,
+            prevSnapshot: prevForSession,
+            prunedWindowsByPool: hit.prunedWindowsByPool || null,
+            nowMs,
+            ttlMs: QUOTA_SNAPSHOT_TTL_MS,
+          })
+        : null;
+    if (!sanitized) return null;
+    const merged =
+      typeof usageCore?.mergeQuotaSnapshots === 'function' && prevForSession
+        ? usageCore.mergeQuotaSnapshots(prevForSession, sanitized, nowMs, QUOTA_SNAPSHOT_TTL_MS)
+        : sanitized;
+    if (!merged) return null;
+    clearSupersededTombstones(merged.groups, merged.fetchedAt);
+    activeQuotaSnapshot = {
+      ...merged,
+      accountKey,
+      sessionKey,
+      store,
+      sourceRawRef: hit.sourceRawRef || hit.raw,
+      expiredWindowTombstones,
+      restored: false,
+    };
+    lastQuotaAccountKey = accountKey;
+    lastIngestedHostSig = {
+      accountKey,
+      sessionKey,
+      cacheKey: hit.cacheKey || '',
+      sourceRawRef: hit.sourceRawRef || hit.raw,
+      updatedAt: hit.updatedAt,
+      activeWindowSig: hit.activeWindowSig || merged.activeWindowSig || '',
+    };
+    if (accountKey) {
+      hydratedQuotaAccountKey = accountKey;
+      if (typeof usageCore?.savePersistedQuotaSnapshot === 'function') {
+        usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, activeQuotaSnapshot, nowMs, QUOTA_SNAPSHOT_TTL_MS);
+      }
+    }
+    return activeQuotaSnapshot;
+  }
+
   // Strictly passive quota reader: reads Antigravity host Redux cache (`modelQuotaApi.queries`
-  // or `userStatus.cascadeModelConfigData.clientModelConfigs`) with zero RPC calls or timers.
+  // or `userStatus.cascadeModelConfigData.clientModelConfigs`) and unifies it with the
+  // account-isolated Studio snapshot cache with zero RPC calls or timers.
   function syncPassiveQuotaCache(forceRecompute = false) {
     if (typeof usageCore?.normalizeQuotaData !== 'function') {
       return { data: cachedQuotaData, changed: false };
     }
+    const nowMs = Date.now();
     const h = ensureHooks(true);
     const store = h?.store || findHostReduxStore();
     let st = null;
@@ -319,15 +637,230 @@
     const userTierRef = userStatusObj?.userTier || null;
     const planStatusRef = userStatusObj?.planStatus || null;
 
+    const accountKey =
+      typeof usageCore.resolveQuotaAccountKey === 'function'
+        ? usageCore.resolveQuotaAccountKey(userStatusObj)
+        : '';
+    const anonSig = accountKey ? '' : resolveAnonSessionSig(userStatusObj);
+    const hasUserStatus = hasAnyUserStatusData(userStatusObj, accountKey, anonSig);
+
+    // Detect account switches (A -> B, A -> anon, anon -> B) and anonymous session/store/login switches.
+    const accountSwitched = lastQuotaAccountKey !== null && accountKey !== lastQuotaAccountKey;
+    const storeSwitched = lastQuotaStoreRef !== null && store !== lastQuotaStoreRef;
+    const anonSessionSwitched =
+      !accountKey &&
+      lastQuotaAccountKey === '' &&
+      (anonSig !== lastAnonSessionSig || hasUserStatus !== lastQuotaHadUserStatus);
+
+    if (accountSwitched || storeSwitched || anonSessionSwitched) {
+      const hadPriorSession = Boolean(lastQuotaAccountKey) || lastQuotaHadUserStatus;
+      const hadObservedQueries = lastObservedHostQueries.size > 0;
+      quotaAccountEpoch += 1;
+      lastQuotaSwitchAtMs = nowMs;
+      quarantineObservedHostQueries(nowMs);
+      if (hadPriorSession) {
+        quarantineHostQueriesFromState(st, nowMs);
+      }
+      if (hadPriorSession || hadObservedQueries) {
+        postSwitchProvenanceActive = true;
+      }
+      pendingQueryRequestIdsForCurrentAccount.clear();
+      expiredWindowTombstones = new Map();
+      activeQuotaSnapshot = null;
+      hydratedQuotaAccountKey = null;
+      lastIngestedHostSig = null;
+      quotaPassiveSig = null;
+      if (cancelNativeQuotaRequest) {
+        try { cancelNativeQuotaRequest(); } catch {}
+      }
+    }
+    recordObservedHostQueries(st);
+    lastQuotaAccountKey = accountKey;
+    lastQuotaStoreRef = store;
+    lastAnonSessionSig = anonSig;
+    lastQuotaHadUserStatus = hasUserStatus;
+    const sessionKey = currentQuotaSessionKey(accountKey);
+
+    // Cold-start hydration from sanitized, hashed-account localStorage snapshot (zero RPC).
+    if (accountKey && !activeQuotaSnapshot && hydratedQuotaAccountKey !== accountKey) {
+      hydratedQuotaAccountKey = accountKey;
+      const loaded =
+        typeof usageCore.loadPersistedQuotaSnapshot === 'function'
+          ? usageCore.loadPersistedQuotaSnapshot(
+              getQuotaStorage(),
+              accountKey,
+              nowMs,
+              QUOTA_SNAPSHOT_TTL_MS,
+              { includeTombstoneOnly: true },
+            )
+          : null;
+      if (loaded) {
+        if (
+          loaded.expiredWindowTombstones instanceof Map &&
+          loaded.expiredWindowTombstones.size > 0 &&
+          typeof usageCore.mergeExpiredWindowTombstones === 'function'
+        ) {
+          expiredWindowTombstones = usageCore.mergeExpiredWindowTombstones(
+            expiredWindowTombstones,
+            loaded.expiredWindowTombstones,
+            nowMs,
+            QUOTA_SNAPSHOT_TTL_MS,
+          );
+        }
+        if (!loaded.tombstoneOnly && Array.isArray(loaded.groups) && loaded.groups.length > 0) {
+          activeQuotaSnapshot = {
+            ...loaded,
+            accountKey,
+            sessionKey,
+            store,
+            sourceRawRef: null,
+            expiredWindowTombstones,
+            restored: true,
+          };
+        }
+      }
+    }
+
+    if (typeof usageCore.pruneExpiredWindowTombstones === 'function') {
+      const prevTombSig = tombstonesSignature(expiredWindowTombstones);
+      expiredWindowTombstones = usageCore.pruneExpiredWindowTombstones(
+        expiredWindowTombstones,
+        nowMs,
+        QUOTA_SNAPSHOT_TTL_MS,
+      );
+      if (prevTombSig && tombstonesSignature(expiredWindowTombstones) !== prevTombSig && !activeQuotaSnapshot) {
+        persistQuotaStateForAccount(accountKey, null, nowMs);
+      }
+    }
+
+    // Apply unified TTL + per-window resetTime expiry to activeQuotaSnapshot (single-window expiry keeps valid window).
+    if (activeQuotaSnapshot && typeof usageCore.pruneExpiredQuotaData === 'function') {
+      const prunedSnap = usageCore.pruneExpiredQuotaData(
+        activeQuotaSnapshot.raw,
+        activeQuotaSnapshot.fetchedAt,
+        nowMs,
+        QUOTA_SNAPSHOT_TTL_MS,
+      );
+      if (
+        prunedSnap.prunedResetWindowTsByPool instanceof Map &&
+        prunedSnap.prunedResetWindowTsByPool.size > 0 &&
+        typeof usageCore.mergeExpiredWindowTombstones === 'function'
+      ) {
+        expiredWindowTombstones = usageCore.mergeExpiredWindowTombstones(
+          expiredWindowTombstones,
+          prunedSnap.prunedResetWindowTsByPool,
+          nowMs,
+          QUOTA_SNAPSHOT_TTL_MS,
+        );
+      }
+      if (!prunedSnap.usable) {
+        activeQuotaSnapshot = null;
+        persistQuotaStateForAccount(accountKey, null, nowMs);
+      } else if (prunedSnap.prunedWindows > 0) {
+        activeQuotaSnapshot = {
+          ...activeQuotaSnapshot,
+          groups: prunedSnap.groups,
+          raw: prunedSnap.raw,
+          dualPools: prunedSnap.dualPools,
+          activeWindowSig: prunedSnap.activeWindowSig,
+          expiredWindowTombstones,
+        };
+        if (lastIngestedHostSig && lastIngestedHostSig.accountKey === accountKey && lastIngestedHostSig.sessionKey === sessionKey) {
+          lastIngestedHostSig = { ...lastIngestedHostSig, activeWindowSig: prunedSnap.activeWindowSig };
+        }
+        persistQuotaStateForAccount(accountKey, activeQuotaSnapshot, nowMs);
+      }
+    }
+
     const hostCache =
       typeof usageCore.extractHostQuotaCache === 'function'
-        ? usageCore.extractHostQuotaCache(st)
-        : { raw: null, source: 'none', updatedAt: 0, readFailed: false, cacheKey: '' };
+        ? usageCore.extractHostQuotaCache(st, {
+            nowMs,
+            ttlMs: QUOTA_SNAPSHOT_TTL_MS,
+            isEntryExcluded: (key, entry) => isHostQueryQuarantined(key, entry),
+            expiredWindowTombstones,
+          })
+        : { raw: null, sourceRawRef: null, requestId: '', activeWindowSig: '', source: 'none', updatedAt: 0, readFailed: false, cacheKey: '' };
 
-    const principal = userStatusObj?.userId || userStatusObj?.email || '';
-    if (manualQuotaSnapshot && (manualQuotaSnapshot.store !== store ||
-        manualQuotaSnapshot.principal !== principal || Date.now() >= manualQuotaSnapshot.expiresAt)) {
-      manualQuotaSnapshot = null;
+    const rawHostEntry =
+      hostCache.source === 'modelQuotaApi' && hostCache.cacheKey
+        ? st?.modelQuotaApi?.queries?.[hostCache.cacheKey] || null
+        : null;
+
+    // If the host store cleared both userStatus and modelQuotaApi (signed out / store reset), drop in-memory snapshot.
+    if (!hasUserStatus && !accountKey && hostCache.source === 'none') {
+      activeQuotaSnapshot = null;
+      lastIngestedHostSig = null;
+      expiredWindowTombstones = new Map();
+    }
+
+    const hostIsApi = hostCache.source === 'modelQuotaApi';
+    const hostEntryStatus = hostIsApi ? (rawHostEntry?.status || 'fulfilled') : '';
+    const hostFulfilled = hostIsApi && hostEntryStatus === 'fulfilled';
+
+    // Persist per-account/session explicit window expiry tombstones so Redux evicting a newer
+    // expired query cannot let an older concurrent query resurrect the expired window.
+    let tombstonesChanged = false;
+    if (
+      hostCache.expiredWindowTsByPool instanceof Map &&
+      hostCache.expiredWindowTsByPool.size > 0 &&
+      typeof usageCore.mergeExpiredWindowTombstones === 'function'
+    ) {
+      const prevTombSig = tombstonesSignature(expiredWindowTombstones);
+      expiredWindowTombstones = usageCore.mergeExpiredWindowTombstones(
+        expiredWindowTombstones,
+        hostCache.expiredWindowTsByPool,
+        nowMs,
+        QUOTA_SNAPSHOT_TTL_MS,
+      );
+      tombstonesChanged = tombstonesSignature(expiredWindowTombstones) !== prevTombSig;
+    }
+
+    // Propagate explicit window expirations (including persisted tombstones) into activeQuotaSnapshot
+    // per-bucket timestamp without bumping surviving sibling windows' fetchedAt.
+    if (
+      activeQuotaSnapshot &&
+      expiredWindowTombstones.size > 0 &&
+      typeof usageCore.pruneWindowsFromQuotaSnapshot === 'function'
+    ) {
+      const expiredForSnap = new Map();
+      for (const g of activeQuotaSnapshot.groups || []) {
+        const pk = typeof usageCore.resolveQuotaPoolKey === 'function' ? usageCore.resolveQuotaPoolKey(g) : (g.poolKey || '');
+        const winMap = expiredWindowTombstones.get(pk);
+        if (!winMap) continue;
+        for (const b of g.buckets || []) {
+          const w = String(b?.window || '');
+          const expTs = winMap.get(w) || 0;
+          const bTs = typeof b?.fetchedAt === 'number' && b.fetchedAt > 0 ? b.fetchedAt : activeQuotaSnapshot.fetchedAt;
+          if (expTs > 0 && expTs >= bTs) {
+            if (!expiredForSnap.has(pk)) expiredForSnap.set(pk, new Set());
+            expiredForSnap.get(pk).add(w);
+          }
+        }
+      }
+      if (expiredForSnap.size > 0) {
+        const res = usageCore.pruneWindowsFromQuotaSnapshot(activeQuotaSnapshot, expiredForSnap);
+        if (res.changed) {
+          if (!res.usable) {
+            activeQuotaSnapshot = null;
+            persistQuotaStateForAccount(accountKey, null, nowMs);
+          } else {
+            activeQuotaSnapshot = { ...res.snapshot, expiredWindowTombstones };
+            if (lastIngestedHostSig && lastIngestedHostSig.accountKey === accountKey && lastIngestedHostSig.sessionKey === sessionKey) {
+              lastIngestedHostSig = { ...lastIngestedHostSig, activeWindowSig: res.snapshot.activeWindowSig };
+            }
+            persistQuotaStateForAccount(accountKey, activeQuotaSnapshot, nowMs);
+          }
+        } else if (tombstonesChanged) {
+          activeQuotaSnapshot = { ...activeQuotaSnapshot, expiredWindowTombstones };
+          persistQuotaStateForAccount(accountKey, activeQuotaSnapshot, nowMs);
+        }
+      } else if (tombstonesChanged) {
+        activeQuotaSnapshot = { ...activeQuotaSnapshot, expiredWindowTombstones };
+        persistQuotaStateForAccount(accountKey, activeQuotaSnapshot, nowMs);
+      }
+    } else if (!activeQuotaSnapshot && tombstonesChanged && !hostFulfilled) {
+      persistQuotaStateForAccount(accountKey, null, nowMs);
     }
 
     // Redux replaces clientModelConfigs after ordinary turns. Its identity is
@@ -335,19 +868,37 @@
     let chosenRaw = hostCache.raw;
     let chosenSource = hostCache.source;
     let chosenUpdatedAt = hostCache.updatedAt;
-    if (manualQuotaSnapshot) {
-      const snapshot = manualQuotaSnapshot;
-      const currentApi = hostCache.source === 'modelQuotaApi' &&
-        hostCache.updatedAt >= snapshot.fetchedAt && coversSnapshot(hostCache, snapshot) &&
-        (hostCache.raw === snapshot.raw || st?.modelQuotaApi?.queries?.[hostCache.cacheKey]?.status === 'fulfilled');
-      if (!currentApi) {
-        chosenRaw = snapshot.raw;
-        chosenSource = 'manual';
-        chosenUpdatedAt = snapshot.fetchedAt;
-      } else if (hostCache.raw !== snapshot.raw || hostCache.updatedAt !== snapshot.fetchedAt) {
-        // Don't resurrect the older reading if the newer RTK entry is evicted.
-        manualQuotaSnapshot = makeQuotaSnapshot(hostCache, store, userStatusObj);
+
+    if (hostFulfilled) {
+      const snap = activeQuotaSnapshot;
+      const isOlderThanSnap = Boolean(snap && hostCache.updatedAt < snap.fetchedAt);
+      if (isOlderThanSnap) {
+        chosenRaw = snap.raw;
+        chosenSource = snap.origin === 'manual' && !snap.restored ? 'manual' : 'snapshot';
+        chosenUpdatedAt = snap.fetchedAt;
+      } else {
+        const alreadyIngestedSame = Boolean(
+          snap &&
+          lastIngestedHostSig &&
+          lastIngestedHostSig.accountKey === accountKey &&
+          lastIngestedHostSig.sessionKey === sessionKey &&
+          lastIngestedHostSig.cacheKey === hostCache.cacheKey &&
+          lastIngestedHostSig.sourceRawRef === hostCache.sourceRawRef &&
+          lastIngestedHostSig.updatedAt === hostCache.updatedAt &&
+          lastIngestedHostSig.activeWindowSig === hostCache.activeWindowSig
+        );
+        if (!alreadyIngestedSame) {
+          // Passive host reads always carry origin 'native' and merge per-pool/window by timestamp.
+          ingestQuotaSnapshot(hostCache, store, userStatusObj, 'native', nowMs);
+        }
+        chosenRaw = activeQuotaSnapshot ? activeQuotaSnapshot.raw : hostCache.raw;
+        chosenSource = 'modelQuotaApi';
+        chosenUpdatedAt = activeQuotaSnapshot ? activeQuotaSnapshot.fetchedAt : hostCache.updatedAt;
       }
+    } else if (activeQuotaSnapshot) {
+      chosenRaw = activeQuotaSnapshot.raw;
+      chosenSource = activeQuotaSnapshot.origin === 'manual' && !activeQuotaSnapshot.restored ? 'manual' : 'snapshot';
+      chosenUpdatedAt = activeQuotaSnapshot.fetchedAt;
     }
 
     if (
@@ -356,6 +907,7 @@
       quotaPassiveSig.raw === chosenRaw &&
       quotaPassiveSig.source === chosenSource &&
       quotaPassiveSig.updatedAt === chosenUpdatedAt &&
+      quotaPassiveSig.accountKey === accountKey &&
       quotaPassiveSig.modelConfigs === modelConfigsRef &&
       quotaPassiveSig.credits === creditsRef &&
       quotaPassiveSig.userTier === userTierRef &&
@@ -376,6 +928,7 @@
       Boolean(cachedQuotaData) !== Boolean(nextData) ||
       (cachedQuotaData?.groups?.length || 0) !== (nextData?.groups?.length || 0) ||
       quotaPassiveSig?.raw !== chosenRaw ||
+      quotaPassiveSig?.accountKey !== accountKey ||
       quotaPassiveSig?.modelConfigs !== modelConfigsRef ||
       quotaPassiveSig?.credits !== creditsRef ||
       quotaPassiveSig?.userTier !== userTierRef ||
@@ -389,6 +942,7 @@
       raw: chosenRaw,
       source: chosenSource,
       updatedAt: chosenUpdatedAt,
+      accountKey,
       modelConfigs: modelConfigsRef,
       credits: creditsRef,
       userTier: userTierRef,
@@ -396,24 +950,6 @@
       lang,
     };
     return { data: cachedQuotaData, changed };
-  }
-
-  function makeQuotaSnapshot(hit, store, userStatus) {
-    let expiresAt = hit.updatedAt + QUOTA_MANUAL_REFRESH_COOLDOWN_MS;
-    for (const group of hit.raw.response?.groups || hit.raw.groups) {
-      for (const bucket of group.buckets) {
-        const resetAt = !bucket.disabled && usageCore.tsSec(bucket.resetTime) * 1000;
-        if (resetAt > hit.updatedAt) expiresAt = Math.min(expiresAt, resetAt);
-      }
-    }
-    return {
-      raw: hit.raw, dualPools: hit.dualPools, fetchedAt: hit.updatedAt, expiresAt,
-      store, principal: userStatus?.userId || userStatus?.email || '',
-    };
-  }
-
-  function coversSnapshot(hit, snapshot) {
-    return snapshot.dualPools.every(pool => hit.dualPools.includes(pool));
   }
 
   // A nested subagent composer can live inside the primary card. Descendant
@@ -479,8 +1015,41 @@
     const store = ensureHooks(true)?.store || findHostReduxStore();
     if (typeof store?.subscribe !== 'function' || typeof store.getState !== 'function') return result('unavailable');
     let before;
-    try { before = store.getState()?.modelQuotaApi?.queries; }
-    catch { return result('unavailable'); }
+    let startState;
+    try {
+      startState = store.getState();
+      before = startState?.modelQuotaApi?.queries;
+    } catch { return result('unavailable'); }
+
+    const startUserStatus =
+      typeof usageCore.unwrapUserStatus === 'function'
+        ? usageCore.unwrapUserStatus(startState)
+        : startState?.userStatus?.userStatus || startState?.userStatus || null;
+    const startAccountKey =
+      typeof usageCore.resolveQuotaAccountKey === 'function'
+        ? usageCore.resolveQuotaAccountKey(startUserStatus)
+        : '';
+    const startAccountEpoch = quotaAccountEpoch;
+    const startAnonSig = startAccountKey ? '' : resolveAnonSessionSig(startUserStatus);
+    const startHasUserStatus = hasAnyUserStatusData(startUserStatus, startAccountKey, startAnonSig);
+    const hasAccountChanged = (state) => {
+      if (quotaAccountEpoch !== startAccountEpoch) return true;
+      const us =
+        typeof usageCore.unwrapUserStatus === 'function'
+          ? usageCore.unwrapUserStatus(state)
+          : state?.userStatus?.userStatus || state?.userStatus || null;
+      const curAcct =
+        typeof usageCore.resolveQuotaAccountKey === 'function'
+          ? usageCore.resolveQuotaAccountKey(us)
+          : '';
+      if (curAcct !== startAccountKey) return true;
+      if (!curAcct) {
+        const curAnonSig = resolveAnonSessionSig(us);
+        const curHasUs = hasAnyUserStatusData(us, curAcct, curAnonSig);
+        if (curAnonSig !== startAnonSig || curHasUs !== startHasUserStatus) return true;
+      }
+      return false;
+    };
 
     let resolve;
     const promise = new Promise(r => { resolve = r; });
@@ -530,17 +1099,28 @@
     const check = () => {
       if (done || runtime.destroyed) return;
       try {
+        const nowMs = Date.now();
         const state = store.getState();
-        const hit = usageCore.extractHostQuotaCache(state);
+        if (hasAccountChanged(state)) {
+          // Account or session changed while refresh was in flight: quarantine result & abort!
+          quarantineHostQueriesFromState(state, nowMs);
+          finish('aborted');
+          return;
+        }
+        recordObservedPendingQueries(state);
+        const hit = usageCore.extractHostQuotaCache(state, {
+          nowMs,
+          ttlMs: QUOTA_SNAPSHOT_TTL_MS,
+          isEntryExcluded: (key, entry) => isHostQueryQuarantined(key, entry),
+          expiredWindowTombstones,
+        });
         if (hit.source !== 'modelQuotaApi' || hit.updatedAt < startedAt) return;
         const entry = state.modelQuotaApi.queries[hit.cacheKey];
+        if (isHostQueryQuarantined(hit.cacheKey, entry)) return;
         const old = before?.[hit.cacheKey];
         if (entry.status !== 'fulfilled' || (old && !(hit.updatedAt > (old.fulfilledTimeStamp || 0)) &&
             !(hit.updatedAt === old.fulfilledTimeStamp && entry.requestId && entry.requestId !== old.requestId))) return;
-        // A partial native update can't downgrade a fresh dual-window snapshot.
-        const prior = manualQuotaSnapshot;
-        if (prior && Date.now() < prior.expiresAt && !coversSnapshot(hit, prior)) return;
-        manualQuotaSnapshot = makeQuotaSnapshot(hit, store, usageCore.unwrapUserStatus(state));
+        ingestQuotaSnapshot(hit, store, usageCore.unwrapUserStatus(state), 'manual', nowMs);
         syncPassiveQuotaCache(true);
         // React may still be committing the very click that published the cache.
         Promise.resolve().then(() => finish('refreshed'));
@@ -3451,7 +4031,7 @@
     pruneMapCache, knownModelMaxCtx, expandedHudGroups, normalizeModelCtxKey,
     getKnownMaxContextForCard, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
     formatCompactK, escapeHtml, getCurrentModelLabel, clearQuotaFeedback, setQuotaFeedback,
-    getQuotaManualCooldown, formatQuotaCooldownWait, syncPassiveQuotaCache, fmtBucketResetCompact,
+    getQuotaManualCooldown, formatQuotaCooldownWait, syncPassiveQuotaCache, resetQuotaSnapshotState, fmtBucketResetCompact,
     nativeRingTrigger, nativeTriggerExpanded, cancelNativeQuotaRefresh, refreshQuotaManually, resolveEffectiveRingMode, isQuotaRingMode, getRingTelemetryForCard,
     teardownCompactGuideHints, syncCompactGuideHint, fillBtwCommand, findHostReduxStore,
     findVisibleConversationView, foregroundConversationId, resolveActiveConversationIdForHost, getSideQuestionsState,
@@ -3463,8 +4043,10 @@
     set quotaFetchPromise(value) { quotaFetchPromise = value; },
     get lastManualQuotaRefreshAt() { return lastManualQuotaRefreshAt; },
     set lastManualQuotaRefreshAt(value) { lastManualQuotaRefreshAt = value; },
-    get manualQuotaSnapshot() { return manualQuotaSnapshot; },
-    set manualQuotaSnapshot(value) { manualQuotaSnapshot = value; },
+    get activeQuotaSnapshot() { return activeQuotaSnapshot; },
+    set activeQuotaSnapshot(value) { activeQuotaSnapshot = value; },
+    get manualQuotaSnapshot() { return activeQuotaSnapshot && activeQuotaSnapshot.origin === 'manual' ? activeQuotaSnapshot : null; },
+    set manualQuotaSnapshot(value) { activeQuotaSnapshot = value; },
     get quotaCacheSource() { return quotaCacheSource; },
     set quotaCacheSource(value) { quotaCacheSource = value; },
     get quotaCacheUpdatedAt() { return quotaCacheUpdatedAt; },

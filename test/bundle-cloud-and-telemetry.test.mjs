@@ -192,6 +192,7 @@ test('remote (cloud) conversation populates Token HUD, top bar, turn badges, and
 
   let getCascadeCalls = 0;
   let quotaCalls = 0;
+  const nowMs = Date.now();
   const rootStore = {
     getState: () => ({
       conversation: { convoState: { type: 'active', cascadeId } },
@@ -210,7 +211,7 @@ test('remote (cloud) conversation populates Token HUD, top bar, turn badges, and
           all: {
             status: 'fulfilled',
             endpointName: 'getModelQuota',
-            fulfilledTimeStamp: 1795181631000,
+            fulfilledTimeStamp: nowMs - 2000,
             data: {
               groups: [{ name: 'Gemini', buckets: [{ window: '5h', disabled: false, remainingPct: 72 }] }],
               isInitialized: true,

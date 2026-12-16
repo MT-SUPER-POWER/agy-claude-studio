@@ -174,6 +174,7 @@
     ],
     quotaSourceHost: ['本地缓存', '本機快取', '本機快取', 'Local cache', 'ローカルキャッシュ'],
     quotaSourceManual: ['已手动刷新', '已手動重整', '已手動刷新', 'Refreshed', '手動更新済み'],
+    quotaSourceSnapshot: ['已缓存', '已快取', '已快取', 'Cached', 'キャッシュ'],
     quotaRefreshingLabel: ['正在刷新…', '重新整理中…', '刷新緊…', 'Refreshing…', '更新中…'],
     quotaRefreshUnavailable: [
       '当前暂无法手动刷新，继续显示本地缓存',
@@ -702,7 +703,11 @@
         : `Tool Results Leaderboard (${tokFmt} tok)`;
     out.quotaTipRow = (bucket) => {
       const label = bucket.window === '5h' ? out.quota5hLabel : bucket.window === 'weekly' ? out.quotaWeeklyLabel : out.quotaFallbackWindowLabel;
-      return `${label} · ${out.remShort} ${Math.round(bucket.remainingPct)}%${bucket.resetIn ? ` (${bucket.resetIn})` : ''}`;
+      const d = typeof bucket.deltaPct === 'number' && Number.isFinite(bucket.deltaPct) && Math.abs(bucket.deltaPct) >= 0.1
+        ? Math.round(bucket.deltaPct * 10) / 10
+        : 0;
+      const deltaStr = d !== 0 ? ` (${d > 0 ? '+' : ''}${Number.isInteger(d) ? String(d) : d.toFixed(1)}%)` : '';
+      return `${label} · ${out.remShort} ${Math.round(bucket.remainingPct)}%${deltaStr}${bucket.resetIn ? ` (${bucket.resetIn})` : ''}`;
     };
     out.ringTooltip = (remStr, maxStr, remPctStr, usedStr, usedPctStr, quotaPct, display = 'remaining', dualQuota) => {
       const isUsed = display === 'used';
