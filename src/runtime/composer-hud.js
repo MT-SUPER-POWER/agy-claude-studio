@@ -741,6 +741,18 @@
         nowMs,
         QUOTA_SNAPSHOT_TTL_MS,
       );
+      if (
+        prunedSnap.prunedResetWindowTsByPool instanceof Map &&
+        prunedSnap.prunedResetWindowTsByPool.size > 0 &&
+        typeof usageCore.mergeExpiredWindowTombstones === 'function'
+      ) {
+        expiredWindowTombstones = usageCore.mergeExpiredWindowTombstones(
+          expiredWindowTombstones,
+          prunedSnap.prunedResetWindowTsByPool,
+          nowMs,
+          QUOTA_SNAPSHOT_TTL_MS,
+        );
+      }
       if (!prunedSnap.usable) {
         activeQuotaSnapshot = null;
         persistQuotaStateForAccount(accountKey, null, nowMs);

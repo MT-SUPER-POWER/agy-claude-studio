@@ -1098,6 +1098,119 @@ test('Issue #45 regression: restart preserves merged weekly window when host hol
   assert.equal(h3.hud.cachedQuotaData.groups[0].b5h.remainingPct, 95);
   const persistedAfterT2Single = JSON.parse(h3.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY)).accounts[keyA3];
   assert.equal(persistedAfterT2Single.expiredWindows, undefined, 'fresh T2 clears tombstone-only expiredWindows');
+
+  // Natural local clock crossing resetTime emits tombstones both in-memory AND during sleep/restart hydration:
+  // T0 old query (5h 20%, no resetTime) -> T1 newer query (5h 15%, resetTime = T1 + 5s) ->
+  // T1 + 1s evict T1 query (leaving only T0) -> T1 + 6s crosses resetTime -> tombstone emitted & blocks T0 immediately + across restart!
+  const h4 = quotaHarness(t);
+  const t4Zero = h4.now;
+  const keyA4 = usageCore.resolveQuotaAccountKey(h4.user);
+  const oldT0NoReset = {
+    groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 20 }] }],
+  };
+  h4.set({
+    queries: {
+      'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: t4Zero, data: oldT0NoReset },
+    },
+  }, h4.user);
+  assert.equal(h4.hud.cachedQuotaData.groups[0].b5h.remainingPct, 20);
+
+  h4.advance(10_000);
+  const t4One = h4.now;
+  const resetAtT1Plus5s = { seconds: Math.floor((t4One + 5_000) / 1000) };
+  h4.set({
+    queries: {
+      all: {
+        status: 'fulfilled',
+        endpointName: 'getModelQuota',
+        fulfilledTimeStamp: t4One,
+        data: { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 15, resetTime: resetAtT1Plus5s }] }] },
+      },
+      'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: t4Zero, data: oldT0NoReset },
+    },
+  }, h4.user);
+  assert.equal(h4.hud.cachedQuotaData.groups[0].b5h.remainingPct, 15);
+
+  // Clone storage snapshot BEFORE resetTime passes to test sleep/restart crossing resetTime independently
+  const preResetStorageMap = new Map(h4.storageMap);
+  const preResetStorage = {
+    getItem: (k) => (preResetStorageMap.has(k) ? preResetStorageMap.get(k) : null),
+    setItem: (k, v) => { preResetStorageMap.set(k, String(v)); },
+    removeItem: (k) => { preResetStorageMap.delete(k); },
+  };
+
+  // T1 + 1s: evict T1 query from Redux (leaving only stale T0 query)
+  h4.advance(1_000);
+  h4.set({
+    queries: {
+      'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: t4Zero, data: oldT0NoReset },
+    },
+  }, h4.user);
+  assert.equal(h4.hud.cachedQuotaData.groups[0].b5h.remainingPct, 15);
+
+  // T1 + 6s: local clock naturally crosses T1 + 5s resetTime!
+  h4.advance(5_000);
+  h4.hud.syncPassiveQuotaCache();
+  assert.equal(h4.hud.activeQuotaSnapshot, null);
+  assert.equal(h4.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h4.hud.cachedQuotaData.groups[0].b5h, null, 'natural resetTime expiry must emit tombstone and block T0 in same pass');
+  const persistedNatural = JSON.parse(h4.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY)).accounts[keyA4];
+  assert.deepEqual(persistedNatural.groups, []);
+  assert.ok(persistedNatural.expiredWindows, 'tombstone persisted on natural resetTime expiry');
+
+  // Simulated restart with T0 query still suppresses 5h 20%
+  const restartT0State = {
+    userStatus: { userStatus: h4.user },
+    modelQuotaApi: {
+      queries: {
+        'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: t4Zero, data: oldT0NoReset },
+      },
+    },
+  };
+  const restartHud4 = factory({
+    usageCore,
+    quotaStorage: h4.quotaStorage,
+    getLang: () => 'en',
+    ensureHooks: () => ({ store: { getState: () => restartT0State, subscribe: () => () => {} } }),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  });
+  restartHud4.syncPassiveQuotaCache();
+  assert.equal(restartHud4.activeQuotaSnapshot, null);
+  assert.equal(restartHud4.quotaCacheSource, 'userStatus');
+  assert.equal(restartHud4.cachedQuotaData.groups[0].b5h, null);
+
+  // Sleep/restart crossing resetTime directly from persisted T1 snapshot also emits tombstone & blocks T0!
+  const sleepRestartHud = factory({
+    usageCore,
+    quotaStorage: preResetStorage,
+    getLang: () => 'en',
+    ensureHooks: () => ({ store: { getState: () => restartT0State, subscribe: () => () => {} } }),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  });
+  sleepRestartHud.syncPassiveQuotaCache();
+  assert.equal(sleepRestartHud.activeQuotaSnapshot, null);
+  assert.equal(sleepRestartHud.quotaCacheSource, 'userStatus');
+  assert.equal(sleepRestartHud.cachedQuotaData.groups[0].b5h, null, 'persisted T1 crossing resetTime on restart must block T0');
+
+  // T2 fresh 5h 95% clears tombstone and restores cleanly
+  h4.advance(1_000);
+  h4.set({
+    queries: {
+      all: {
+        status: 'fulfilled',
+        endpointName: 'getModelQuota',
+        fulfilledTimeStamp: h4.now,
+        data: { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 95, resetTime: { seconds: Math.floor((h4.now + 5 * 3600_000) / 1000) } }] }] },
+      },
+      'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: t4Zero, data: oldT0NoReset },
+    },
+  }, h4.user);
+  assert.equal(h4.hud.quotaCacheSource, 'modelQuotaApi');
+  assert.equal(h4.hud.cachedQuotaData.groups[0].b5h.remainingPct, 95);
+  const persistedAfterT2Natural = JSON.parse(h4.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY)).accounts[keyA4];
+  assert.equal(persistedAfterT2Natural.expiredWindows, undefined);
 });
 
 test('Issue #45 regression: anonymous sessions omit deltaPct even when two updates share the same userTier', t => {

@@ -3037,6 +3037,7 @@
       hadDualPools: false,
       prunedWindows: 0,
       prunedWindowsByPool: new Map(),
+      prunedResetWindowTsByPool: new Map(),
       activeWindowSig: '',
       raw: null,
     };
@@ -3066,6 +3067,7 @@
     const dualPools = [];
     const prunedGroups = [];
     const prunedWindowsByPool = new Map();
+    const prunedResetWindowTsByPool = new Map();
     const cappedGroups = rawGroups.slice(0, QUOTA_SNAPSHOT_MAX_GROUPS);
 
     for (const g of cappedGroups) {
@@ -3094,6 +3096,15 @@
           groupPruned += 1;
           if (!prunedWindowsByPool.has(poolKey)) prunedWindowsByPool.set(poolKey, new Set());
           prunedWindowsByPool.get(poolKey).add(win);
+          const bFetched = typeof b.fetchedAt === 'number' && Number.isFinite(b.fetchedAt) && b.fetchedAt > 0
+            ? b.fetchedAt
+            : fetchedAt;
+          const resetMs = readBucketResetMsSafe(b);
+          if (!b.disabled && resetMs > 0 && now >= resetMs && isValidQuotaTimestamp(bFetched, now, ttl)) {
+            if (!prunedResetWindowTsByPool.has(poolKey)) prunedResetWindowTsByPool.set(poolKey, new Map());
+            const wm = prunedResetWindowTsByPool.get(poolKey);
+            if (bFetched > (wm.get(win) || 0)) wm.set(win, bFetched);
+          }
           continue;
         }
         survivingBuckets.push(b);
@@ -3125,6 +3136,7 @@
         hadDualPools,
         prunedWindows,
         prunedWindowsByPool,
+        prunedResetWindowTsByPool,
         activeWindowSig: '',
         raw: null,
       };
@@ -3138,6 +3150,7 @@
       hadDualPools,
       prunedWindows,
       prunedWindowsByPool,
+      prunedResetWindowTsByPool,
       activeWindowSig: computeActiveWindowSig(prunedGroups),
       raw: groupsChanged ? { groups: prunedGroups } : rawQuota,
     };
@@ -3709,7 +3722,21 @@
     };
     if (deltaPct !== undefined) hydrated.deltaPct = deltaPct;
     if (isQuotaBucketExpired(hydrated, bucketFetchedAt, nowMs, ttlMs)) {
-      return { valid: true, expired: true, bucket: null };
+      const expiredByReset = Boolean(
+        !hydrated.disabled &&
+        hydrated.resetTime !== null &&
+        hydrated.resetTime > 0 &&
+        nowMs >= hydrated.resetTime &&
+        isValidQuotaTimestamp(bucketFetchedAt, nowMs, ttlMs),
+      );
+      return {
+        valid: true,
+        expired: true,
+        expiredByReset,
+        expiredWindow: hydrated.window,
+        expiredFetchedAt: bucketFetchedAt,
+        bucket: null,
+      };
     }
     return { valid: true, expired: false, droppedInvalidDelta, bucket: hydrated };
   }
@@ -3780,6 +3807,13 @@
             if (res.expired) {
               hadInvalidOrExpired = true;
               groupPruned += 1;
+              if (res.expiredByReset) {
+                if (!tombstones.has(g.poolKey)) tombstones.set(g.poolKey, new Map());
+                const wm = tombstones.get(g.poolKey);
+                if (res.expiredFetchedAt > (wm.get(res.expiredWindow) || 0)) {
+                  wm.set(res.expiredWindow, res.expiredFetchedAt);
+                }
+              }
               continue;
             }
             const tombTs = poolTombstones ? (poolTombstones.get(res.bucket.window) || 0) : 0;
