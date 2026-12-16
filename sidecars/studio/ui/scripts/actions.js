@@ -322,6 +322,14 @@
             try { window.open(releaseUrl, '_blank', 'noopener,noreferrer'); } catch {}
             return;
           }
+          if (data?.reason === 'archive_download_timeout') {
+            showToast(t.upgradeTimeout);
+            return;
+          }
+          if (data?.reason === 'archive_checksum_mismatch') {
+            showToast(t.upgradeChecksumMismatch);
+            return;
+          }
           throw new Error(data?.error || data?.reason || 'Error');
         }
         const nextVer = data.version || lastUpdateCheck?.latestVersion || '';
@@ -339,7 +347,9 @@
           } catch {}
         }, 900);
       } catch (err) {
-        showToast(getT().updateFail(err.message));
+        const curT = getT();
+        const isTimeout = err?.name === 'AbortError' || /operation was aborted|timed out/i.test(String(err?.message || ''));
+        showToast(isTimeout ? curT.upgradeTimeout : curT.updateFail(err.message));
       } finally {
         isUpgradingNow = false;
         if (btn) btn.disabled = false;
