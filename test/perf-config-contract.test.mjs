@@ -721,6 +721,8 @@ test('C4: sanitizeConfig validates every CONFIG_VALIDATORS entry and pollInterva
     usageStatsEnabled: 'yes',
     inlineStats: 1,
     turnBadges: null,
+    turnBadgeHeatBar: 'yes',
+    turnBadgeHeatMode: 'invalid',
     hudTopBar: 'true',
     hudBottomBar: 'yes',
     hudRimProgress: 1,

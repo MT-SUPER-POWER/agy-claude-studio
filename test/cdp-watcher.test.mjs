@@ -2106,6 +2106,8 @@ test('cdp.isAllFeaturesDisabled has exact parity with ui-runtime.js isAllFeature
     ringMode: 'off',
     nativeContextRing: 'auto',
     turnBadges: false,
+    turnBadgeHeatBar: false,
+    turnBadgeHeatMode: 'default',
     hudTopBar: false,
     hudTopBarQuota: false,
     hudTopBarQuotaLabel: 'reset',

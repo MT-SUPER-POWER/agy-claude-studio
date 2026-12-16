@@ -169,7 +169,7 @@
         key === 'glassEffect' || key === 'orchestratorSwitch' || key === 'pluginPageTranslate' ||
         key === 'thoughtTranslate' || key === 'toolbarPluginPin' || key === 'workedForSummary' ||
         key === 'conversationFork' || key === 'quotaAutoRetry' || key === 'compactEnhance' ||
-        key === 'geminiLoader' || key === 'workingDots' || key === 'hudTopBarQuota' || key === 'smartRenameMenu'
+        key === 'geminiLoader' || key === 'workingDots' || key === 'turnBadges' || key === 'hudTopBarQuota' || key === 'smartRenameMenu'
       ) return cfg[key] !== false;
       if (key === 'mascot') return cfg[key] === 'crab';
       if (key === 'pinRightPane') return getEffectivePinRightPane(cfg) === 'studio';
@@ -1293,6 +1293,86 @@
             continue;
           }
 
+          if (key === 'turnBadges') {
+            consumedKeys.add('turnBadgeHeatBar');
+            consumedKeys.add('turnBadgeHeatMode');
+            const mainRow = buildStandardRow('turnBadges', cfg, t, statsOn);
+            if (cfg.turnBadges !== false) {
+              const cluster = createClusterWrapper('turnBadges');
+              if (mainRow) cluster.appendChild(mainRow);
+
+              const subRow = document.createElement('div');
+              subRow.className = 'row is-stacked is-attached-sub';
+              subRow.setAttribute('data-row-key', 'turnBadgeControls');
+
+              const chipRow = document.createElement('div');
+              chipRow.className = 'sub-chip-row';
+              chipRow.setAttribute('role', 'group');
+              chipRow.setAttribute('aria-label', labelText);
+
+              // Chip 1: Toggle turnBadgeHeatBar
+              const heatOn = cfg.turnBadgeHeatBar === true;
+              const heatDef = t.items?.turnBadgeHeatBar;
+              const heatTitle = heatDef?.[0] || 'turnBadgeHeatBar';
+              const heatDesc = heatDef?.[1] || '';
+              const heatBtn = document.createElement('button');
+              heatBtn.type = 'button';
+              heatBtn.className = 'sub-chip-btn is-toggle' + (heatOn ? ' is-on' : '');
+              heatBtn.setAttribute('role', 'switch');
+              heatBtn.setAttribute('aria-checked', String(heatOn));
+              heatBtn.setAttribute('data-sub-key', 'turnBadgeHeatBar');
+              heatBtn.title = heatDesc ? `${heatTitle} — ${heatDesc}` : heatTitle;
+              const hDot = document.createElement('span');
+              hDot.className = 'sub-chip-dot';
+              hDot.setAttribute('aria-hidden', 'true');
+              const hLbl = document.createElement('span');
+              hLbl.className = 'sub-chip-lbl';
+              hLbl.textContent = subT.turnBadgeHeatShort || heatTitle;
+              heatBtn.append(hDot, hLbl);
+              heatBtn.addEventListener('click', () => {
+                const latestCfg = typeof getEffectiveConfig === 'function' ? getEffectiveConfig() : currentConfig;
+                const nextHeatOn = !(latestCfg?.turnBadgeHeatBar === true);
+                void saveOne('turnBadgeHeatBar', nextHeatOn);
+              });
+              chipRow.appendChild(heatBtn);
+
+              // Chip 2: Cycle turnBadgeHeatMode (default <-> context) when heat bar is enabled
+              if (!isRowCollapsedByParent('turnBadgeHeatMode', cfg)) {
+                const curHeatMode = cfg.turnBadgeHeatMode === 'context' ? 'context' : 'default';
+                const modeDef = t.items?.turnBadgeHeatMode;
+                const modeTitle = modeDef?.[0] || 'turnBadgeHeatMode';
+                const modeDesc = modeDef?.[1] || '';
+                const modeBtn = document.createElement('button');
+                modeBtn.type = 'button';
+                modeBtn.className = 'sub-chip-btn is-cycle';
+                modeBtn.setAttribute('data-sub-key', 'turnBadgeHeatMode');
+                modeBtn.setAttribute('aria-label', `${modeTitle}: ${getOptionLabel(t.items, 'turnBadgeHeatMode', curHeatMode)}`);
+                modeBtn.title = modeDesc ? `${modeTitle} — ${modeDesc}` : modeTitle;
+                const modeLbl = document.createElement('span');
+                modeLbl.className = 'sub-chip-lbl';
+                modeLbl.textContent = subT.turnBadgeHeatModeShort?.[curHeatMode] || getOptionLabel(t.items, 'turnBadgeHeatMode', curHeatMode);
+                modeBtn.appendChild(modeLbl);
+                const modeIcon = document.createElement('span');
+                modeIcon.setAttribute('aria-hidden', 'true');
+                modeIcon.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>';
+                modeBtn.appendChild(modeIcon);
+                modeBtn.addEventListener('click', () => {
+                  const latestCfg = typeof getEffectiveConfig === 'function' ? getEffectiveConfig() : currentConfig;
+                  const latestMode = latestCfg?.turnBadgeHeatMode === 'context' ? 'context' : 'default';
+                  void saveOne('turnBadgeHeatMode', latestMode === 'context' ? 'default' : 'context');
+                });
+                chipRow.appendChild(modeBtn);
+              }
+
+              subRow.appendChild(chipRow);
+              cluster.appendChild(subRow);
+              body.appendChild(cluster);
+            } else if (mainRow) {
+              body.appendChild(mainRow);
+            }
+            continue;
+          }
+
           if (key === 'hudTopBar') {
             consumedKeys.add('hudTopBarMode');
             consumedKeys.add('hudTopBarQuota');
@@ -1577,6 +1657,7 @@
         } else if (focusTarget.kind === 'sub-chip') {
           restoreEl = container.querySelector?.(`button.sub-chip-btn[data-sub-key="${focusTarget.key}"]`)
             || (focusTarget.key === 'hudTopBarQuotaLabel' ? container.querySelector?.('button.sub-chip-btn[data-sub-key="hudTopBarQuota"]') : null)
+            || (focusTarget.key === 'turnBadgeHeatMode' ? container.querySelector?.('button.sub-chip-btn[data-sub-key="turnBadgeHeatBar"]') : null)
             || (focusTarget.parentKey ? container.querySelector?.(`[data-row-key="${focusTarget.parentKey}"] input`) : null);
         } else if (focusTarget.kind === 'sub-seg') {
           restoreEl = container.querySelector?.(`button.sub-seg-btn[data-seg-key="${focusTarget.key}"][data-seg-val="${focusTarget.val}"]`)

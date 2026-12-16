@@ -27,6 +27,8 @@
   "nativeContextRing": "auto",
   "ringOrder": "native-left",
   "turnBadges": true,
+  "turnBadgeHeatBar": false,
+  "turnBadgeHeatMode": "default",
   "hudTopBar": true,
   "hudTopBarMode": "remaining",
   "hudTopBarQuota": true,
