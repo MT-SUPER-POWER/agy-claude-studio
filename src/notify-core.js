@@ -392,54 +392,231 @@ function summarizeReplyText(raw, maxLen = 180) {
 
 // Only read fields describing the owner of the current conversation. A main
 // conversation *invoking* a browser, /swarm or invoke_subagent is not a child.
+const CHILD_SESSION_KINDS = new Set(['subagent', 'swarm', 'browser', 'side_question']);
+const SPECIFIC_CHILD_KINDS = new Set(['swarm', 'browser', 'side_question']);
+const UUID_RE_SRC = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const SUBAGENT_DISPATCH_ENVELOPE_RE = new RegExp(
+  '(?:^|\\r?\\n)<SYSTEM_MESSAGE>\\r?\\n\\[Message\\]\\s+timestamp=\\d{4}-\\d{2}-\\d{2}T\\S+\\s+sender=(' +
+    UUID_RE_SRC +
+    ')(?:\\s+priority=[A-Z0-9_]+)?\\s+content=',
+  'i'
+);
+
+function sameId(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const x = a.trim().toLowerCase();
+  const y = b.trim().toLowerCase();
+  return Boolean(x && y && x === y);
+}
+
 function conversationIdOf(record) {
   const id = record?.conversationId ?? record?.conversation_id;
   return typeof id === 'string' ? id.trim() : '';
 }
 
+function ownerIdOf(record) {
+  if (!record || typeof record !== 'object') return '';
+  const explicit = conversationIdOf(record);
+  if (explicit) return explicit;
+  const cascade = record.cascadeId ?? record.cascade_id;
+  if (typeof cascade === 'string' && cascade.trim()) return cascade.trim();
+  // Host RPC GetConversation records identify the conversation via `id` (never a transcript step).
+  const isStep = Boolean(record.type) || record.step_index !== undefined || record.stepIndex !== undefined;
+  if (!isStep && typeof record.id === 'string' && record.id.trim()) {
+    return record.id.trim();
+  }
+  return '';
+}
+
 function sessionKindFromMetadata(record, conversationId) {
-  const matchesOwner = (value) => !conversationId || !conversationIdOf(value) || conversationIdOf(value) === conversationId;
+  if (!record || typeof record !== 'object') return null;
+  const explicitOwnId = typeof conversationId === 'string' ? conversationId.trim() : '';
+  const recordOwnerId = ownerIdOf(record) || ownerIdOf(record.conversation);
+  const ownId = explicitOwnId || recordOwnerId;
+  const matchesOwner = (value) => {
+    if (!value || typeof value !== 'object') return false;
+    if (!ownId) return true;
+    const id = ownerIdOf(value);
+    return !id || sameId(id, ownId);
+  };
   if (!matchesOwner(record)) return null;
-  const envelope = matchesOwner(record?.metadata) ? record?.metadata : null;
-  const scopes = [record, envelope,
-    record?.trajectoryMetadata ?? record?.trajectory_metadata,
-    record?.conversationMetadata ?? record?.conversation_metadata,
-    envelope?.trajectoryMetadata ?? envelope?.trajectory_metadata];
-  const normalized = (fields) => fields.filter((v) => typeof v === 'string').map((v) => v.trim().toLowerCase());
+
+  const conv = matchesOwner(record.conversation) ? record.conversation : null;
+  const envelope = matchesOwner(record.metadata) ? record.metadata : null;
+  const convEnvelope = conv && matchesOwner(conv.metadata) ? conv.metadata : null;
+  const scopes = [
+    record,
+    conv,
+    envelope,
+    convEnvelope,
+    record.trajectoryMetadata ?? record.trajectory_metadata,
+    conv?.trajectoryMetadata ?? conv?.trajectory_metadata,
+    record.conversationMetadata ?? record.conversation_metadata,
+    conv?.conversationMetadata ?? conv?.conversation_metadata,
+    envelope?.trajectoryMetadata ?? envelope?.trajectory_metadata,
+    convEnvelope?.trajectoryMetadata ?? convEnvelope?.trajectory_metadata,
+  ];
+  const normalized = (fields) =>
+    fields.filter((v) => typeof v === 'string').map((v) => v.trim().toLowerCase()).filter(Boolean);
   let kind = null;
+  let sawZeroDepth = false;
   for (const scope of scopes) {
     if (!scope || typeof scope !== 'object' || !matchesOwner(scope)) continue;
     const spec = scope.subagentSpec ?? scope.subagent_spec;
-    const specType = spec?.typeName ?? spec?.type_name;
-    const ownerRoles = normalized([scope.agentRole ?? scope.agent_role, scope.agentType ?? scope.agent_type,
-      scope.sessionKind ?? scope.session_kind]);
+    const specObj = spec && typeof spec === 'object' && !Array.isArray(spec) ? spec : null;
+    const specType = specObj ? (specObj.typeName ?? specObj.type_name) : (typeof spec === 'string' ? spec : '');
+    const specRole = specObj ? (specObj.role ?? specObj.agentRole ?? specObj.agent_role) : '';
+    const ownerRoles = normalized([
+      scope.agentRole ?? scope.agent_role,
+      scope.agentType ?? scope.agent_type,
+      scope.sessionKind ?? scope.session_kind,
+    ]);
     const depth = scope.nestingDepth ?? scope.nesting_depth;
-    // When host fields disagree, never silence an explicitly top-level owner.
-    if (depth === 0 || depth === '0' || ownerRoles.some((r) => r === 'main' || r === 'root')) return 'main';
-    const roles = ownerRoles.concat(normalized([specType, spec?.role]));
+    // When host fields disagree, never silence an explicitly top-level owner role.
+    if (ownerRoles.some((r) => r === 'main' || r === 'root')) return 'main';
+
+    const tabId = typeof scope.tabId === 'string' ? scope.tabId.trim().toLowerCase() : '';
+    const mode = typeof scope.mode === 'string' ? scope.mode.trim().toLowerCase() : '';
+    if (
+      scope.isSideQuestion === true ||
+      scope.is_side_question === true ||
+      ownerRoles.some((r) => r === 'side_question' || r === 'side-question' || r === 'sidequestion' || r === 'btw') ||
+      tabId.startsWith('side_question__') ||
+      mode === 'btw'
+    ) {
+      kind = 'side_question';
+      continue;
+    }
+
+    if (depth === 0 || depth === '0') {
+      sawZeroDepth = true;
+      continue;
+    }
+
+    const roles = ownerRoles.concat(normalized([specType, specRole]));
     // A bare "swarm" can be the coordinating main session; require a worker.
-    if (roles.some((r) => /^swarm[ _-]worker(?: *\([^()]*\))?$/.test(r)) ||
-        normalized([specType]).includes('worker')) {
+    if (
+      roles.some((r) => /^swarm[ _-]worker(?: *\([^()]*\))?$/.test(r)) ||
+      normalized([specType]).includes('worker')
+    ) {
       kind = 'swarm';
     } else if (roles.some((r) => /^(?:browser|browser[ _-]subagent)$/.test(r))) {
       kind = 'browser';
     } else if (!kind) {
       const parent = scope.parentConversationId ?? scope.parent_conversation_id;
-      if ((typeof parent === 'string' && parent.trim() && parent.trim() !== (conversationId || conversationIdOf(scope))) ||
-          ((Number.isSafeInteger(depth) || (typeof depth === 'string' && /^\d+$/.test(depth))) && Number(depth) > 0) ||
-          scope.isSubagent === true || scope.is_subagent === true || roles.some((r) => r === 'subagent' || r === 'invoke_subagent') ||
-          normalized([specType, spec?.role]).some(Boolean)) kind = 'subagent';
+      const root = scope.rootConversationId ?? scope.root_conversation_id;
+      const scopeOwnId = ownId || ownerIdOf(scope);
+      const hasDistinctParent =
+        typeof parent === 'string' && parent.trim() && (!scopeOwnId || !sameId(parent, scopeOwnId));
+      // Forked main sessions carry rootConversationId === ownId with no parentConversationId.
+      const hasDistinctRoot =
+        typeof root === 'string' && root.trim() && Boolean(scopeOwnId) && !sameId(root, scopeOwnId);
+      const hasPositiveDepth =
+        (Number.isSafeInteger(depth) || (typeof depth === 'string' && /^\d+$/.test(depth))) && Number(depth) > 0;
+      const hasTruthySpec = Boolean(specObj || (typeof spec === 'string' && spec.trim()));
+      if (
+        hasDistinctParent ||
+        hasDistinctRoot ||
+        hasPositiveDepth ||
+        scope.isSubagent === true ||
+        scope.is_subagent === true ||
+        roles.some((r) => r === 'subagent' || r === 'invoke_subagent') ||
+        hasTruthySpec
+      ) {
+        kind = 'subagent';
+      }
+    }
+  }
+  if (kind === 'side_question') return 'side_question';
+  if (sawZeroDepth) return 'main';
+  return kind;
+}
+
+function sessionKindFromHostMetadata(hostMetadata, conversationId) {
+  if (!hostMetadata || typeof hostMetadata !== 'object') return null;
+  if (hostMetadata.isIndexedSideQuestion === true) return 'side_question';
+
+  const isBundle =
+    Object.prototype.hasOwnProperty.call(hostMetadata, 'conversation') ||
+    Object.prototype.hasOwnProperty.call(hostMetadata, 'trajectorySummary') ||
+    Object.prototype.hasOwnProperty.call(hostMetadata, 'isIndexedSideQuestion') ||
+    Object.prototype.hasOwnProperty.call(hostMetadata, 'available');
+
+  if (!isBundle) {
+    return sessionKindFromMetadata(hostMetadata, conversationId);
+  }
+
+  const records = [hostMetadata.conversation, hostMetadata.trajectorySummary].filter(
+    (r) => r && typeof r === 'object'
+  );
+  let kind = null;
+  for (const rec of records) {
+    const recKind = sessionKindFromMetadata(rec, conversationId);
+    if (SPECIFIC_CHILD_KINDS.has(recKind)) return recKind;
+    if (recKind === 'subagent') {
+      kind = 'subagent';
+    } else if (recKind === 'main' && !kind) {
+      kind = 'main';
     }
   }
   return kind;
 }
 
-function classifyNotificationSession(payload, transcriptKind) {
-  const hookKind = sessionKindFromMetadata(payload, conversationIdOf(payload));
+function detectSubagentDispatchEnvelope(entry, conversationId = '') {
+  if (!entry || typeof entry !== 'object') return null;
+  const stepIndex = entry.step_index ?? entry.stepIndex;
+  if (stepIndex !== 0) return null;
+  if (entryType(entry) !== 'SYSTEM_MESSAGE') return null;
+  if (
+    entry.source !== undefined &&
+    entry.source !== null &&
+    !/^(?:CORTEX_STEP_SOURCE_)?SYSTEM$/i.test(String(entry.source).trim())
+  ) {
+    return null;
+  }
+  const content = typeof entry.content === 'string' ? entry.content : '';
+  if (!content) return null;
+  if (
+    !content.startsWith('The following is a <SYSTEM_MESSAGE> not actually sent by the user.') &&
+    !content.startsWith('<SYSTEM_MESSAGE>\n[Message] ') &&
+    !content.startsWith('<SYSTEM_MESSAGE>\r\n[Message] ')
+  ) {
+    return null;
+  }
+  const match = SUBAGENT_DISPATCH_ENVELOPE_RE.exec(content);
+  if (!match) return null;
+  const senderId = match[1];
+  const ownId = typeof conversationId === 'string' ? conversationId.trim() : '';
+  if (ownId && sameId(senderId, ownId)) return null;
+  return 'subagent';
+}
+
+function resolveTranscriptKind(transcriptKind, allowEnvelopeFallback) {
+  if (typeof transcriptKind === 'string') return transcriptKind;
+  if (!transcriptKind || typeof transcriptKind !== 'object') return null;
+  if (CHILD_SESSION_KINDS.has(transcriptKind.sessionKind)) return transcriptKind.sessionKind;
+  if (allowEnvelopeFallback && CHILD_SESSION_KINDS.has(transcriptKind.dispatchEnvelopeKind)) {
+    return transcriptKind.dispatchEnvelopeKind;
+  }
+  return transcriptKind.sessionKind || null;
+}
+
+function classifyNotificationSession(payload, transcriptKind, hostMetadata = null) {
+  const ownId = ownerIdOf(payload);
+  const hookKind = sessionKindFromMetadata(payload, ownId);
   // Explicit root metadata beats a copied/mismatched transcript; a specific
-  // transcript subtype can refine a generic parent/depth signal from the hook.
-  if (hookKind === 'main' || hookKind === 'swarm' || hookKind === 'browser') return hookKind;
-  if (['swarm', 'browser', 'subagent'].includes(transcriptKind)) return transcriptKind;
+  // host or transcript subtype can refine a generic parent/depth signal.
+  if (hookKind === 'main' || SPECIFIC_CHILD_KINDS.has(hookKind)) return hookKind;
+
+  const hostKind = sessionKindFromHostMetadata(hostMetadata, ownId);
+  if (hostKind === 'main') return hookKind || 'main';
+  if (SPECIFIC_CHILD_KINDS.has(hostKind)) return hostKind;
+
+  const allowEnvelopeFallback = !(hostMetadata && typeof hostMetadata === 'object' && hostMetadata.available === true);
+  const effectiveTranscriptKind = resolveTranscriptKind(transcriptKind, allowEnvelopeFallback);
+  if (SPECIFIC_CHILD_KINDS.has(effectiveTranscriptKind)) return effectiveTranscriptKind;
+  if (hostKind === 'subagent') return 'subagent';
+  if (effectiveTranscriptKind === 'subagent') return 'subagent';
   return hookKind || 'main';
 }
 
@@ -486,6 +663,7 @@ function readTranscriptTailSummary(
   const empty = {
     durationSec: null,
     sessionKind: 'main',
+    dispatchEnvelopeKind: null,
     truncatedBeforeUserInput: false,
     summary: '',
     fullReply: '',
@@ -512,11 +690,15 @@ function readTranscriptTailSummary(
     const head = offset ? readJsonlWindow(fd, 0, headBudget, false, true, conversationId) : [];
     const sampled = head.concat(tail);
     let sessionKind = null;
+    let dispatchEnvelopeKind = null;
     for (const e of sampled) {
-      if (!e || e.toolName || e.tool_name || e.toolCall || e.tool_call ||
-          !['', 'SYSTEM_MESSAGE', 'SESSION_START', 'SESSION_METADATA', 'TRAJECTORY_METADATA', 'CONVERSATION_METADATA'].includes(entryType(e))) continue;
+      if (!e || e.toolName || e.tool_name || e.toolCall || e.tool_call) continue;
+      if (!dispatchEnvelopeKind) {
+        dispatchEnvelopeKind = detectSubagentDispatchEnvelope(e, conversationId);
+      }
+      if (!['', 'SYSTEM_MESSAGE', 'SESSION_START', 'SESSION_METADATA', 'TRAJECTORY_METADATA', 'CONVERSATION_METADATA'].includes(entryType(e))) continue;
       const kind = sessionKindFromMetadata(e, conversationId);
-      if (kind === 'main') { sessionKind = kind; break; }
+      if (kind === 'main') { sessionKind = kind; dispatchEnvelopeKind = null; break; }
       if (kind && (!sessionKind || sessionKind === 'subagent')) sessionKind = kind;
     }
 
@@ -564,6 +746,7 @@ function readTranscriptTailSummary(
     return {
       durationSec,
       sessionKind: sessionKind || 'main',
+      dispatchEnvelopeKind,
       truncatedBeforeUserInput: offset > 0 && userMs === null,
       summary: summarizeReplyText(replyText, maxSummaryLen),
       fullReply: clipUtf8Bytes(String(replyText || '').trim(), SERVERCHAN_MAX_DESP_BYTES),
@@ -578,14 +761,14 @@ function readTranscriptTailSummary(
   }
 }
 
-function shouldSendNotification(payload, cfg, state, nowMs = Date.now(), durationSec = null, transcriptKind) {
+function shouldSendNotification(payload, cfg, state, nowMs = Date.now(), durationSec = null, transcriptKind, hostMetadata = null) {
   if (!cfg?.enabled) {
     return { send: false, reason: 'disabled' };
   }
   if (!isChannelConfigured(cfg)) {
     return { send: false, reason: 'not_configured' };
   }
-  if (cfg.suppressChildNotifications !== false && classifyNotificationSession(payload, transcriptKind) !== 'main') {
+  if (cfg.suppressChildNotifications !== false && classifyNotificationSession(payload, transcriptKind, hostMetadata) !== 'main') {
     return { send: false, reason: 'child_session' };
   }
 
@@ -627,6 +810,19 @@ function shouldSendNotification(payload, cfg, state, nowMs = Date.now(), duratio
   return { send: true, isError, durationSec };
 }
 
+function evaluateStopNotification(
+  payload,
+  cfg,
+  state,
+  { nowMs = Date.now(), summaryInfo = null, durationSec = undefined, transcriptKind = undefined, hostMetadata = null } = {}
+) {
+  const resolvedDuration = durationSec !== undefined ? durationSec : (summaryInfo?.durationSec ?? null);
+  const resolvedTranscript = transcriptKind !== undefined ? transcriptKind : summaryInfo;
+  const sessionKind = classifyNotificationSession(payload, resolvedTranscript, hostMetadata);
+  const decision = shouldSendNotification(payload, cfg, state, nowMs, resolvedDuration, resolvedTranscript, hostMetadata);
+  return { ...decision, sessionKind };
+}
+
 function formatDuration(sec) {
   if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '';
   const total = Math.round(sec);
@@ -636,7 +832,7 @@ function formatDuration(sec) {
   return `${m}m${s}s`;
 }
 
-function buildNotificationMessage(payload, summaryInfo = {}, cfg = DEFAULT_NOTIFY_CONFIG) {
+function buildNotificationMessage(payload, summaryInfo = {}, cfg = DEFAULT_NOTIFY_CONFIG, hostMetadata = null) {
   const wsRaw =
     (Array.isArray(payload?.workspacePaths) && payload.workspacePaths[0]) || payload?.cwd || '';
   const workspace = wsRaw ? path.basename(String(wsRaw)) || String(wsRaw) : 'Antigravity';
@@ -654,8 +850,8 @@ function buildNotificationMessage(payload, summaryInfo = {}, cfg = DEFAULT_NOTIF
   const durStr = formatDuration(durationSec);
   const durSuffix = durStr ? ` (${durStr})` : '';
 
-  const kind = classifyNotificationSession(payload, summaryInfo?.sessionKind);
-  const tag = ({ subagent: '[Subagent] ', swarm: '[Swarm] ', browser: '[Browser] ' })[kind] || '';
+  const kind = classifyNotificationSession(payload, summaryInfo, hostMetadata);
+  const tag = ({ subagent: '[Subagent] ', swarm: '[Swarm] ', browser: '[Browser] ', side_question: '[BTW] ' })[kind] || '';
   const title = isError
     ? `❌ ${tag}[${workspace}] 执行异常${durSuffix}`
     : isWarn
@@ -1023,9 +1219,13 @@ module.exports = {
   readNotifyState,
   recordNotifySent,
   summarizeReplyText,
+  sessionKindFromMetadata,
+  sessionKindFromHostMetadata,
+  detectSubagentDispatchEnvelope,
   classifyNotificationSession,
   readTranscriptTailSummary,
   shouldSendNotification,
+  evaluateStopNotification,
   formatDuration,
   buildNotificationMessage,
   buildChannelRequest,
