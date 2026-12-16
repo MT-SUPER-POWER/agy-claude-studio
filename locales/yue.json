@@ -3810,7 +3810,7 @@
       "刪除旁支提問：$1"
     ],
     [
-      "^You are now on (.+)$",
+      "^You are now on ((?:Google\\s+|Gemini\\s+|Antigravity\\s+)?(?:Free|Pro|Ultra|AI\\s+(?:Pro|Ultra)|Team(?:\\s+(?:Standard|Premium))?|Enterprise|Business|Workspace|Pay-as-you-go|PAYG)[^.!?\\n]{0,40})$",
       "",
       "你而家已經轉咗做 $1"
     ],
@@ -3840,14 +3840,14 @@
       "你目前方案嘅基礎配額將會喺 $1 刷新。"
     ],
     [
-      "^Your quota for (.+?) will reset on (.+?)\\. Switch to another available model to continue\\.$",
-      "",
-      "$1 嘅配額會喺 $2 重設，請轉用其他可用模型繼續。"
-    ],
-    [
       "^Your quota for this model will reset on (.+?)\\. Switch to another available model to continue\\.$",
       "",
       "呢個模型嘅配額會喺 $1 重設，請轉用其他可用模型繼續。"
+    ],
+    [
+      "^Your quota for (.+?) will reset on (.+?)\\. Switch to another available model to continue\\.$",
+      "",
+      "$1 嘅配額會喺 $2 重設，請轉用其他可用模型繼續。"
     ],
     [
       "^Your quota for (.+?) has been reached\\. Switch to another available model to continue\\.$",
@@ -3855,14 +3855,14 @@
       "$1 嘅配額用晒喇，請轉用其他可用模型繼續。"
     ],
     [
-      "^Your quota for (.+?) resets (?:at|on) (.+)\\.$",
-      "",
-      "$1 嘅配額將於 $2 重設。"
-    ],
-    [
       "^Your quota for this model resets (?:at|on) (.+)\\.$",
       "",
       "呢個模型嘅配額將於 $1 重設。"
+    ],
+    [
+      "^Your quota for (.+?) resets (?:at|on) (.+)\\.$",
+      "",
+      "$1 嘅配額將於 $2 重設。"
     ],
     [
       "^Your quota for (.+?) has been reached\\.$",
@@ -3935,7 +3935,7 @@
       "重試上載 $1"
     ],
     [
-      "^(.+?) blocked by organization policy$",
+      "^((?!.*\\b(?:not|never|was|were|is|are|been|be)\\b)[^.!?\\n]{1,64}) blocked by organization policy$",
       "",
       "$1 俾組織策略封鎖咗"
     ],
@@ -3995,7 +3995,7 @@
       "由 $1 插件管理"
     ],
     [
-      "^Sign in to (.+)$",
+      "^Sign in to ([A-Z][^.!?\\n]{0,63})$",
       "",
       "登入 $1"
     ],

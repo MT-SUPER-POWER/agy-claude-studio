@@ -3810,7 +3810,7 @@
       "サイドクエスチョンを削除：$1"
     ],
     [
-      "^You are now on (.+)$",
+      "^You are now on ((?:Google\\s+|Gemini\\s+|Antigravity\\s+)?(?:Free|Pro|Ultra|AI\\s+(?:Pro|Ultra)|Team(?:\\s+(?:Standard|Premium))?|Enterprise|Business|Workspace|Pay-as-you-go|PAYG)[^.!?\\n]{0,40})$",
       "",
       "現在のプランが $1 に更新されました"
     ],
@@ -3840,14 +3840,14 @@
       "現在のプランの基本クォータは $1 にリセットされます。"
     ],
     [
-      "^Your quota for (.+?) will reset on (.+?)\\. Switch to another available model to continue\\.$",
-      "",
-      "$1 のクォータは $2 にリセットされます。別の利用可能なモデルに切り替えて続行してください。"
-    ],
-    [
       "^Your quota for this model will reset on (.+?)\\. Switch to another available model to continue\\.$",
       "",
       "このモデルのクォータは $1 にリセットされます。別の利用可能なモデルに切り替えて続行してください。"
+    ],
+    [
+      "^Your quota for (.+?) will reset on (.+?)\\. Switch to another available model to continue\\.$",
+      "",
+      "$1 のクォータは $2 にリセットされます。別の利用可能なモデルに切り替えて続行してください。"
     ],
     [
       "^Your quota for (.+?) has been reached\\. Switch to another available model to continue\\.$",
@@ -3855,14 +3855,14 @@
       "$1 のクォータ上限に達しました。別の利用可能なモデルに切り替えて続行してください。"
     ],
     [
-      "^Your quota for (.+?) resets (?:at|on) (.+)\\.$",
-      "",
-      "$1 のクォータは $2 にリセットされます。"
-    ],
-    [
       "^Your quota for this model resets (?:at|on) (.+)\\.$",
       "",
       "このモデルのクォータは $1 にリセットされます。"
+    ],
+    [
+      "^Your quota for (.+?) resets (?:at|on) (.+)\\.$",
+      "",
+      "$1 のクォータは $2 にリセットされます。"
     ],
     [
       "^Your quota for (.+?) has been reached\\.$",
@@ -3935,7 +3935,7 @@
       "$1 のアップロードを再試行"
     ],
     [
-      "^(.+?) blocked by organization policy$",
+      "^((?!.*\\b(?:not|never|was|were|is|are|been|be)\\b)[^.!?\\n]{1,64}) blocked by organization policy$",
       "",
       "$1 は組織ポリシーによりブロックされています"
     ],
@@ -3995,7 +3995,7 @@
       "$1 プラグインによって管理"
     ],
     [
-      "^Sign in to (.+)$",
+      "^Sign in to ([A-Z][^.!?\\n]{0,63})$",
       "",
       "$1 にログイン"
     ],
