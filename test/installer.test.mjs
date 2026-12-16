@@ -1632,6 +1632,135 @@ test(
       // Verify (c) P2-7
       assert.equal(fs.existsSync(freshFailTarget), false, 'Failed fresh install must remove newly created empty installDir');
       assert.equal(fs.existsSync(freshFailRoot), false, 'Failed fresh install must remove newly created empty parent dirs');
+
+      // 7) P1-3 regression: if a directory inside installDir becomes a junction before rollback,
+      //    rollback MUST abort without deleting/overwriting outside targets and MUST preserve backupDir!
+      const driftInstallDir = path.join(workDir, 'drift-rollback-install');
+      const outsideVictimDir = path.join(workDir, 'outside-victim-dir');
+      fs.mkdirSync(outsideVictimDir, { recursive: true });
+      const outsideCreatedTarget = path.join(outsideVictimDir, 'new-created.txt');
+      const outsideBackupTarget = path.join(outsideVictimDir, 'backed-up.txt');
+      fs.writeFileSync(outsideCreatedTarget, 'OUTSIDE_CREATED_UNTOUCHED', 'utf8');
+      fs.writeFileSync(outsideBackupTarget, 'OUTSIDE_BACKUP_UNTOUCHED', 'utf8');
+
+      const v1DriftZip = path.join(workDir, 'drift-v1.zip');
+      const v2DriftZip = path.join(workDir, 'drift-v2.zip');
+      fs.writeFileSync(
+        v1DriftZip,
+        buildZip([
+          { name: 'plugin.json', data: Buffer.from(JSON.stringify({ name: 'agy-claude-studio', version: '1.0.0' }), 'utf8') },
+          { name: 'sub/backed-up.txt', data: Buffer.from('v1-backed-up', 'utf8') },
+          { name: 'src/cdp.js', data: Buffer.from('// cdp v1\n', 'utf8') },
+          { name: 'src/ui-runtime.js', data: Buffer.from('// ui v1\n', 'utf8') },
+          { name: 'src/style.css', data: Buffer.from('/* css v1 */\n', 'utf8') },
+          { name: 'sidecars/studio/main.mjs', data: Buffer.from('// sidecar v1\n', 'utf8') },
+          { name: 'manifest.json', data: Buffer.from(JSON.stringify({ version: '1.0.0' }), 'utf8') },
+        ])
+      );
+      fs.writeFileSync(
+        v2DriftZip,
+        buildZip([
+          { name: 'plugin.json', data: Buffer.from(JSON.stringify({ name: 'agy-claude-studio', version: '2.0.0' }), 'utf8') },
+          { name: 'sub/backed-up.txt', data: Buffer.from('v2-backed-up', 'utf8') },
+          { name: 'extra/new-created.txt', data: Buffer.from('v2-created', 'utf8') },
+          { name: 'src/cdp.js', data: Buffer.from('// cdp v2\n', 'utf8') },
+          { name: 'src/ui-runtime.js', data: Buffer.from('// ui v2\n', 'utf8') },
+          { name: 'src/style.css', data: Buffer.from('/* css v2 */\n', 'utf8') },
+          { name: 'sidecars/studio/main.mjs', data: Buffer.from('// sidecar v2\n', 'utf8') },
+          { name: 'manifest.json', data: Buffer.from(JSON.stringify({ version: '2.0.0' }), 'utf8') },
+        ])
+      );
+
+      const driftReportPath = path.join(workDir, 'drift-rollback-report.json');
+      const driftProbe = `
+        $ErrorActionPreference = 'Stop'
+        $setup = [Reflection.Assembly]::LoadFrom($env:AGY_TEST_SETUP)
+        $core = $setup.GetType('AgyClaudeStudio.Installer.InstallerCore', $true)
+        $bf = [Reflection.BindingFlags]'Static, NonPublic'
+        $deploy2 = $core.GetMethod('ExtractAndDeployArchiveStream', $bf, $null, @([IO.Stream], [string]), $null)
+        $deploy3 = $core.GetMethod('ExtractAndDeployArchiveStream', $bf, $null, @([IO.Stream], [string], [Action[string]]), $null)
+
+        $s1 = [IO.File]::OpenRead($env:AGY_DRIFT_V1)
+        try { [void]$deploy2.Invoke($null, @($s1, $env:AGY_DRIFT_DIR)) } finally { $s1.Dispose() }
+
+        $uiPath = Join-Path $env:AGY_DRIFT_DIR 'src\\ui-runtime.js'
+        $extraDir = Join-Path $env:AGY_DRIFT_DIR 'extra'
+        $subDir = Join-Path $env:AGY_DRIFT_DIR 'sub'
+        $lockUi = [IO.File]::Open($uiPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $script:capturedDriftBak = ''
+        $driftErr = ''
+        try {
+          $hook = [Action[string]]{
+            param([string]$bakDir)
+            $script:capturedDriftBak = $bakDir
+            if (Test-Path -LiteralPath $extraDir) { Remove-Item -LiteralPath $extraDir -Recurse -Force }
+            if (Test-Path -LiteralPath $subDir) { Remove-Item -LiteralPath $subDir -Recurse -Force }
+            & cmd.exe /c ('mklink /J "' + $extraDir + '" "' + $env:AGY_OUTSIDE_VICTIM + '"') | Out-Null
+            & cmd.exe /c ('mklink /J "' + $subDir + '" "' + $env:AGY_OUTSIDE_VICTIM + '"') | Out-Null
+          }
+          $s2 = [IO.File]::OpenRead($env:AGY_DRIFT_V2)
+          try {
+            $caught = $false
+            try {
+              [void]$deploy3.Invoke($null, @($s2, $env:AGY_DRIFT_DIR, $hook))
+            } catch {
+              $caught = $true
+              $ex = $_.Exception
+              while ($null -ne $ex.InnerException -and $ex -is [Reflection.TargetInvocationException]) { $ex = $ex.InnerException }
+              $driftErr = [string]$ex.Message
+            }
+            if (-not $caught) { throw 'Expected junction-drift rollback failure to throw' }
+          } finally {
+            $s2.Dispose()
+          }
+        } finally {
+          $lockUi.Dispose()
+          if (Test-Path -LiteralPath $extraDir) { & cmd.exe /c ('rmdir "' + $extraDir + '"') | Out-Null }
+          if (Test-Path -LiteralPath $subDir) { & cmd.exe /c ('rmdir "' + $subDir + '"') | Out-Null }
+        }
+
+        [pscustomobject]@{
+          backupDir = $script:capturedDriftBak
+          backupExists = [bool]($script:capturedDriftBak -and (Test-Path -LiteralPath $script:capturedDriftBak))
+          errorMessage = $driftErr
+        } | ConvertTo-Json -Compress | Set-Content -LiteralPath $env:AGY_DRIFT_REPORT -Encoding UTF8
+      `;
+
+      execFileSync(
+        powershell,
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(driftProbe, 'utf16le').toString('base64')],
+        {
+          windowsHide: true,
+          timeout: 20000,
+          env: {
+            ...process.env,
+            AGY_TEST_SETUP: installerV2,
+            AGY_DRIFT_V1: v1DriftZip,
+            AGY_DRIFT_V2: v2DriftZip,
+            AGY_DRIFT_DIR: driftInstallDir,
+            AGY_OUTSIDE_VICTIM: outsideVictimDir,
+            AGY_DRIFT_REPORT: driftReportPath,
+          },
+        }
+      );
+
+      const driftReport = JSON.parse(fs.readFileSync(driftReportPath, 'utf8').replace(/^\uFEFF/, ''));
+      assert.ok(driftReport.backupDir, 'Drift rollback must capture backupDir');
+      assert.equal(driftReport.backupExists, true, 'Junction-drifted rollback MUST preserve backupDir');
+      assert.ok(
+        driftReport.errorMessage.includes(driftReport.backupDir),
+        `Drift rollback error must report preserved backupDir: ${driftReport.errorMessage}`
+      );
+      assert.equal(
+        fs.readFileSync(outsideCreatedTarget, 'utf8'),
+        'OUTSIDE_CREATED_UNTOUCHED',
+        'Rollback createdFiles delete must NEVER follow a junction outside trusted root'
+      );
+      assert.equal(
+        fs.readFileSync(outsideBackupTarget, 'utf8'),
+        'OUTSIDE_BACKUP_UNTOUCHED',
+        'Rollback backup restore must NEVER follow a junction outside trusted root'
+      );
     } finally {
       if (fileLockProc) {
         try { fileLockProc.kill(); } catch {}

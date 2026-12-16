@@ -1267,6 +1267,78 @@ namespace AgyClaudeStudio.Installer
             }
         }
 
+        private static void DeployFileAtomicallyPinned(string sourceFilePath, string destPath, FileAttributes? restoreAttrsOnSuccess)
+        {
+            string parent = Path.GetDirectoryName(destPath);
+            if (string.IsNullOrEmpty(parent))
+            {
+                throw new InvalidOperationException("目标文件路径无效: " + destPath);
+            }
+            AssertNotHardlinkedFile(destPath);
+
+            string tmpPath = Path.Combine(parent, ".agy-cs-tmp-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N"));
+            bool moved = false;
+            try
+            {
+                using (FileStream inStream = new FileStream(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (FileStream outStream = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    inStream.CopyTo(outStream);
+                    outStream.Flush(true);
+                }
+
+                AssertNotHardlinkedFile(destPath);
+
+                if (!MoveFileExW(tmpPath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == 5 && File.Exists(destPath) && !IsReparsePoint(destPath) && GetFileLinkCount(destPath) == 1)
+                    {
+                        FileAttributes savedAttrs = FileAttributes.Normal;
+                        bool clearedReadOnly = false;
+                        try
+                        {
+                            savedAttrs = File.GetAttributes(destPath);
+                            if ((savedAttrs & FileAttributes.ReadOnly) != 0)
+                            {
+                                File.SetAttributes(destPath, savedAttrs & ~FileAttributes.ReadOnly);
+                                clearedReadOnly = true;
+                            }
+                        }
+                        catch { }
+
+                        if (!clearedReadOnly || !MoveFileExW(tmpPath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                        {
+                            int finalErr = clearedReadOnly ? Marshal.GetLastWin32Error() : err;
+                            if (clearedReadOnly)
+                            {
+                                try { File.SetAttributes(destPath, savedAttrs); } catch { }
+                            }
+                            throw new IOException("无法原子替换目标文件 (Win32 错误 " + finalErr + "): " + destPath);
+                        }
+                    }
+                    else
+                    {
+                        throw new IOException("无法原子替换目标文件 (Win32 错误 " + err + "): " + destPath);
+                    }
+                }
+                moved = true;
+
+                if (restoreAttrsOnSuccess.HasValue)
+                {
+                    FileAttributes safeRestore = restoreAttrsOnSuccess.Value & ~(FileAttributes.Directory | FileAttributes.ReparsePoint);
+                    File.SetAttributes(destPath, safeRestore);
+                }
+            }
+            finally
+            {
+                if (!moved)
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
+            }
+        }
+
         private static void DeployFileAtomically(string sourceFilePath, string destPath, string canonicalRootDir, FileAttributes? restoreAttrsOnSuccess)
         {
             string parent = Path.GetDirectoryName(destPath);
@@ -1277,73 +1349,7 @@ namespace AgyClaudeStudio.Installer
 
             using (SafeFileHandle pinnedParent = OpenPinnedDirectoryHandle(parent, canonicalRootDir))
             {
-                AssertNotHardlinkedFile(destPath);
-
-                string tmpPath = Path.Combine(parent, ".agy-cs-tmp-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N"));
-                bool moved = false;
-                try
-                {
-                    using (FileStream inStream = new FileStream(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-                    using (FileStream outStream = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    {
-                        inStream.CopyTo(outStream);
-                        outStream.Flush(true);
-                    }
-
-                    AssertNotHardlinkedFile(destPath);
-
-                    if (!MoveFileExW(tmpPath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-                    {
-                        int err = Marshal.GetLastWin32Error();
-                        if (err == 5 && File.Exists(destPath) && !IsReparsePoint(destPath) && GetFileLinkCount(destPath) == 1)
-                        {
-                            FileAttributes savedAttrs = FileAttributes.Normal;
-                            bool clearedReadOnly = false;
-                            try
-                            {
-                                savedAttrs = File.GetAttributes(destPath);
-                                if ((savedAttrs & FileAttributes.ReadOnly) != 0)
-                                {
-                                    File.SetAttributes(destPath, savedAttrs & ~FileAttributes.ReadOnly);
-                                    clearedReadOnly = true;
-                                }
-                            }
-                            catch { }
-
-                            if (!clearedReadOnly || !MoveFileExW(tmpPath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-                            {
-                                if (clearedReadOnly)
-                                {
-                                    try { File.SetAttributes(destPath, savedAttrs); } catch { }
-                                    err = Marshal.GetLastWin32Error();
-                                }
-                                throw new IOException("无法原子替换目标文件 (Win32 错误 " + err + "): " + destPath);
-                            }
-                        }
-                        else
-                        {
-                            throw new IOException("无法原子替换目标文件 (Win32 错误 " + err + "): " + destPath);
-                        }
-                    }
-                    moved = true;
-
-                    if (restoreAttrsOnSuccess.HasValue)
-                    {
-                        try
-                        {
-                            FileAttributes safeRestore = restoreAttrsOnSuccess.Value & ~(FileAttributes.Directory | FileAttributes.ReparsePoint);
-                            File.SetAttributes(destPath, safeRestore);
-                        }
-                        catch { }
-                    }
-                }
-                finally
-                {
-                    if (!moved)
-                    {
-                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-                    }
-                }
+                DeployFileAtomicallyPinned(sourceFilePath, destPath, restoreAttrsOnSuccess);
             }
         }
 
@@ -1483,6 +1489,26 @@ namespace AgyClaudeStudio.Installer
             List<string> createdDirs = new List<string>();
             bool installDirExisted = Directory.Exists(installDirNorm);
 
+            // Capture trusted canonical root boundaries ONCE before any deploy mutation.
+            // Never re-resolve installDirNorm during rollback so a mid-flight junction swap cannot widen the trust boundary.
+            string trustedCanonicalInstallDir = ResolveCanonicalPath(installDirNorm);
+            if (string.IsNullOrEmpty(trustedCanonicalInstallDir)) trustedCanonicalInstallDir = installDirNorm;
+            string trustedCanonicalAncestor = null;
+            {
+                string ancestorProbe = NormalizePathForCompare(Path.GetDirectoryName(installDirNorm));
+                while (!string.IsNullOrEmpty(ancestorProbe) && !Directory.Exists(ancestorProbe))
+                {
+                    string nextAnc = Path.GetDirectoryName(ancestorProbe);
+                    if (string.IsNullOrEmpty(nextAnc) || PathsEqual(nextAnc, ancestorProbe)) break;
+                    ancestorProbe = NormalizePathForCompare(nextAnc);
+                }
+                if (!string.IsNullOrEmpty(ancestorProbe))
+                {
+                    trustedCanonicalAncestor = ResolveCanonicalPath(ancestorProbe);
+                    if (string.IsNullOrEmpty(trustedCanonicalAncestor)) trustedCanonicalAncestor = ancestorProbe;
+                }
+            }
+
             // Compute bundled ops hashes for fresh installs or upgraded untouched bundled scripts.
             Dictionary<string, string> existingOpsManifest = ReadOpsManifest(installDirNorm);
             Dictionary<string, string> nextOpsManifest = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -1530,8 +1556,11 @@ namespace AgyClaudeStudio.Installer
                 {
                     throw new InvalidOperationException("目标目录为符号链接或目录联接，已中止安装以防路径穿越。");
                 }
-                string canonicalInstallDir = ResolveCanonicalPath(installDirNorm);
-                if (string.IsNullOrEmpty(canonicalInstallDir)) canonicalInstallDir = installDirNorm;
+                string verifiedRootAfterCreate = ResolveCanonicalPath(installDirNorm);
+                if (!string.IsNullOrEmpty(verifiedRootAfterCreate) && !PathsEqual(verifiedRootAfterCreate, trustedCanonicalInstallDir))
+                {
+                    throw new InvalidOperationException("目标安装目录路径在创建后发生漂移，已中止安装: " + installDirNorm);
+                }
 
                 // Pre-deploy full pass: verify every target path, reparse point, and NTFS hardlink BEFORE modifying installDir.
                 List<StagedPayloadEntry> toDeploy = new List<StagedPayloadEntry>();
@@ -1539,7 +1568,7 @@ namespace AgyClaudeStudio.Installer
                 for (int i = 0; i < stagedEntries.Count; i++)
                 {
                     StagedPayloadEntry item = stagedEntries[i];
-                    string destPath = AssertSafeExtractionPath(installDirNorm, canonicalInstallDir, item.RelPath);
+                    string destPath = AssertSafeExtractionPath(installDirNorm, trustedCanonicalInstallDir, item.RelPath);
                     if (ShouldSkipProtectedUserScript(item.RelPath, destPath, existingOpsManifest))
                     {
                         continue;
@@ -1559,7 +1588,7 @@ namespace AgyClaudeStudio.Installer
                 // Stage updated .ops-manifest.json and deploy it through the same backup/rollback pipeline.
                 string opsManifestStagePath = Path.Combine(stageDir, OpsManifestFileName);
                 WriteOpsManifestFile(opsManifestStagePath, nextOpsManifest);
-                string opsManifestDestPath = AssertSafeExtractionPath(installDirNorm, canonicalInstallDir, OpsManifestFileName);
+                string opsManifestDestPath = AssertSafeExtractionPath(installDirNorm, trustedCanonicalInstallDir, OpsManifestFileName);
                 if (File.Exists(opsManifestDestPath))
                 {
                     AssertNotHardlinkedFile(opsManifestDestPath);
@@ -1576,38 +1605,43 @@ namespace AgyClaudeStudio.Installer
                 {
                     StagedPayloadEntry item = toDeploy[i];
                     string itemParent = Path.GetDirectoryName(item.DestPath);
-                    if (!string.IsNullOrEmpty(itemParent))
+                    if (string.IsNullOrEmpty(itemParent))
                     {
-                        EnsureSubdirectoryTreeSafe(installDirNorm, canonicalInstallDir, itemParent, createdDirs);
+                        throw new InvalidOperationException("目标文件路径无效: " + item.DestPath);
                     }
+                    EnsureSubdirectoryTreeSafe(installDirNorm, trustedCanonicalInstallDir, itemParent, createdDirs);
 
-                    bool existed = File.Exists(item.DestPath);
-                    if (existed)
+                    // Hold a single pinned parent directory handle across backup read AND atomic replacement.
+                    using (SafeFileHandle pinnedParent = OpenPinnedDirectoryHandle(itemParent, trustedCanonicalInstallDir))
                     {
-                        AssertNotHardlinkedFile(item.DestPath);
-                        FileAttributes origAttrs = FileAttributes.Normal;
-                        bool hasOrigAttrs = false;
-                        try
+                        bool existed = File.Exists(item.DestPath);
+                        if (existed)
                         {
-                            origAttrs = File.GetAttributes(item.DestPath);
-                            hasOrigAttrs = true;
+                            AssertNotHardlinkedFile(item.DestPath);
+                            FileAttributes origAttrs = FileAttributes.Normal;
+                            bool hasOrigAttrs = false;
+                            try
+                            {
+                                origAttrs = File.GetAttributes(item.DestPath);
+                                hasOrigAttrs = true;
+                            }
+                            catch { }
+
+                            string backupFile = Path.Combine(backupDir, "bak-" + i + "-" + Guid.NewGuid().ToString("N"));
+                            File.Copy(item.DestPath, backupFile, false);
+                            DeployedFileBackup rec = new DeployedFileBackup();
+                            rec.DestPath = item.DestPath;
+                            rec.BackupPath = backupFile;
+                            rec.OriginalAttributes = origAttrs;
+                            rec.HasOriginalAttributes = hasOrigAttrs;
+                            backups.Add(rec);
                         }
-                        catch { }
 
-                        string backupFile = Path.Combine(backupDir, "bak-" + i + "-" + Guid.NewGuid().ToString("N"));
-                        File.Copy(item.DestPath, backupFile, false);
-                        DeployedFileBackup rec = new DeployedFileBackup();
-                        rec.DestPath = item.DestPath;
-                        rec.BackupPath = backupFile;
-                        rec.OriginalAttributes = origAttrs;
-                        rec.HasOriginalAttributes = hasOrigAttrs;
-                        backups.Add(rec);
-                    }
-
-                    DeployFileAtomically(item.StagedPath, item.DestPath, canonicalInstallDir, null);
-                    if (!existed)
-                    {
-                        createdFiles.Add(item.DestPath);
+                        DeployFileAtomicallyPinned(item.StagedPath, item.DestPath, null);
+                        if (!existed)
+                        {
+                            createdFiles.Add(item.DestPath);
+                        }
                     }
                 }
             }
@@ -1619,19 +1653,29 @@ namespace AgyClaudeStudio.Installer
                 }
 
                 List<string> rollbackErrors = new List<string>();
-                string canonicalInstallDirForRb = ResolveCanonicalPath(installDirNorm);
-                if (string.IsNullOrEmpty(canonicalInstallDirForRb)) canonicalInstallDirForRb = installDirNorm;
 
                 for (int i = createdFiles.Count - 1; i >= 0; i--)
                 {
+                    string createdPath = createdFiles[i];
                     try
                     {
-                        if (File.Exists(createdFiles[i])) File.Delete(createdFiles[i]);
+                        string createdParent = Path.GetDirectoryName(createdPath);
+                        using (SafeFileHandle pinnedParent = OpenPinnedDirectoryHandle(createdParent, trustedCanonicalInstallDir))
+                        {
+                            if (File.Exists(createdPath))
+                            {
+                                if (IsReparsePoint(createdPath))
+                                {
+                                    throw new InvalidOperationException("回滚删除时检测到重解析点，已拒绝删除: " + createdPath);
+                                }
+                                File.Delete(createdPath);
+                            }
+                        }
                     }
                     catch (Exception rbEx)
                     {
                         rollbackIncomplete = true;
-                        rollbackErrors.Add("删除新建文件失败 (" + createdFiles[i] + "): " + rbEx.Message);
+                        rollbackErrors.Add("删除新建文件失败 (" + createdPath + "): " + rbEx.Message);
                     }
                 }
 
@@ -1647,7 +1691,7 @@ namespace AgyClaudeStudio.Installer
                             continue;
                         }
                         FileAttributes? restoreAttrs = rec.HasOriginalAttributes ? (FileAttributes?)rec.OriginalAttributes : null;
-                        DeployFileAtomically(rec.BackupPath, rec.DestPath, canonicalInstallDirForRb, restoreAttrs);
+                        DeployFileAtomically(rec.BackupPath, rec.DestPath, trustedCanonicalInstallDir, restoreAttrs);
                     }
                     catch (Exception rbEx)
                     {
@@ -1658,17 +1702,39 @@ namespace AgyClaudeStudio.Installer
 
                 for (int i = createdDirs.Count - 1; i >= 0; i--)
                 {
+                    string dirToRemove = createdDirs[i];
                     try
                     {
-                        if (Directory.Exists(createdDirs[i]) && !HasAnyFileSystemEntries(createdDirs[i]))
+                        if (!Directory.Exists(dirToRemove)) continue;
+                        string dirParent = Path.GetDirectoryName(dirToRemove);
+                        string expectedParentRoot = IsPathStrictlyInsideNormalized(dirToRemove, installDirNorm)
+                            ? trustedCanonicalInstallDir
+                            : trustedCanonicalAncestor;
+                        using (SafeFileHandle pinnedParent = OpenPinnedDirectoryHandle(dirParent, expectedParentRoot))
                         {
-                            Directory.Delete(createdDirs[i], false);
+                            if (IsReparsePoint(dirToRemove))
+                            {
+                                throw new InvalidOperationException("回滚清理目录时检测到重解析点，已拒绝删除: " + dirToRemove);
+                            }
+                            string canonDir = ResolveCanonicalPath(dirToRemove);
+                            string expectedDirBoundary = IsPathInsideOrEqualNormalized(dirToRemove, installDirNorm)
+                                ? trustedCanonicalInstallDir
+                                : trustedCanonicalAncestor;
+                            if (!string.IsNullOrEmpty(expectedDirBoundary) &&
+                                (string.IsNullOrEmpty(canonDir) || !IsPathInsideOrEqualNormalized(canonDir, expectedDirBoundary)))
+                            {
+                                throw new InvalidOperationException("回滚清理目录时检测到路径漂移，已拒绝删除: " + dirToRemove);
+                            }
+                            if (!HasAnyFileSystemEntries(dirToRemove))
+                            {
+                                Directory.Delete(dirToRemove, false);
+                            }
                         }
                     }
                     catch (Exception rbEx)
                     {
                         rollbackIncomplete = true;
-                        rollbackErrors.Add("清理新建目录失败 (" + createdDirs[i] + "): " + rbEx.Message);
+                        rollbackErrors.Add("清理新建目录失败 (" + dirToRemove + "): " + rbEx.Message);
                     }
                 }
 
