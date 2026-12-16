@@ -3240,4 +3240,38 @@ test('Issue #45 regression: timestamp boundaries, already-past resetTime, single
   assert.deepEqual(gemGroup.buckets.map((b) => [b.window, b.remainingPct]), [['weekly', 80]]);
   assert.ok(claudeGroup);
   assert.deepEqual(claudeGroup.buckets.map((b) => [b.window, b.remainingPct]), [['5h', 25], ['weekly', 35]]);
+
+  //    (c) extractHostQuotaCache applies fresher all-expired query against an older still-valid concurrent query
+  const multiQueryHit = usageCore.extractHostQuotaCache(
+    {
+      modelQuotaApi: {
+        queries: {
+          all: {
+            status: 'fulfilled',
+            endpointName: 'getModelQuota',
+            fulfilledTimeStamp: t1,
+            data: { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 15, resetTime: { seconds: pastResetSec } }] }] },
+          },
+          'getModelQuota({})': {
+            status: 'fulfilled',
+            endpointName: 'getModelQuota',
+            fulfilledTimeStamp: t0,
+            data: {
+              groups: [{
+                displayName: 'Gemini',
+                buckets: [
+                  { window: '5h', remainingPct: 20, resetTime: { seconds: futureResetSec } },
+                  { window: 'weekly', remainingPct: 80, resetTime: { seconds: futureResetSec + 86400 } },
+                ],
+              }],
+            },
+          },
+        },
+      },
+    },
+    { nowMs: t1 },
+  );
+  assert.equal(multiQueryHit.source, 'modelQuotaApi');
+  assert.deepEqual(multiQueryHit.raw.groups[0].buckets.map((b) => b.window), ['weekly']);
+  assert.equal(multiQueryHit.raw.groups[0].buckets[0].remainingPct, 80);
 });

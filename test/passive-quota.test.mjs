@@ -770,6 +770,44 @@ test('Issue #45 regression: post-switch late response missing startedTimeStamp i
   assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 61);
   const stored = JSON.parse(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY));
   assert.ok(stored.accounts[keyB]);
+
+  // Even when B has an active refreshQuotaManually() in flight, an unproven late response from A
+  // (missing startedTimeStamp and never observed pending under B) MUST NOT complete B's refresh or persist!
+  const userC = { userId: 'C', cascadeModelConfigData: { clientModelConfigs: [model(77)] } };
+  const keyC = usageCore.resolveQuotaAccountKey(userC);
+  h.advance(181_000);
+  h.set({ queries: {} }, userC);
+  let resolvedC = false;
+  const refreshC = h.refresh().then((r) => { resolvedC = true; return r; });
+  h.advance(50);
+  // C's real request is pending; A/B's late response without startedTimeStamp arrives first
+  h.set({
+    queries: {
+      'getModelQuota({})': { status: 'pending', endpointName: 'getModelQuota', requestId: 'req-C-real' },
+      all: { status: 'fulfilled', endpointName: 'getModelQuota', requestId: 'late-unproven', fulfilledTimeStamp: h.now, data: pool(11, 22) },
+    },
+  }, userC);
+  await Promise.resolve();
+  assert.equal(resolvedC, false, 'unproven late response must NOT complete C manual refresh');
+  assert.equal(h.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h.hud.activeQuotaSnapshot, null);
+  const storedBeforeC = JSON.parse(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY));
+  assert.equal(storedBeforeC.accounts[keyC], undefined, 'unproven late response must NOT persist under C');
+
+  // Once C's own proven pending request fulfills, C's refresh completes cleanly
+  h.advance(50);
+  h.set({
+    queries: {
+      'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', requestId: 'req-C-real', fulfilledTimeStamp: h.now, data: pool(68, 92) },
+      all: { status: 'fulfilled', endpointName: 'getModelQuota', requestId: 'late-unproven', fulfilledTimeStamp: h.now - 50, data: pool(11, 22) },
+    },
+  }, userC);
+  const resC = await refreshC;
+  assert.equal(resC.status, 'refreshed');
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 68);
+  assert.equal(h.hud.cachedQuotaData.groups[0].bWeek.remainingPct, 92);
+  const storedAfterC = JSON.parse(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY));
+  assert.ok(storedAfterC.accounts[keyC]);
 });
 
 test('Issue #45 regression: restart preserves merged weekly window when host holds same-T1 partial 5h query, and all-expired incoming prunes snapshot without resurrection', t => {
@@ -854,6 +892,51 @@ test('Issue #45 regression: restart preserves merged weekly window when host hol
   assert.ok(claudeAfterAllExp);
   assert.equal(claudeAfterAllExp.b5h, null, 'all-expired incoming host query must prune matching window from active snapshot');
   assert.equal(claudeAfterAllExp.bWeek.remainingPct, 35);
+
+  // Concurrent multi-query Redux state: fresher all-expired `all` (T1, Gemini 5h expired) alongside older
+  // still-valid `getModelQuota({})` (T0, Gemini 5h 20% + weekly 80%) MUST retain ONLY ['weekly'] (80%), dropping expired 5h.
+  const h2 = quotaHarness(t);
+  const f5h = { seconds: Math.floor((h2.now + 3600_000) / 1000) };
+  const fWeek = { seconds: Math.floor((h2.now + 3 * 86400_000) / 1000) };
+  const tStart = h2.now;
+  const dualAtT0 = {
+    groups: [{
+      displayName: 'Gemini',
+      buckets: [
+        { window: '5h', remainingPct: 20, resetTime: f5h },
+        { window: 'weekly', remainingPct: 80, resetTime: fWeek },
+      ],
+    }],
+  };
+  h2.set({
+    queries: {
+      'getModelQuota({})': { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: tStart, data: dualAtT0 },
+    },
+  }, h2.user);
+  assert.equal(h2.hud.cachedQuotaData.groups[0].b5h.remainingPct, 20);
+  assert.equal(h2.hud.cachedQuotaData.groups[0].bWeek.remainingPct, 80);
+
+  h2.advance(60_000);
+  const expPast = { seconds: Math.floor((h2.now - 5_000) / 1000) };
+  h2.set({
+    queries: {
+      all: {
+        status: 'fulfilled',
+        endpointName: 'getModelQuota',
+        fulfilledTimeStamp: h2.now,
+        data: { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 15, resetTime: expPast }] }] },
+      },
+      'getModelQuota({})': {
+        status: 'fulfilled',
+        endpointName: 'getModelQuota',
+        fulfilledTimeStamp: tStart,
+        data: dualAtT0,
+      },
+    },
+  }, h2.user);
+  assert.equal(h2.hud.cachedQuotaData.groups[0].b5h, null, 'older valid query must not mask fresher all-expired 5h query');
+  assert.equal(h2.hud.cachedQuotaData.groups[0].bWeek.remainingPct, 80);
+  assert.deepEqual(h2.hud.cachedQuotaData.groups[0].buckets.map((b) => b.window), ['weekly']);
 });
 
 test('Issue #45 regression: anonymous sessions omit deltaPct even when two updates share the same userTier', t => {

@@ -42,7 +42,6 @@
   let postSwitchProvenanceActive = false;
   const quarantinedHostQueries = new Map(); // cacheKey -> { dataRef, requestId, fulfilledTimeStamp, startedTimeStamp, switchAtMs }
   const pendingQueryRequestIdsForCurrentAccount = new Set();
-  let trustedPostSwitchDataRefs = new WeakSet();
   let lastObservedHostQueries = new Map(); // cacheKey -> { dataRef, requestId, fulfilledTimeStamp, startedTimeStamp }
   let lastIngestedHostSig = null; // { accountKey, sessionKey, cacheKey, sourceRawRef, updatedAt, activeWindowSig }
   let cancelNativeQuotaRequest = null;
@@ -353,10 +352,31 @@
     );
   }
 
+  function recordObservedPendingQueries(st) {
+    const queries = st?.modelQuotaApi?.queries;
+    if (!queries || typeof queries !== 'object') return;
+    for (const [key, entry] of Object.entries(queries)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const reqId = typeof entry.requestId === 'string' ? entry.requestId : '';
+      if (entry.status !== 'pending' || !reqId) continue;
+      const startedTs = typeof entry.startedTimeStamp === 'number' && Number.isFinite(entry.startedTimeStamp)
+        ? entry.startedTimeStamp
+        : 0;
+      const q = quarantinedHostQueries.get(key);
+      const matchesPreSwitch =
+        (startedTs > 0 && lastQuotaSwitchAtMs > 0 && startedTs < lastQuotaSwitchAtMs) ||
+        Boolean(q && q.requestId && q.requestId === reqId);
+      if (!matchesPreSwitch) {
+        pendingQueryRequestIdsForCurrentAccount.add(reqId);
+      }
+    }
+  }
+
   function recordObservedHostQueries(st) {
     lastObservedHostQueries = new Map();
     const queries = st?.modelQuotaApi?.queries;
     if (!queries || typeof queries !== 'object') return;
+    recordObservedPendingQueries(st);
     for (const [key, entry] of Object.entries(queries)) {
       if (!entry || typeof entry !== 'object') continue;
       const ts = typeof entry.fulfilledTimeStamp === 'number' && Number.isFinite(entry.fulfilledTimeStamp)
@@ -366,15 +386,6 @@
         ? entry.startedTimeStamp
         : 0;
       const reqId = typeof entry.requestId === 'string' ? entry.requestId : '';
-      if (entry.status === 'pending' && reqId) {
-        const q = quarantinedHostQueries.get(key);
-        const matchesPreSwitch =
-          (startedTs > 0 && lastQuotaSwitchAtMs > 0 && startedTs < lastQuotaSwitchAtMs) ||
-          Boolean(q && q.requestId && q.requestId === reqId);
-        if (!matchesPreSwitch) {
-          pendingQueryRequestIdsForCurrentAccount.add(reqId);
-        }
-      }
       lastObservedHostQueries.set(key, {
         dataRef: entry.data || null,
         requestId: reqId,
@@ -412,7 +423,7 @@
     }
   }
 
-  function isHostQueryQuarantined(cacheKey, entry, opts = {}) {
+  function isHostQueryQuarantined(cacheKey, entry) {
     if (!entry || typeof entry !== 'object') return false;
     const startedTs = typeof entry.startedTimeStamp === 'number' && Number.isFinite(entry.startedTimeStamp)
       ? entry.startedTimeStamp
@@ -438,11 +449,7 @@
     if (postSwitchProvenanceActive) {
       const provenByStartTs = startedTs > 0 && lastQuotaSwitchAtMs > 0 && startedTs >= lastQuotaSwitchAtMs;
       const provenByPending = Boolean(reqId && pendingQueryRequestIdsForCurrentAccount.has(reqId));
-      const provenByManual = Boolean(
-        opts.trustedManualRefresh ||
-        (entry.data && typeof entry.data === 'object' && trustedPostSwitchDataRefs.has(entry.data)),
-      );
-      if (!provenByStartTs && !provenByPending && !provenByManual) {
+      if (!provenByStartTs && !provenByPending) {
         return true;
       }
     }
@@ -469,7 +476,6 @@
     lastIngestedHostSig = null;
     quarantinedHostQueries.clear();
     pendingQueryRequestIdsForCurrentAccount.clear();
-    trustedPostSwitchDataRefs = new WeakSet();
     lastObservedHostQueries.clear();
   }
 
@@ -589,7 +595,6 @@
         postSwitchProvenanceActive = true;
       }
       pendingQueryRequestIdsForCurrentAccount.clear();
-      trustedPostSwitchDataRefs = new WeakSet();
       activeQuotaSnapshot = null;
       hydratedQuotaAccountKey = null;
       lastIngestedHostSig = null;
@@ -654,34 +659,19 @@
       }
     }
 
-    const rawHostCache =
+    const hostCache =
       typeof usageCore.extractHostQuotaCache === 'function'
-        ? usageCore.extractHostQuotaCache(st, { nowMs, ttlMs: QUOTA_SNAPSHOT_TTL_MS })
+        ? usageCore.extractHostQuotaCache(st, {
+            nowMs,
+            ttlMs: QUOTA_SNAPSHOT_TTL_MS,
+            isEntryExcluded: (key, entry) => isHostQueryQuarantined(key, entry),
+          })
         : { raw: null, sourceRawRef: null, requestId: '', activeWindowSig: '', source: 'none', updatedAt: 0, readFailed: false, cacheKey: '' };
 
     const rawHostEntry =
-      rawHostCache.source === 'modelQuotaApi' && rawHostCache.cacheKey
-        ? st?.modelQuotaApi?.queries?.[rawHostCache.cacheKey] || null
+      hostCache.source === 'modelQuotaApi' && hostCache.cacheKey
+        ? st?.modelQuotaApi?.queries?.[hostCache.cacheKey] || null
         : null;
-    const hostQuarantined =
-      rawHostCache.source === 'modelQuotaApi' && isHostQueryQuarantined(rawHostCache.cacheKey, rawHostEntry);
-
-    let hostCache = rawHostCache;
-    if (hostQuarantined) {
-      const hasModelQuota =
-        Array.isArray(modelConfigsRef) &&
-        modelConfigsRef.some((m) => m && !m.disabled && typeof m.quotaInfo?.remainingFraction === 'number');
-      hostCache = {
-        raw: null,
-        sourceRawRef: null,
-        requestId: '',
-        activeWindowSig: '',
-        source: hasModelQuota ? 'userStatus' : 'none',
-        updatedAt: 0,
-        readFailed: false,
-        cacheKey: '',
-      };
-    }
 
     // If the host store cleared both userStatus and modelQuotaApi (signed out / store reset), drop in-memory snapshot.
     if (!hasUserStatus && !accountKey && hostCache.source === 'none') {
@@ -693,27 +683,32 @@
     const hostEntryStatus = hostIsApi ? (rawHostEntry?.status || 'fulfilled') : '';
     const hostFulfilled = hostIsApi && hostEntryStatus === 'fulfilled';
 
-    // When a fresher fulfilled host query had all its incoming buckets pruned as expired,
-    // propagate those explicitly pruned windows into activeQuotaSnapshot so expired windows
-    // are not kept alive while still-unexpired sibling windows survive.
+    // Propagate explicit window expirations from any non-quarantined fulfilled host query
+    // into activeQuotaSnapshot (both when another older host query is usable AND when all
+    // incoming host queries expired), comparing per-bucket timestamps.
     if (
-      !hostFulfilled &&
       activeQuotaSnapshot &&
-      rawHostCache.expiredHostPrunedWindowsByPool instanceof Map &&
-      rawHostCache.expiredHostPrunedWindowsByPool.size > 0 &&
-      rawHostCache.expiredHostUpdatedAt >= activeQuotaSnapshot.fetchedAt &&
+      hostCache.expiredWindowTsByPool instanceof Map &&
+      hostCache.expiredWindowTsByPool.size > 0 &&
       typeof usageCore.pruneWindowsFromQuotaSnapshot === 'function'
     ) {
-      const expEntry = rawHostCache.expiredHostCacheKey
-        ? st?.modelQuotaApi?.queries?.[rawHostCache.expiredHostCacheKey] || null
-        : null;
-      const expFulfilled = Boolean(expEntry && (expEntry.status || 'fulfilled') === 'fulfilled');
-      const expQuarantined = expFulfilled && isHostQueryQuarantined(rawHostCache.expiredHostCacheKey, expEntry);
-      if (expFulfilled && !expQuarantined) {
-        const res = usageCore.pruneWindowsFromQuotaSnapshot(
-          activeQuotaSnapshot,
-          rawHostCache.expiredHostPrunedWindowsByPool,
-        );
+      const expiredForSnap = new Map();
+      for (const g of activeQuotaSnapshot.groups || []) {
+        const pk = typeof usageCore.resolveQuotaPoolKey === 'function' ? usageCore.resolveQuotaPoolKey(g) : (g.poolKey || '');
+        const winMap = hostCache.expiredWindowTsByPool.get(pk);
+        if (!winMap) continue;
+        for (const b of g.buckets || []) {
+          const w = String(b?.window || '');
+          const expTs = winMap.get(w) || 0;
+          const bTs = typeof b?.fetchedAt === 'number' && b.fetchedAt > 0 ? b.fetchedAt : activeQuotaSnapshot.fetchedAt;
+          if (expTs > 0 && expTs >= bTs) {
+            if (!expiredForSnap.has(pk)) expiredForSnap.set(pk, new Set());
+            expiredForSnap.get(pk).add(w);
+          }
+        }
+      }
+      if (expiredForSnap.size > 0) {
+        const res = usageCore.pruneWindowsFromQuotaSnapshot(activeQuotaSnapshot, expiredForSnap);
         if (res.changed) {
           if (!res.usable) {
             activeQuotaSnapshot = null;
@@ -722,6 +717,9 @@
             }
           } else {
             activeQuotaSnapshot = res.snapshot;
+            if (lastIngestedHostSig && lastIngestedHostSig.accountKey === accountKey && lastIngestedHostSig.sessionKey === sessionKey) {
+              lastIngestedHostSig = { ...lastIngestedHostSig, activeWindowSig: res.snapshot.activeWindowSig };
+            }
             if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
               usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, activeQuotaSnapshot, nowMs, QUOTA_SNAPSHOT_TTL_MS);
             }
@@ -974,16 +972,18 @@
           finish('aborted');
           return;
         }
-        const hit = usageCore.extractHostQuotaCache(state, { nowMs, ttlMs: QUOTA_SNAPSHOT_TTL_MS });
+        recordObservedPendingQueries(state);
+        const hit = usageCore.extractHostQuotaCache(state, {
+          nowMs,
+          ttlMs: QUOTA_SNAPSHOT_TTL_MS,
+          isEntryExcluded: (key, entry) => isHostQueryQuarantined(key, entry),
+        });
         if (hit.source !== 'modelQuotaApi' || hit.updatedAt < startedAt) return;
         const entry = state.modelQuotaApi.queries[hit.cacheKey];
-        if (isHostQueryQuarantined(hit.cacheKey, entry, { trustedManualRefresh: true })) return;
+        if (isHostQueryQuarantined(hit.cacheKey, entry)) return;
         const old = before?.[hit.cacheKey];
         if (entry.status !== 'fulfilled' || (old && !(hit.updatedAt > (old.fulfilledTimeStamp || 0)) &&
             !(hit.updatedAt === old.fulfilledTimeStamp && entry.requestId && entry.requestId !== old.requestId))) return;
-        if (entry.data && typeof entry.data === 'object') {
-          trustedPostSwitchDataRefs.add(entry.data);
-        }
         ingestQuotaSnapshot(hit, store, usageCore.unwrapUserStatus(state), 'manual', nowMs);
         syncPassiveQuotaCache(true);
         // React may still be committing the very click that published the cache.

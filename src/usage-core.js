@@ -3971,8 +3971,12 @@
     const ttlMs = typeof opts?.ttlMs === 'number' && Number.isFinite(opts.ttlMs) && opts.ttlMs > 0
       ? opts.ttlMs
       : QUOTA_SNAPSHOT_TTL_MS;
+    const isEntryExcluded = typeof opts?.isEntryExcluded === 'function' ? opts.isEntryExcluded : null;
     const queries = storeState.modelQuotaApi?.queries;
-    let bestAllExpired = null;
+    // Map<poolKey, Map<window, latestExplicitExpiryTs>>
+    const expiredWindowTsByPool = new Map();
+    let maxExpiredTs = 0;
+
     if (queries && typeof queries === 'object') {
       let best = null;
       let bestKey = '';
@@ -3984,18 +3988,25 @@
           ? entry.endpointName === 'getModelQuota'
           : key === 'all' || key.startsWith('getModelQuota(');
         if (!isKnownQuotaQuery || entry.status === 'rejected' || entry.status === 'uninitialized') continue;
+        if (isEntryExcluded && isEntryExcluded(key, entry)) continue;
         if (!quotaCoverage(entry.data)) continue;
         // A refetch can keep old data while it is pending. Its start time
         // must never make the *previous* response look newly fulfilled.
         const ts = entry.fulfilledTimeStamp;
         if (!isValidQuotaTimestamp(ts, nowMs, ttlMs)) continue;
         const pruned = pruneExpiredQuotaData(entry.data, ts, nowMs, ttlMs);
-        if (!pruned.usable) {
-          if (pruned.prunedWindows > 0 && (!bestAllExpired || ts > bestAllExpired.ts)) {
-            bestAllExpired = { key, ts, prunedWindowsByPool: pruned.prunedWindowsByPool };
+        if ((entry.status || 'fulfilled') === 'fulfilled' && pruned.prunedWindows > 0) {
+          for (const [pk, wins] of pruned.prunedWindowsByPool.entries()) {
+            if (!expiredWindowTsByPool.has(pk)) expiredWindowTsByPool.set(pk, new Map());
+            const winMap = expiredWindowTsByPool.get(pk);
+            for (const w of wins) {
+              const prevTs = winMap.get(w) || 0;
+              if (ts > prevTs) winMap.set(w, ts);
+              if (ts > maxExpiredTs) maxExpiredTs = ts;
+            }
           }
-          continue;
         }
+        if (!pruned.usable) continue;
         if (!best || ts > bestTs || (ts === bestTs && pruned.dualPools.length >= bestPruned.dualPools.length)) {
           best = entry;
           bestKey = key;
@@ -4004,28 +4015,75 @@
         }
       }
       if (best && bestPruned) {
-        return {
-          raw: bestPruned.prunedWindows > 0 ? bestPruned.raw : best.data,
-          sourceRawRef: best.data,
-          requestId: typeof best.requestId === 'string' ? best.requestId : '',
-          activeWindowSig: bestPruned.activeWindowSig,
-          prunedWindowsByPool: bestPruned.prunedWindowsByPool,
-          source: 'modelQuotaApi',
-          updatedAt: bestTs,
-          readFailed: false,
-          cacheKey: bestKey,
-          dualPools: bestPruned.dualPools,
-          hadDualPools: bestPruned.hadDualPools,
-          prunedWindows: bestPruned.prunedWindows,
-        };
+        // Apply any explicit window expirations from concurrent/fresher fulfilled queries (expTs >= bestTs)
+        // so an older still-valid query cannot mask a newer expired window.
+        const fresherExpiredForBest = new Map();
+        for (const [pk, winMap] of expiredWindowTsByPool.entries()) {
+          for (const [w, expTs] of winMap.entries()) {
+            if (expTs >= bestTs) {
+              if (!fresherExpiredForBest.has(pk)) fresherExpiredForBest.set(pk, new Set());
+              fresherExpiredForBest.get(pk).add(w);
+            }
+          }
+        }
+
+        let finalRaw = bestPruned.prunedWindows > 0 ? bestPruned.raw : best.data;
+        let finalDualPools = bestPruned.dualPools;
+        let finalActiveWindowSig = bestPruned.activeWindowSig;
+        let finalPrunedWindows = bestPruned.prunedWindows;
+        const finalPrunedByPool = new Map();
+        for (const [pk, wins] of bestPruned.prunedWindowsByPool.entries()) {
+          finalPrunedByPool.set(pk, new Set(wins));
+        }
+        let bestStillUsable = true;
+
+        if (fresherExpiredForBest.size > 0) {
+          for (const [pk, wins] of fresherExpiredForBest.entries()) {
+            if (!finalPrunedByPool.has(pk)) finalPrunedByPool.set(pk, new Set());
+            const target = finalPrunedByPool.get(pk);
+            for (const w of wins) target.add(w);
+          }
+          const prunedAgainstFresher = pruneWindowsFromQuotaSnapshot(
+            { groups: bestPruned.groups, dualPools: bestPruned.dualPools },
+            fresherExpiredForBest,
+          );
+          if (prunedAgainstFresher.changed) {
+            if (!prunedAgainstFresher.usable) {
+              bestStillUsable = false;
+            } else {
+              finalRaw = prunedAgainstFresher.snapshot.raw;
+              finalDualPools = prunedAgainstFresher.snapshot.dualPools;
+              finalActiveWindowSig = prunedAgainstFresher.snapshot.activeWindowSig;
+              finalPrunedWindows += 1;
+            }
+          }
+        }
+
+        if (bestStillUsable) {
+          return {
+            raw: finalRaw,
+            sourceRawRef: best.data,
+            requestId: typeof best.requestId === 'string' ? best.requestId : '',
+            activeWindowSig: finalActiveWindowSig,
+            prunedWindowsByPool: finalPrunedByPool,
+            expiredWindowTsByPool,
+            expiredHostUpdatedAt: maxExpiredTs,
+            source: 'modelQuotaApi',
+            updatedAt: bestTs,
+            readFailed: false,
+            cacheKey: bestKey,
+            dualPools: finalDualPools,
+            hadDualPools: bestPruned.hadDualPools,
+            prunedWindows: finalPrunedWindows,
+          };
+        }
       }
     }
 
-    const expiredMeta = bestAllExpired
+    const expiredMeta = expiredWindowTsByPool.size > 0
       ? {
-          expiredHostCacheKey: bestAllExpired.key,
-          expiredHostUpdatedAt: bestAllExpired.ts,
-          expiredHostPrunedWindowsByPool: bestAllExpired.prunedWindowsByPool,
+          expiredWindowTsByPool,
+          expiredHostUpdatedAt: maxExpiredTs,
         }
       : {};
 
