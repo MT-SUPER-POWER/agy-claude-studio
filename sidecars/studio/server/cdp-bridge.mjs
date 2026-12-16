@@ -92,15 +92,32 @@ const SIDE_QUESTIONS_CACHE_TTL_MS = 1500;
 const sideQuestionsCache = new Map();
 const sideQuestionsInFlight = new Map();
 let sideQuestionsCacheGen = 0;
+const sideQuestionsConvoGen = new Map();
+
+function bumpConvoGen(reqId) {
+  const next = (sideQuestionsConvoGen.get(reqId) || 0) + 1;
+  if (sideQuestionsConvoGen.size >= 64 && !sideQuestionsConvoGen.has(reqId)) {
+    sideQuestionsConvoGen.clear();
+  }
+  sideQuestionsConvoGen.set(reqId, next);
+  return next;
+}
+
+function getConvoGen(reqId) {
+  return sideQuestionsConvoGen.get(reqId) || 0;
+}
 
 function invalidateSideQuestionsCache(conversationId = '') {
   const reqId = String(conversationId || '').trim();
-  sideQuestionsCacheGen += 1;
   if (!reqId) {
+    sideQuestionsCacheGen += 1;
+    sideQuestionsConvoGen.clear();
     sideQuestionsCache.clear();
     sideQuestionsInFlight.clear();
     return;
   }
+  bumpConvoGen(reqId);
+  bumpConvoGen('');
   sideQuestionsCache.delete(reqId);
   sideQuestionsInFlight.delete(reqId);
   sideQuestionsCache.delete('');
@@ -164,15 +181,21 @@ async function queryHostSideQuestions(
       return pending.promise;
     }
   } else {
-    sideQuestionsCacheGen += 1;
+    bumpConvoGen(reqId);
     if (reqId) sideQuestionsCache.delete(reqId);
     sideQuestionsInFlight.delete(reqId);
   }
-  const gen = sideQuestionsCacheGen;
-  const entry = { version, promise: null };
+  const globalGen = sideQuestionsCacheGen;
+  const convoGen = bumpConvoGen(reqId);
+  const entry = { version, promise: null, convoGen };
   const job = queryHostSideQuestionsUncached(reqId, cdpClient)
     .then((res) => {
-      if (reqId && gen === sideQuestionsCacheGen) {
+      if (
+        reqId &&
+        globalGen === sideQuestionsCacheGen &&
+        convoGen === getConvoGen(reqId) &&
+        sideQuestionsInFlight.get(reqId) === entry
+      ) {
         if (sideQuestionsCache.size >= 24) sideQuestionsCache.clear();
         sideQuestionsCache.set(reqId, { value: res, expiresAt: Date.now() + Number(cacheTtlMs), version });
       }

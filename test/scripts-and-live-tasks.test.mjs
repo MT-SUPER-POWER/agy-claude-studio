@@ -2346,3 +2346,366 @@ test('Studio chat polling speeds up to 2s fresh when focused with side questions
   chatTimerId = vm.runInContext('chatPollTimer', ctx);
   assert.equal(activeTimers.get(chatTimerId)?.delay, 20000, 'relax back to 20s once last sub-conversation is deleted');
 });
+
+test('deleted /btw with lingering CDP history index:0 stays hidden across 3 consecutive fresh refreshes while drafts and unpersisted minimized ephemeral forks remain preserved', async (t) => {
+  const { invalidateSideQuestionsCache, queryHostSideQuestions } = await import('../sidecars/studio/server/cdp-bridge.mjs');
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-sq-persist-del-')));
+  t.after(() => {
+    invalidateSideQuestionsCache('');
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 20, 0) });
+
+  const parentId = 'parent-lingering-idx-1';
+  const sqDeleted = 'sq-lingering-hist-1111';
+  const sqFork = 'sq-ephemeral-min-2222';
+  let persistedIds = [sqDeleted];
+  let persistedTitles = { [sqDeleted]: 'Old History Question' };
+  let hostCdpItems = [
+    { cascadeId: sqDeleted, tabId: `side_question__${sqDeleted}`, question: 'Old History Question', minimized: true, isOpenTab: false, isRunning: false, index: 0 },
+    // Unpersisted minimized ephemeral fork (index: null, never in persisted annotations)
+    { cascadeId: sqFork, tabId: `side_question__${sqFork}`, question: 'Minimized Ephemeral Fork', minimized: true, isOpenTab: false, isRunning: false, index: null },
+    // Unsaved draft without cascadeId
+    { cascadeId: '', tabId: 'side_question__draft', question: 'Draft Question', minimized: true, isOpenTab: false, isRunning: false, index: 1 },
+  ];
+
+  const mockCdp = {
+    readActivePorts: () => [6772],
+    listPages: async () => [{ webSocketDebuggerUrl: 'ws://127.0.0.1:6772/devtools/page/1', url: `http://127.0.0.1/c/${parentId}` }],
+    isAntigravityPageTarget: () => true,
+    CdpSession: {
+      connect: async () => ({
+        evaluate: async () => ({ ok: true, conversationId: parentId, items: hostCdpItems.map((x) => ({ ...x })) }),
+        close() {},
+      }),
+    },
+  };
+
+  const fetchFn = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(init.body) : {};
+    if (u.includes('GetAllCascadeTrajectories')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          trajectorySummaries: {
+            [parentId]: {
+              summary: 'Main Chat',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              stepCount: 10,
+              annotations: {
+                title: 'Main Chat',
+                sideQuestionCascadeIds: [...persistedIds],
+                sideQuestionTitles: { ...persistedTitles },
+              },
+            },
+          },
+        }),
+      };
+    }
+    if (u.includes('ListConversations')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          conversations: body.parentConversationId
+            ? []
+            : [{ id: parentId, annotations: { title: 'Main Chat' }, state: { runState: 'RUN_STATE_IDLE' } }],
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const callLive = (opts = {}) =>
+    studioMain.getLiveTasksApi({
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9457', ANTIGRAVITY_CSRF_TOKEN: 'sq-linger-tok' },
+      fetchFn,
+      dataDir: tmpDir,
+      conversationId: parentId,
+      allowCdpFallback: true,
+      querySideQuestionsFn: (id, qOpts) => queryHostSideQuestions(id, { ...qOpts, cdpClient: mockCdp, useCache: true }),
+      ...opts,
+    });
+
+  // Baseline sees persisted item, unpersisted minimized ephemeral fork, and draft
+  const r0 = await callLive({ fresh: true });
+  assert.deepEqual(
+    r0.sideQuestions.map((q) => q.cascadeId).sort(),
+    ['', sqDeleted, sqFork].sort(),
+    'baseline keeps persisted item, unpersisted minimized ephemeral fork, and draft'
+  );
+
+  // User deletes sqDeleted from persisted annotations, while host CDP history (index: 0) still lingers
+  persistedIds = [];
+  persistedTitles = {};
+
+  for (let i = 1; i <= 3; i += 1) {
+    t.mock.timers.tick(2000);
+    const res = await callLive({ fresh: true });
+    assert.deepEqual(
+      res.sideQuestions.map((q) => q.cascadeId).sort(),
+      ['', sqFork].sort(),
+      `fresh refresh #${i}: deleted sqDeleted (index:0) must stay hidden while unpersisted minimized ephemeral fork and draft stay visible`
+    );
+  }
+
+  // If host explicitly reopens sqDeleted (isOpenTab: true), deleted tracker clears it
+  hostCdpItems[0] = { ...hostCdpItems[0], isOpenTab: true, minimized: false };
+  t.mock.timers.tick(2000);
+  const reopened = await callLive({ fresh: true });
+  assert.ok(reopened.sideQuestions.some((q) => q.cascadeId === sqDeleted), 'explicitly reopened tab clears deleted suppression');
+});
+
+test('succeeded empty child ListConversations drops stale idle summaryChildren while keeping actively running summary children', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-sub-empty-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 25, 0) });
+
+  const parentId = 'parent-empty-child-1';
+  let childRpcFails = false;
+  let hasRunningWorker = false;
+
+  const fetchFn = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(init.body) : {};
+    if (u.includes('GetAllCascadeTrajectories')) {
+      const trajectorySummaries = {
+        [parentId]: { summary: 'Main Chat', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 20 },
+        'stale-idle-sub': {
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          stepCount: 5,
+          trajectoryMetadata: { parentConversationId: parentId, subagentSpec: { role: 'Deleted Idle Helper' } },
+        },
+      };
+      if (hasRunningWorker) {
+        trajectorySummaries['active-swarm-worker'] = {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          stepCount: 7,
+          trajectoryMetadata: {
+            parentConversationId: parentId,
+            subagentSpec: { typeName: 'worker', role: 'Swarm Worker (live)' },
+            agentScript: { name: 'live' },
+          },
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ trajectorySummaries }) };
+    }
+    if (u.includes('ListConversations') && body.parentConversationId === parentId) {
+      if (childRpcFails) return { ok: false, status: 503, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ conversations: [] }) };
+    }
+    if (u.includes('ListConversations')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          conversations: [{ id: parentId, annotations: { title: 'Main Chat' }, state: { runState: 'RUN_STATE_IDLE' } }],
+        }),
+      };
+    }
+    if (u.includes('GetCascadeTrajectorySteps')) {
+      return { ok: true, status: 200, json: async () => ({ steps: [] }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const opts = {
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9458', ANTIGRAVITY_CSRF_TOKEN: 'sub-empty-tok' },
+    fetchFn,
+    dataDir: tmpDir,
+    conversationId: parentId,
+    allowCdpFallback: false,
+    fresh: true,
+  };
+
+  // 1. Succeeded empty child ListConversations [] drops stale idle summary child
+  const r1 = await studioMain.getLiveTasksApi(opts);
+  assert.equal(r1.recent[0].subagentCount, 0, 'empty succeeded child ListConversations must not resurrect stale idle summaryChildren');
+  assert.deepEqual(r1.recent[0].subagents, []);
+
+  // 2. Succeeded empty child ListConversations [] still preserves actively running summary child (e.g. swarm worker)
+  hasRunningWorker = true;
+  const r2 = await studioMain.getLiveTasksApi(opts);
+  assert.equal(r2.running.length, 1);
+  assert.deepEqual(r2.running[0].subagents.map((s) => s.id), ['active-swarm-worker']);
+
+  // 3. When child ListConversations FAILS, falls back to all summaryChildren (both running and idle)
+  childRpcFails = true;
+  const r3 = await studioMain.getLiveTasksApi(opts);
+  assert.deepEqual(
+    r3.running[0].subagents.map((s) => s.id).sort(),
+    ['active-swarm-worker', 'stale-idle-sub'].sort(),
+    'failed child ListConversations still falls back to full summaryChildren'
+  );
+});
+
+test('host-services fresh reads update/invalidate 3s index cache, cancel non-2xx bodies, and respect child failure cooldown', async (t) => {
+  const { callConversationService, callLanguageServer } = await import('../sidecars/studio/server/host-services.mjs');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 30, 0) });
+
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9459', ANTIGRAVITY_CSRF_TOKEN: 'host-fresh-tok' };
+  let summariesPayload = {
+    parent: { annotations: { sideQuestionCascadeIds: ['sq-1', 'sq-2'] } },
+  };
+  let rootConvosPayload = [{ id: 'parent' }, { id: 'sub-old' }];
+  let failChild = false;
+  let childFailCalls = 0;
+  let cancelledBodies = 0;
+
+  const fetchFn = async (url, init) => {
+    const u = String(url);
+    const body = JSON.parse(init.body);
+    if (u.includes('GetAllCascadeTrajectories')) {
+      return { ok: true, status: 200, json: async () => ({ trajectorySummaries: { ...summariesPayload } }) };
+    }
+    if (u.includes('ListConversations') && body.parentConversationId === 'fail-parent') {
+      childFailCalls += 1;
+      if (failChild) {
+        return {
+          ok: false,
+          status: 503,
+          body: {
+            cancel: async () => {
+              cancelledBodies += 1;
+            },
+          },
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ conversations: [] }) };
+    }
+    if (u.includes('ListConversations')) {
+      return { ok: true, status: 200, json: async () => ({ conversations: [...rootConvosPayload] }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  // 1. Normal read populates 3s index cache for both GetAllCascadeTrajectories and ListConversations
+  const s1 = await callLanguageServer('GetAllCascadeTrajectories', {}, { env, fetchFn });
+  assert.deepEqual(s1.data.trajectorySummaries.parent.annotations.sideQuestionCascadeIds, ['sq-1', 'sq-2']);
+  const l1 = await callConversationService('ListConversations', { pageSize: 30, includeArchived: false }, { env, fetchFn });
+  assert.deepEqual(l1.data.conversations.map((c) => c.id), ['parent', 'sub-old']);
+
+  // 2. Delete happens, fresh read runs within 500ms, then a NORMAL read runs 500ms later (still inside original 3s TTL!)
+  t.mock.timers.tick(500);
+  summariesPayload = { parent: { annotations: { sideQuestionCascadeIds: ['sq-1'] } } };
+  rootConvosPayload = [{ id: 'parent' }];
+
+  const sFresh = await callLanguageServer('GetAllCascadeTrajectories', {}, { env, fetchFn, fresh: true });
+  assert.deepEqual(sFresh.data.trajectorySummaries.parent.annotations.sideQuestionCascadeIds, ['sq-1']);
+  const lFresh = await callConversationService('ListConversations', { pageSize: 30, includeArchived: false }, { env, fetchFn, fresh: true });
+  assert.deepEqual(lFresh.data.conversations.map((c) => c.id), ['parent']);
+
+  t.mock.timers.tick(500);
+  const sAfter = await callLanguageServer('GetAllCascadeTrajectories', {}, { env, fetchFn });
+  assert.deepEqual(
+    sAfter.data.trajectorySummaries.parent.annotations.sideQuestionCascadeIds,
+    ['sq-1'],
+    'normal read within 3s TTL after fresh read must NOT resurrect deleted sq-2'
+  );
+  const lAfter = await callConversationService('ListConversations', { pageSize: 30, includeArchived: false }, { env, fetchFn });
+  assert.deepEqual(
+    lAfter.data.conversations.map((c) => c.id),
+    ['parent'],
+    'normal ListConversations within 3s TTL after fresh read must NOT resurrect deleted conversation'
+  );
+
+  // 3. Repeated fresh:true child ListConversations failures cancel non-2xx body and respect 30s failure cooldown (1 RPC only)
+  failChild = true;
+  const f1 = await callConversationService(
+    'ListConversations',
+    { pageSize: 30, parentConversationId: 'fail-parent', includeArchived: false },
+    { env, fetchFn, fresh: true, respectFailureCooldown: true }
+  );
+  const f2 = await callConversationService(
+    'ListConversations',
+    { pageSize: 30, parentConversationId: 'fail-parent', includeArchived: false },
+    { env, fetchFn, fresh: true, respectFailureCooldown: true }
+  );
+  const f3 = await callConversationService(
+    'ListConversations',
+    { pageSize: 30, parentConversationId: 'fail-parent', includeArchived: false },
+    { env, fetchFn, fresh: true, respectFailureCooldown: true }
+  );
+  assert.equal(f1.ok, false);
+  assert.equal(f2.ok, false);
+  assert.equal(f3.ok, false);
+  assert.equal(childFailCalls, 1, 'repeated fresh:true child failures must respect 30s cooldown (1 RPC only)');
+  assert.equal(cancelledBodies, 1, 'non-2xx response body must be cancelled to prevent dangling sockets');
+});
+
+test('cdp-bridge guards out-of-order concurrent cacheVersion writes and isolates per-conversation generation bumps', async (t) => {
+  const { invalidateSideQuestionsCache, queryHostSideQuestions } = await import('../sidecars/studio/server/cdp-bridge.mjs');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 35, 0) });
+  t.after(() => invalidateSideQuestionsCache(''));
+
+  const convoA = 'conv-race-A';
+  const convoB = 'conv-race-B';
+  const deferredByKey = new Map();
+  let probesA = 0;
+  let probesB = 0;
+
+  const mockCdp = {
+    readActivePorts: () => [6772],
+    listPages: async () => [
+      { webSocketDebuggerUrl: `ws://127.0.0.1:6772/devtools/page/a`, url: `http://127.0.0.1/c/${convoA}` },
+      { webSocketDebuggerUrl: `ws://127.0.0.1:6772/devtools/page/b`, url: `http://127.0.0.1/c/${convoB}` },
+    ],
+    isAntigravityPageTarget: () => true,
+    CdpSession: {
+      connect: async (wsUrl) => ({
+        evaluate: async (expr) => {
+          if (expr.includes(convoA) && wsUrl.endsWith('/a')) {
+            probesA += 1;
+            const key = `A:${probesA}`;
+            return new Promise((resolve) => deferredByKey.set(key, resolve));
+          }
+          if (expr.includes(convoB) && wsUrl.endsWith('/b')) {
+            probesB += 1;
+            const key = `B:${probesB}`;
+            return new Promise((resolve) => deferredByKey.set(key, resolve));
+          }
+          return null;
+        },
+        close() {},
+      }),
+    },
+  };
+
+  // 1. Out-of-order cacheVersion 'v1' (slow) vs 'v2' (fast) on convoA -> 'v2' must win in cache
+  const pV1 = queryHostSideQuestions(convoA, { cdpClient: mockCdp, useCache: true, cacheVersion: 'v1' });
+  await new Promise(setImmediate);
+  const pV2 = queryHostSideQuestions(convoA, { cdpClient: mockCdp, useCache: true, cacheVersion: 'v2' });
+  await new Promise(setImmediate);
+
+  deferredByKey.get('A:2')({ ok: true, conversationId: convoA, items: [{ cascadeId: 'sq-v2' }] });
+  assert.deepEqual((await pV2).items.map((x) => x.cascadeId), ['sq-v2']);
+
+  deferredByKey.get('A:1')({ ok: true, conversationId: convoA, items: [{ cascadeId: 'sq-v1-stale' }] });
+  assert.deepEqual((await pV1).items.map((x) => x.cascadeId), ['sq-v1-stale']);
+
+  const cachedA = await queryHostSideQuestions(convoA, { cdpClient: mockCdp, useCache: true, cacheVersion: 'v2' });
+  assert.deepEqual(cachedA.items.map((x) => x.cascadeId), ['sq-v2'], 'slow v1 probe must not overwrite fast v2 in sideQuestionsCache');
+  assert.equal(probesA, 2);
+
+  // 2. Refreshing/invalidating convoA while convoB is in-flight must NOT cancel convoB's cache write
+  const pB = queryHostSideQuestions(convoB, { cdpClient: mockCdp, useCache: true, cacheVersion: 'b1' });
+  await new Promise(setImmediate);
+  invalidateSideQuestionsCache(convoA);
+  deferredByKey.get('B:1')({ ok: true, conversationId: convoB, items: [{ cascadeId: 'sq-b1' }] });
+  await pB;
+
+  let hitB = false;
+  const cachedB = await queryHostSideQuestions(convoB, {
+    cdpClient: mockCdp,
+    useCache: true,
+    cacheVersion: 'b1',
+    onCacheHit: () => {
+      hitB = true;
+    },
+  });
+  assert.equal(hitB, true, 'invalidating convoA must not abort convoB in-flight cache write');
+  assert.deepEqual(cachedB.items.map((x) => x.cascadeId), ['sq-b1']);
+  assert.equal(probesB, 1);
+});

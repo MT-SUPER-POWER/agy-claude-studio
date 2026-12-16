@@ -476,7 +476,7 @@ function extractPersistedSideQuestionMeta(summaries, conversationId) {
   return { hasParentSummary: true, ids, signature: entries.join('|') };
 }
 
-function mergeSideQuestionItems(cdpItems, activeConvoId, summaries, { deletedIds = null, hasParentSummary = false } = {}) {
+function mergeSideQuestionItems(cdpItems, activeConvoId, summaries, { deletedIds = null } = {}) {
   const byKey = new Map();
   const list = [];
   const parentSummary = activeConvoId && summaries && typeof summaries === 'object' ? summaries[activeConvoId] : null;
@@ -487,15 +487,6 @@ function mergeSideQuestionItems(cdpItems, activeConvoId, summaries, { deletedIds
   const persistedIds = Array.isArray(parentSummary?.annotations?.sideQuestionCascadeIds)
     ? parentSummary.annotations.sideQuestionCascadeIds
     : [];
-  const persistedSet = new Set();
-  for (const rawId of persistedIds) {
-    const id = String(rawId || '').trim();
-    if (id) persistedSet.add(id);
-  }
-  for (const rawId of Object.keys(sqTitles)) {
-    const id = String(rawId || '').trim();
-    if (id) persistedSet.add(id);
-  }
 
   const upsert = (raw) => {
     const cascadeId = String(raw?.cascadeId || '').trim();
@@ -553,12 +544,9 @@ function mergeSideQuestionItems(cdpItems, activeConvoId, summaries, { deletedIds
     for (const item of cdpItems) {
       const cid = String(item?.cascadeId || '').trim();
       const isActiveInHost = Boolean(item?.isOpenTab || item?.isRunning);
-      if (cid && !isActiveInHost) {
-        if (deletedIds?.has(cid)) continue;
-        // Closed, idle persisted/closed-tab entries absent from an authoritative parent summary
-        // and trajectory index are stale (e.g. cached pre-deletion or leftover closedTab tombstone).
-        if (hasParentSummary && item?.index === null && !persistedSet.has(cid) && !summaries?.[cid]) continue;
-      }
+      // Protect drafts (no cascadeId) and active open/running tabs; suppress lingering
+      // closed/idle CDP history or closedTab entries for previously deleted side questions.
+      if (cid && !isActiveInHost && deletedIds?.has(cid)) continue;
       upsert(item);
     }
   }
@@ -699,26 +687,40 @@ async function getLiveTasksApi({
   }
 
   // Reconcile fresh summaries against a potentially stale cached CDP side-question snapshot:
-  // if persisted side questions changed or shrank, invalidate the CDP cache and refresh once.
+  // track deleted persisted IDs across requests (bounded) so lingering closed/history CDP
+  // entries stay suppressed until host CDP drops them or explicitly reopens/repersists them.
   const deletedSideQuestionIds = new Set();
   if (hasSummaries && activeConvoId && persistedMeta.hasParentSummary) {
     const tracker = getPersistedSideQuestionTracker(fetchFn);
     const trackerKey = JSON.stringify([env.ANTIGRAVITY_LS_ADDRESS, env.ANTIGRAVITY_CSRF_TOKEN, activeConvoId]);
     const prevState = tracker?.get(trackerKey) || null;
+    if (prevState?.deletedIds) {
+      for (const oldDelId of prevState.deletedIds) deletedSideQuestionIds.add(oldDelId);
+    }
+    let newlyDeleted = false;
     if (prevState) {
       for (const oldId of prevState.ids) {
-        if (!persistedMeta.ids.has(oldId)) deletedSideQuestionIds.add(oldId);
+        if (!persistedMeta.ids.has(oldId)) {
+          if (!deletedSideQuestionIds.has(oldId)) newlyDeleted = true;
+          deletedSideQuestionIds.delete(oldId);
+          deletedSideQuestionIds.add(oldId);
+        }
       }
     }
+    for (const curId of persistedMeta.ids) {
+      deletedSideQuestionIds.delete(curId);
+    }
+    while (deletedSideQuestionIds.size > 32) {
+      deletedSideQuestionIds.delete(deletedSideQuestionIds.values().next().value);
+    }
+
     const cdpRawItems = sideQMatchesReq && Array.isArray(sideQ?.items) ? sideQ.items : [];
-    const cdpHasDroppedPersistedItem = cdpRawItems.some((item) => {
+    const cdpHasDeletedItem = cdpRawItems.some((item) => {
       const cid = String(item?.cascadeId || '').trim();
-      if (!cid || item?.isOpenTab || item?.isRunning) return false;
-      if (deletedSideQuestionIds.has(cid)) return true;
-      return item?.index === null && !persistedMeta.ids.has(cid) && !summaries[cid];
+      return Boolean(cid && !item?.isOpenTab && !item?.isRunning && deletedSideQuestionIds.has(cid));
     });
     const persistedChanged = Boolean(prevState && prevState.signature !== persistedMeta.signature);
-    if (deletedSideQuestionIds.size > 0 || persistedChanged || cdpHasDroppedPersistedItem) {
+    if (newlyDeleted || persistedChanged || cdpHasDeletedItem) {
       invalidateSideQuestionsCacheFn(activeConvoId);
       if (allowCdpFallback && !isUnbound && sideQFromCache) {
         sideQ = await querySideQuestionsFn(reqConvoId || activeConvoId, {
@@ -726,11 +728,35 @@ async function getLiveTasksApi({
           cacheVersion: persistedMeta.signature,
         }).catch(() => ({ ok: false, conversationId: reqConvoId || activeConvoId, items: [] }));
         sideQMatchesReq = !reqConvoId || !sideQ?.conversationId || sideQ.conversationId === reqConvoId;
+        sideQFromCache = false;
       }
     }
+
+    if (sideQ?.ok === true && sideQMatchesReq && !sideQFromCache && deletedSideQuestionIds.size > 0) {
+      const finalCdpItems = Array.isArray(sideQ?.items) ? sideQ.items : [];
+      const cdpById = new Map();
+      for (const item of finalCdpItems) {
+        const cid = String(item?.cascadeId || '').trim();
+        if (!cid) continue;
+        const prev = cdpById.get(cid);
+        const active = Boolean(item?.isOpenTab || item?.isRunning);
+        cdpById.set(cid, { active: Boolean(prev?.active || active) });
+      }
+      for (const delId of [...deletedSideQuestionIds]) {
+        const info = cdpById.get(delId);
+        if (!info || info.active) {
+          deletedSideQuestionIds.delete(delId);
+        }
+      }
+    }
+
     if (tracker) {
       tracker.delete(trackerKey);
-      tracker.set(trackerKey, { ids: persistedMeta.ids, signature: persistedMeta.signature });
+      tracker.set(trackerKey, {
+        ids: persistedMeta.ids,
+        signature: persistedMeta.signature,
+        deletedIds: new Set(deletedSideQuestionIds),
+      });
       if (tracker.size > 64) tracker.delete(tracker.keys().next().value);
     }
   }
@@ -739,7 +765,6 @@ async function getLiveTasksApi({
     ? []
     : mergeSideQuestionItems(sideQMatchesReq ? sideQ?.items : [], activeConvoId, summaries, {
         deletedIds: deletedSideQuestionIds,
-        hasParentSummary: persistedMeta.hasParentSummary,
       }).filter(item => !isInternal(item.id, item));
   if (fallback) {
     if (cdpTasks) {
@@ -868,10 +893,16 @@ async function getLiveTasksApi({
 
         const [subRes, activity] = await Promise.all([subPromise, activityPromise]);
         if (!item.isSideQuestion) {
-          const listed = subRes?.ok && Array.isArray(subRes.data?.conversations)
+          const childListSucceeded = Boolean(subRes?.ok && Array.isArray(subRes.data?.conversations));
+          const listed = childListSucceeded
             ? subRes.data.conversations.filter((s) => s?.id && !isSideQuestion(s.id) && !isInternal(s.id, s))
             : [];
-          const subs = listed.length ? listed : summaryChildren.get(item.id) || [];
+          const summaryKids = summaryChildren.get(item.id) || [];
+          const subs = listed.length
+            ? listed
+            : childListSucceeded
+            ? summaryKids.filter((s) => isSummaryStatusRunning(summaries?.[s?.id]?.status))
+            : summaryKids;
           const mapped = subs
             .map((s) => normalizeChildSubagent(s, summaries?.[s?.id]))
             .sort((a, b) => parseTimestampMs(a.createdAt) - parseTimestampMs(b.createdAt));
