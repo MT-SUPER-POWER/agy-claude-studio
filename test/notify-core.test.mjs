@@ -1356,6 +1356,7 @@ test('Stop hook subprocess end-to-end suppresses real-shape subagents and /btw v
         fullyIdle: true,
       }),
       encoding: 'utf8',
+      timeout: 5000,
       env: {
         ...process.env,
         AGY_CLAUDE_STUDIO_NOTIFY_DATA_DIR: tmpDir,
@@ -1372,17 +1373,431 @@ test('Stop hook subprocess end-to-end suppresses real-shape subagents and /btw v
   runHook(btwId);
   runHook(forkId);
 
-  const deadline = Date.now() + 5000;
-  while (received.length === 0 && Date.now() < deadline) {
+  const allThreeDispatched = () => {
+    const convIds = new Set(
+      rpcHits.filter((h) => h.url.endsWith('/GetConversation')).map((h) => h.body?.conversationId)
+    );
+    const lsCount = rpcHits.filter((h) => h.url.endsWith('/GetAllCascadeTrajectories')).length;
+    const pendingRelays = fs.readdirSync(tmpDir).filter((name) => name.startsWith('.notify-stop-'));
+    return (
+      convIds.has(subagentId) &&
+      convIds.has(btwId) &&
+      convIds.has(forkId) &&
+      lsCount >= 2 &&
+      pendingRelays.length === 0 &&
+      received.length >= 1
+    );
+  };
+  const deadline = Date.now() + 8000;
+  while (!allThreeDispatched() && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 40));
   }
-  // Wait briefly to ensure neither subagent nor /btw slips through asynchronously
-  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(allThreeDispatched(), true, 'All 3 detached dispatch workers should complete Host RPC checks');
+  // Allow any stray delivery worker to settle before asserting only the fork notified
+  await new Promise((r) => setTimeout(r, 150));
   assert.equal(received.length, 1);
   assert.equal(received[0].conversationId, forkId);
   assert.doesNotMatch(received[0].title, /\[Subagent\]|\[Swarm\]|\[Browser\]|\[BTW\]/);
   assert.equal(notifyCore.readNotifyState(tmpDir).lastSentByConv[subagentId], undefined);
   assert.equal(notifyCore.readNotifyState(tmpDir).lastSentByConv[btwId], undefined);
   assert.ok(rpcHits.some((h) => h.url.endsWith('/GetConversation') && h.body.conversationId === subagentId));
-  assert.ok(rpcHits.some((h) => h.url.endsWith('/GetAllCascadeTrajectories')));
+  assert.ok(rpcHits.some((h) => h.url.endsWith('/GetConversation') && h.body.conversationId === btwId));
+  assert.ok(rpcHits.some((h) => h.url.endsWith('/GetConversation') && h.body.conversationId === forkId));
+});
+
+test('P1-1: invalid, empty, or partial Host RPC responses never disable dispatch-envelope fallback', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cs-p1-1-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41236', ANTIGRAVITY_CSRF_TOKEN: 'test-csrf' };
+  const parentId = '168bf965-e51d-4ef6-83de-f78c3e7189b7';
+  const childId = '738a3449-5555-4555-8555-555555555555';
+  const nowMs = Date.parse('2026-12-16T10:30:00Z');
+
+  notifyCore.writeNotifyConfig(
+    tmpDir,
+    {
+      enabled: true,
+      channel: 'webhook',
+      minDurationSec: 15,
+      suppressChildNotifications: true,
+      channels: { webhook: { webhookUrl: 'http://127.0.0.1/hook' } },
+    },
+    false
+  );
+
+  const subTranscript = path.join(tmpDir, 'sub.jsonl');
+  fs.writeFileSync(
+    subTranscript,
+    [
+      {
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-12-16T10:05:00Z',
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T10:05:00Z sender=${parentId} priority=MESSAGE_PRIORITY_HIGH content=Subagent task\n</SYSTEM_MESSAGE>`,
+      },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-16T10:29:50Z', content: 'Done.' },
+    ].map((e) => JSON.stringify(e)).join('\n'),
+    'utf8'
+  );
+
+  // Reject {}, { conversation: null }, [], and mismatched id when trajectories time out
+  for (const badData of [{}, { conversation: null }, [], { id: 'other-id', metadata: {} }]) {
+    const meta = await resolveHostSessionMetadata(childId, {
+      env,
+      callConv: async () => ({ ok: true, data: badData }),
+      callLs: async () => ({ ok: false, reason: 'timeout' }),
+    });
+    assert.equal(meta.available, false);
+    assert.equal(meta.complete, false);
+    assert.equal(meta.conversation, null);
+  }
+
+  // Partial GetConversation (valid id, no self-root/child evidence) + GetAllCascadeTrajectories timeout
+  // must NOT disable strict dispatch-envelope fallback
+  const partialMeta = await resolveHostSessionMetadata(childId, {
+    env,
+    callConv: async () => ({ ok: true, data: { conversation: { id: childId, metadata: { createTime: '2026-12-16T10:05:00Z' } } } }),
+    callLs: async () => ({ ok: false, reason: 'timeout' }),
+  });
+  assert.equal(partialMeta.available, false);
+  assert.equal(partialMeta.complete, false);
+
+  const delivered = [];
+  for (const badData of [
+    {},
+    { conversation: null },
+    [],
+    { conversation: { id: childId, metadata: { createTime: '2026-12-16T10:05:00Z' } } },
+  ]) {
+    await startNotification(
+      { conversationId: childId, transcriptPath: subTranscript, workspacePaths: ['/tmp/repo'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+      tmpDir,
+      nowMs,
+      {
+        env,
+        deliver: async (item) => delivered.push(item),
+        callConv: async () => ({ ok: true, data: badData }),
+        callLs: async () => ({ ok: false, reason: 'timeout' }),
+      }
+    );
+  }
+  assert.equal(delivered.length, 0, 'Subagent must still be suppressed via dispatch-envelope fallback');
+});
+
+test('P1-2: progressive bounded first-line read parses >8 KiB step_index === 0 envelope in >72 KiB transcript and caps at 128 KiB', (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cs-p1-2-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const parentId = '168bf965-e51d-4ef6-83de-f78c3e7189b7';
+  const childId = '738a3449-6666-4666-8666-666666666666';
+  const nowMs = Date.parse('2026-12-16T10:30:00Z');
+
+  // 9 KiB first JSONL line + >72 KiB total transcript
+  const longFirstFile = path.join(dir, 'long-first.jsonl');
+  const firstLine = JSON.stringify({
+    step_index: 0,
+    source: 'SYSTEM',
+    type: 'SYSTEM_MESSAGE',
+    created_at: '2026-12-16T10:00:00Z',
+    content:
+      `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T10:00:00Z sender=${parentId} priority=MESSAGE_PRIORITY_HIGH content=` +
+      '详情'.repeat(1600) + // ~9.6 KiB UTF-8 multibyte text
+      '\n</SYSTEM_MESSAGE>',
+  });
+  assert.ok(Buffer.byteLength(firstLine, 'utf8') > 9 * 1024);
+
+  const rows = [firstLine];
+  const filler = 'y'.repeat(2048);
+  for (let i = 1; i <= 40; i++) {
+    rows.push(JSON.stringify({ step_index: i, type: 'TOOL_RESULT', content: filler }));
+  }
+  rows.push(
+    JSON.stringify({
+      step_index: 41,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-16T10:29:50Z',
+      content: 'Long subagent run completed cleanly.',
+    })
+  );
+  fs.writeFileSync(longFirstFile, rows.join('\n') + '\n', 'utf8');
+  assert.ok(fs.statSync(longFirstFile).size > 72 * 1024);
+
+  const summary = notifyCore.readTranscriptTailSummary(longFirstFile, { nowMs, conversationId: childId });
+  assert.equal(summary.dispatchEnvelopeKind, 'subagent');
+  assert.ok(summary.summary.includes('Long subagent run completed cleanly'));
+
+  // >128 KiB first line cleanly hits the cap and returns null without failing
+  const hugeFirstFile = path.join(dir, 'huge-first.jsonl');
+  const hugeLine = JSON.stringify({
+    step_index: 0,
+    source: 'SYSTEM',
+    type: 'SYSTEM_MESSAGE',
+    content:
+      `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T10:00:00Z sender=${parentId} priority=MESSAGE_PRIORITY_HIGH content=` +
+      'z'.repeat(135 * 1024) +
+      '\n</SYSTEM_MESSAGE>',
+  });
+  fs.writeFileSync(
+    hugeFirstFile,
+    [hugeLine, ...rows.slice(1)].join('\n') + '\n',
+    'utf8'
+  );
+  const hugeSummary = notifyCore.readTranscriptTailSummary(hugeFirstFile, { nowMs, conversationId: childId });
+  assert.equal(hugeSummary.dispatchEnvelopeKind, null);
+  assert.ok(hugeSummary.summary.includes('Long subagent run completed cleanly'));
+});
+
+test('P1-3: Fork self-root returns explicit main and resists inherited dispatch envelope even when trajectories are offline', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cs-p1-3-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41237', ANTIGRAVITY_CSRF_TOKEN: 'test-csrf' };
+  const parentId = '168bf965-e51d-4ef6-83de-f78c3e7189b7';
+  const forkId = 'f0000001-7777-4777-8777-777777777777';
+  const nowMs = Date.parse('2026-12-16T10:30:00Z');
+
+  // Direct unit check: self-root returns explicit 'main'
+  const forkConv = { id: forkId, metadata: { rootConversationId: forkId.toUpperCase() } };
+  assert.equal(notifyCore.sessionKindFromMetadata(forkConv, forkId), 'main');
+  // Child evidence still beats self-root if both somehow appear
+  assert.equal(
+    notifyCore.sessionKindFromMetadata(
+      { id: forkId, metadata: { rootConversationId: forkId, parentConversationId: parentId } },
+      forkId
+    ),
+    'subagent'
+  );
+
+  // Fork main session whose transcript inherited a step_index === 0 dispatch envelope while trajectories are offline
+  const inheritedTranscript = path.join(tmpDir, 'fork-inherited.jsonl');
+  fs.writeFileSync(
+    inheritedTranscript,
+    [
+      {
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-12-16T10:00:00Z',
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T10:00:00Z sender=${parentId} priority=MESSAGE_PRIORITY_HIGH content=Inherited step\n</SYSTEM_MESSAGE>`,
+      },
+      { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-16T10:15:00Z', content: 'Continue in fork' },
+      { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-16T10:29:50Z', content: 'Fork reply done.' },
+    ].map((e) => JSON.stringify(e)).join('\n'),
+    'utf8'
+  );
+
+  notifyCore.writeNotifyConfig(
+    tmpDir,
+    {
+      enabled: true,
+      channel: 'webhook',
+      minDurationSec: 15,
+      suppressChildNotifications: true,
+      channels: { webhook: { webhookUrl: 'http://127.0.0.1/hook' } },
+    },
+    false
+  );
+
+  const delivered = [];
+  await startNotification(
+    { conversationId: forkId, transcriptPath: inheritedTranscript, workspacePaths: ['/tmp/repo'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    tmpDir,
+    nowMs,
+    {
+      env,
+      deliver: async (item) => delivered.push(item),
+      callConv: async () => ({ ok: true, data: { conversation: forkConv } }),
+      callLs: async () => ({ ok: false, reason: 'timeout' }),
+    }
+  );
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].decision.sessionKind, 'main');
+  assert.doesNotMatch(delivered[0].msg.title, /\[Subagent\]|\[Swarm\]|\[Browser\]|\[BTW\]/);
+});
+
+test('P2-1 & P2-2: startNotification re-reads cooldown state after async RPC and refines payload-only subagent to [Swarm] when opted in', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cs-p2-1-2-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41238', ANTIGRAVITY_CSRF_TOKEN: 'test-csrf' };
+  const nowMs = Date.parse('2026-12-16T10:30:00Z');
+  const mainId = 'a0000001-8888-4888-8888-888888888888';
+  const swarmId = 's0000001-9999-4999-8999-999999999999';
+  const parentId = '168bf965-e51d-4ef6-83de-f78c3e7189b7';
+
+  const transcript = path.join(tmpDir, 'turn.jsonl');
+  fs.writeFileSync(
+    transcript,
+    [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-16T10:15:00Z', content: 'Work' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-16T10:29:50Z', content: 'Finished.' },
+    ].map((e) => JSON.stringify(e)).join('\n'),
+    'utf8'
+  );
+
+  // P2-1: Concurrent worker writes cooldown state while async Host RPC is in flight
+  notifyCore.writeNotifyConfig(
+    tmpDir,
+    {
+      enabled: true,
+      channel: 'webhook',
+      minDurationSec: 15,
+      cooldownSec: 60,
+      suppressChildNotifications: true,
+      channels: { webhook: { webhookUrl: 'http://127.0.0.1/hook' } },
+    },
+    false
+  );
+  const delivered = [];
+  await startNotification(
+    { conversationId: mainId, transcriptPath: transcript, workspacePaths: ['/tmp/repo'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    tmpDir,
+    nowMs,
+    {
+      env,
+      deliver: async (item) => delivered.push(item),
+      callConv: async () => {
+        notifyCore.recordNotifySent(tmpDir, mainId, nowMs - 2000);
+        return { ok: true, data: { conversation: { id: mainId, metadata: { rootConversationId: mainId } } } };
+      },
+      callLs: async () => ({ ok: true, data: { trajectorySummaries: { [mainId]: { status: 'CASCADE_RUN_STATUS_IDLE' } } } }),
+    }
+  );
+  assert.equal(delivered.length, 0, 'Freshly recorded cooldown during async RPC must suppress duplicate delivery');
+
+  // P2-2: Opt-in suppressChildNotifications: false with generic payload parentConversationId refines [Subagent] -> [Swarm]
+  notifyCore.writeNotifyConfig(tmpDir, { suppressChildNotifications: false });
+  let lsQueried = false;
+  await startNotification(
+    {
+      conversationId: swarmId,
+      parentConversationId: parentId,
+      transcriptPath: transcript,
+      workspacePaths: ['/tmp/repo'],
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+    },
+    tmpDir,
+    nowMs,
+    {
+      env,
+      deliver: async (item) => delivered.push(item),
+      callConv: async () => ({
+        ok: true,
+        data: { conversation: { id: swarmId, metadata: { parentConversationId: parentId } } },
+      }),
+      callLs: async () => {
+        lsQueried = true;
+        return {
+          ok: true,
+          data: {
+            trajectorySummaries: {
+              [swarmId]: { nestingDepth: 1, trajectoryMetadata: { subagentSpec: { typeName: 'worker', role: 'Swarm Worker (fix)' } } },
+            },
+          },
+        };
+      },
+    }
+  );
+  assert.equal(lsQueried, true);
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0].msg.title, /\[Swarm\]/);
+});
+
+test('P2-3: real localhost slow Host RPC aborts within bounded timeout and falls back cleanly', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cs-p2-3-timeout-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pendingTimers = [];
+  const slowServer = http.createServer((req, res) => {
+    const timer = setTimeout(() => {
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      }
+    }, 3000);
+    timer.unref?.();
+    pendingTimers.push(timer);
+    req.on('close', () => clearTimeout(timer));
+  });
+  await new Promise((r) => slowServer.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    for (const timer of pendingTimers) clearTimeout(timer);
+    slowServer.closeAllConnections?.();
+    await new Promise((r) => slowServer.close(r));
+  });
+
+  const env = {
+    ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${slowServer.address().port}`,
+    ANTIGRAVITY_CSRF_TOKEN: 'timeout-csrf',
+  };
+  const parentId = '168bf965-e51d-4ef6-83de-f78c3e7189b7';
+  const subId = '738a3449-dddd-4ddd-8ddd-dddddddddddd';
+  const mainId = 'a0000001-eeee-4eee-8eee-eeeeeeeeeeee';
+  const nowMs = Date.parse('2026-12-16T10:30:00Z');
+
+  const startedAt = Date.now();
+  const meta = await resolveHostSessionMetadata(subId, { env, timeoutMs: 250 });
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(meta.available, false);
+  assert.equal(meta.complete, false);
+  assert.equal(meta.reason, 'timeout');
+  assert.ok(elapsedMs < 1500, `Host RPC should abort promptly on timeout (took ${elapsedMs}ms)`);
+
+  notifyCore.writeNotifyConfig(
+    tmpDir,
+    {
+      enabled: true,
+      channel: 'webhook',
+      minDurationSec: 15,
+      suppressChildNotifications: true,
+      channels: { webhook: { webhookUrl: 'http://127.0.0.1/hook' } },
+    },
+    false
+  );
+  const subTranscript = path.join(tmpDir, 'sub.jsonl');
+  fs.writeFileSync(
+    subTranscript,
+    [
+      {
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-12-16T10:05:00Z',
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T10:05:00Z sender=${parentId} priority=MESSAGE_PRIORITY_HIGH content=Slow LS test\n</SYSTEM_MESSAGE>`,
+      },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-16T10:29:50Z', content: 'Done.' },
+    ].map((e) => JSON.stringify(e)).join('\n'),
+    'utf8'
+  );
+  const mainTranscript = path.join(tmpDir, 'main.jsonl');
+  fs.writeFileSync(
+    mainTranscript,
+    [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-16T10:15:00Z', content: 'Normal request' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-16T10:29:50Z', content: 'Normal reply.' },
+    ].map((e) => JSON.stringify(e)).join('\n'),
+    'utf8'
+  );
+
+  const delivered = [];
+  const deliver = async (item) => delivered.push(item);
+  await startNotification(
+    { conversationId: subId, transcriptPath: subTranscript, workspacePaths: ['/tmp/repo'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    tmpDir,
+    nowMs,
+    { env, timeoutMs: 250, deliver }
+  );
+  assert.equal(delivered.length, 0);
+
+  await startNotification(
+    { conversationId: mainId, transcriptPath: mainTranscript, workspacePaths: ['/tmp/repo'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    tmpDir,
+    nowMs,
+    { env, timeoutMs: 250, deliver }
+  );
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].msg.conversationId, mainId);
 });

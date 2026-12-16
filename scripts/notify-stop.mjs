@@ -115,6 +115,13 @@ function isIndexedSideQuestionInSummaries(summaries, cid) {
   return false;
 }
 
+function extractConversationFromRpcData(data, cid) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const candidate = Object.hasOwn(data, 'conversation') ? data.conversation : data;
+  if (!notifyCore.isValidHostConversationRecord(candidate, cid)) return null;
+  return candidate;
+}
+
 export async function resolveHostSessionMetadata(conversationId, {
   env = process.env,
   callConv = callConversationService,
@@ -123,7 +130,7 @@ export async function resolveHostSessionMetadata(conversationId, {
   refineChildKind = false,
 } = {}) {
   const cid = typeof conversationId === 'string' ? conversationId.trim() : '';
-  const empty = { available: false, reason: '', conversation: null, trajectorySummary: null, isIndexedSideQuestion: false };
+  const empty = { available: false, complete: false, reason: '', conversation: null, trajectorySummary: null, isIndexedSideQuestion: false };
   if (!cid) return { ...empty, reason: 'no_conversation_id' };
   if (!String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim() || !String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim()) {
     return { ...empty, reason: 'no_ls_env' };
@@ -139,13 +146,12 @@ export async function resolveHostSessionMetadata(conversationId, {
   try {
     const got = await callConv('GetConversation', { conversationId: cid }, { env, fresh: true, timeoutMs: remaining() });
     if (got?.ok) {
-      const candidate = got.data?.conversation ?? got.data;
-      if (candidate && typeof candidate === 'object') {
-        const candidateId = candidate.id ?? candidate.conversationId ?? candidate.conversation_id;
-        if (!candidateId || sameId(String(candidateId), cid)) {
-          conv = candidate;
-          convOk = true;
-        }
+      const candidate = extractConversationFromRpcData(got.data, cid);
+      if (candidate) {
+        conv = candidate;
+        convOk = true;
+      } else {
+        convReason = 'invalid_response';
       }
     } else {
       convReason = String(got?.reason || 'rpc_failed');
@@ -163,6 +169,7 @@ export async function resolveHostSessionMetadata(conversationId, {
   if (convProvedChild) {
     return {
       available: true,
+      complete: true,
       reason: '',
       conversation: conv,
       trajectorySummary: null,
@@ -172,14 +179,17 @@ export async function resolveHostSessionMetadata(conversationId, {
 
   const fatalTransportFailure =
     !convOk &&
+    convReason !== 'invalid_response' &&
     (convReason === 'no_ls_env' ||
       convReason === 'invalid_ls_address' ||
       convReason === 'timeout' ||
       (convReason && !convReason.startsWith('http_')));
   if (fatalTransportFailure || remaining() < 50) {
+    const earlyComplete = convKind !== null;
     return {
-      available: convOk,
-      reason: convOk ? '' : (convReason || 'timeout'),
+      available: earlyComplete,
+      complete: earlyComplete,
+      reason: earlyComplete ? '' : (convReason || 'timeout'),
       conversation: conv,
       trajectorySummary: null,
       isIndexedSideQuestion: false,
@@ -200,7 +210,8 @@ export async function resolveHostSessionMetadata(conversationId, {
     ) {
       const summaries = index.data.trajectorySummaries;
       lsOk = true;
-      trajectorySummary = findSummaryById(summaries, cid);
+      const found = findSummaryById(summaries, cid);
+      trajectorySummary = notifyCore.isValidHostTrajectorySummary(found) ? found : null;
       isIndexedSideQuestion = isIndexedSideQuestionInSummaries(summaries, cid);
     } else {
       lsReason = String(index?.reason || 'rpc_failed');
@@ -209,10 +220,15 @@ export async function resolveHostSessionMetadata(conversationId, {
     lsReason = err?.name === 'AbortError' ? 'timeout' : 'rpc_error';
   }
 
-  const available = convOk || (lsOk && (Boolean(trajectorySummary) || isIndexedSideQuestion));
+  const hostKind = notifyCore.sessionKindFromHostMetadata(
+    { conversation: conv, trajectorySummary, isIndexedSideQuestion },
+    cid
+  );
+  const complete = hostKind !== null || (convOk && lsOk && Boolean(trajectorySummary));
   return {
-    available,
-    reason: available ? '' : (lsReason || convReason || 'not_found'),
+    available: complete,
+    complete,
+    reason: complete ? '' : (lsReason || convReason || 'incomplete_hierarchy'),
     conversation: conv,
     trajectorySummary,
     isIndexedSideQuestion,
@@ -248,9 +264,10 @@ export async function startNotification(payload, dataDir, nowMs, {
 
   const payloadKind = notifyCore.sessionKindFromMetadata(payload, conversationId);
   const transcriptKind = summaryInfo.sessionKind;
-  const alreadyClassified =
-    payloadKind !== null ||
-    (transcriptKind !== 'main' && (cfg.suppressChildNotifications !== false || transcriptKind !== 'subagent'));
+  const needsChildRefinement = cfg.suppressChildNotifications === false;
+  const payloadResolved = payloadKind !== null && (!needsChildRefinement || payloadKind !== 'subagent');
+  const transcriptResolved = transcriptKind !== 'main' && (!needsChildRefinement || transcriptKind !== 'subagent');
+  const alreadyClassified = payloadResolved || transcriptResolved;
 
   let hostMetadata = null;
   if (!alreadyClassified && conversationId) {
@@ -259,11 +276,13 @@ export async function startNotification(payload, dataDir, nowMs, {
       callConv,
       callLs,
       timeoutMs,
-      refineChildKind: cfg.suppressChildNotifications === false,
+      refineChildKind: needsChildRefinement,
     });
   }
 
-  const decision = notifyCore.evaluateStopNotification(payload, cfg, state, {
+  // Re-read cooldown state after async Host RPC to close overlapping Stop races.
+  const latestState = hostMetadata ? notifyCore.readNotifyState(dataDir) : state;
+  const decision = notifyCore.evaluateStopNotification(payload, cfg, latestState, {
     nowMs,
     summaryInfo,
     hostMetadata,

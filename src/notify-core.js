@@ -414,8 +414,12 @@ function conversationIdOf(record) {
   return typeof id === 'string' ? id.trim() : '';
 }
 
+function isPlainNonEmptyObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0);
+}
+
 function ownerIdOf(record) {
-  if (!record || typeof record !== 'object') return '';
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return '';
   const explicit = conversationIdOf(record);
   if (explicit) return explicit;
   const cascade = record.cascadeId ?? record.cascade_id;
@@ -429,12 +433,12 @@ function ownerIdOf(record) {
 }
 
 function sessionKindFromMetadata(record, conversationId) {
-  if (!record || typeof record !== 'object') return null;
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
   const explicitOwnId = typeof conversationId === 'string' ? conversationId.trim() : '';
   const recordOwnerId = ownerIdOf(record) || ownerIdOf(record.conversation);
   const ownId = explicitOwnId || recordOwnerId;
   const matchesOwner = (value) => {
-    if (!value || typeof value !== 'object') return false;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     if (!ownId) return true;
     const id = ownerIdOf(value);
     return !id || sameId(id, ownId);
@@ -460,8 +464,9 @@ function sessionKindFromMetadata(record, conversationId) {
     fields.filter((v) => typeof v === 'string').map((v) => v.trim().toLowerCase()).filter(Boolean);
   let kind = null;
   let sawZeroDepth = false;
+  let sawSelfRoot = false;
   for (const scope of scopes) {
-    if (!scope || typeof scope !== 'object' || !matchesOwner(scope)) continue;
+    if (!scope || typeof scope !== 'object' || Array.isArray(scope) || !matchesOwner(scope)) continue;
     const spec = scope.subagentSpec ?? scope.subagent_spec;
     const specObj = spec && typeof spec === 'object' && !Array.isArray(spec) ? spec : null;
     const specType = specObj ? (specObj.typeName ?? specObj.type_name) : (typeof spec === 'string' ? spec : '');
@@ -474,6 +479,12 @@ function sessionKindFromMetadata(record, conversationId) {
     const depth = scope.nestingDepth ?? scope.nesting_depth;
     // When host fields disagree, never silence an explicitly top-level owner role.
     if (ownerRoles.some((r) => r === 'main' || r === 'root')) return 'main';
+
+    const root = scope.rootConversationId ?? scope.root_conversation_id;
+    const scopeOwnId = ownId || ownerIdOf(scope);
+    if (typeof root === 'string' && root.trim() && Boolean(scopeOwnId) && sameId(root, scopeOwnId)) {
+      sawSelfRoot = true;
+    }
 
     const tabId = typeof scope.tabId === 'string' ? scope.tabId.trim().toLowerCase() : '';
     const mode = typeof scope.mode === 'string' ? scope.mode.trim().toLowerCase() : '';
@@ -499,13 +510,11 @@ function sessionKindFromMetadata(record, conversationId) {
       roles.some((r) => /^swarm[ _-]worker(?: *\([^()]*\))?$/.test(r)) ||
       normalized([specType]).includes('worker')
     ) {
-      kind = 'swarm';
+      if (kind !== 'side_question') kind = 'swarm';
     } else if (roles.some((r) => /^(?:browser|browser[ _-]subagent)$/.test(r))) {
-      kind = 'browser';
+      if (kind !== 'side_question') kind = 'browser';
     } else if (!kind) {
       const parent = scope.parentConversationId ?? scope.parent_conversation_id;
-      const root = scope.rootConversationId ?? scope.root_conversation_id;
-      const scopeOwnId = ownId || ownerIdOf(scope);
       const hasDistinctParent =
         typeof parent === 'string' && parent.trim() && (!scopeOwnId || !sameId(parent, scopeOwnId));
       // Forked main sessions carry rootConversationId === ownId with no parentConversationId.
@@ -529,11 +538,46 @@ function sessionKindFromMetadata(record, conversationId) {
   }
   if (kind === 'side_question') return 'side_question';
   if (sawZeroDepth) return 'main';
-  return kind;
+  if (kind) return kind;
+  if (sawSelfRoot) return 'main';
+  return null;
+}
+
+function isValidHostConversationRecord(record, conversationId = '') {
+  if (!isPlainNonEmptyObject(record)) return false;
+  const ownId = typeof conversationId === 'string' ? conversationId.trim() : '';
+  const rawId = record.id ?? record.conversationId ?? record.conversation_id ?? record.cascadeId ?? record.cascade_id;
+  if (rawId !== undefined && rawId !== null && rawId !== '') {
+    if (typeof rawId !== 'string') return false;
+    if (ownId && !sameId(rawId, ownId)) return false;
+  }
+  const hasMatchingId = typeof rawId === 'string' && Boolean(rawId.trim()) && (!ownId || sameId(rawId, ownId));
+  if (hasMatchingId) return true;
+  if (sessionKindFromMetadata(record, ownId) !== null) return true;
+  return (
+    isPlainNonEmptyObject(record.metadata) ||
+    isPlainNonEmptyObject(record.trajectoryMetadata) ||
+    isPlainNonEmptyObject(record.conversationMetadata) ||
+    isPlainNonEmptyObject(record.annotations) ||
+    isPlainNonEmptyObject(record.state)
+  );
+}
+
+function isValidHostTrajectorySummary(record) {
+  return isPlainNonEmptyObject(record);
+}
+
+function hasAuthoritativeHostVerdict(hostMetadata, ownId) {
+  if (!hostMetadata || typeof hostMetadata !== 'object' || Array.isArray(hostMetadata)) return false;
+  if (hostMetadata.available !== true || hostMetadata.complete === false) return false;
+  return (
+    isValidHostConversationRecord(hostMetadata.conversation, ownId) &&
+    isValidHostTrajectorySummary(hostMetadata.trajectorySummary)
+  );
 }
 
 function sessionKindFromHostMetadata(hostMetadata, conversationId) {
-  if (!hostMetadata || typeof hostMetadata !== 'object') return null;
+  if (!hostMetadata || typeof hostMetadata !== 'object' || Array.isArray(hostMetadata)) return null;
   if (hostMetadata.isIndexedSideQuestion === true) return 'side_question';
 
   const isBundle =
@@ -547,7 +591,7 @@ function sessionKindFromHostMetadata(hostMetadata, conversationId) {
   }
 
   const records = [hostMetadata.conversation, hostMetadata.trajectorySummary].filter(
-    (r) => r && typeof r === 'object'
+    (r) => r && typeof r === 'object' && !Array.isArray(r)
   );
   let kind = null;
   for (const rec of records) {
@@ -612,7 +656,7 @@ function classifyNotificationSession(payload, transcriptKind, hostMetadata = nul
   if (hostKind === 'main') return hookKind || 'main';
   if (SPECIFIC_CHILD_KINDS.has(hostKind)) return hostKind;
 
-  const allowEnvelopeFallback = !(hostMetadata && typeof hostMetadata === 'object' && hostMetadata.available === true);
+  const allowEnvelopeFallback = !hasAuthoritativeHostVerdict(hostMetadata, ownId);
   const effectiveTranscriptKind = resolveTranscriptKind(transcriptKind, allowEnvelopeFallback);
   if (SPECIFIC_CHILD_KINDS.has(effectiveTranscriptKind)) return effectiveTranscriptKind;
   if (hostKind === 'subagent') return 'subagent';
@@ -643,6 +687,45 @@ function readJsonlWindow(fd, offset, length, cutStart, cutEnd, conversationId) {
     entries.push(owner && conversationId && owner !== conversationId ? null : entry);
   }
   return entries;
+}
+
+const MAX_FIRST_JSONL_LINE_BYTES = 128 * 1024;
+const FIRST_LINE_CHUNK_BYTES = 8192;
+
+function readFirstJsonlEntry(fd, fileSize, conversationId, maxBytes = MAX_FIRST_JSONL_LINE_BYTES) {
+  const limit = Math.min(fileSize, maxBytes);
+  if (limit <= 0) return null;
+  const chunks = [];
+  let pos = 0;
+  let foundNewline = false;
+  while (pos < limit) {
+    const step = Math.min(FIRST_LINE_CHUNK_BYTES, limit - pos);
+    const buf = Buffer.allocUnsafe(step);
+    const n = fs.readSync(fd, buf, 0, step, pos);
+    if (n <= 0) break;
+    const slice = buf.subarray(0, n);
+    const nl = slice.indexOf(0x0a);
+    if (nl >= 0) {
+      chunks.push(slice.subarray(0, nl));
+      foundNewline = true;
+      break;
+    }
+    chunks.push(slice);
+    pos += n;
+  }
+  if (!foundNewline && pos < fileSize) return null;
+  const row = Buffer.concat(chunks).toString('utf8').trim();
+  if (!row || row[0] !== '{') return null;
+  let entry = null;
+  try {
+    entry = JSON.parse(row);
+  } catch {
+    return null;
+  }
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const owner = conversationIdOf(entry) || conversationIdOf(entry?.metadata);
+  if (owner && conversationId && !sameId(owner, conversationId)) return null;
+  return entry;
 }
 
 function entryType(entry) {
@@ -700,6 +783,14 @@ function readTranscriptTailSummary(
       const kind = sessionKindFromMetadata(e, conversationId);
       if (kind === 'main') { sessionKind = kind; dispatchEnvelopeKind = null; break; }
       if (kind && (!sessionKind || sessionKind === 'subagent')) sessionKind = kind;
+    }
+    if (offset > 0 && head.length === 0 && sessionKind !== 'main' && !dispatchEnvelopeKind) {
+      const firstEntry = readFirstJsonlEntry(fd, size, conversationId);
+      if (firstEntry && !firstEntry.toolName && !firstEntry.tool_name && !firstEntry.toolCall && !firstEntry.tool_call) {
+        if (sessionKindFromMetadata(firstEntry, conversationId) !== 'main') {
+          dispatchEnvelopeKind = detectSubagentDispatchEnvelope(firstEntry, conversationId);
+        }
+      }
     }
 
     let userInput = null;
@@ -1221,6 +1312,8 @@ module.exports = {
   summarizeReplyText,
   sessionKindFromMetadata,
   sessionKindFromHostMetadata,
+  isValidHostConversationRecord,
+  isValidHostTrajectorySummary,
   detectSubagentDispatchEnvelope,
   classifyNotificationSession,
   readTranscriptTailSummary,
