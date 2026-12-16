@@ -3172,4 +3172,72 @@ test('Issue #45 regression: timestamp boundaries, already-past resetTime, single
     { fetchedAt: now + 60_000, accountKey: acctA, prevSnapshot: cycle1, nowMs: now + 60_000 },
   );
   assert.equal(cycle2.groups[0].buckets[0].deltaPct, undefined, 'cross-reset-cycle refresh must omit deltaPct');
+
+  // 7. P1-2 & P1-3 mergeQuotaSnapshots regressions:
+  //    (a) Same top-level fetchedAt preserves surviving merged sibling windows & deltaPct (restart + host holds T1 partial)
+  const t0 = now;
+  const t1 = now + 60_000;
+  const snapT0 = usageCore.sanitizeQuotaSnapshotFromRaw(
+    {
+      groups: [{
+        displayName: 'Gemini',
+        buckets: [
+          { window: '5h', remainingPct: 20, resetTime: { seconds: futureResetSec } },
+          { window: 'weekly', remainingPct: 80, resetTime: { seconds: futureResetSec + 86400 } },
+        ],
+      }],
+    },
+    { fetchedAt: t0, origin: 'native', accountKey: acctA, nowMs: t0 },
+  );
+  const partialT1 = usageCore.sanitizeQuotaSnapshotFromRaw(
+    { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 50, resetTime: { seconds: futureResetSec } }] }] },
+    { fetchedAt: t1, origin: 'native', accountKey: acctA, prevSnapshot: snapT0, nowMs: t1 },
+  );
+  const mergedT1 = usageCore.mergeQuotaSnapshots(snapT0, partialT1, t1);
+  assert.equal(mergedT1.groups[0].buckets.length, 2);
+  assert.equal(mergedT1.groups[0].buckets.find((b) => b.window === '5h').remainingPct, 50);
+  assert.equal(mergedT1.groups[0].buckets.find((b) => b.window === '5h').deltaPct, 30);
+  assert.equal(mergedT1.groups[0].buckets.find((b) => b.window === 'weekly').remainingPct, 80);
+
+  // Re-merging same T1 partial host payload into restored mergedT1 MUST keep both 5h 50% (+30) AND weekly 80%
+  const hostSameT1 = usageCore.sanitizeQuotaSnapshotFromRaw(
+    { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 50, resetTime: { seconds: futureResetSec } }] }] },
+    { fetchedAt: t1, origin: 'native', accountKey: acctA, prevSnapshot: mergedT1, nowMs: t1 + 5000 },
+  );
+  const afterRestartMerge = usageCore.mergeQuotaSnapshots(mergedT1, hostSameT1, t1 + 5000);
+  assert.equal(afterRestartMerge.groups[0].buckets.length, 2);
+  assert.equal(afterRestartMerge.groups[0].buckets.find((b) => b.window === '5h').remainingPct, 50);
+  assert.equal(afterRestartMerge.groups[0].buckets.find((b) => b.window === '5h').deltaPct, 30);
+  assert.equal(afterRestartMerge.groups[0].buckets.find((b) => b.window === 'weekly').remainingPct, 80);
+
+  //    (b) When all incoming buckets of a pool are pruned as expired, mergeQuotaSnapshots must NOT resurrect them
+  const expiredGeminiWithClaudeRaw = {
+    groups: [
+      {
+        displayName: 'Gemini',
+        buckets: [{ window: '5h', remainingPct: 15, resetTime: { seconds: pastResetSec } }],
+      },
+      {
+        displayName: 'Claude',
+        buckets: [
+          { window: '5h', remainingPct: 25, resetTime: { seconds: futureResetSec } },
+          { window: 'weekly', remainingPct: 35, resetTime: { seconds: futureResetSec + 86400 } },
+        ],
+      },
+    ],
+  };
+  const incomingExp = usageCore.sanitizeQuotaSnapshotFromRaw(expiredGeminiWithClaudeRaw, {
+    fetchedAt: t1,
+    origin: 'native',
+    accountKey: acctA,
+    prevSnapshot: snapT0,
+    nowMs: t1,
+  });
+  const mergedExp = usageCore.mergeQuotaSnapshots(snapT0, incomingExp, t1);
+  const gemGroup = mergedExp.groups.find((g) => g.displayName === 'Gemini');
+  const claudeGroup = mergedExp.groups.find((g) => g.displayName === 'Claude');
+  assert.ok(gemGroup, 'Gemini pool keeps its surviving weekly window');
+  assert.deepEqual(gemGroup.buckets.map((b) => [b.window, b.remainingPct]), [['weekly', 80]]);
+  assert.ok(claudeGroup);
+  assert.deepEqual(claudeGroup.buckets.map((b) => [b.window, b.remainingPct]), [['5h', 25], ['weekly', 35]]);
 });

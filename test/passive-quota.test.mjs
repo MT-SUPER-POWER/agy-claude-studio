@@ -739,3 +739,135 @@ test('Issue #45 regression: repeated passive sync after partial pruning performs
   }
   assert.equal(h.storageSetCount, 1, 'repeated passive syncs after partial pruning must perform strictly 1 setItem');
 });
+
+test('Issue #45 regression: post-switch late response missing startedTimeStamp is quarantined until proven for current account', async t => {
+  const usageCore = require('../src/usage-core');
+  const h = quotaHarness(t);
+  const userB = { userId: 'B', cascadeModelConfigData: { clientModelConfigs: [model(91)] } };
+  const keyB = usageCore.resolveQuotaAccountKey(userB);
+
+  // Account A starts manual refresh while queries are empty, then switches to B before any query entry appears.
+  const inFlightA = h.refresh();
+  h.advance(50);
+  h.set({ queries: {} }, userB);
+  assert.equal((await inFlightA).status, 'aborted');
+
+  // Late response for A arrives WITHOUT startedTimeStamp -> MUST NOT display or persist for B!
+  h.advance(50);
+  h.set(api(pool(12, 34), h.now, { requestId: 'late-A' }), userB);
+  assert.equal(h.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h.hud.activeQuotaSnapshot, null);
+  assert.equal(h.hud.cachedQuotaData.groups[0].effectiveRemainingPct, 91);
+  assert.equal(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY), null);
+
+  // Provenance proof (b): a query observed as status='pending' under B after switch is accepted when it fulfills
+  // even if startedTimeStamp is omitted.
+  h.advance(50);
+  h.set(api(undefined, undefined, { status: 'pending', requestId: 'req-B-pending' }), userB);
+  h.advance(50);
+  h.set(api(pool(61, 89), h.now, { requestId: 'req-B-pending' }), userB);
+  assert.equal(h.hud.quotaCacheSource, 'modelQuotaApi');
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 61);
+  const stored = JSON.parse(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY));
+  assert.ok(stored.accounts[keyB]);
+});
+
+test('Issue #45 regression: restart preserves merged weekly window when host holds same-T1 partial 5h query, and all-expired incoming prunes snapshot without resurrection', t => {
+  const usageCore = require('../src/usage-core');
+  const factory = require('../src/runtime/composer-hud');
+  const h = quotaHarness(t);
+  const future5h = { seconds: Math.floor((h.now + 3600_000) / 1000) };
+  const futureWeek = { seconds: Math.floor((h.now + 3 * 86400_000) / 1000) };
+
+  // T0: dual Gemini (5h 20%, weekly 80%)
+  const t0 = h.now;
+  h.set(api({
+    groups: [{
+      displayName: 'Gemini',
+      buckets: [
+        { window: '5h', remainingPct: 20, resetTime: future5h },
+        { window: 'weekly', remainingPct: 80, resetTime: futureWeek },
+      ],
+    }],
+  }, t0), h.user);
+
+  // T1: partial host query (5h 50% only) merges with T0 weekly 80% and persists to localStorage
+  h.advance(60_000);
+  const t1 = h.now;
+  const hostPartialT1 = api({
+    groups: [{
+      displayName: 'Gemini',
+      buckets: [{ window: '5h', remainingPct: 50, resetTime: future5h }],
+    }],
+  }, t1);
+  h.set(hostPartialT1, h.user);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 50);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.deltaPct, 30);
+  assert.equal(h.hud.cachedQuotaData.groups[0].bWeek.remainingPct, 80);
+
+  // Simulated restart: fresh composer-hud instance with same persisted localStorage, while host Redux still holds T1 5h 50%
+  let restartedState = { userStatus: { userStatus: h.user }, modelQuotaApi: hostPartialT1 };
+  const restartedStore = { getState: () => restartedState, subscribe: () => () => {} };
+  const restartedHud = factory({
+    usageCore,
+    quotaStorage: h.quotaStorage,
+    getLang: () => 'en',
+    ensureHooks: () => ({ store: restartedStore }),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  });
+  restartedHud.syncPassiveQuotaCache();
+  assert.equal(restartedHud.cachedQuotaData.groups[0].b5h.remainingPct, 50);
+  assert.equal(restartedHud.cachedQuotaData.groups[0].b5h.deltaPct, 30);
+  assert.equal(restartedHud.cachedQuotaData.groups[0].bWeek.remainingPct, 80);
+
+  // P1-3: fresher host query where Gemini 5h is expired + Claude is valid -> Gemini keeps weekly 80% ONLY (no 5h!)
+  h.advance(30_000);
+  const pastReset = { seconds: Math.floor((h.now - 10_000) / 1000) };
+  h.set(api({
+    groups: [
+      { displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 15, resetTime: pastReset }] },
+      {
+        displayName: 'Claude',
+        buckets: [
+          { window: '5h', remainingPct: 25, resetTime: future5h },
+          { window: 'weekly', remainingPct: 35, resetTime: futureWeek },
+        ],
+      },
+    ],
+  }, h.now), h.user);
+  const gemAfter = h.hud.cachedQuotaData.groups.find((g) => g.groupName === 'Gemini');
+  const claudeAfter = h.hud.cachedQuotaData.groups.find((g) => g.groupName === 'Claude');
+  assert.ok(gemAfter);
+  assert.equal(gemAfter.b5h, null, 'expired Gemini 5h must not be resurrected');
+  assert.equal(gemAfter.bWeek.remainingPct, 80);
+  assert.ok(claudeAfter);
+  assert.equal(claudeAfter.b5h.remainingPct, 25);
+  assert.equal(claudeAfter.bWeek.remainingPct, 35);
+
+  // P1-3 all-expired incoming: fresher host query has ONLY expired Claude 5h -> strips Claude 5h, keeps Claude weekly & Gemini weekly
+  h.advance(30_000);
+  h.set(api({
+    groups: [{ displayName: 'Claude', buckets: [{ window: '5h', remainingPct: 10, resetTime: pastReset }] }],
+  }, h.now), h.user);
+  const claudeAfterAllExp = h.hud.cachedQuotaData.groups.find((g) => g.groupName === 'Claude');
+  assert.ok(claudeAfterAllExp);
+  assert.equal(claudeAfterAllExp.b5h, null, 'all-expired incoming host query must prune matching window from active snapshot');
+  assert.equal(claudeAfterAllExp.bWeek.remainingPct, 35);
+});
+
+test('Issue #45 regression: anonymous sessions omit deltaPct even when two updates share the same userTier', t => {
+  const usageCore = require('../src/usage-core');
+  const h = quotaHarness(t);
+  const anonFree = { userTier: { name: 'Free' }, cascadeModelConfigData: { clientModelConfigs: [model(60)] } };
+
+  h.set(api(pool(20, 80), h.now, { requestId: 'anon-free-1', startedTimeStamp: h.now }), anonFree);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 20);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.deltaPct, undefined);
+
+  h.advance(60_000);
+  h.set(api(pool(70, 80), h.now, { requestId: 'anon-free-2', startedTimeStamp: h.now }), anonFree);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 70);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.deltaPct, undefined, 'anonymous sessions must omit deltaPct');
+  assert.equal(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY), null);
+});

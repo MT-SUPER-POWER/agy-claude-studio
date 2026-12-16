@@ -168,7 +168,7 @@ test('passive cache updates both HUDs and the open quota tab; toggling and remov
   const setQuotaSwitch = on => refresh({ hudTopBarQuota: on });
   let ts = 1796200000000;
   const update = (...buckets) => env.setStoreState({ ...state, modelQuotaApi: { queries: { all: {
-    status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: ++ts,
+    status: 'fulfilled', endpointName: 'getModelQuota', startedTimeStamp: ts, fulfilledTimeStamp: ++ts,
     data: { groups: [{ displayName: 'Gemini', buckets }] },
   } } } });
   const verifySvg = (el) => {
@@ -504,6 +504,8 @@ test('fallback labels and hover text use only the bucket responsible for the eff
     assert.equal(pill().getAttribute('data-quota-tip'), '当前配额 · 剩余 60%');
     update(bucket('monthly', 60, { resetTime: afterHours(3) }), { ...daily, remainingPct: 60, resetTime: afterHours(3) });
     await waitFor(() => pill().textContent === '60% 3h', 'tied sources with the same deadline');
+    // Advance past prior snapshot TTL before switching the mock host pool to an all-disabled bucket schema
+    env.advanceTimeMs(core.QUOTA_SNAPSHOT_TTL_MS + 1000);
     update(weekly, { ...daily, disabled: true, remainingPct: 50, resetTime: afterHours(4) });
     await waitFor(() => pill().textContent === '50% 4h', 'unique source when all buckets are disabled');
     assert.equal(env.getQuotaRpcCalls(), 0);
