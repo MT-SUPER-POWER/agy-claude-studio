@@ -304,7 +304,7 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
 
   // Telemetry clusters
   assert.ok(q('[data-cluster-parent="inlineStats"] button.cluster-summary-btn[data-cluster-key="inlineStats"]'));
-  assert.ok(q('[data-cluster-parent="turnBadges"] [data-row-key="turnBadgeControls"] .sub-chip-row'));
+  assert.ok(q('[data-cluster-parent="turnBadges"] button.cluster-summary-btn[data-cluster-key="turnBadges"]'));
   assert.ok(q('[data-cluster-parent="hudTopBar"] [data-row-key="hudTopBarControls"] .sub-chip-row'));
   assert.ok(q('[data-group-id="telemetry"] [data-row-key="hudPolish"] .switch'));
 
@@ -534,6 +534,7 @@ test('All 5 locales define subCluster copy and Studio CSS keeps performance guar
       assert.ok(subT.topBarQuotaLabelShort?.[ql], `${lang} defines topBarQuotaLabelShort.${ql}`);
     }
     assert.ok(subT?.turnBadgeHeatShort, `${lang} defines subCluster.turnBadgeHeatShort`);
+    assert.ok(subT?.turnBadgeHeatOff, `${lang} defines subCluster.turnBadgeHeatOff`);
     for (const hm of ['default', 'context']) {
       assert.ok(subT.turnBadgeHeatModeShort?.[hm], `${lang} defines turnBadgeHeatModeShort.${hm}`);
     }
@@ -1125,7 +1126,7 @@ test('rapid dropdown changes resolve against queued appearance and theme setting
   assert.equal(select('paletteMode').children.find(opt => opt.selected).value, 'system');
 });
 
-test('turnBadges 1-line chips toggle turnBadgeHeatBar, cycle turnBadgeHeatMode, unwrap on parent OFF, and restore focus', async () => {
+test('turnBadges collapsible summary drawer toggles turnBadgeHeatBar, switches turnBadgeHeatMode segmented pills, resets on parent/stats OFF, and restores focus', async () => {
   const { ctx, sectionsEl, docRef, apiCalls, flush } = createStudioSettingsHarness({
     usageStatsEnabled: true,
     turnBadges: true,
@@ -1134,44 +1135,88 @@ test('turnBadges 1-line chips toggle turnBadgeHeatBar, cycle turnBadgeHeatMode, 
   });
 
   const cluster = () => sectionsEl.querySelector('[data-cluster-parent="turnBadges"]');
-  const heatChip = () => sectionsEl.querySelector('button.sub-chip-btn[data-sub-key="turnBadgeHeatBar"]');
-  const modeChip = () => sectionsEl.querySelector('button.sub-chip-btn[data-sub-key="turnBadgeHeatMode"]');
+  const summaryBtn = () => cluster()?.querySelector('button.cluster-summary-btn[data-cluster-key="turnBadges"]');
+  const summaryText = () => summaryBtn()?.querySelector('.cluster-summary-text')?.textContent;
+  const drawer = () => cluster()?.querySelector('.cluster-drawer');
+  const heatCb = () => drawer()?.querySelector('[data-row-key="turnBadgeHeatBar"] input');
+  const modePill = val => drawer()?.querySelector(`button.sub-seg-btn[data-seg-key="turnBadgeHeatMode"][data-seg-val="${val}"]`);
 
+  // 1. Collapsed by default with off summary
   assert.ok(cluster());
-  assert.equal(heatChip().getAttribute('role'), 'switch');
-  assert.equal(heatChip().getAttribute('aria-checked'), 'false');
-  assert.equal(heatChip().classList.contains('is-on'), false);
-  assert.equal(modeChip(), null, 'turnBadgeHeatMode chip hides when turnBadgeHeatBar is off');
+  assert.equal(summaryBtn().getAttribute('aria-expanded'), 'false');
+  assert.equal(drawer(), null);
+  assert.equal(summaryText(), '热力条：关');
 
-  // Enable turnBadgeHeatBar chip -> reveals turnBadgeHeatMode chip & keeps focus on heatChip
-  heatChip().focus();
-  heatChip().fire('click');
+  // 2. Click summary button -> expands drawer, preserves focus on summary button, hides turnBadgeHeatMode when heat bar is off
+  summaryBtn().focus();
+  summaryBtn().fire('click');
+  assert.equal(summaryBtn().getAttribute('aria-expanded'), 'true');
+  assert.ok(drawer());
+  assert.equal(docRef.activeElement, summaryBtn());
+  assert.ok(drawer().querySelector('[data-row-key="turnBadgeHeatBar"] .switch.is-sub-sm'));
+  assert.equal(heatCb().checked, false);
+  assert.equal(drawer().querySelector('[data-row-key="turnBadgeHeatMode"]'), null, 'turnBadgeHeatMode hides when turnBadgeHeatBar is off');
+
+  // 3. Toggle turnBadgeHeatBar ON -> keeps drawer open, updates summary, reveals segmented mode pills, preserves focus
+  heatCb().focus();
+  heatCb().checked = true;
+  heatCb().fire('change');
   await flush();
   assert.deepEqual(apiCalls.at(-1).payload, { key: 'turnBadgeHeatBar', value: true });
-  assert.equal(heatChip().getAttribute('aria-checked'), 'true');
-  assert.equal(heatChip().classList.contains('is-on'), true);
-  assert.equal(docRef.activeElement, heatChip());
-  assert.ok(modeChip());
-  assert.equal(modeChip().querySelector('.sub-chip-lbl').textContent, '默认');
+  assert.ok(drawer());
+  assert.equal(heatCb().checked, true);
+  assert.equal(summaryText(), '热力条 · 默认');
+  assert.equal(docRef.activeElement, heatCb());
+  assert.ok(drawer().querySelector('[data-row-key="turnBadgeHeatMode"] .sub-seg-control'));
+  assert.equal(modePill('default').getAttribute('aria-pressed'), 'true');
+  assert.equal(modePill('context').getAttribute('aria-pressed'), 'false');
 
-  // Cycle turnBadgeHeatMode -> switches from default to context & keeps focus
-  modeChip().focus();
-  modeChip().fire('click');
+  // 4. Click context pill -> saves, keeps drawer open, updates summary, preserves focus on context pill
+  modePill('context').focus();
+  modePill('context').fire('click');
   await flush();
   assert.deepEqual(apiCalls.at(-1).payload, { key: 'turnBadgeHeatMode', value: 'context' });
-  assert.equal(modeChip().querySelector('.sub-chip-lbl').textContent, '上下文');
-  assert.equal(docRef.activeElement, modeChip());
+  assert.ok(drawer());
+  assert.equal(summaryText(), '热力条 · 上下文');
+  assert.equal(modePill('default').getAttribute('aria-pressed'), 'false');
+  assert.equal(modePill('context').getAttribute('aria-pressed'), 'true');
+  assert.equal(docRef.activeElement, modePill('context'));
 
-  // When turnBadgeHeatBar is turned off while modeChip holds focus, focus falls back to heatChip
+  // 5. Turn turnBadgeHeatBar OFF while context pill holds focus -> hides mode row, updates summary, restores focus to heatCb
   await ctx.saveOne('turnBadgeHeatBar', false);
   await flush();
-  assert.equal(modeChip(), null);
-  assert.equal(docRef.activeElement, heatChip());
+  assert.equal(drawer().querySelector('[data-row-key="turnBadgeHeatMode"]'), null);
+  assert.equal(summaryText(), '热力条：关');
+  assert.equal(docRef.activeElement, heatCb());
 
-  // Turning turnBadges OFF unwraps the cluster cleanly
-  await ctx.saveOne('turnBadges', false);
+  // 6. Turn parent turnBadges OFF -> unwraps cluster & resets expansion; turning back ON starts collapsed
+  const parentOffCb = cluster().querySelector('[data-row-key="turnBadges"] input');
+  parentOffCb.checked = false;
+  parentOffCb.fire('change');
   await flush();
   assert.equal(cluster(), null);
-  assert.equal(sectionsEl.querySelector('[data-row-key="turnBadgeControls"]'), null);
   assert.ok(sectionsEl.querySelector('[data-row-key="turnBadges"]'));
+
+  const parentOnCb = sectionsEl.querySelector('[data-row-key="turnBadges"] input');
+  parentOnCb.checked = true;
+  parentOnCb.fire('change');
+  await flush();
+  assert.equal(summaryBtn().getAttribute('aria-expanded'), 'false');
+  assert.equal(drawer(), null);
+
+  // 7. Expand again, then turn usageStatsEnabled OFF and back ON -> resets turnBadges back to collapsed
+  summaryBtn().fire('click');
+  assert.equal(summaryBtn().getAttribute('aria-expanded'), 'true');
+  assert.ok(drawer());
+
+  const statsOffCb = sectionsEl.querySelector('[data-row-key="usageStatsEnabled"] input');
+  statsOffCb.checked = false;
+  statsOffCb.fire('change');
+  await flush();
+  const statsOnCb = sectionsEl.querySelector('[data-row-key="usageStatsEnabled"] input');
+  statsOnCb.checked = true;
+  statsOnCb.fire('change');
+  await flush();
+  assert.equal(summaryBtn().getAttribute('aria-expanded'), 'false');
+  assert.equal(drawer(), null);
 });
