@@ -835,11 +835,9 @@
     // unsplit sibling covering the same parent history prevents double-counting without ever
     // letting a zero-call or shorter unsplit sibling drop a longer split sibling's history.
     const missingParentBest = new Map();
-    // For present parents whose local cache lags behind a forked child's inherited history
-    // (or is already covered by an unsplit child), deterministically select the best split
-    // inherited representative and best unsplit child per forkParentId.
+    // For present parents whose local cache lags behind a forked child's inherited history,
+    // deterministically select ONE best split inherited representative per forkParentId.
     const presentParentBestInherited = new Map();
-    const presentParentBestUnsplit = new Map();
     for (let i = 0; i < list.length; i++) {
       const rec = list[i];
       if (!rec || !rec.days) continue;
@@ -853,18 +851,7 @@
       const id = typeof rec.cascadeId === 'string' ? rec.cascadeId.trim() : '';
 
       if (presentIds.has(forkParentId)) {
-        if (isUnsplit) {
-          const cand = { totalCalls: totalCallsRec, totalTokens: totalTokensRec, id };
-          const prev = presentParentBestUnsplit.get(forkParentId);
-          const better =
-            !prev ||
-            cand.totalCalls > prev.totalCalls ||
-            (cand.totalCalls === prev.totalCalls && (
-              cand.totalTokens > prev.totalTokens ||
-              (cand.totalTokens === prev.totalTokens && cand.id < prev.id)
-            ));
-          if (better) presentParentBestUnsplit.set(forkParentId, cand);
-        } else {
+        if (!isUnsplit) {
           const cov = getForkInheritedCoverage(rec);
           if (cov.inheritedCalls <= 0 && cov.inheritedTokens <= 0) continue;
           const cand = {
@@ -911,36 +898,25 @@
       if (better) missingParentBest.set(forkParentId, cand);
     }
 
-    // Resolve overrides for present parents:
-    // 1. If an unsplit child already covers both the parent's cached history and the longest
-    //    split sibling's inherited history, skip the parent's overlapping prefix so the unsplit
-    //    child + split siblings' ownDays do not double-count the parent.
-    // 2. Otherwise, if a split child's inherited history exceeds the lagging parent's cached
-    //    calls/tokens, replace the lagging parent's stale days with bestChild.inheritedDays
-    //    (cleanly avoiding stale fallback dates and cross-model clamping corruption).
-    const parentOverrideById = new Map();
-    const candidateParentIds = new Set([
-      ...presentParentBestInherited.keys(),
-      ...presentParentBestUnsplit.keys(),
-    ]);
-    for (const parentId of candidateParentIds) {
-      const parentRec = presentRecById.get(parentId);
+    // For each present parent P:
+    // - If a split child's inherited history exceeds P's cached totals, upgrade P's
+    //   contributed days to bestSplit.inheritedDays (preserving P's session attribution
+    //   and avoiding stale fallback dates / cross-model clamping corruption).
+    // - Record P's effective full history (ancestors up through P) in effectiveParentFullDays
+    //   so any unsplit child of P subtracts P's effective full history instead of skipping P
+    //   or double-counting shared ancestor calls.
+    const parentReplaceDaysById = new Map();
+    const effectiveParentFullDays = new Map();
+    for (const [parentId, parentRec] of presentRecById.entries()) {
       if (!parentRec || !parentRec.days) continue;
       const parentCalls = usageRecordTotalCalls(parentRec);
       const parentTokens = usageDaysTokens(parentRec.days);
       const bestSplit = presentParentBestInherited.get(parentId) || null;
-      const bestUnsplit = presentParentBestUnsplit.get(parentId) || null;
-
-      const unsplitCoversAll = Boolean(
-        bestUnsplit &&
-        bestUnsplit.totalCalls >= parentCalls &&
-        bestUnsplit.totalTokens >= parentTokens &&
-        (!bestSplit || (bestUnsplit.totalCalls >= bestSplit.inheritedCalls && bestUnsplit.totalTokens >= bestSplit.inheritedTokens))
-      );
-      if (unsplitCoversAll) {
-        parentOverrideById.set(parentId, { skip: true });
-      } else if (bestSplit && (parentCalls < bestSplit.inheritedCalls || parentTokens < bestSplit.inheritedTokens)) {
-        parentOverrideById.set(parentId, { replaceDays: bestSplit.inheritedDays });
+      if (bestSplit && (parentCalls < bestSplit.inheritedCalls || parentTokens < bestSplit.inheritedTokens)) {
+        parentReplaceDaysById.set(parentId, bestSplit.inheritedDays);
+        effectiveParentFullDays.set(parentId, bestSplit.inheritedDays);
+      } else {
+        effectiveParentFullDays.set(parentId, parentRec.days);
       }
     }
 
@@ -1012,23 +988,27 @@
       const hasOwn = Boolean(rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays));
       let useOwn = false;
       let recDays = rec.days;
-      if (forkParentId && hasOwn) {
-        const rep = missingParentBest.get(forkParentId);
-        if (presentIds.has(forkParentId) || (rep && rep.idx !== i)) {
-          recDays = rec.ownDays;
-          useOwn = true;
+      if (forkParentId) {
+        if (hasOwn) {
+          const rep = missingParentBest.get(forkParentId);
+          if (presentIds.has(forkParentId) || (rep && rep.idx !== i)) {
+            recDays = rec.ownDays;
+            useOwn = true;
+          }
+        } else if (presentIds.has(forkParentId)) {
+          const parentFullDays = effectiveParentFullDays.get(forkParentId);
+          if (parentFullDays) {
+            recDays = subtractUsageDays(rec.days, parentFullDays);
+          }
         }
       }
-      const override = id ? parentOverrideById.get(id) : null;
-      if (override && presentRecById.get(id) === rec) {
-        if (override.skip) continue;
-        if (override.replaceDays) {
-          if (useOwn && hasOwn) {
-            const ownCov = getForkInheritedCoverage(rec);
-            recDays = subtractUsageDays(override.replaceDays, ownCov.inheritedDays);
-          } else {
-            recDays = override.replaceDays;
-          }
+      const replaceDays = id && presentRecById.get(id) === rec ? parentReplaceDaysById.get(id) : null;
+      if (replaceDays) {
+        if (useOwn && hasOwn) {
+          const ownCov = getForkInheritedCoverage(rec);
+          recDays = subtractUsageDays(replaceDays, ownCov.inheritedDays);
+        } else {
+          recDays = replaceDays;
         }
       }
       accumulateDays(recDays, id || String(i), Boolean(rec.subagent));

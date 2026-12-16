@@ -2600,49 +2600,143 @@ test('Astra P2-03: aggregateUsageRollup recovers uncovered inherited delta when 
   assert.equal(byModel.second?.tokens, 150);
   assert.equal(mismatchAgg.models.every((m) => m.calls > 0), true, 'No 0-call ghost models allowed');
 
-  // Astra P1-01: Mixed split + unsplit siblings sharing a lagging parent A (10):
-  // Split child B (inherited 110, own 50 -> 160), Unsplit child C (inherited 110 + own 40 -> 150).
-  // Exact deduplicated result = C(150) + B.own(50) = 200 tokens / 4 calls in every input order.
+  // Astra P1-01 + P2-06: Mixed split + unsplit siblings, earlier-forked unsplit sibling,
+  // multi-level A->B->C(unsplit), and parent with post-fork calls — verified across ALL 6 permutations each!
+  const perms3 = ([x, y, z]) => [
+    [x, y, z], [x, z, y], [y, x, z], [y, z, x], [z, x, y], [z, y, x],
+  ];
+  const mkDayBucket = (calls, total, model = 'Gemini 4 Neon') => ({
+    calls,
+    input: total,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total,
+    hours: Array(24).fill(0),
+    models: { [model]: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total, calls } },
+  });
+
+  // Scenario 1: Original mixed — A(10), B(split 110+50), C(unsplit 110+40=150) -> 200 tokens / 4 calls / 3 sessions
   const unsplitC = {
     cascadeId: 'unsplit-C',
     forkParentId: 'parent-A',
     calls: 3,
     days: {
-      '2026-12-08': {
-        calls: 2,
-        input: 110,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        total: 110,
-        hours: Array(24).fill(0),
-        models: { 'Gemini 4 Neon': { input: 110, output: 0, cacheRead: 0, cacheWrite: 0, total: 110, calls: 2 } },
-      },
-      '2026-12-10': {
-        calls: 1,
-        input: 40,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        total: 40,
-        hours: Array(24).fill(0),
-        models: { 'Gemini 4 Neon': { input: 40, output: 0, cacheRead: 0, cacheWrite: 0, total: 40, calls: 1 } },
-      },
+      '2026-12-08': mkDayBucket(2, 110),
+      '2026-12-10': mkDayBucket(1, 40),
     },
   };
-  for (const perm of [
-    [parentA, childB, unsplitC],
-    [unsplitC, childB, parentA],
-    [childB, parentA, unsplitC],
-  ]) {
+  for (const perm of perms3([parentA, childB, unsplitC])) {
     const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, now);
-    assert.equal(agg.calls, 4, 'Mixed split + unsplit siblings must not double-count lagging parent A');
+    assert.equal(agg.calls, 4, 'Scenario 1: mixed split + unsplit must not double-count parent');
     assert.equal(agg.tokens, 200);
+    assert.equal(agg.sessions, 3, 'P2-06: parent A keeps its session attribution');
+    assert.equal(agg.models[0].sessions, 3);
+  }
+
+  // Scenario 2: Earlier-forked unsplit sibling — A(Dec1:10), B(split Dec1:10+Dec2:100, own Dec9:50), C(unsplit Dec1:10+Dec15:40)
+  const dec16Now = new Date(2026, 11, 16, 18, 0, 0);
+  const s2Parent = { cascadeId: 's2-A', calls: 1, days: { '2026-12-01': mkDayBucket(1, 10, 'Neon') } };
+  const s2SplitB = {
+    cascadeId: 's2-B',
+    forkParentId: 's2-A',
+    calls: 3,
+    ownCalls: 1,
+    days: {
+      '2026-12-01': mkDayBucket(1, 10, 'Neon'),
+      '2026-12-02': mkDayBucket(1, 100, 'Neon'),
+      '2026-12-09': mkDayBucket(1, 50, 'Neon'),
+    },
+    ownDays: { '2026-12-09': mkDayBucket(1, 50, 'Neon') },
+  };
+  const s2UnsplitC = {
+    cascadeId: 's2-C',
+    forkParentId: 's2-A',
+    calls: 2,
+    days: {
+      '2026-12-01': mkDayBucket(1, 10, 'Neon'),
+      '2026-12-15': mkDayBucket(1, 40, 'Neon'),
+    },
+  };
+  for (const perm of perms3([s2Parent, s2SplitB, s2UnsplitC])) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, dec16Now);
+    assert.equal(agg.tokens, 200);
+    assert.equal(agg.calls, 4);
+    assert.equal(agg.sessions, 3);
+    assert.equal(agg.models[0].sessions, 3);
+    const heat = Object.fromEntries(agg.grid.cells.map((c) => [c.date, c.tokens]));
+    assert.equal(heat['2026-12-01'], 10, 'Scenario 2: Dec 1 must not double-count');
+    assert.equal(heat['2026-12-02'], 100);
+    assert.equal(heat['2026-12-09'], 50);
+    assert.equal(heat['2026-12-15'], 40);
+  }
+
+  // Scenario 3: Multi-level A(10) -> B(split 110+50) -> C(unsplit 160+40=200) -> 200 tokens / 4 calls / 3 sessions
+  const s3UnsplitC = {
+    cascadeId: 's3-C',
+    forkParentId: 'child-B',
+    calls: 4,
+    days: {
+      '2026-12-08': mkDayBucket(2, 110),
+      '2026-12-09': mkDayBucket(1, 50),
+      '2026-12-10': mkDayBucket(1, 40),
+    },
+  };
+  for (const perm of perms3([parentA, childB, s3UnsplitC])) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, now);
+    assert.equal(agg.tokens, 200);
+    assert.equal(agg.calls, 4);
+    assert.equal(agg.sessions, 3);
+    assert.equal(agg.models[0].sessions, 3);
+  }
+
+  // Scenario 4: Parent with post-fork calls — A(Dec1:10, Dec2:100, Dec10:200 = 310), B(split 110+Dec15:50), C(unsplit 110+Dec15:40)
+  const s4Parent = {
+    cascadeId: 's4-A',
+    calls: 3,
+    days: {
+      '2026-12-01': mkDayBucket(1, 10, 'Neon'),
+      '2026-12-02': mkDayBucket(1, 100, 'Neon'),
+      '2026-12-10': mkDayBucket(1, 200, 'Neon'),
+    },
+  };
+  const s4SplitB = {
+    cascadeId: 's4-B',
+    forkParentId: 's4-A',
+    calls: 3,
+    ownCalls: 1,
+    days: {
+      '2026-12-01': mkDayBucket(1, 10, 'Neon'),
+      '2026-12-02': mkDayBucket(1, 100, 'Neon'),
+      '2026-12-15': mkDayBucket(1, 50, 'Neon'),
+    },
+    ownDays: { '2026-12-15': mkDayBucket(1, 50, 'Neon') },
+  };
+  const s4UnsplitC = {
+    cascadeId: 's4-C',
+    forkParentId: 's4-A',
+    calls: 3,
+    days: {
+      '2026-12-01': mkDayBucket(1, 10, 'Neon'),
+      '2026-12-02': mkDayBucket(1, 100, 'Neon'),
+      '2026-12-15': mkDayBucket(1, 40, 'Neon'),
+    },
+  };
+  for (const perm of perms3([s4Parent, s4SplitB, s4UnsplitC])) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, dec16Now);
+    assert.equal(agg.tokens, 400);
+    assert.equal(agg.calls, 5);
+    assert.equal(agg.sessions, 3);
+    assert.equal(agg.models[0].sessions, 3);
+    const heat = Object.fromEntries(agg.grid.cells.map((c) => [c.date, c.tokens]));
+    assert.equal(heat['2026-12-01'], 10);
+    assert.equal(heat['2026-12-02'], 100);
+    assert.equal(heat['2026-12-10'], 200);
+    assert.equal(heat['2026-12-15'], 90);
   }
 
   // Astra P1-02: Cross-day timestamp fallback mismatch on lagging parent A.
   // Parent A cached 10 tokens on fallback Dec 16; Child B inherited accurate Dec 1 (10) + Dec 2 (100) and own Dec 15 (50).
-  const dec16Now = new Date(2026, 11, 16, 18, 0, 0);
   const parentFallbackDec16 = {
     cascadeId: 'parent-fallback',
     calls: 1,

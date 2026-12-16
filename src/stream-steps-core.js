@@ -142,8 +142,10 @@
     'subagent_notification',
   ]);
 
+  const NON_ZERO_EXIT_CODE_RE =
+    /\b(?:exit(?:ed)?\s+(?:with\s+)?(?:code|status)|return(?:ed)?\s+(?:code|status)|退出(?:码|碼|状态|狀態))\s*[:=]?\s*(?:-?[1-9]\d*|0+[1-9]\d*)\b/i;
   const NON_COMPLETED_TASK_TEXT_RE =
-    /(?:^|[:\-–—]\s*)(?:error|failed|failure|running|pending|starting|queued)\b|\b(?:command|task|job|build|run|process|agent|subagent)\s+(?:failed|errored|crashed|aborted|cancelled|canceled|timed\s*out)\b|\b(?:finished|completed|ended|exited)\s+with\s+(?:an?\s+)?(?:error|errors|failure|failures|non-zero)\b|\b(?:failed|crashed|errored|timed\s*out|aborted|cancelled|canceled)\s*$|\b(?:still\s+running|in\s+progress)\b|(?:失败|失敗|出错|出錯|报错|報錯|已取消|已中止|超时|超時|仍在运行|正在运行|运行中|実行中|エラー)(?:\s*$|[：:！!])/i;
+    /(?:^|[:\-–—]\s*)(?:error|failed|failure)\b|\b(?:command|task|job|build|run|process|agent|subagent)\s+(?:failed|errored|crashed|aborted|cancelled|canceled|timed\s*out)\b|\b(?:finished|completed|ended|exited)\s+with\s+(?:an?\s+)?(?:error|errors|failure|failures|non-zero)\b|\b(?:failed|crashed|errored|timed\s*out|aborted|cancelled|canceled)\s*$|\b(?:still\s+running|in\s+progress)\b|(?:失败|失敗|出错|出錯|报错|報錯|已取消|已中止|超时|超時|仍在运行|正在运行|运行中|実行中|エラー)(?:\s*$|[：:！!])/i;
   const COMPLETED_TASK_TEXT_RE = /(?:\bfinished\b|\bcompleted\b|\bdone\b|\bsucceeded\b|已完成|已结束|已結束|完了)/i;
   const NON_COMPLETED_STATUS_STR_RE = /^(?:PENDING|RUNNING|IN_PROGRESS|ERROR|FAILED|CANCELLED|CANCELED|ABORTED)$/i;
 
@@ -175,7 +177,9 @@
     const effectiveText = title || (typeof text === 'string' ? text.trim() : '');
 
     if (!ri && !effectiveText) return null;
-    if (effectiveText && NON_COMPLETED_TASK_TEXT_RE.test(effectiveText)) return null;
+    if (effectiveText && (NON_ZERO_EXIT_CODE_RE.test(effectiveText) || NON_COMPLETED_TASK_TEXT_RE.test(effectiveText))) {
+      return null;
+    }
     if (effectiveText && !COMPLETED_TASK_TEXT_RE.test(effectiveText)) return null;
 
     const isTaskNotification = Boolean(eventType && TASK_NOTIFICATION_EVENT_TYPES.has(eventType));
