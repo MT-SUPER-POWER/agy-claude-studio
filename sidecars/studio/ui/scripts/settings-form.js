@@ -304,14 +304,18 @@
         onSelect: mode => {
           const latest = getEffectiveConfig();
           if (latest.palette === 'host') return;
-          const follow = mode === 'system';
-          const updates = {};
-          if (!follow) {
-            const next = paletteId(paletteFamily(latest.palette), mode);
-            if (next !== latest.palette) updates.palette = next;
+          const currentMode = paletteMode(latest.palette, latest.paletteFollowSystem);
+          if (mode === currentMode) return;
+          if (mode === 'system') {
+            void saveMany({ paletteFollowSystem: true }, 'paletteMode');
+            return;
           }
-          if (follow !== Boolean(latest.paletteFollowSystem)) updates.paletteFollowSystem = follow;
-          if (Object.keys(updates).length) void saveMany(updates, 'paletteMode');
+          if (mode === 'light' || mode === 'dark') {
+            void saveMany({
+              palette: paletteId(paletteFamily(latest.palette), mode),
+              paletteFollowSystem: false,
+            }, 'paletteMode');
+          }
         },
       }));
     }

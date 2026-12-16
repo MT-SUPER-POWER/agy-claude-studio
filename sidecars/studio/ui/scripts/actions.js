@@ -11,7 +11,9 @@
       if (data?.config) currentConfig = data.config;
       if (typeof afterApply === 'function') afterApply();
       syncHostThemeAttr();
-      if (currentConfig?.palette === 'host') requestHostThemeFromParent();
+      if (currentConfig?.palette === 'host' || currentConfig?.paletteFollowSystem === true) {
+        requestHostThemeFromParent();
+      }
       renderStaticChrome();
       if (myEpoch === configSaveEpoch) {
         renderForm(currentConfig, { force: true, preserveCompactDraft: toastKey === 'smartRenameMenu' });
@@ -228,6 +230,7 @@
       const rawBg = cssVars?.['--background'];
       if (rawBg !== undefined && typeof rawBg !== 'string') return;
       if (rawHint === 'dark' || rawHint === 'light') {
+        lastBridgedHostThemeHint = rawHint;
         lastHostThemeHint = rawHint;
       }
       if (cssVars && typeof applyHostCssVariables === 'function') {

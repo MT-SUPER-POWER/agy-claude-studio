@@ -32,6 +32,7 @@
 
     let lastHostThemeBg = '';
     let lastHostThemeHint = '';
+    let lastBridgedHostThemeHint = '';
 
     let cachedHostScheme = document.documentElement.getAttribute?.('data-initial-host-theme') || '';
 
@@ -79,6 +80,9 @@
     }
 
     function resolveFollowedHostScheme(overrideBg) {
+      if (lastBridgedHostThemeHint === 'light' || lastBridgedHostThemeHint === 'dark') {
+        return { scheme: lastBridgedHostThemeHint, observed: true };
+      }
       if (lastHostThemeHint === 'light' || lastHostThemeHint === 'dark') {
         return { scheme: lastHostThemeHint, observed: true };
       }
@@ -117,6 +121,8 @@
         const resolved = resolveFollowedHostScheme(overrideBg);
         if (resolved.observed) applyObservedHostScheme(resolved.scheme);
         palette = palette.replace(/-dark$/, '') + (resolved.scheme === 'dark' ? '-dark' : '');
+      } else if (palette && palette !== 'host') {
+        lastBridgedHostThemeHint = '';
       }
       try {
         if (isExplicitDarkPalette(palette)) {

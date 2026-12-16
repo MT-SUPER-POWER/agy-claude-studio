@@ -959,9 +959,9 @@
 
   function buildHostThemeBridgeSnapshot() {
     if (!shouldBridgeHostTheme()) return null;
-    if (getEffectivePalette() !== 'host') {
-      const hostTheme = readExplicitHostThemeHint() || detectHostTheme();
-      if (!hostTheme) return null;
+    const resolvedPalette = getEffectivePalette();
+    if (resolvedPalette !== 'host') {
+      const hostTheme = readExplicitHostThemeHint() || (resolvedPalette.endsWith('-dark') ? 'dark' : 'light');
       return {
         hostTheme,
         cssVariables: undefined,
@@ -1097,7 +1097,11 @@
     if (runtime.destroyed) return;
     const html = document.documentElement;
     const nextHostTheme = detectHostTheme();
-    if (html && html.getAttribute('data-ag-cs-host-theme') !== nextHostTheme) {
+    const nextPalette = getEffectivePalette();
+    if (html && (
+      html.getAttribute('data-ag-cs-host-theme') !== nextHostTheme ||
+      html.getAttribute('data-ag-cs-palette') !== nextPalette
+    )) {
       applyRootAttrs();
       return;
     }
