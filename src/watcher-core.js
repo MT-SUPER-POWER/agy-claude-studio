@@ -1,6 +1,7 @@
 // Background CDP watcher controller for Claude Studio (agy-claude-studio).
 const fs = require('fs');
 const path = require('path');
+const cdpMod = require('./cdp');
 const {
   PID_FILE,
   LOCK_FILE,
@@ -17,7 +18,8 @@ const {
   buildInjectExpression,
   buildConfigScriptExpression,
   REMOVE_EXPRESSION,
-} = require('./cdp');
+  createBackendGenerationGuard,
+} = cdpMod;
 const { applyPageScripts, retirePageScripts, handleThoughtTranslateBinding } = require('./inject');
 const {
   createSafeLogger,
@@ -141,7 +143,23 @@ async function startWatchController(options = {}) {
   );
 
   const attached = new Map();
-  const enabled = require('./cdp').createWatcherEnabledReader(options.antigravityConfigPath);
+  const enabled = cdpMod.createWatcherEnabledReader(options.antigravityConfigPath);
+  const generationGuard = options.generationGuard || createBackendGenerationGuard({
+    rootDir: options.rootDir || ROOT_DIR,
+    configPath: CDP_CONFIG_FILE,
+  });
+  let driftLogged = false;
+  function checkGenerationDrift(changedFilename = '') {
+    if (!generationGuard.checkDrift({ changedFilename })) return false;
+    if (!driftLogged) {
+      driftLogged = true;
+      const st = generationGuard.getStatus();
+      logger.log(
+        `[*] 检测到后端版本变更 (${st.reason || 'drift'})，已冻结旧守护进程的配置写入与自动重注入，等待宿主重启`
+      );
+    }
+    return true;
+  }
   const skippedTargets = new Map();
   const idleTracker = createIdleHostTracker({ maxIdleFailures, keepAlive });
   let currentConfig = readConfig();
@@ -170,13 +188,16 @@ async function startWatchController(options = {}) {
   }
 
   async function apply(entry, { refreshOnly = false } = {}) {
+    if (checkGenerationDrift()) {
+      return { status: 'paused', reason: 'backend_drifted' };
+    }
     const res = await applyPageScripts(entry, {
       expr,
       configExpr,
       refreshOnly,
-      enabled: () => !stopped && enabled(),
+      enabled: () => !stopped && !generationGuard.isDrifted() && enabled(),
       buildFreshExpr: () => {
-        expr = require('./cdp').buildInjectExpression(currentConfig);
+        expr = cdpMod.buildInjectExpression(currentConfig);
         return expr;
       },
     });
@@ -207,7 +228,7 @@ async function startWatchController(options = {}) {
       };
 
       let periodicSyncInFlight = false;
-      const trustedSource = require('./cdp').trackBindingSource(session, page);
+      const trustedSource = cdpMod.trackBindingSource(session, page);
       await session.send('Page.enable');
       session.on('Runtime.bindingCalled', async ({ name, payload, executionContextId }) => {
         if (name !== SETTING_BINDING || entry.retired) return;
@@ -219,13 +240,12 @@ async function startWatchController(options = {}) {
           }
           const fileAction = msg?.action === 'fileLinkAction';
           if (fileAction) {
-            await require('./cdp').handleFileMenuBinding({
+            await cdpMod.handleFileMenuBinding({
               msg, session, executionContextId, trustedSource, enabled: () => !entry.retired && enabled(),
             });
             return;
           }
           if (msg?.action === 'usageCacheLoad' || msg?.action === 'usageCacheSave' || msg?.action === 'listLocalConversations') {
-            const cdpMod = require('./cdp');
             await cdpMod.handleUsageCacheBinding({
               msg, session, executionContextId, trustedSource,
               enabled: () => !entry.retired && enabled(),
@@ -233,8 +253,11 @@ async function startWatchController(options = {}) {
             });
             return;
           }
-          const origin = await require('./cdp').captureBindingDocument(session, trustedSource, executionContextId, false);
+          const origin = await cdpMod.captureBindingDocument(session, trustedSource, executionContextId, false);
           if (!origin?.sameWorld() || entry.retired || !enabled()) return;
+          if (checkGenerationDrift()) {
+            return;
+          }
           if (msg && msg.action === 'syncPeriodicElements') {
             const requestId = String(msg.requestId || '');
             if (periodicSyncInFlight) {
@@ -253,12 +276,12 @@ async function startWatchController(options = {}) {
             (async () => {
               try {
                 const periodicSync = require('./periodic-sync.js');
-                const freshCdp = require('./cdp');
-                const dataDir = freshCdp.PLUGIN_DATA_DIR || freshCdp.STATE_DIR;
+                const dataDir = cdpMod.PLUGIN_DATA_DIR || cdpMod.STATE_DIR;
                 const syncRes = await periodicSync.syncAndSavePeriodicElements({
                   pluginDataDir: dataDir,
                   timeoutMs: 25000,
                 });
+                if (checkGenerationDrift()) return;
                 logger.log(
                   `[↻] AI Studio 元素周期表同步完成: ${syncRes.totalElements} 个元素` +
                     (syncRes.newSymbols.length ? ` (新增: ${syncRes.newSymbols.join(', ')})` : '')
@@ -300,6 +323,10 @@ async function startWatchController(options = {}) {
             return;
           }
           if (typeof updateConfigSetting !== 'function') return;
+          if (!generationGuard.canWriteConfig()) {
+            logger.log('[*] 已阻止跨版本配置写入，请重启 Antigravity 后重试');
+            return;
+          }
           const { key, value } = msg;
           if (updateConfigSetting(key, value)) {
             logger.log(`[⚙] 设置已保存: ${key} = ${JSON.stringify(value)}`);
@@ -448,7 +475,7 @@ async function startWatchController(options = {}) {
         }
       }
 
-      if (active) await Promise.all(
+      if (active && !checkGenerationDrift()) await Promise.all(
         pages.filter((p) => !attached.has(p.id) && !skippedTargets.has(p.id)).map(attach)
       );
 
@@ -484,45 +511,45 @@ async function startWatchController(options = {}) {
 
   function triggerHotReload(filename) {
     if (stopped) return;
+    if (checkGenerationDrift(filename)) return;
     clearTimeout(reloadTimer);
     reloadTimer = setTimeout(async () => {
       if (stopped) return;
+      if (checkGenerationDrift(filename)) return;
       const baseChanged = path.basename(String(filename || '')).toLowerCase();
       const isConfigOnly =
         baseChanged === path.basename(CDP_CONFIG_FILE).toLowerCase() ||
         baseChanged === 'periodic-override.json';
       let refreshOnly = false;
       try {
-        delete require.cache[require.resolve('./usage-core.js')];
-        delete require.cache[require.resolve('./cdp')];
-        const freshCdp = require('./cdp');
-        currentConfig = freshCdp.readConfig();
+        currentConfig = cdpMod.readConfig();
         if (isConfigOnly) {
-          const nextCodeHash = freshCdp.computeHash(freshCdp.readRuntimeBundle());
-          const nextCssHash = freshCdp.computeHash(freshCdp.readCss());
+          const nextCodeHash = cdpMod.computeHash(cdpMod.readRuntimeBundle());
+          const nextCssHash = cdpMod.computeHash(cdpMod.readCss());
           if (nextCodeHash === currentCodeHash && nextCssHash === currentCssHash) {
-            configExpr = freshCdp.buildConfigScriptExpression(currentConfig, currentCodeHash);
+            configExpr = cdpMod.buildConfigScriptExpression(currentConfig, currentCodeHash);
             refreshOnly = Boolean(configExpr);
-            if (!refreshOnly) expr = freshCdp.buildInjectExpression(currentConfig);
+            if (!refreshOnly) expr = cdpMod.buildInjectExpression(currentConfig);
           } else {
             currentCodeHash = nextCodeHash;
             currentCssHash = nextCssHash;
-            expr = freshCdp.buildInjectExpression(currentConfig);
-            configExpr = freshCdp.buildConfigScriptExpression(currentConfig, currentCodeHash);
+            expr = cdpMod.buildInjectExpression(currentConfig);
+            configExpr = cdpMod.buildConfigScriptExpression(currentConfig, currentCodeHash);
           }
         } else {
-          currentCodeHash = freshCdp.computeHash(freshCdp.readRuntimeBundle());
-          currentCssHash = freshCdp.computeHash(freshCdp.readCss());
-          expr = freshCdp.buildInjectExpression(currentConfig);
-          configExpr = freshCdp.buildConfigScriptExpression(currentConfig, currentCodeHash);
+          currentCodeHash = cdpMod.computeHash(cdpMod.readRuntimeBundle());
+          currentCssHash = cdpMod.computeHash(cdpMod.readCss());
+          expr = cdpMod.buildInjectExpression(currentConfig);
+          configExpr = cdpMod.buildConfigScriptExpression(currentConfig, currentCodeHash);
         }
       } catch (err) {
         logger.log(`[!] 读取文件失败: ${err.message}`);
         return;
       }
+      if (checkGenerationDrift(filename)) return;
       let n = 0;
       for (const entry of attached.values()) {
-        if (!entry || stopped) continue;
+        if (!entry || stopped || generationGuard.isDrifted()) continue;
         try {
           await apply(entry, { refreshOnly });
           n++;
@@ -530,7 +557,7 @@ async function startWatchController(options = {}) {
           logger.log(`[!] 热更新窗口失败: ${err?.message || err}`);
         }
       }
-      if (!stopped) {
+      if (!stopped && !generationGuard.isDrifted()) {
         logger.log(`[↻] ${filename} 已变更，已${refreshOnly ? '轻量刷新' : '热更新'} ${n} 个窗口`);
       }
     }, 180);
@@ -594,6 +621,8 @@ async function startWatchController(options = {}) {
     getAttachedCount: () => attached.size,
     getLastPort: () => lastPort,
     isStopped: () => stopped,
+    isGenerationDrifted: () => generationGuard.isDrifted(),
+    getGenerationStatus: () => generationGuard.getStatus(),
   };
 }
 

@@ -7,7 +7,31 @@
       return { ...(currentConfig || {}), ...pendingConfigUpdates };
     }
 
+    function handleUpgradeGuardResponse(data) {
+      if (!data || typeof data !== 'object') return false;
+      if (data.reason === 'restart_required' || data.error === 'restart_required') {
+        if (typeof applyUpgradeStatePatch === 'function') {
+          applyUpgradeStatePatch(data.upgradeState || { phase: 'restart_required', restartRequired: true });
+        }
+        renderStaticChrome();
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return true;
+      }
+      if (data.reason === 'update_in_progress' || data.error === 'update_in_progress') {
+        showToast(getT().upgradeInProgressToast || getT().updateRunning, 'err');
+        return true;
+      }
+      return false;
+    }
+
     function applySaveConfigResult(data, toastKey, myEpoch, afterApply) {
+      if (handleUpgradeGuardResponse(data)) {
+        if (myEpoch === configSaveEpoch) {
+          renderForm(currentConfig, { force: true, preserveCompactDraft: toastKey === 'smartRenameMenu' });
+          if (typeof renderPendingRestartState === 'function') renderPendingRestartState();
+        }
+        return;
+      }
       if (data?.config) currentConfig = data.config;
       if (typeof afterApply === 'function') afterApply();
       syncHostThemeAttr();
@@ -24,6 +48,17 @@
     }
 
     function enqueueConfigSave(updates, toastKey, bodyPayload, afterApply, onError) {
+      if (typeof isRestartRequiredState === 'function' && isRestartRequiredState()) {
+        renderForm(currentConfig, { force: true, preserveCompactDraft: toastKey === 'smartRenameMenu' });
+        if (typeof renderPendingRestartState === 'function') renderPendingRestartState();
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return Promise.resolve();
+      }
+      if (typeof isUpgradeUpdatingState === 'function' && isUpgradeUpdatingState()) {
+        renderForm(currentConfig, { force: true, preserveCompactDraft: toastKey === 'smartRenameMenu' });
+        showToast(getT().upgradeInProgressToast || getT().updateRunning, 'err');
+        return Promise.resolve();
+      }
       const myEpoch = ++configSaveEpoch;
       inFlightConfigSaves += 1;
       pendingConfigUpdates = { ...pendingConfigUpdates, ...updates };
@@ -82,6 +117,16 @@
       try {
         const res = await apiFetch('/api/status');
         const st = await res.json();
+        if (st?.upgradeState && typeof applyUpgradeStatePatch === 'function') {
+          applyUpgradeStatePatch(st.upgradeState);
+        }
+        const restartRequired = typeof isRestartRequiredState === 'function' && isRestartRequiredState();
+        if (restartRequired) {
+          lastStatus = { ...(lastStatus || {}), ...st, upgradeState };
+          syncHostThemeAttr();
+          renderStaticChrome();
+          return;
+        }
         lastStatus = st;
         if (inFlightConfigSaves === 0 && startEpoch === configSaveEpoch && st.config) {
           currentConfig = st.config;
@@ -105,12 +150,17 @@
     }
 
     async function postAction(path, labelKey) {
+      if (path === '/api/reinject' && typeof isRestartRequiredState === 'function' && isRestartRequiredState()) {
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return;
+      }
       const btns = document.querySelectorAll('.actions button');
       btns.forEach((b) => (b.disabled = true));
       try {
         const res = await apiFetch(path, {});
         const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Error');
+        if (handleUpgradeGuardResponse(data)) return;
+        if (!res.ok || data?.ok === false) throw new Error(data.error || 'Error');
         const t = getT();
         showToast(t.actionOk(t[labelKey]));
         await refreshStatus();
@@ -119,20 +169,28 @@
         showToast(t.actionFail(t[labelKey], err.message));
       } finally {
         btns.forEach((b) => (b.disabled = false));
+        if (typeof renderPendingRestartState === 'function') renderPendingRestartState();
       }
     }
 
     async function triggerRelaunch() {
-      const btn = document.getElementById('btn-relaunch');
-      if (btn) btn.disabled = true;
+      const btns = [
+        document.getElementById('btn-relaunch'),
+        document.getElementById('btn-restart-relaunch'),
+      ].filter(Boolean);
+      btns.forEach((b) => (b.disabled = true));
       try {
         const res = await apiFetch('/api/relaunch', {});
         const data = await res.json();
+        if (handleUpgradeGuardResponse(data)) {
+          btns.forEach((b) => (b.disabled = false));
+          return;
+        }
         if (!res.ok || !data?.ok) throw new Error(data?.error || 'Error');
         showToast(getT().relaunching);
       } catch (err) {
         showToast(getT().relaunchFail(err.message));
-        if (btn) btn.disabled = false;
+        btns.forEach((b) => (b.disabled = false));
       }
     }
 
@@ -273,10 +331,18 @@
     }
 
     async function checkUpdateSilently({ force = false } = {}) {
+      if (typeof isRestartRequiredState === 'function' && isRestartRequiredState()) return;
       try {
         const res = await apiFetch('/api/check-update', force ? { body: JSON.stringify({ force: true }) } : undefined);
         if (!res.ok) return;
         const data = await res.json();
+        if (data?.upgradeState && typeof applyUpgradeStatePatch === 'function') {
+          applyUpgradeStatePatch(data.upgradeState);
+        }
+        if (data?.restartRequired || (typeof isRestartRequiredState === 'function' && isRestartRequiredState())) {
+          renderStaticChrome();
+          return;
+        }
         if (data?.ok) {
           lastUpdateCheck = data;
           renderUpdateCard();
@@ -287,12 +353,25 @@
     }
 
     async function triggerCheckUpdate() {
+      if (typeof isRestartRequiredState === 'function' && isRestartRequiredState()) {
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return;
+      }
       const btn = document.getElementById('btn-check-update');
       if (btn) btn.disabled = true;
       showToast(getT().updateChecking);
       try {
         const res = await apiFetch('/api/check-update', { body: JSON.stringify({ force: true }) });
         const data = await res.json();
+        if (handleUpgradeGuardResponse(data)) return;
+        if (data?.upgradeState && typeof applyUpgradeStatePatch === 'function') {
+          applyUpgradeStatePatch(data.upgradeState);
+        }
+        if (data?.restartRequired || (typeof isRestartRequiredState === 'function' && isRestartRequiredState())) {
+          renderStaticChrome();
+          showToast(getT().upgradeNeedsRestart);
+          return;
+        }
         const t = getT();
         if (!res.ok || !data?.ok) {
           throw new Error(data?.error || 'Error');
@@ -308,11 +387,16 @@
         showToast(getT().updateFail(err.message));
       } finally {
         if (btn) btn.disabled = false;
+        if (typeof renderPendingRestartState === 'function') renderPendingRestartState();
       }
     }
 
     async function triggerSelfUpdate(confirmedTarget = null) {
       if (isUpgradingNow) return;
+      if (typeof isRestartRequiredState === 'function' && isRestartRequiredState()) {
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return;
+      }
       const t = getT();
       const hasSnap = Boolean(confirmedTarget && typeof confirmedTarget === 'object');
       const canAuto = hasSnap
@@ -349,7 +433,24 @@
           body: JSON.stringify({ targetTag }),
         });
         const data = await res.json();
+        if (data?.upgradeState && typeof applyUpgradeStatePatch === 'function') {
+          applyUpgradeStatePatch(data.upgradeState);
+        }
         if (!res.ok || !data?.ok) {
+          if (data?.incompleteRollback || data?.reason === 'archive_rollback_incomplete') {
+            if (typeof applyUpgradeStatePatch === 'function') {
+              applyUpgradeStatePatch({
+                phase: 'restart_required',
+                restartRequired: true,
+                incompleteRollback: true,
+                reason: 'incomplete_rollback',
+              });
+            }
+            renderStaticChrome();
+            showToast(t.restartBannerIncompleteTitle || t.upgradeNeedsRestart, 'err');
+            return;
+          }
+          if (handleUpgradeGuardResponse(data)) return;
           if (data?.reason === 'dirty_worktree') {
             showToast(t.upgradeDirtyGit);
             try { window.open(releaseUrl, '_blank', 'noopener,noreferrer'); } catch {}
@@ -367,7 +468,17 @@
         }
         const nextVer = data.version || targetVer || '';
         lastUpdateCheck = { hasUpdate: false, currentVersion: nextVer };
-        if (data.reinjectOk === false || data.needsRestart === true) {
+        if (data.reinjectOk === false || data.needsRestart === true || data.upgradeState?.phase === 'restart_required') {
+          if (typeof applyUpgradeStatePatch === 'function') {
+            applyUpgradeStatePatch(data.upgradeState || {
+              phase: 'restart_required',
+              restartRequired: true,
+              installedVersion: nextVer,
+              backendChanged: Boolean(data.backendChanged),
+              reinjectOk: data.reinjectOk,
+            });
+          }
+          renderStaticChrome();
           showToast(t.upgradeNeedsRestart);
           await refreshStatus();
           return;
@@ -387,6 +498,7 @@
         isUpgradingNow = false;
         if (btn) btn.disabled = false;
         renderHeaderUpgradePill();
+        if (typeof renderPendingRestartState === 'function') renderPendingRestartState();
       }
     }
 
@@ -559,6 +671,7 @@
     });
 
     document.getElementById('btn-relaunch').addEventListener('click', triggerRelaunch);
+    document.getElementById('btn-restart-relaunch')?.addEventListener('click', triggerRelaunch);
     document.getElementById('btn-check-update').addEventListener('click', triggerCheckUpdate);
     document.getElementById('btn-self-update').addEventListener('click', handleUpgradeTrigger);
     document.getElementById('chk-receive-prerelease')?.addEventListener('change', async (ev) => {
@@ -592,11 +705,16 @@
     });
     resetConfirm.addEventListener('click', async () => {
       if (resetPrompt.hidden || resetPending) return;
+      if (typeof isRestartRequiredState === 'function' && isRestartRequiredState()) {
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return;
+      }
       resetPending = resetCancel.disabled = resetConfirm.disabled = true;
       const t = getT();
       try {
         const res = await apiFetch('/api/reset');
         const data = await res.json();
+        if (handleUpgradeGuardResponse(data)) return;
         if (!res.ok || data?.ok !== true) throw new Error(data?.error || 'Error');
         currentConfig = data.config;
       } catch (err) {
@@ -604,6 +722,7 @@
         return;
       } finally {
         resetPending = resetCancel.disabled = resetConfirm.disabled = false;
+        if (typeof renderPendingRestartState === 'function') renderPendingRestartState();
       }
       setResetPrompt(false, false);
       const cleared = resetStudioUiPreferences();

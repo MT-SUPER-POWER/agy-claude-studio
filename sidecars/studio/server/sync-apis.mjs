@@ -41,13 +41,20 @@ async function syncPeriodicElementsApi({
   fetchFn = typeof fetch === 'function' ? fetch : null,
   pluginDataDir = cdp.PLUGIN_DATA_DIR || cdp.STATE_DIR,
   reinjectFn = () => injectOnce({ log: () => {} }),
+  canCommit = null,
 } = {}) {
+  if (typeof canCommit === 'function' && !canCommit()) {
+    return { ok: false, error: 'restart_required', reason: 'restart_required' };
+  }
   try {
     const syncRes = await periodicSync.syncAndSavePeriodicElements({
       pluginDataDir,
       fetchFn,
       timeoutMs: 25000,
     });
+    if (typeof canCommit === 'function' && !canCommit()) {
+      return { ok: false, error: 'restart_required', reason: 'restart_required' };
+    }
     try {
       await reinjectFn();
     } catch {}
@@ -71,9 +78,16 @@ async function syncI18nCompatWhitelist({
   fetchFn = typeof fetch === 'function' ? fetch : null,
   pluginDataDir = cdp.PLUGIN_DATA_DIR,
   reinjectFn = () => injectOnce({ log: () => {} }),
+  canCommit = null,
 } = {}) {
+  if (typeof canCommit === 'function' && !canCommit()) {
+    return { ok: false, error: 'restart_required', reason: 'restart_required' };
+  }
   try {
     const syncRes = await cdp.syncRemoteI18nCompat({ fetchFn, pluginDataDir });
+    if (typeof canCommit === 'function' && !canCommit()) {
+      return { ok: false, error: 'restart_required', reason: 'restart_required' };
+    }
     try {
       await reinjectFn();
     } catch {}
@@ -106,7 +120,11 @@ async function syncI18nPackApi({
   fetchFn = typeof fetch === 'function' ? fetch : null,
   pluginDataDir = cdp.PLUGIN_DATA_DIR || cdp.STATE_DIR,
   reinjectFn = () => injectOnce({ log: () => {} }),
+  canCommit = null,
 } = {}) {
+  if (typeof canCommit === 'function' && !canCommit()) {
+    return { ok: false, error: 'restart_required', reason: 'restart_required' };
+  }
   const cfg = cdp.readConfig();
   const targetLang = lang || cfg.language || 'zh-CN';
   const norm = i18nSync.normalizePackLang(targetLang);
@@ -124,6 +142,9 @@ async function syncI18nPackApi({
       fetchFn,
       userAgent: `agy-claude-studio/${cdp.PLUGIN_VERSION}`,
     });
+    if (typeof canCommit === 'function' && !canCommit()) {
+      return { ok: false, error: 'restart_required', reason: 'restart_required' };
+    }
     remoteLocaleManifestCache.recordSuccess(syncRes.remoteManifest);
     try {
       await reinjectFn();
@@ -153,7 +174,11 @@ async function resetI18nPackApi({
   lang,
   pluginDataDir = cdp.PLUGIN_DATA_DIR || cdp.STATE_DIR,
   reinjectFn = () => injectOnce({ log: () => {} }),
+  canCommit = null,
 } = {}) {
+  if (typeof canCommit === 'function' && !canCommit()) {
+    return { ok: false, error: 'restart_required', reason: 'restart_required' };
+  }
   const cfg = cdp.readConfig();
   const targetLang = lang || cfg.language || 'zh-CN';
   const norm = i18nSync.normalizePackLang(targetLang);
@@ -163,6 +188,9 @@ async function resetI18nPackApi({
     if (updateConfigSetting('language', 'zh-CN')) {
       switchedToLang = 'zh-CN';
     }
+  }
+  if (typeof canCommit === 'function' && !canCommit()) {
+    return { ok: false, error: 'restart_required', reason: 'restart_required' };
   }
   try {
     await reinjectFn();

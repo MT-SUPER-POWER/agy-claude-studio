@@ -10,7 +10,7 @@
 //   Options: --exit-on-host-close, --startup-grace <sec> (default 90s), --poll-ms <ms>, --replace
 const fs = require('fs');
 const path = require('path');
-let cdpApi = require('./cdp');
+const cdpApi = require('./cdp');
 const {
   PID_FILE,
   CONFIG_FILE,
@@ -94,12 +94,8 @@ async function handleThoughtTranslateBinding(session, msg, trustedSource, execut
     const cfg = host.readConfig();
     if (!host.isThoughtTranslateAllowed(cfg)) return reply({ ok: false, error: 'thought_translate_disabled' });
     if (!await reply({ ack: true })) return;
-    const aiCorePath = require.resolve('./ai-translate-core.js');
-    const mtime = fs.statSync(aiCorePath).mtimeMs;
-    if (globalThis.__agCsAiCoreMtime && globalThis.__agCsAiCoreMtime !== mtime) delete require.cache[aiCorePath];
-    globalThis.__agCsAiCoreMtime = mtime;
     // Only accept translation input from the host. Ignore any renderer-supplied endpoint or key.
-    const result = await require(aiCorePath).translateText({
+    const result = await require('./ai-translate-core.js').translateText({
       text: typeof msg.text === 'string' ? msg.text.slice(0, 12000) : '',
       targetLang: typeof msg.targetLang === 'string' && msg.targetLang.trim()
         ? msg.targetLang.trim().slice(0, 32) : cfg.language || 'zh-CN',
@@ -520,6 +516,22 @@ async function watch({
 
   const attached = new Map();
   const enabled = cdpApi.createWatcherEnabledReader();
+  const generationGuard = cdpApi.createBackendGenerationGuard({
+    rootDir: ROOT_DIR,
+    configPath: CONFIG_FILE,
+  });
+  let driftLogged = false;
+  function checkGenerationDrift(changedFilename = '') {
+    if (!generationGuard.checkDrift({ changedFilename })) return false;
+    if (!driftLogged) {
+      driftLogged = true;
+      const st = generationGuard.getStatus();
+      log(
+        `[*] 检测到后端版本变更 (${st.reason || 'drift'})，已冻结旧守护进程的配置写入与自动重注入，等待宿主重启`
+      );
+    }
+    return true;
+  }
   let currentConfig = cdpApi.readConfig();
   let currentCodeHash = cdpApi.computeHash(cdpApi.readRuntimeBundle());
   let currentCssHash = cdpApi.computeHash(cdpApi.readCss());
@@ -591,10 +603,13 @@ async function watch({
   }
 
   async function apply(entry, opts = {}) {
+    if (checkGenerationDrift()) {
+      return { status: 'paused', reason: 'backend_drifted' };
+    }
     const res = await applyPageScripts(entry, {
       expr,
       configExpr,
-      enabled,
+      enabled: () => !shuttingDown && !generationGuard.isDrifted() && enabled(),
       refreshOnly: opts.refreshOnly,
       buildFreshExpr: () => {
         expr = cdpApi.buildInjectExpression(currentConfig);
@@ -645,6 +660,7 @@ async function watch({
           }
           const origin = await cdpApi.captureBindingDocument(session, trustedSource, executionContextId, false);
           if (!origin?.sameWorld() || entry.retired || !enabled()) return;
+          if (checkGenerationDrift()) return;
           if (msg && msg.action === 'syncPeriodicElements') {
             const requestId = String(msg.requestId || '');
             if (periodicSyncInFlight) return;
@@ -657,11 +673,12 @@ async function watch({
                   pluginDataDir: dataDir,
                   timeoutMs: 25000,
                 });
+                if (checkGenerationDrift()) return;
                 log(`[↻] AI Studio 元素周期表同步完成: ${syncRes.totalElements} 个元素`);
                 configExpr = cdpApi.buildConfigScriptExpression(currentConfig, currentCodeHash);
                 if (!configExpr) expr = cdpApi.buildInjectExpression(currentConfig);
                 for (const item of attached.values()) {
-                  if (item) await apply(item, { refreshOnly: true }).catch(() => {});
+                  if (item && !generationGuard.isDrifted()) await apply(item, { refreshOnly: true }).catch(() => {});
                 }
                 if (!session.closed) {
                   await origin
@@ -699,6 +716,10 @@ async function watch({
             return;
           }
           const { key, value } = msg;
+          if (!generationGuard.canWriteConfig()) {
+            log('[*] 已阻止跨版本配置写入，请重启 Antigravity 后重试');
+            return;
+          }
           if (cdpApi.updateConfigSetting(key, value)) {
             currentConfig = cdpApi.readConfig();
             log(`[⚙] 设置已保存: ${key} = ${JSON.stringify(value)}`);
@@ -770,7 +791,7 @@ async function watch({
           log(`[+] 连接到调试端口 ${port}`);
           lastPort = port;
         }
-        if (active) await Promise.all(pages.filter((p) => !attached.has(p.id)).map(attach));
+        if (active && !checkGenerationDrift()) await Promise.all(pages.filter((p) => !attached.has(p.id)).map(attach));
       } else {
         consecutivePortFailures++;
         if (consecutivePortFailures >= 3 && (attached.size > 0 || lastPort !== null)) {
@@ -855,13 +876,12 @@ async function watch({
 
   watcher = fs.watch(__dirname, { recursive: true }, (_, filename) => {
     if (!filename || !/\.(css|js|json)$/i.test(filename) || filename.startsWith('.')) return;
+    if (checkGenerationDrift(filename)) return;
     clearTimeout(reloadTimer);
     reloadTimer = setTimeout(async () => {
+      if (shuttingDown || checkGenerationDrift(filename)) return;
       let refreshOnly = false;
       try {
-        delete require.cache[require.resolve('./usage-core.js')];
-        delete require.cache[require.resolve('./cdp')];
-        cdpApi = require('./cdp');
         currentConfig = cdpApi.readConfig();
         const nextCodeHash = cdpApi.computeHash(cdpApi.readRuntimeBundle());
         const nextCssHash = cdpApi.computeHash(cdpApi.readCss());
@@ -878,9 +898,10 @@ async function watch({
         log(`[!] 读取文件失败: ${err.message}`);
         return;
       }
+      if (shuttingDown || checkGenerationDrift(filename)) return;
       let n = 0;
       for (const entry of attached.values()) {
-        if (!entry) continue;
+        if (!entry || shuttingDown || generationGuard.isDrifted()) continue;
         try {
           await apply(entry, { refreshOnly });
           n++;
@@ -888,7 +909,9 @@ async function watch({
           log(`[!] 热更新窗口失败: ${err?.message || err}`);
         }
       }
-      log(`[↻] ${filename} 已变更，已热更新 ${n} 个窗口${refreshOnly ? '（轻量配置同步）' : ''}`);
+      if (!shuttingDown && !generationGuard.isDrifted()) {
+        log(`[↻] ${filename} 已变更，已热更新 ${n} 个窗口${refreshOnly ? '（轻量配置同步）' : ''}`);
+      }
     }, 180);
   });
 

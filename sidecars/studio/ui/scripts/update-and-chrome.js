@@ -357,7 +357,7 @@
     }
 
     function openUpgradeNotesModal() {
-      if (isUpgradingNow) return;
+      if (isUpgradingNow || (typeof isRestartRequiredState === 'function' && isRestartRequiredState())) return;
       const modal = document.getElementById('upgrade-notes-modal');
       if (!modal) {
         if (typeof triggerSelfUpdate === 'function') void triggerSelfUpdate();
@@ -503,11 +503,86 @@
       renderHeaderUpgradePill({ syncHost: changed && next });
     }
 
+    function renderPendingRestartState() {
+      const t = getT();
+      const restartRequired = typeof isRestartRequiredState === 'function' && isRestartRequiredState();
+      const shell = document.querySelector?.('.studio-shell');
+      if (shell && typeof shell.setAttribute === 'function') {
+        if (restartRequired) shell.setAttribute('data-restart-locked', '1');
+        else shell.removeAttribute?.('data-restart-locked');
+      }
+      const banner = document.getElementById('restart-banner');
+      if (banner) {
+        banner.hidden = !restartRequired;
+        if (restartRequired) {
+          const incomplete = Boolean(upgradeState?.incompleteRollback);
+          const nextVer = String(upgradeState?.installedVersion || lastStatus?.installedVersion || '').replace(/^v/i, '');
+          const titleEl = document.getElementById('restart-banner-title');
+          const descEl = document.getElementById('restart-banner-desc');
+          const btnEl = document.getElementById('btn-restart-relaunch');
+          if (titleEl) {
+            titleEl.textContent = incomplete
+              ? (t.restartBannerIncompleteTitle || t.upgradeNeedsRestart)
+              : (typeof t.restartBannerTitle === 'function' ? t.restartBannerTitle(nextVer) : t.upgradeNeedsRestart);
+          }
+          if (descEl) {
+            descEl.textContent = incomplete
+              ? (t.restartBannerIncompleteDesc || t.upgradeNeedsRestart)
+              : (t.restartBannerDesc || t.upgradeNeedsRestart);
+          }
+          if (btnEl) {
+            btnEl.textContent = t.btnRestartHost || t.btnRelaunch || 'Restart Antigravity';
+            btnEl.hidden = lastStatus?.cdp?.canRelaunch === false;
+          }
+        }
+      }
+      if (restartRequired) {
+        closeUpgradeNotesModal('cancel');
+      }
+      const lockIds = [
+        'btn-reinject',
+        'btn-reset',
+        'btn-reset-confirm',
+        'btn-self-update',
+        'btn-check-update',
+        'btn-sync-compat',
+        'btn-sync-i18n-pack',
+        'btn-reset-i18n-pack',
+        'btn-notify-save',
+        'ov-notify-toggle',
+        'ov-notify-min-duration',
+        'btn-script-add',
+        'btn-script-save',
+        'chk-receive-prerelease',
+      ];
+      for (const id of lockIds) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        if (restartRequired) {
+          el.disabled = true;
+          el.setAttribute?.('aria-disabled', 'true');
+        } else if (el.getAttribute?.('aria-disabled') === 'true') {
+          el.removeAttribute?.('aria-disabled');
+        }
+      }
+      if (restartRequired) {
+        for (const containerId of ['sections', 'notify-section-body']) {
+          const box = document.getElementById(containerId);
+          if (!box || typeof box.querySelectorAll !== 'function') continue;
+          for (const ctrl of box.querySelectorAll('input, select, textarea, button.sub-seg-btn, button.custom-select-trigger, button.compact-preset-save, button.smart-rename-save')) {
+            ctrl.disabled = true;
+            ctrl.setAttribute?.('aria-disabled', 'true');
+          }
+        }
+      }
+    }
+
     function renderHeaderUpgradePill({ syncHost = true } = {}) {
       const t = getT();
       const pill = document.getElementById('btn-header-upgrade');
-      const hasUpdate = Boolean(lastUpdateCheck?.hasUpdate && lastUpdateCheck?.latestVersion);
-      const visible = hasUpdate || isUpgradingNow;
+      const restartRequired = typeof isRestartRequiredState === 'function' && isRestartRequiredState();
+      const hasUpdate = !restartRequired && Boolean(lastUpdateCheck?.hasUpdate && lastUpdateCheck?.latestVersion);
+      const visible = !restartRequired && (hasUpdate || isUpgradingNow);
       const text = isUpgradingNow
         ? t.upgradeRunning
         : hasUpdate
@@ -551,12 +626,17 @@
         lang === 'zh-CN' ? '版本更新' : (lang === 'zh-TW' || lang === 'yue') ? '版本更新' : lang === 'ja' ? 'アップデート' : 'Updates & Sync'
       );
       const verStr = `v${lastStatus?.version || '2.2.3'}`;
+      const restartRequired = typeof isRestartRequiredState === 'function' && isRestartRequiredState();
+      const installedVer = String(upgradeState?.installedVersion || lastStatus?.installedVersion || '').replace(/^v/i, '');
       const badgeEl = document.getElementById('update-section-badge');
       if (badgeEl) {
-        badgeEl.textContent = lastUpdateCheck?.hasUpdate
+        badgeEl.textContent = restartRequired
+          ? (t.pendingRestartShort || '待重启')
+          : lastUpdateCheck?.hasUpdate
           ? `v${lastUpdateCheck.latestVersion}${lastUpdateCheck.isPrerelease ? ' · Beta' : ''}`
           : verStr;
-        badgeEl.classList.toggle('is-compat', Boolean(lastUpdateCheck?.hasUpdate));
+        badgeEl.classList.toggle('is-compat', !restartRequired && Boolean(lastUpdateCheck?.hasUpdate));
+        badgeEl.classList.toggle('is-warn', restartRequired);
       }
 
       const preTitleEl = document.getElementById('prerelease-meta-title');
@@ -665,7 +745,12 @@
       const gitTag = isGit ? ' (Git)' : '';
       if (verSub) {
         verSub.classList.remove('is-available');
-        if (lastUpdateCheck?.hasUpdate) {
+        if (restartRequired) {
+          verSub.textContent = typeof t.restartBannerTitle === 'function'
+            ? t.restartBannerTitle(installedVer)
+            : t.upgradeNeedsRestart;
+          if (selfBtn) selfBtn.style.display = 'none';
+        } else if (lastUpdateCheck?.hasUpdate) {
           verSub.classList.add('is-available');
           const url = resolveSafeReleaseUrl(lastUpdateCheck.releaseUrl || lastStatus?.update?.releaseUrl);
           verSub.innerHTML = '';
@@ -732,15 +817,19 @@
       const relaunchBtn = document.getElementById('btn-relaunch');
       if (lastStatus) {
         const st = lastStatus;
+        const restartRequired = typeof isRestartRequiredState === 'function' && isRestartRequiredState();
         const pill = document.getElementById('status-pill');
         const dot = document.getElementById('status-dot');
         const txt = document.getElementById('status-text');
         const meta = document.getElementById('meta-line');
         const hasCdp = Boolean(st.cdp && st.cdp.port && st.cdp.pageCount > 0);
         const winCount = Number(st.cdp?.windowCount) > 0 ? st.cdp.windowCount : st.cdp?.pageCount;
-        dot.classList.toggle('ok', hasCdp);
-        pill.classList.toggle('is-ok', hasCdp);
-        if (hasCdp) {
+        dot.classList.toggle('ok', !restartRequired && hasCdp);
+        pill.classList.toggle('is-ok', !restartRequired && hasCdp);
+        if (restartRequired) {
+          txt.textContent = t.pendingRestartShort || '待重启';
+          pill.title = txt.textContent;
+        } else if (hasCdp) {
           const fullConnected = t.connected(st.cdp.port, winCount);
           const sepIdx = fullConnected.indexOf(' · ');
           if (sepIdx > 0) {
@@ -760,7 +849,14 @@
           pill.title = txt.textContent;
         }
         const verStr = `v${st.version || '2.2.1'}`;
-        const watcherStr = st.watcher?.alive ? t.watcherOn(st.watcher.pid) : t.watcherOff;
+        const installedVer = String(upgradeState?.installedVersion || st.installedVersion || '').replace(/^v/i, '');
+        const watcherStr = restartRequired
+          ? (installedVer && installedVer !== String(st.version || '').replace(/^v/i, '')
+              ? `→ v${installedVer}`
+              : (t.pendingRestartShort || '待重启'))
+          : st.watcher?.alive
+          ? t.watcherOn(st.watcher.pid)
+          : t.watcherOff;
         meta.textContent = '';
         const verSpan = document.createElement('span');
         verSpan.textContent = verStr;
@@ -769,7 +865,7 @@
         metaDetailSpan.textContent = ` · ${watcherStr}`;
         meta.append(verSpan, metaDetailSpan);
         meta.title = `${verStr} · ${watcherStr}`;
-        const showBanner = Boolean(st.cdp?.needsCdpRestart);
+        const showBanner = !restartRequired && Boolean(st.cdp?.needsCdpRestart);
         document.getElementById('cdp-banner').classList.toggle('show', showBanner);
         if (metaBanner) {
           if (showBanner && st.launcher?.checked && !isMacSigned) {
@@ -791,6 +887,7 @@
       }
       renderOverviewNotifyCard();
       renderUpdateCard();
+      renderPendingRestartState();
       if (typeof renderConversationInspector === 'function') renderConversationInspector();
       if (typeof renderLiveTasksCard === 'function') renderLiveTasksCard();
       if (typeof renderScriptsCard === 'function') renderScriptsCard();

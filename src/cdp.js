@@ -473,7 +473,48 @@ function isThoughtTranslateAllowed(cfg) {
   return cfg?.thoughtTranslate !== false;
 }
 
+function isFutureConfigSchema(raw) {
+  return Boolean(
+    raw &&
+    typeof raw === 'object' &&
+    !Array.isArray(raw) &&
+    Number.isInteger(raw.configSchemaVersion) &&
+    raw.configSchemaVersion > CURRENT_CONFIG_SCHEMA_VERSION
+  );
+}
+
+function readRawConfigObject(configPath = CONFIG_FILE) {
+  try {
+    const parsed = parseJsonText(fs.readFileSync(configPath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+const LEGACY_MIGRATED_CONFIG_KEYS = new Set([
+  'sidebarGlass',
+  'pinUsageMonitorPane',
+  'usageMonitorCompat',
+  'paletteEnabled',
+]);
+
+function extractUnknownConfigKeys(raw, { excludeLegacy = false } = {}) {
+  const extras = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return extras;
+  for (const [k, v] of Object.entries(raw)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (Object.prototype.hasOwnProperty.call(DEFAULT_CONFIG, k)) continue;
+    if (excludeLegacy && LEGACY_MIGRATED_CONFIG_KEYS.has(k)) continue;
+    extras[k] = v;
+  }
+  return extras;
+}
+
 function upgradePersistedConfig(raw) {
+  if (isFutureConfigSchema(raw)) {
+    return { config: sanitizeConfig(raw), migrated: false, futureSchema: true };
+  }
   const prevSchema =
     raw && typeof raw === 'object' && Number.isInteger(raw.configSchemaVersion)
       ? raw.configSchemaVersion
@@ -513,7 +554,7 @@ function upgradePersistedConfig(raw) {
     config.configSchemaVersion = CURRENT_CONFIG_SCHEMA_VERSION;
     migrated = true;
   }
-  return { config, migrated };
+  return { config, migrated, futureSchema: false };
 }
 
 function parseI18nCompatJson(raw) {
@@ -690,10 +731,14 @@ function readConfig(configPath = CONFIG_FILE) {
   }
   try {
     const raw = parseJsonText(fs.readFileSync(configPath, 'utf8'));
-    const { config, migrated } = upgradePersistedConfig(raw);
-    if (migrated) {
+    const { config, migrated, futureSchema } = upgradePersistedConfig(raw);
+    if (migrated && !futureSchema) {
       try {
-        atomicWriteFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
+        const persisted = {
+          ...extractUnknownConfigKeys(raw, { excludeLegacy: true }),
+          ...config,
+        };
+        atomicWriteFileSync(configPath, JSON.stringify(persisted, null, 2) + '\n');
       } catch {
         // Best-effort persistence when configPath is read-only
       }
@@ -725,10 +770,155 @@ function updateConfigSetting(key, value, configPath = CONFIG_FILE) {
   if (path.resolve(configPath) === path.resolve(CONFIG_FILE)) {
     ensureMigratedPluginConfig();
   }
+  const raw = readRawConfigObject(configPath);
+  if (isFutureConfigSchema(raw)) return false;
   backupCorruptConfig(configPath);
-  const next = { ...readConfig(configPath), [key]: value };
+  const unknownExtras = extractUnknownConfigKeys(raw);
+  const next = { ...unknownExtras, ...readConfig(configPath), [key]: value };
   writeFileAtomic(configPath, JSON.stringify(next, null, 2) + '\n');
   return true;
+}
+
+function resetConfigFile(configPath = CONFIG_FILE) {
+  const raw = readRawConfigObject(configPath);
+  if (isFutureConfigSchema(raw)) {
+    return { ok: false, reason: 'future_config_schema' };
+  }
+  atomicWriteFileSync(configPath, JSON.stringify(DEFAULT_CONFIG, null, 2) + '\n');
+  return { ok: true, config: readConfig(configPath) };
+}
+
+const BACKEND_GENERATION_FILES = Object.freeze([
+  'src/cdp.js',
+  'src/inject.js',
+  'src/watcher-core.js',
+  'src/lifecycle.js',
+  'src/usage-core.js',
+  'src/ui-runtime.js',
+  'src/remove.js',
+  'plugin/mcp-host.js',
+]);
+
+function readManifestVersionSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = parseJsonText(fs.readFileSync(filePath, 'utf8'));
+    return typeof parsed?.version === 'string' && parsed.version.trim() ? parsed.version.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+const crypto = require('crypto');
+
+function hashFileContentSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function createBackendGenerationGuard({
+  rootDir = ROOT_DIR,
+  startupVersion = PLUGIN_VERSION,
+  configPath = CONFIG_FILE,
+} = {}) {
+  const resolvedRoot = path.resolve(rootDir);
+  const pkgPath = path.join(resolvedRoot, 'package.json');
+  const pluginPath = path.join(resolvedRoot, 'plugin.json');
+  const startupPkgVersion = readManifestVersionSafe(pkgPath);
+  const startupPluginVersion = readManifestVersionSafe(pluginPath);
+  const startupFileHashes = new Map();
+  for (const rel of BACKEND_GENERATION_FILES) {
+    const abs = path.join(resolvedRoot, rel);
+    const hash = hashFileContentSafe(abs);
+    if (hash !== null) startupFileHashes.set(rel, hash);
+  }
+  const knownSrcParts = new Set([
+    ...RUNTIME_PARTS.map((p) => String(p).replace(/\\/g, '/').toLowerCase()),
+    ...STYLE_PARTS.map((p) => String(p).replace(/\\/g, '/').toLowerCase()),
+  ]);
+
+  let drifted = false;
+  let driftReason = '';
+  let detectedVersion = startupPkgVersion || startupPluginVersion || startupVersion;
+
+  function markDrifted(reason, nextVer = null) {
+    if (!drifted) {
+      drifted = true;
+      driftReason = reason;
+    }
+    if (nextVer) detectedVersion = nextVer;
+    return true;
+  }
+
+  function checkDrift({ changedFilename = '' } = {}) {
+    if (drifted) return true;
+
+    const curPkgVer = readManifestVersionSafe(pkgPath);
+    if (curPkgVer !== null && ((startupPkgVersion !== null && curPkgVer !== startupPkgVersion) || (startupPkgVersion === null && curPkgVer !== startupVersion))) {
+      return markDrifted('version_changed', curPkgVer);
+    }
+    const curPluginVer = readManifestVersionSafe(pluginPath);
+    if (curPluginVer !== null && ((startupPluginVersion !== null && curPluginVer !== startupPluginVersion) || (startupPluginVersion === null && curPluginVer !== startupVersion))) {
+      return markDrifted('version_changed', curPluginVer);
+    }
+
+    const normChanged = String(changedFilename || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (normChanged) {
+      const lower = normChanged.toLowerCase();
+      const srcRel = lower.startsWith('src/') ? lower.slice(4) : lower;
+      if (/^(?:runtime\/[^/]+\.js|styles\/[^/]+\.css)$/.test(srcRel)) {
+        const absPart = path.join(resolvedRoot, 'src', srcRel);
+        if (!knownSrcParts.has(srcRel) || !fs.existsSync(absPart)) {
+          return markDrifted('runtime_manifest_changed');
+        }
+      }
+      const matchedBackend = BACKEND_GENERATION_FILES.find((rel) => {
+        const relLower = rel.toLowerCase();
+        return relLower === lower || relLower === `src/${lower}`;
+      });
+      if (matchedBackend) {
+        const prevHash = startupFileHashes.get(matchedBackend) ?? null;
+        const curHash = hashFileContentSafe(path.join(resolvedRoot, matchedBackend));
+        if (curHash !== prevHash) {
+          return markDrifted('backend_file_changed');
+        }
+      }
+    }
+
+    for (const [rel, prevHash] of startupFileHashes.entries()) {
+      const curHash = hashFileContentSafe(path.join(resolvedRoot, rel));
+      if (curHash !== prevHash) {
+        return markDrifted('backend_file_changed');
+      }
+    }
+
+    return false;
+  }
+
+  function canWriteConfig(targetConfigPath = configPath) {
+    if (checkDrift()) return false;
+    const raw = readRawConfigObject(targetConfigPath);
+    if (isFutureConfigSchema(raw)) {
+      return false;
+    }
+    return true;
+  }
+
+  return {
+    checkDrift,
+    canWriteConfig,
+    isDrifted: () => drifted,
+    getStatus: () => ({
+      drifted,
+      reason: driftReason,
+      startupVersion: startupPkgVersion || startupPluginVersion || startupVersion,
+      detectedVersion,
+    }),
+  };
 }
 
 const LOOPBACK_NO_PROXY_ENTRIES = ['localhost', '127.0.0.1', '::1', '[::1]'];
@@ -3342,10 +3532,14 @@ module.exports = {
   isAllFeaturesDisabled,
   sanitizeConfig,
   isThoughtTranslateAllowed,
+  isFutureConfigSchema,
+  readRawConfigObject,
   upgradePersistedConfig,
   ensureMigratedPluginConfig,
   readConfig,
   updateConfigSetting,
+  resetConfigFile,
+  createBackendGenerationGuard,
   resolvePortCandidates,
   readActivePorts,
   readPort,
