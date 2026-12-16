@@ -21,10 +21,10 @@ description: >-
 调用 `ask_question` 向用户呈现 3 个简洁问题（如果用户用英文/日文沟通，对应切换提问语言）：
 
 1. **外观与质感（单选，5 套对称亮暗配色）**：
-   - `(Recommended) Claude 暖灰（浅色）+ 毛玻璃质感` → `palette: "claude"`, `glassEffect: true`, `homeLayout: "studio"`
-   - `Claude 暖灰（深色）+ 毛玻璃质感` → `palette: "claude-dark"`, `glassEffect: true`, `homeLayout: "studio"`
-   - `黑曜石（浅色）+ 毛玻璃质感` → `palette: "obsidian"`, `glassEffect: true`, `homeLayout: "studio"`
-   - `黑曜石（深色）+ 毛玻璃质感` → `palette: "obsidian-dark"`, `glassEffect: true`, `homeLayout: "studio"`
+   - `(Recommended) Claude 暖灰（浅色）+ 毛玻璃质感` → `palette: "claude"`, `paletteFollowSystem: false`, `glassEffect: true`, `homeLayout: "studio"`
+   - `Claude 暖灰（深色）+ 毛玻璃质感` → `palette: "claude-dark"`, `paletteFollowSystem: false`, `glassEffect: true`, `homeLayout: "studio"`
+   - `黑曜石（浅色）+ 毛玻璃质感` → `palette: "obsidian"`, `paletteFollowSystem: false`, `glassEffect: true`, `homeLayout: "studio"`
+   - `黑曜石（深色）+ 毛玻璃质感` → `palette: "obsidian-dark"`, `paletteFollowSystem: false`, `glassEffect: true`, `homeLayout: "studio"`
    - `保留 Antigravity 官方原色（只用汉化与效率功能）` → `palette: "host"`, `glassEffect: false`, `homeLayout: "off"`
 2. **界面语言与翻译（单选，简中/英文内置，繁中/粤语/日语按需从云端下载）**：
    - `(Recommended) 简体中文 + 技能与插件市场一键翻译` → `language: "zh-CN"`, `pluginPageTranslate: true`

@@ -206,6 +206,8 @@
     el: null,
     headEl: null,
     badgeEl: null,
+    upgradeBtn: null,
+    upgradeState: { visible: false, text: '', title: '', disabled: false },
     collapseBtn: null,
     expandBtn: null,
     expandLabelEl: null,
@@ -527,10 +529,13 @@
   function releaseDockedStudioSlot({ keepHidden = false } = {}) {
     releaseDockWidth();
     if (pinnedDock.iframeEl) {
+      syncDockedUpgradePillHost(pinnedDock.iframeEl, false, { force: true });
+      detachUpgradeSyncIframe(pinnedDock.iframeEl);
       detachConvoSyncIframe(pinnedDock.iframeEl);
       detachThemeSyncIframe(pinnedDock.iframeEl);
       pinnedDock.iframeEl = null;
     }
+    resetDockedUpgradeState();
     if (pinnedDock.slotEl) {
       try {
         pinnedDock.slotEl.removeAttribute('data-ag-cs-docked-slot');
@@ -959,9 +964,9 @@
 
   function buildHostThemeBridgeSnapshot() {
     if (!shouldBridgeHostTheme()) return null;
-    if (getEffectivePalette() !== 'host') {
-      const hostTheme = readExplicitHostThemeHint() || detectHostTheme();
-      if (!hostTheme) return null;
+    const resolvedPalette = getEffectivePalette();
+    if (resolvedPalette !== 'host') {
+      const hostTheme = readExplicitHostThemeHint() || (resolvedPalette.endsWith('-dark') ? 'dark' : 'light');
       return {
         hostTheme,
         cssVariables: undefined,
@@ -1097,7 +1102,11 @@
     if (runtime.destroyed) return;
     const html = document.documentElement;
     const nextHostTheme = detectHostTheme();
-    if (html && html.getAttribute('data-ag-cs-host-theme') !== nextHostTheme) {
+    const nextPalette = getEffectivePalette();
+    if (html && (
+      html.getAttribute('data-ag-cs-host-theme') !== nextHostTheme ||
+      html.getAttribute('data-ag-cs-palette') !== nextPalette
+    )) {
       applyRootAttrs();
       return;
     }
@@ -1277,11 +1286,90 @@
     }
   }
 
+  function resetDockedUpgradeState() {
+    pinnedDock.upgradeState = { visible: false, text: '', title: '', disabled: false };
+    if (pinnedDock.upgradeBtn) {
+      pinnedDock.upgradeBtn.hidden = true;
+      pinnedDock.upgradeBtn.textContent = '';
+      pinnedDock.upgradeBtn.title = '';
+      pinnedDock.upgradeBtn.disabled = false;
+    }
+  }
+
+  function detachUpgradeSyncIframe(iframe) {
+    if (!iframe) return;
+    if (iframe._agCsUpgradeLoadHandler && typeof iframe.removeEventListener === 'function') {
+      try { iframe.removeEventListener('load', iframe._agCsUpgradeLoadHandler); } catch {}
+    }
+    iframe._agCsUpgradeLoadHandler = null;
+    iframe._agCsUpgradePillHosted = null;
+  }
+
+  function applyDockedUpgradePillState() {
+    const btn = pinnedDock.upgradeBtn;
+    if (!btn) return;
+    const st = pinnedDock.upgradeState || {};
+    const canShow = Boolean(
+      st.visible &&
+      st.text &&
+      pinnedDock.el &&
+      pinnedDock.el.isConnected &&
+      pinnedDock.iframeEl &&
+      pinnedDock.iframeEl.isConnected
+    );
+    btn.hidden = !canShow;
+    if (canShow) {
+      btn.textContent = st.text;
+      btn.title = st.title || st.text;
+      btn.disabled = Boolean(st.disabled);
+    }
+  }
+
+  function syncDockedUpgradePillHost(iframe, hosted, { force = false } = {}) {
+    if (!iframe) return false;
+    const nextHosted = Boolean(hosted);
+    if (!force && iframe._agCsUpgradePillHosted === nextHosted) return true;
+    try {
+      const slot = typeof iframe.closest === 'function' ? iframe.closest('[data-testid="sidecar-iframe-slot"]') : null;
+      const targetOrigin = slot ? resolveStudioIframeTargetOrigin(iframe, slot) : null;
+      const win = iframe.contentWindow;
+      if (!targetOrigin || !win || typeof win.postMessage !== 'function') return false;
+      if (nextHosted && !iframe._agCsUpgradeLoadHandler && typeof iframe.addEventListener === 'function') {
+        const onLoad = () => {
+          if (runtime.destroyed || !iframe.isConnected || pinnedDock.iframeEl !== iframe) return;
+          resetDockedUpgradeState();
+          iframe._agCsUpgradePillHosted = null;
+          syncDockedUpgradePillHost(iframe, true, { force: true });
+        };
+        iframe._agCsUpgradeLoadHandler = onLoad;
+        iframe.addEventListener('load', onLoad);
+      }
+      iframe._agCsUpgradePillHosted = nextHosted;
+      win.postMessage({ type: 'ag-cs:upgrade-pill-hosted', hosted: nextHosted }, targetOrigin);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function triggerDockedUpgradeModal() {
+    const iframe = pinnedDock.iframeEl;
+    if (!iframe || !iframe.isConnected) return;
+    if (pinnedDock.collapsed) setPinnedDockCollapsed(false);
+    try {
+      const slot = typeof iframe.closest === 'function' ? iframe.closest('[data-testid="sidecar-iframe-slot"]') : null;
+      const targetOrigin = slot ? resolveStudioIframeTargetOrigin(iframe, slot) : null;
+      const win = iframe.contentWindow;
+      if (!targetOrigin || !win || typeof win.postMessage !== 'function') return;
+      win.postMessage({ type: 'ag-cs:open-upgrade-modal' }, targetOrigin);
+    } catch {}
+  }
+
   function onWindowHostThemeMessage(ev) {
     if (runtime.destroyed || !ev || !ev.data || typeof ev.data !== 'object') return;
-    if (ev.data.type !== 'ag-cs:request-host-theme') return;
+    const msgType = ev.data.type;
+    if (msgType !== 'ag-cs:request-host-theme' && msgType !== 'ag-cs:upgrade-pill') return;
     if (!ev.source || ev.source === window) return;
-    if (!shouldBridgeHostTheme()) return;
     const iframes = findAllStudioSidecarIframes();
     for (let i = 0; i < iframes.length; i += 1) {
       const iframe = iframes[i];
@@ -1290,7 +1378,28 @@
       const targetOrigin = slot ? resolveStudioIframeTargetOrigin(iframe, slot) : null;
       if (!targetOrigin) return;
       if (targetOrigin !== '*' && ev.origin && ev.origin !== 'null' && ev.origin !== targetOrigin) return;
-      syncStudioIframeHostTheme(iframe, { force: true });
+      if (msgType === 'ag-cs:request-host-theme') {
+        if (shouldBridgeHostTheme()) syncStudioIframeHostTheme(iframe, { force: true });
+        return;
+      }
+      // ag-cs:upgrade-pill
+      const isHosted = Boolean(
+        pinnedDock.el &&
+        pinnedDock.el.isConnected &&
+        pinnedDock.iframeEl === iframe
+      );
+      if (isHosted) {
+        const rawText = typeof ev.data.text === 'string' ? ev.data.text.trim().slice(0, 40) : '';
+        const rawTitle = typeof ev.data.title === 'string' ? ev.data.title.trim().slice(0, 120) : '';
+        pinnedDock.upgradeState = {
+          visible: Boolean(ev.data.visible && rawText),
+          text: rawText,
+          title: rawTitle || rawText,
+          disabled: Boolean(ev.data.disabled),
+        };
+        applyDockedUpgradePillState();
+      }
+      syncDockedUpgradePillHost(iframe, isHosted, { force: true });
       return;
     }
   }
@@ -1465,8 +1574,12 @@
     if (pinnedDock.slotEl && (pinnedDock.slotEl !== found.slot || pinnedDock.overlayEl !== found.overlay)) {
       releaseDockedStudioSlot();
     }
-    if (pinnedDock.iframeEl && pinnedDock.iframeEl !== found.iframe) {
+    const iframeChanged = pinnedDock.iframeEl !== found.iframe;
+    if (pinnedDock.iframeEl && iframeChanged) {
+      syncDockedUpgradePillHost(pinnedDock.iframeEl, false, { force: true });
+      detachUpgradeSyncIframe(pinnedDock.iframeEl);
       detachConvoSyncIframe(pinnedDock.iframeEl);
+      resetDockedUpgradeState();
     }
     if (pinnedDock.hiddenSlotEl && pinnedDock.hiddenSlotEl !== found.slot) {
       try {
@@ -1513,6 +1626,8 @@
     bindDockWidth(found.iframe, found.slot);
     syncDockedIframeConversation(found.iframe, found.activeCid);
     syncStudioIframeHostTheme(found.iframe);
+    syncDockedUpgradePillHost(found.iframe, true, { force: iframeChanged });
+    applyDockedUpgradePillState();
   }
 
   function scheduleDockPositionSync() {
@@ -2740,6 +2855,18 @@
     badge.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4h8"/><path d="M9.5 4v6L6.5 13.5V15h11v-1.5L14.5 10V4"/><path d="M12 15v6"/></svg>';
     titleWrap.append(spark, title, badge);
 
+    const headRight = document.createElement('div');
+    headRight.className = 'ag-cs-dock-head-right';
+
+    const upgradeBtn = document.createElement('button');
+    upgradeBtn.type = 'button';
+    upgradeBtn.className = 'ag-cs-dock-upgrade-pill';
+    upgradeBtn.hidden = true;
+    upgradeBtn.addEventListener?.('click', (ev) => {
+      ev.stopPropagation?.();
+      triggerDockedUpgradeModal();
+    });
+
     const collapseBtn = document.createElement('button');
     collapseBtn.type = 'button';
     collapseBtn.className = 'ag-cs-dock-btn';
@@ -2749,7 +2876,8 @@
       setPinnedDockCollapsed(true);
     });
 
-    head.append(titleWrap, collapseBtn);
+    headRight.append(upgradeBtn, collapseBtn);
+    head.append(titleWrap, headRight);
 
     const expandBtn = document.createElement('button');
     expandBtn.type = 'button';
@@ -2795,6 +2923,7 @@
     pinnedDock.el = dock;
     pinnedDock.headEl = head;
     pinnedDock.badgeEl = badge;
+    pinnedDock.upgradeBtn = upgradeBtn;
     pinnedDock.collapseBtn = collapseBtn;
     pinnedDock.expandBtn = expandBtn;
     pinnedDock.expandLabelEl = expandLabel;

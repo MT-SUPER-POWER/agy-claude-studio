@@ -231,6 +231,13 @@ function createDockHostSandbox() {
     '--sidebar': '#111216',
   };
   let hostColorScheme = 'dark';
+  let mediaPrefersDark = false;
+  const darkMediaListeners = new Set();
+  const darkMediaQuery = {
+    get matches() { return mediaPrefersDark; },
+    addEventListener(type, fn) { if (type === 'change') darkMediaListeners.add(fn); },
+    removeEventListener(type, fn) { if (type === 'change') darkMediaListeners.delete(fn); },
+  };
 
   const doc = {
     documentElement: html,
@@ -278,7 +285,9 @@ function createDockHostSandbox() {
       setItem(k, v) { this._map.set(k, String(v)); },
       removeItem(k) { this._map.delete(k); },
     },
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    matchMedia: (query) => (query === '(prefers-color-scheme: dark)'
+      ? darkMediaQuery
+      : { matches: false, addEventListener() {}, removeEventListener() {} }),
     getComputedStyle(el) {
       // Simulate src/style.css overriding CSS vars with Claude Dark when palette !== 'host'
       const activePalette = html.getAttribute('data-ag-cs-palette');
@@ -350,6 +359,10 @@ function createDockHostSandbox() {
       hostVars = { ...nextVars };
       if (nextBodyClass !== undefined) body.className = nextBodyClass;
       if (nextScheme !== undefined) hostColorScheme = nextScheme;
+    },
+    setPrefersDark(nextDark) {
+      mediaPrefersDark = Boolean(nextDark);
+      for (const fn of [...darkMediaListeners]) fn({ matches: mediaPrefersDark });
     },
     cleanup() {
       try { win.__agClaudeStudio?.destroy?.(); } catch {}
@@ -750,4 +763,206 @@ test('Studio ag-cs:host-theme listener validates origin/payload, applies host CS
   assert.equal(studio.rootEl.getAttribute('data-theme'), 'dark', 'transparent dark host uses hostTheme hint instead of stale #fafafa');
   assert.equal(studio.rootEl.getAttribute('data-sidebar-glass'), 'host');
   assert.equal(studio.rootEl.getAttribute('data-sidebar-glass-clarity'), 'high');
+});
+
+test('system appearance without explicit host theme class aligns main window and bridged Studio iframe with prefers-color-scheme', () => {
+  const dom = createDockHostSandbox();
+  try {
+    dom.body.className = '';
+    const convo = dom.addStudioIframe('11111111-1111-1111-1111-111111111111');
+    const res = vm.runInNewContext(
+      cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        palette: 'claude-dark',
+        paletteFollowSystem: true,
+        pinRightPane: 'studio',
+        homeRipple: false,
+        mascot: 'off',
+      }),
+      dom.win,
+    );
+    assert.equal(res.status, 'ok');
+
+    // No explicit host class/data-theme + OS prefers light -> main window resolves claude and bridges hostTheme: 'light'
+    assert.equal(dom.html.getAttribute('data-ag-cs-palette'), 'claude');
+    const msgsLight = convo.messages.filter((m) => m.payload?.type === 'ag-cs:host-theme');
+    assert.equal(msgsLight.length, 1);
+    assert.equal(msgsLight[0].payload.hostTheme, 'light');
+    assert.equal(msgsLight[0].payload.cssVariables, undefined);
+
+    // Flipping OS prefers-color-scheme to dark updates both main window and bridged Studio iframe to dark
+    dom.setPrefersDark(true);
+    dom.win.flushRaf();
+    assert.equal(dom.html.getAttribute('data-ag-cs-palette'), 'claude-dark');
+    const msgsDark = convo.messages.filter((m) => m.payload?.type === 'ag-cs:host-theme');
+    assert.equal(msgsDark.length, 2);
+    assert.equal(msgsDark[1].payload.hostTheme, 'dark');
+    assert.equal(msgsDark[1].payload.cssVariables, undefined);
+
+    // P2-1 regression: OS light + no explicit host theme -> adding/removing data-theme="dark" syncs BOTH main window and Sidecar
+    dom.setPrefersDark(false);
+    dom.win.flushRaf();
+    assert.equal(dom.html.getAttribute('data-ag-cs-palette'), 'claude');
+    assert.equal(dom.html.getAttribute('data-ag-cs-host-theme'), 'dark');
+    const hostThemeObs = dom.observerRecords.find((o) =>
+      o.targets.some((t) => t.target === dom.html && t.opts?.subtree !== true && t.opts?.attributeFilter?.includes('data-theme')),
+    );
+    assert.ok(hostThemeObs, 'expected hostThemeObserver watching data-theme on html');
+
+    dom.html.setAttribute('data-theme', 'dark');
+    hostThemeObs.trigger();
+    dom.win.flushRaf();
+    assert.equal(dom.html.getAttribute('data-ag-cs-palette'), 'claude-dark', 'main window must apply claude-dark even when data-ag-cs-host-theme was already dark');
+    const msgsExplicitDark = convo.messages.filter((m) => m.payload?.type === 'ag-cs:host-theme');
+    assert.equal(msgsExplicitDark[msgsExplicitDark.length - 1].payload.hostTheme, 'dark');
+
+    dom.html.removeAttribute('data-theme');
+    hostThemeObs.trigger();
+    dom.win.flushRaf();
+    assert.equal(dom.html.getAttribute('data-ag-cs-palette'), 'claude', 'removing data-theme="dark" under OS light must revert main window to claude');
+    const msgsBackLight = convo.messages.filter((m) => m.payload?.type === 'ag-cs:host-theme');
+    assert.equal(msgsBackLight[msgsBackLight.length - 1].payload.hostTheme, 'light');
+
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.win);
+  } finally {
+    dom.cleanup();
+  }
+});
+
+test('Studio bridged hostTheme hint wins over conflicting native theme-change in follow mode and clears on fixed transition', () => {
+  const studio = createStudioThemeSandbox({
+    palette: 'claude',
+    glassEffect: true,
+    sidebarGlassOpacity: 100,
+    prefersDark: false,
+    initialRootVars: {},
+    bodyBackgroundColor: 'rgb(250, 250, 250)',
+    bodyInlineBackground: 'var(--background, #fafafa)',
+  });
+  studio.sandbox.currentConfig = { palette: 'claude', paletteFollowSystem: true, glassEffect: true, sidebarGlassOpacity: 100 };
+
+  // 1. Bridged ag-cs:host-theme('light') followed by conflicting native theme-change('--background': '#101010') stays light
+  studio.dispatchMessage({
+    source: studio.parentWin,
+    origin: 'file://',
+    data: { type: 'ag-cs:host-theme', hostTheme: 'light' },
+  });
+  assert.equal(studio.rootEl.getAttribute('data-palette'), 'claude');
+  assert.equal(studio.rootEl.getAttribute('data-theme'), 'light');
+
+  studio.dispatchMessage({
+    source: studio.parentWin,
+    origin: 'file://',
+    data: { type: 'theme-change', payload: { cssVariables: { '--background': '#101010' } } },
+  });
+  assert.equal(studio.rootEl.getAttribute('data-palette'), 'claude', 'native theme-change must not override bridged hostTheme in follow mode');
+  assert.equal(studio.rootEl.getAttribute('data-theme'), 'light');
+
+  // 2. Native palette ('host') still uses native theme-change background luminance
+  studio.sandbox.currentConfig = { palette: 'host', paletteFollowSystem: true, glassEffect: true, sidebarGlassOpacity: 100 };
+  studio.sandbox.syncHostThemeAttr();
+  assert.equal(studio.rootEl.getAttribute('data-palette'), null);
+  assert.equal(studio.rootEl.getAttribute('data-theme'), 'dark');
+
+  // 3. Switching to fixed explicit dark clears stale bridged hint; re-entering follow mode accepts fresh native/bridged signals
+  studio.sandbox.currentConfig = { palette: 'claude-dark', paletteFollowSystem: false, glassEffect: true, sidebarGlassOpacity: 100 };
+  studio.sandbox.syncHostThemeAttr();
+  assert.equal(studio.rootEl.getAttribute('data-palette'), 'claude-dark');
+
+  studio.sandbox.currentConfig = { palette: 'claude', paletteFollowSystem: true, glassEffect: true, sidebarGlassOpacity: 100 };
+  studio.dispatchMessage({
+    source: studio.parentWin,
+    origin: 'file://',
+    data: { type: 'theme-change', payload: { cssVariables: { '--background': '#101010' } } },
+  });
+  assert.equal(studio.rootEl.getAttribute('data-palette'), 'claude-dark', 'after fixed cleared stale bridge hint, fresh native signal applies until bridge arrives');
+
+  studio.dispatchMessage({
+    source: studio.parentWin,
+    origin: 'file://',
+    data: { type: 'ag-cs:host-theme', hostTheme: 'light' },
+  });
+  assert.equal(studio.rootEl.getAttribute('data-palette'), 'claude', 'fresh bridged hostTheme overrides native fallback');
+  assert.equal(studio.rootEl.getAttribute('data-theme'), 'light');
+});
+
+test('pinned Studio dock promotes upgrade pill to top header, ignores foreign origins, triggers modal on click, and releases on teardown', () => {
+  const dom = createDockHostSandbox();
+  try {
+    const convo = dom.addStudioIframe('11111111-1111-1111-1111-111111111111');
+    const res = vm.runInNewContext(
+      cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        pinRightPane: 'studio',
+        homeRipple: false,
+        mascot: 'off',
+      }),
+      dom.win,
+    );
+    assert.equal(res.status, 'ok');
+
+    // Dock attach immediately advertises hosted: true to the docked Studio iframe
+    const hostedOnAttach = convo.messages.filter((m) => m.payload?.type === 'ag-cs:upgrade-pill-hosted');
+    assert.ok(hostedOnAttach.length >= 1);
+    assert.equal(hostedOnAttach[hostedOnAttach.length - 1].payload.hosted, true);
+
+    const dockBtn = dom.body.querySelector('.ag-cs-dock-upgrade-pill');
+    assert.ok(dockBtn, 'dock top bar mounts .ag-cs-dock-upgrade-pill');
+    assert.equal(dockBtn.hidden, true);
+
+    // Foreign origin or unknown source must be ignored
+    dom.win.dispatchWindowEvent('message', {
+      source: convo.contentWin,
+      origin: 'https://evil.example',
+      data: { type: 'ag-cs:upgrade-pill', visible: true, text: 'Evil v9.9.9', title: 'Evil' },
+    });
+    assert.equal(dockBtn.hidden, true);
+
+    // Authentic docked iframe promotes pill into Dock header
+    dom.win.dispatchWindowEvent('message', {
+      source: convo.contentWin,
+      origin: convo.origin,
+      data: { type: 'ag-cs:upgrade-pill', visible: true, text: '升级 v2.7.0', title: '发现新版本 v2.7.0', disabled: false },
+    });
+    assert.equal(dockBtn.hidden, false);
+    assert.equal(dockBtn.textContent, '升级 v2.7.0');
+    assert.equal(dockBtn.title, '发现新版本 v2.7.0');
+    assert.equal(dockBtn.disabled, false);
+
+    // Clicking Dock top-bar pill sends ag-cs:open-upgrade-modal to the Studio iframe
+    dockBtn.dispatch('click', { stopPropagation() {} });
+    const openMsgs = convo.messages.filter((m) => m.payload?.type === 'ag-cs:open-upgrade-modal');
+    assert.equal(openMsgs.length, 1);
+    assert.equal(openMsgs[0].targetOrigin, convo.origin);
+
+    // Iframe reload resets Dock pill state and re-announces hosted: true so reloaded iframe pushes fresh state (P2-1)
+    convo.iframe.dispatch('load', {});
+    assert.equal(dockBtn.hidden, true);
+    const hostedAfterReload = convo.messages.filter((m) => m.payload?.type === 'ag-cs:upgrade-pill-hosted');
+    assert.equal(hostedAfterReload[hostedAfterReload.length - 1].payload.hosted, true);
+
+    // Re-populate pill, then switch conversation to a different iframe -> stale pill must be cleared
+    dom.win.dispatchWindowEvent('message', {
+      source: convo.contentWin,
+      origin: convo.origin,
+      data: { type: 'ag-cs:upgrade-pill', visible: true, text: '升级 v2.7.0', title: '发现新版本 v2.7.0', disabled: false },
+    });
+    assert.equal(dockBtn.hidden, false);
+
+    const convo2 = dom.addStudioIframe('22222222-2222-2222-2222-222222222222');
+    dom.convView.setAttribute('data-cascade-id', '22222222-2222-2222-2222-222222222222');
+    for (const obs of dom.observerRecords) obs.trigger();
+    dom.win.flushRaf();
+    assert.equal(dockBtn.hidden, true, 'switching Studio iframe must clear previous iframe upgrade pill');
+    assert.equal(convo.messages.filter((m) => m.payload?.type === 'ag-cs:upgrade-pill-hosted').slice(-1)[0]?.payload?.hosted, false);
+    assert.equal(convo2.messages.filter((m) => m.payload?.type === 'ag-cs:upgrade-pill-hosted').slice(-1)[0]?.payload?.hosted, true);
+
+    // Full remove/teardown notifies hosted: false so inner iframe pill can take over cleanly
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.win);
+    const hostedAfterTeardown = convo2.messages.filter((m) => m.payload?.type === 'ag-cs:upgrade-pill-hosted');
+    assert.equal(hostedAfterTeardown[hostedAfterTeardown.length - 1].payload.hosted, false);
+    assert.equal(dom.body.querySelector('.ag-cs-dock-upgrade-pill'), null);
+  } finally {
+    dom.cleanup();
+  }
 });

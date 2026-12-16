@@ -727,11 +727,16 @@ test('performStudioSelfUpdate supports non-git release archive auto-upgrade whil
       pluginDir,
       pluginDataDir,
       targetTag: 'v2.2.0',
-      fetchFn: async () => ({
-        ok: true,
-        status: 200,
-        arrayBuffer: async () => tarBuf.buffer.slice(tarBuf.byteOffset, tarBuf.byteOffset + tarBuf.byteLength),
-      }),
+      fetchFn: async (url) => {
+        if (String(url).endsWith('.tar.gz')) {
+          return {
+            ok: true,
+            status: 200,
+            arrayBuffer: async () => tarBuf.buffer.slice(tarBuf.byteOffset, tarBuf.byteOffset + tarBuf.byteLength),
+          };
+        }
+        return { ok: false, status: 404 };
+      },
       reinjectFn: async () => {
         reinjected = true;
       },

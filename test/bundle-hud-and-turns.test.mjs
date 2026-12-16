@@ -1998,6 +1998,7 @@ test('turn stats bar defines flex order 9999 and re-anchors to the end of host w
   html.appendChild(body);
 
   const cascadeId = '66666666-6666-4666-8666-666666666666';
+  const subCascadeId = '77777777-7777-4777-8777-777777777777';
   const convView = makeNode('div', { attrs: { 'data-testid': 'conversation-view', 'data-cascade-id': cascadeId } });
   const host = makeNode('div', { className: 'flex flex-col gap-0.5 w-full scroll-mt-4', attrs: { 'data-turn-content': '1' } });
   const userMsg = makeNode('div', { attrs: { 'data-testid': 'user-message' }, text: 'Turn 1 prompt' });
@@ -2013,9 +2014,53 @@ test('turn stats bar defines flex order 9999 and re-anchors to the end of host w
     },
     return: null,
   };
+  // Nested descendant container with its own .ag-cs-turn-bar; host must never steal/hoist it
+  const nestedWrap = makeNode('div', { attrs: { 'data-testid': 'subagent-tab-conversation' } });
+  const nestedHost = makeNode('div', { attrs: { 'data-turn-content': 'sub-1' } });
+  const nestedResp = makeNode('div', { attrs: { 'data-testid': 'agent-response' }, text: 'Subagent done' });
+  nestedResp.__reactFiber$test = {
+    memoizedProps: {
+      cascadeId: subCascadeId,
+      stepIndex: 1,
+      container: {
+        cascadeId: subCascadeId,
+        steps: [
+          {
+            stepIndex: 1,
+            status: 3,
+            metadata: { modelUsage: { inputTokens: '400', cacheReadTokens: '600', outputTokens: '50' } },
+            step: { case: 'plannerResponse', value: { response: 'Subagent done' } },
+          },
+        ],
+      },
+    },
+    return: null,
+  };
+  nestedHost.appendChild(nestedResp);
+  nestedWrap.appendChild(nestedHost);
+
   host.appendChild(userMsg);
   host.appendChild(agentResp);
+  host.appendChild(nestedWrap);
   convView.appendChild(host);
+
+  const nodeLabels = new Map([
+    [host, 'host'],
+    [userMsg, 'userMsg'],
+    [agentResp, 'agentResp'],
+    [nestedWrap, 'nestedWrap'],
+    [nestedHost, 'nestedHost'],
+    [nestedResp, 'nestedResp'],
+  ]);
+  const labelNode = (n) => (n ? nodeLabels.get(n) || `${n.tagName.toLowerCase()}.${n.className || ''}` : 'null');
+  const labelNodes = (nodes) => nodes.map(labelNode);
+
+  let barAppendCount = 0;
+  const origHostAppendChild = host.appendChild.bind(host);
+  host.appendChild = (c) => {
+    if (c?.classList?.contains('ag-cs-turn-bar')) barAppendCount += 1;
+    return origHostAppendChild(c);
+  };
 
   const inputBox = makeNode('div', { id: 'antigravity.agentSidePanelInputBox', attrs: { 'data-testid': 'agent-input-box' } });
   const card = makeNode('div', { className: 'surface-composer-card' });
@@ -2092,9 +2137,9 @@ test('turn stats bar defines flex order 9999 and re-anchors to the end of host w
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
     matchMedia: () => ({ matches: false }),
     MutationObserver: class {
-      constructor(cb) { this._cb = cb; this._targets = []; observers.push(this); }
-      observe(t) { this._targets.push(t); }
-      disconnect() { this._targets = []; }
+      constructor(cb) { this._cb = cb; this._subscriptions = []; observers.push(this); }
+      observe(target, options = {}) { this._subscriptions.push({ target, options: { ...options } }); }
+      disconnect() { this._subscriptions = []; }
     },
     ResizeObserver: class { observe() {} disconnect() {} },
     requestAnimationFrame: (fn) => { const id = setTimeout(() => fn(Date.now()), 8); timers.add(id); return id; },
@@ -2113,6 +2158,30 @@ test('turn stats bar defines flex order 9999 and re-anchors to the end of host w
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
 
+  const isNodeInSubtree = (root, target) => {
+    let cur = target;
+    while (cur) {
+      if (cur === root) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+  const dispatchChildListMutation = (target, addedNodes = [], removedNodes = []) => {
+    let notified = 0;
+    for (const obs of observers) {
+      const subscribed = obs._subscriptions.some(
+        ({ target: obsTarget, options }) =>
+          Boolean(options?.childList) &&
+          (obsTarget === target || (Boolean(options?.subtree) && isNodeInSubtree(obsTarget, target)))
+      );
+      if (subscribed) {
+        notified += 1;
+        obs._cb([{ type: 'childList', target, addedNodes, removedNodes }]);
+      }
+    }
+    return notified;
+  };
+
   try {
     const res = vm.runInNewContext(
       cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, turnBadges: true }),
@@ -2121,33 +2190,84 @@ test('turn stats bar defines flex order 9999 and re-anchors to the end of host w
     assert.equal(res.status, 'ok');
     await new Promise((r) => setTimeout(r, 80));
 
-    const bar = host.querySelector('.ag-cs-turn-bar');
-    assert.ok(bar, 'Expected #T1 badge to mount in host');
+    const directHostBars = host.children.filter((c) => c.classList.contains('ag-cs-turn-bar'));
+    assert.equal(directHostBars.length, 1, 'Expected host to mount its own direct #T1 bar');
+    const bar = directHostBars[0];
+    nodeLabels.set(bar, 'bar');
+    const nestedHostBars = nestedHost.children.filter((c) => c.classList.contains('ag-cs-turn-bar'));
+    assert.equal(nestedHostBars.length, 1, 'Expected nested descendant host to mount its own #T1 bar');
+    const nestedBar = nestedHostBars[0];
+    nodeLabels.set(nestedBar, 'nestedBar');
+    assert.ok(bar !== nestedBar, 'Host bar and nested descendant bar must be distinct elements');
+    assert.equal(labelNode(bar.parentElement), 'host');
+    assert.equal(labelNode(nestedBar.parentElement), 'nestedHost');
+    assert.equal(labelNode(nestedHost.lastElementChild), 'nestedBar');
     assert.ok(bar.innerHTML.includes('#T1'));
-    assert.equal(host.lastElementChild, bar);
+    assert.equal(labelNode(host.lastElementChild), 'bar');
+    assert.equal(barAppendCount, 1);
 
     // Simulate React subsequently committing trailing native siblings after .ag-cs-turn-bar
     const taskRunningRow = makeNode('div', { text: '1 task running' });
     const fieldset = makeNode('fieldset', { className: 'min-w-0', text: '1m ago' });
+    nodeLabels.set(taskRunningRow, 'taskRunningRow');
+    nodeLabels.set(fieldset, 'fieldset');
     host.appendChild(taskRunningRow);
     host.appendChild(fieldset);
-    assert.equal(host.lastElementChild, fieldset);
+    assert.equal(labelNode(host.lastElementChild), 'fieldset');
 
-    for (const obs of observers) {
-      if (obs._targets.includes(body) || obs._targets.includes(html)) {
-        obs._cb([{ type: 'childList', target: host, addedNodes: [taskRunningRow, fieldset], removedNodes: [] }]);
-      }
-    }
+    const notified = dispatchChildListMutation(host, [taskRunningRow, fieldset]);
+    assert.ok(notified > 0, 'Expected childList MutationObserver subscription to receive host mutation');
 
     await new Promise((r) => setTimeout(r, 150));
 
-    assert.deepEqual(host.children, [userMsg, agentResp, taskRunningRow, fieldset, bar]);
-    assert.equal(host.lastElementChild, bar);
-    assert.equal(host.querySelectorAll('.ag-cs-turn-bar').length, 1);
+    assert.deepEqual(labelNodes(host.children), ['userMsg', 'agentResp', 'nestedWrap', 'taskRunningRow', 'fieldset', 'bar']);
+    assert.equal(labelNode(host.lastElementChild), 'bar');
+    assert.equal(host.children.filter((c) => c.classList.contains('ag-cs-turn-bar')).length, 1);
+    assert.equal(labelNode(nestedBar.parentElement), 'nestedHost');
+    assert.equal(barAppendCount, 2);
+
+    // Re-syncing again when bar is already the last child must cause 0 additional appendChild calls on bar
+    const appendCountBeforeResync = barAppendCount;
+    const timestampNote = makeNode('span', { text: 'just now' });
+    fieldset.appendChild(timestampNote);
+    dispatchChildListMutation(fieldset, [timestampNote]);
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, turnBadges: true });
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(
+      barAppendCount,
+      appendCountBeforeResync,
+      'Re-syncing when bar is already last child must not re-append bar'
+    );
+    assert.deepEqual(labelNodes(host.children), ['userMsg', 'agentResp', 'nestedWrap', 'taskRunningRow', 'fieldset', 'bar']);
+    assert.equal(labelNode(host.lastElementChild), 'bar');
+    assert.equal(labelNode(nestedBar.parentElement), 'nestedHost');
+
+    // If host loses its own direct bar while nestedHost already holds nestedBar,
+    // re-mounting host's bar must create a fresh direct bar and NEVER steal/hoist nestedBar.
+    bar.remove();
+    assert.equal(host.children.filter((c) => c.classList.contains('ag-cs-turn-bar')).length, 0);
+    assert.equal(labelNode(nestedBar.parentElement), 'nestedHost');
+    dispatchChildListMutation(host, [], [bar]);
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, turnBadges: true });
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    const remountedHostBars = host.children.filter((c) => c.classList.contains('ag-cs-turn-bar'));
+    assert.equal(remountedHostBars.length, 1, 'Expected host to mount a fresh direct #T1 bar');
+    const remountedBar = remountedHostBars[0];
+    nodeLabels.set(remountedBar, 'remountedBar');
+    assert.ok(remountedBar !== nestedBar, 'Host must not steal/hoist nested descendant .ag-cs-turn-bar');
+    assert.equal(labelNode(remountedBar.parentElement), 'host');
+    assert.equal(labelNode(host.lastElementChild), 'remountedBar');
+    assert.equal(labelNode(nestedBar.parentElement), 'nestedHost', 'Nested .ag-cs-turn-bar must stay in its own container');
+    assert.equal(labelNode(nestedHost.lastElementChild), 'nestedBar');
+    assert.deepEqual(labelNodes(host.children), ['userMsg', 'agentResp', 'nestedWrap', 'taskRunningRow', 'fieldset', 'remountedBar']);
 
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox);
     assert.equal(host.querySelectorAll('.ag-cs-turn-bar').length, 0);
-    assert.deepEqual(host.children, [userMsg, agentResp, taskRunningRow, fieldset]);
+    assert.deepEqual(labelNodes(host.children), ['userMsg', 'agentResp', 'nestedWrap', 'taskRunningRow', 'fieldset']);
   } finally {
     for (const id of timers) clearTimeout(id);
   }
