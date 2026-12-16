@@ -272,20 +272,47 @@
       !el.closest(`${PLANNER_PROSE}, ${WEAK_PROSE}, ${COLLAPSIBLE}, [data-testid="agent-loading"], [data-testid="step-plan-chip"], pre, code`);
   }
 
-  function isOwnedSystemTaskHeader(el, stepEl) {
-    return el && el.tagName === 'DIV' && !runtime.isOwnPluginNode(el) &&
-      el.closest('[data-step-index]') === stepEl &&
-      !stepEl.contains(el.closest(AGENT_SHELL)) &&
-      !el.closest(`${PLANNER_PROSE}, ${WEAK_PROSE}, ${COLLAPSIBLE}, [data-testid="agent-loading"], [data-testid="step-plan-chip"], pre, code`);
+  function normStepText(s) {
+    return String(s || '').replace(/\s+/g, ' ').trim();
   }
 
-  function findSystemTaskHeader(stepEl) {
-    const flexRow = stepEl.querySelector('.flex.items-center');
-    if (isOwnedSystemTaskHeader(flexRow, stepEl)) return flexRow;
-    const children = Array.from(stepEl.children).filter(el => !runtime.isOwnPluginNode(el));
-    const direct = children.find(el => isOwnedSystemTaskHeader(el, stepEl));
-    if (direct) return direct;
-    return null;
+  function isStandaloneActionToolbar(el) {
+    if (!el || typeof el.matches !== 'function') return false;
+    if (el.matches('button, [role="button"], [role="toolbar"]')) return true;
+    if (el.closest?.('[role="toolbar"]')) return true;
+    const kids = Array.from(el.children || []).filter((c) => !runtime.isOwnPluginNode(c));
+    if (kids.length > 0 && kids.every((c) => c.matches?.('button, [role="button"], [role="toolbar"]'))) {
+      // Only treat as action toolbar if there is no direct non-whitespace text node outside buttons.
+      const ownText = Array.from(el.childNodes || [])
+        .filter((n) => n && n.nodeType === 3)
+        .map((n) => n.nodeValue || '')
+        .join('')
+        .trim();
+      if (!ownText) return true;
+    }
+    return false;
+  }
+
+  function isOwnedSystemTaskHeader(el, stepEl) {
+    return el && el.tagName === 'DIV' && !runtime.isOwnPluginNode(el) &&
+      !isStandaloneActionToolbar(el) &&
+      el.closest('[data-step-index]') === stepEl &&
+      !stepEl.contains(el.closest(AGENT_SHELL)) &&
+      !el.closest(`${PLANNER_PROSE}, ${WEAK_PROSE}, ${COLLAPSIBLE}, [data-testid="agent-loading"], [data-testid="step-plan-chip"], pre, code, button, [role="button"], [role="toolbar"]`);
+  }
+
+  function findSystemTaskHeader(stepEl, stepObj) {
+    const riTitle = normStepText(stepObj?.step?.value?.renderInfo?.title);
+    if (!riTitle) return null;
+    const candidates = Array.from(stepEl.querySelectorAll('div')).filter((el) => {
+      if (!isOwnedSystemTaskHeader(el, stepEl)) return false;
+      const t = normStepText(el.textContent);
+      return t === riTitle;
+    });
+    if (candidates.length === 0) return null;
+    // Keep only innermost matching DIVs (avoid outer layout wrappers when an inner title row matches).
+    const innermost = candidates.filter((el) => !candidates.some((other) => other !== el && el.contains(other)));
+    return innermost.length === 1 ? innermost[0] : null;
   }
 
   function findStepHeader(stepEl) {
@@ -473,14 +500,17 @@
           continue;
         }
         let isSysTaskHeader = false;
-        let stepObj = null;
+        let stepObj = findStepObjectFromFiber(stepEl);
         headerRow = findStepHeader(stepEl);
-        if (!headerRow) {
-          stepObj = findStepObjectFromFiber(stepEl);
-          if (stepObj?.step?.case === 'systemMessage') {
-            const candidate = findSystemTaskHeader(stepEl);
+        if (stepObj?.step?.case === 'systemMessage') {
+          const riTitle = normStepText(stepObj?.step?.value?.renderInfo?.title);
+          if (headerRow && riTitle && !normStepText(headerRow.textContent).includes(riTitle)) {
+            headerRow = null;
+          }
+          if (!headerRow) {
+            const candidate = findSystemTaskHeader(stepEl, stepObj);
             if (candidate) {
-              const candText = (candidate.textContent || '').trim().slice(0, 160);
+              const candText = normStepText(candidate.textContent).slice(0, 160);
               const candKind = streamStepsCore.classifyStepAction({ step: stepObj, text: candText });
               if (candKind) {
                 headerRow = candidate;
@@ -494,7 +524,6 @@
         const hrChildCount = headerRow.childElementCount ?? headerRow.children?.length ?? -1;
         const textPreview = (headerRow.textContent || '').trim().slice(0, 160);
         if (!hasLeadingNativeIcon(headerRow)) {
-          if (!stepObj) stepObj = findStepObjectFromFiber(stepEl);
           iconKind = streamStepsCore.classifyStepAction({ step: stepObj, text: textPreview });
         }
         streamStepCache.set(stepEl, {

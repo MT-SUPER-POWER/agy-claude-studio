@@ -2563,20 +2563,128 @@ test('Astra P2-03: aggregateUsageRollup recovers uncovered inherited delta when 
   assert.equal(multiLag.has('parent-A'), true);
   assert.equal(multiLag.has('mid-B'), true);
 
-  // Model-name mismatch between stale parent and child: model breakdown never exceeds day total.
+  // Model-name mismatch (Astra P2-03): lagging parent cached under 'oldModel', child inherited 'renamed' (10) + 'second' (100) + own 'second' (50).
+  // Replacing lagging parent with child.inheritedDays yields exact per-model calls & tokens (no 0-call models, no corrupting 'second').
   const parentOldModel = usageCore.analyzeTrajectoryForUsage(
     {
       trajectory: {
         steps: [{ metadata: { createdAt: ts(8, 10) } }],
-        generatorMetadata: [callGm(0, 10, 'Legacy Model')],
+        generatorMetadata: [callGm(0, 10, 'oldModel')],
       },
     },
     { stepCount: 1, createdTime: ts(8, 10), lastModifiedTime: ts(8, 10) },
     'parent-A'
   );
-  const mismatchAgg = usageCore.aggregateUsageRollup([parentOldModel, childB], 'all', 0.0, true, now);
+  const childRenamed = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10, 'renamed'), callGm(1, 100, 'second'), callGm(2, 50, 'second')],
+      },
+    },
+    { stepCount: 3, forkParentConversationId: 'parent-A', createdTime: ts(9, 9), lastModifiedTime: ts(9, 10) },
+    'child-renamed'
+  );
+  const mismatchAgg = usageCore.aggregateUsageRollup([parentOldModel, childRenamed], 'all', 0.0, true, now);
   assert.equal(mismatchAgg.tokens, 160);
   assert.equal(mismatchAgg.calls, 3);
-  const modelTokenSum = mismatchAgg.models.reduce((s, m) => s + m.tokens, 0);
-  assert.equal(modelTokenSum, 160, 'Clamped model breakdown sum must equal totalTokens even across model rename');
+  const byModel = Object.fromEntries(mismatchAgg.models.map((m) => [m.id, m]));
+  assert.equal(byModel.oldModel, undefined, 'Stale parent oldModel must be replaced by child inherited breakdown');
+  assert.equal(byModel.renamed?.calls, 1);
+  assert.equal(byModel.renamed?.tokens, 10);
+  assert.equal(byModel.second?.calls, 2);
+  assert.equal(byModel.second?.tokens, 150);
+  assert.equal(mismatchAgg.models.every((m) => m.calls > 0), true, 'No 0-call ghost models allowed');
+
+  // Astra P1-01: Mixed split + unsplit siblings sharing a lagging parent A (10):
+  // Split child B (inherited 110, own 50 -> 160), Unsplit child C (inherited 110 + own 40 -> 150).
+  // Exact deduplicated result = C(150) + B.own(50) = 200 tokens / 4 calls in every input order.
+  const unsplitC = {
+    cascadeId: 'unsplit-C',
+    forkParentId: 'parent-A',
+    calls: 3,
+    days: {
+      '2026-12-08': {
+        calls: 2,
+        input: 110,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: 110,
+        hours: Array(24).fill(0),
+        models: { 'Gemini 4 Neon': { input: 110, output: 0, cacheRead: 0, cacheWrite: 0, total: 110, calls: 2 } },
+      },
+      '2026-12-10': {
+        calls: 1,
+        input: 40,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: 40,
+        hours: Array(24).fill(0),
+        models: { 'Gemini 4 Neon': { input: 40, output: 0, cacheRead: 0, cacheWrite: 0, total: 40, calls: 1 } },
+      },
+    },
+  };
+  for (const perm of [
+    [parentA, childB, unsplitC],
+    [unsplitC, childB, parentA],
+    [childB, parentA, unsplitC],
+  ]) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, now);
+    assert.equal(agg.calls, 4, 'Mixed split + unsplit siblings must not double-count lagging parent A');
+    assert.equal(agg.tokens, 200);
+  }
+
+  // Astra P1-02: Cross-day timestamp fallback mismatch on lagging parent A.
+  // Parent A cached 10 tokens on fallback Dec 16; Child B inherited accurate Dec 1 (10) + Dec 2 (100) and own Dec 15 (50).
+  const dec16Now = new Date(2026, 11, 16, 18, 0, 0);
+  const parentFallbackDec16 = {
+    cascadeId: 'parent-fallback',
+    calls: 1,
+    days: {
+      '2026-12-16': {
+        calls: 1,
+        input: 10,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: 10,
+        hours: Array(24).fill(0),
+        models: { Neon: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0, total: 10, calls: 1 } },
+      },
+    },
+  };
+  const childAccurateDates = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(1, 10) } },
+          { metadata: { createdAt: ts(2, 10) } },
+          { metadata: { createdAt: ts(15, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10, 'Neon'), callGm(1, 100, 'Neon'), callGm(2, 50, 'Neon')],
+      },
+    },
+    { stepCount: 3, forkParentConversationId: 'parent-fallback', createdTime: ts(14, 10), lastModifiedTime: ts(15, 10) },
+    'child-accurate'
+  );
+  const aggAll = usageCore.aggregateUsageRollup([parentFallbackDec16, childAccurateDates], 'all', 0.0, true, dec16Now);
+  const agg7d = usageCore.aggregateUsageRollup([parentFallbackDec16, childAccurateDates], '7d', 0.0, true, dec16Now);
+  const agg30d = usageCore.aggregateUsageRollup([parentFallbackDec16, childAccurateDates], '30d', 0.0, true, dec16Now);
+  assert.equal(aggAll.tokens, 160);
+  assert.equal(aggAll.calls, 3);
+  assert.equal(agg30d.tokens, 160);
+  assert.equal(agg30d.calls, 3);
+  assert.equal(agg7d.tokens, 50, 'Stale Dec 16 fallback parent bucket must not inflate 7d total to 60');
+  assert.equal(agg7d.calls, 1);
+  const heatByDate = Object.fromEntries(aggAll.grid.cells.map((c) => [c.date, c.tokens]));
+  assert.equal(heatByDate['2026-12-01'], 10);
+  assert.equal(heatByDate['2026-12-02'], 100);
+  assert.equal(heatByDate['2026-12-15'], 50);
+  assert.equal(heatByDate['2026-12-16'], 0, 'Stale Dec 16 fallback bucket must not appear in heatmap');
 });

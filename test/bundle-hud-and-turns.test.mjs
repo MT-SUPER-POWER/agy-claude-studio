@@ -2365,12 +2365,16 @@ test('syncTurnBadges suppresses #T badge locally when agent-response has shimmer
     const u1 = makeNode('div', { attrs: { 'data-testid': 'user-input-step' }, text: 'Turn 1' });
     const h1 = makeNode('div', { attrs: { 'data-turn-content': '1' } });
     const r1 = makeNode('div', { attrs: { 'data-testid': 'agent-response' }, text: 'Done 1' });
-    // Hidden shimmer + shimmer inside prose on completed Turn 1 must NOT suppress #T1
+    // Hidden shimmer + shimmer & agent-loading inside prose/code + escaped HTML on completed Turn 1 must NOT suppress #T1 (P2-05)
     const r1HiddenShimmer = makeNode('span', { className: 'animate-shimmer-text hidden', text: 'Hidden' });
     const r1Prose = makeNode('div', { attrs: { 'data-testid': 'planner-response-text' } });
     r1Prose.appendChild(makeNode('span', { className: 'animate-shimmer-text', text: 'Prose mention' }));
+    const r1ProseLoadingWrap = makeNode('div', { className: 'prose' });
+    r1ProseLoadingWrap.appendChild(makeNode('span', { attrs: { 'data-testid': 'agent-loading' }, text: '' }));
+    r1ProseLoadingWrap.appendChild(makeNode('code', { text: '<span data-testid="agent-loading">escaped</span>' }));
     r1.appendChild(r1HiddenShimmer);
     r1.appendChild(r1Prose);
+    r1.appendChild(r1ProseLoadingWrap);
     r1.__reactFiber$test = {
       memoizedProps: {
         cascadeId,

@@ -1213,14 +1213,14 @@
         }
         const loadings = resp.querySelectorAll('[data-testid="agent-loading"]');
         for (let i = 0; i < loadings.length; i += 1) {
-          if (isOwnedIndicator(loadings[i])) return true;
+          if (isOwnedIndicator(loadings[i]) && !isInsideForbiddenDotsAncestor(loadings[i])) return true;
         }
         return false;
       }
       const shimmer = resp.querySelector?.('.animate-shimmer-text');
       if (shimmer && isOwnedIndicator(shimmer) && !isInsideForbiddenDotsAncestor(shimmer)) return true;
       const loading = resp.querySelector?.('[data-testid="agent-loading"]');
-      if (loading && isOwnedIndicator(loading)) return true;
+      if (loading && isOwnedIndicator(loading) && !isInsideForbiddenDotsAncestor(loading)) return true;
       return false;
     };
     const isTargetInProgress = (target) => {

@@ -3637,3 +3637,135 @@ test('Astra P2-03: Home passive refresh prioritizes lagging fork parent ahead of
   assert.equal(afterAgg.tokens, 185);
   assert.equal(afterAgg.calls, 8);
 });
+
+test('Astra P2-04: lagging fork parent with matching current homeVersion enters refresh queue under bounded retry cap and unsplit child is prioritized', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const d1Sec = nowSec - 7200;
+  const d2Sec = nowSec - 3600;
+  const forkSec = nowSec - 1800;
+  const childSec = nowSec - 900;
+  const d1Key = usageCore.homeDayKey(new Date(d1Sec * 1000));
+  const d2Key = usageCore.homeDayKey(new Date(childSec * 1000));
+  const mkDay = (calls, total) => ({
+    calls,
+    input: total,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total,
+    hours: new Array(24).fill(0),
+    models: { Neon: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total, calls } },
+  });
+
+  // Case 1: Parent cached with EXACT SAME homeVersion as host summary (would normally pass isCurrentUsage!),
+  // plus an older unsplit fork child and 8 newer unrelated stale conversations.
+  const parentId = 'same-ver-lagging-parent-1';
+  const splitChildId = 'split-child-p204-2';
+  const unsplitChildId = 'unsplit-child-p204-3';
+  const sameVerCache = {
+    [parentId]: {
+      cascadeId: parentId,
+      stepCount: 1,
+      summaryStepCount: 1,
+      lastModifiedSec: d1Sec,
+      calls: 1,
+      homeVersion: `1|${d1Sec}:0|1|false`,
+      days: { [d1Key]: mkDay(1, 10) },
+    },
+    [splitChildId]: {
+      cascadeId: splitChildId,
+      forkParentId: parentId,
+      stepCount: 3,
+      summaryStepCount: 3,
+      lastModifiedSec: childSec,
+      calls: 3,
+      ownCalls: 1,
+      inheritedCalls: 2,
+      inheritedTokens: 110,
+      homeVersion: `3|${childSec}:0|1|false`,
+      days: d1Key === d2Key ? { [d1Key]: mkDay(3, 160) } : { [d1Key]: mkDay(2, 110), [d2Key]: mkDay(1, 50) },
+      ownDays: { [d2Key]: mkDay(1, 50) },
+    },
+    [unsplitChildId]: {
+      cascadeId: unsplitChildId,
+      forkParentId: parentId,
+      stepCount: 3,
+      summaryStepCount: 3,
+      lastModifiedSec: forkSec + 60,
+      calls: 3,
+      homeVersion: `3|${forkSec + 60}:0|1|false`,
+      days: { [d1Key]: mkDay(3, 150) },
+    },
+  };
+  const summaries = {
+    // Notice: parent summary has EXACT same stepCount:1 and lastModifiedTime:d1Sec as cache homeVersion!
+    [parentId]: { stepCount: 1, createdTime: { seconds: String(d1Sec), nanos: 0 }, lastModifiedTime: { seconds: String(d1Sec), nanos: 0 }, status: 1 },
+    [splitChildId]: { stepCount: 3, forkParentConversationId: parentId, createdTime: { seconds: String(forkSec), nanos: 0 }, lastModifiedTime: { seconds: String(childSec), nanos: 0 }, status: 1 },
+    [unsplitChildId]: { stepCount: 3, forkParentConversationId: parentId, createdTime: { seconds: String(forkSec), nanos: 0 }, lastModifiedTime: { seconds: String(forkSec + 60), nanos: 0 }, status: 1 },
+  };
+  for (let i = 0; i < 8; i += 1) {
+    const id = `newer-p204-${i}`;
+    const t = nowSec - 30 + i;
+    summaries[id] = { stepCount: 2, createdTime: { seconds: String(t - 10), nanos: 0 }, lastModifiedTime: { seconds: String(t), nanos: 0 }, status: 1 };
+  }
+
+  // Simulate server STILL returning stale 1-call payload for parentId -> must try ONCE and NOT loop endlessly!
+  const fetchCounts = new Map();
+  const fetchOrder = [];
+  const svc = {
+    async getCascadeTrajectory({ cascadeId }) {
+      fetchCounts.set(cascadeId, (fetchCounts.get(cascadeId) || 0) + 1);
+      fetchOrder.push(cascadeId);
+      if (cascadeId === parentId) {
+        return {
+          trajectory: {
+            cascadeId: parentId,
+            steps: [{ metadata: { createdAt: { seconds: String(d1Sec), nanos: 0 } } }],
+            generatorMetadata: [{ stepIndices: [0], chatModel: { modelDisplayName: 'Neon', usage: { inputTokens: '10', outputTokens: '0' } } }],
+          },
+        };
+      }
+      if (cascadeId === unsplitChildId) {
+        return {
+          trajectory: {
+            cascadeId: unsplitChildId,
+            steps: [
+              { metadata: { createdAt: { seconds: String(d1Sec), nanos: 0 } } },
+              { metadata: { createdAt: { seconds: String(d1Sec + 60), nanos: 0 } } },
+              { metadata: { createdAt: { seconds: String(forkSec + 60), nanos: 0 } } },
+            ],
+            generatorMetadata: [
+              { stepIndices: [0], chatModel: { modelDisplayName: 'Neon', usage: { inputTokens: '10', outputTokens: '0' } } },
+              { stepIndices: [1], chatModel: { modelDisplayName: 'Neon', usage: { inputTokens: '100', outputTokens: '0' } } },
+              { stepIndices: [2], chatModel: { modelDisplayName: 'Neon', usage: { inputTokens: '40', outputTokens: '0' } } },
+            ],
+          },
+        };
+      }
+      return {
+        trajectory: {
+          cascadeId,
+          steps: [{ metadata: { createdAt: { seconds: String(nowSec - 20), nanos: 0 } } }],
+          generatorMetadata: [{ stepIndices: [0], chatModel: { modelDisplayName: 'Neon', usage: { inputTokens: '5', outputTokens: '0' } } }],
+        },
+      };
+    },
+  };
+
+  const { sandbox, body } = createPassiveQuotaSandbox({});
+  sandbox.localStorage.setItem(rollupKey, JSON.stringify(sameVerCache));
+  const home = body.appendChild(sandbox.document.createElement('div'));
+  home.className = 'agy-home';
+  home.appendChild(sandbox.document.createElement('div')).setAttribute('data-testid', 'home-greeting');
+  const { runtime } = rendererHarness({ svc, summaries, storage: sandbox.localStorage, usage: usageCore, dom: sandbox.document });
+
+  await runtime.refreshUsageRollup(true);
+  assert.equal(fetchOrder[0], parentId, 'Lagging parent with matching current homeVersion still enters queue FIRST');
+  assert.equal(fetchOrder[1], unsplitChildId, 'Unsplit fork child is prioritized ahead of newer unrelated conversations');
+  assert.equal(fetchCounts.get(parentId), 1);
+
+  // Subsequent forced visits must NOT loop endlessly on the same (homeVersion, deficitKey)
+  await runtime.refreshUsageRollup(true);
+  await runtime.refreshUsageRollup(true);
+  assert.equal(fetchCounts.get(parentId), 1, 'Bounded retry guard stops endless re-fetches when parent remains lagging at same version/deficit');
+});
