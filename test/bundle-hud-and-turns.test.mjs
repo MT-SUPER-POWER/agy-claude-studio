@@ -1869,3 +1869,406 @@ test('navigation or destruction during child reads prevents queued RPCs, child c
     assert.equal(sim.runtime.activeTrajCache.get('main').data, null);
   }
 });
+
+test('turn stats bar defines flex order 9999 and re-anchors to the end of host when trailing turn siblings mount later', async () => {
+  const css = cdp.readCss();
+  const turnBarBlock = /\.ag-cs-turn-bar\s*\{([^}]*)\}/.exec(css);
+  assert.ok(turnBarBlock, 'Expected .ag-cs-turn-bar rule in assembled CSS');
+  assert.match(turnBarBlock[1], /\border\s*:\s*9999\s*;/);
+
+  const timers = new Set();
+  const observers = [];
+  const makeNode = (tag, opts = {}) => {
+    const attrs = new Map(Object.entries(opts.attrs || {}));
+    const classes = new Set((opts.className || '').split(/\s+/).filter(Boolean));
+    const children = [];
+    const matchesSel = (n, sel) =>
+      sel.split(',').some((part) => {
+        const cleaned = part.trim().replace(/^:scope\s*>\s*/, '');
+        const tokens = cleaned.split(/\s+/).filter(Boolean);
+        if (tokens.length === 0 || !matchesElement(n, tokens[tokens.length - 1])) return false;
+        let cur = n.parentElement;
+        let idx = tokens.length - 2;
+        while (cur && idx >= 0) {
+          if (matchesElement(cur, tokens[idx])) idx -= 1;
+          cur = cur.parentElement;
+        }
+        return idx < 0;
+      });
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id: opts.id || attrs.get('id') || '',
+      children,
+      parentElement: null,
+      parentNode: null,
+      isConnected: true,
+      clientWidth: 400,
+      offsetWidth: 400,
+      clientHeight: 30,
+      offsetHeight: 30,
+      _text: opts.text || '',
+      _html: '',
+      style: { _props: {}, setProperty(k, v) { this._props[k] = String(v); }, getPropertyValue(k) { return this._props[k] || ''; }, removeProperty(k) { delete this._props[k]; } },
+      classList: { contains: (c) => classes.has(c), add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
+      get className() { return Array.from(classes).join(' '); },
+      set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      get textContent() { return children.length ? children.map((c) => c.textContent).join('') : this._text; },
+      set textContent(v) { children.length = 0; this._text = String(v); },
+      set innerHTML(v) {
+        this._html = String(v);
+        children.length = 0;
+        const mSpan = /<span>([^<]*)<\/span>/.exec(this._html);
+        if (mSpan) this.appendChild(makeNode('span', { text: mSpan[1] }));
+      },
+      get innerHTML() { return this._html; },
+      get lastElementChild() { return children[children.length - 1] || null; },
+      appendChild(c) {
+        if (c.parentElement && c.parentElement !== this) c.parentElement.removeChild(c);
+        else {
+          const i = children.indexOf(c);
+          if (i >= 0) children.splice(i, 1);
+        }
+        c.parentElement = this;
+        c.parentNode = this;
+        children.push(c);
+        return c;
+      },
+      insertBefore(c, ref) {
+        if (c.parentElement && c.parentElement !== this) c.parentElement.removeChild(c);
+        else {
+          const i = children.indexOf(c);
+          if (i >= 0) children.splice(i, 1);
+        }
+        c.parentElement = this;
+        c.parentNode = this;
+        const idx = ref ? children.indexOf(ref) : -1;
+        if (idx >= 0) children.splice(idx, 0, c);
+        else children.push(c);
+        return c;
+      },
+      get firstChild() { return children[0] || null; },
+      getContext() { return null; },
+      removeChild(c) {
+        const i = children.indexOf(c);
+        if (i >= 0) {
+          children.splice(i, 1);
+          c.parentElement = null;
+          c.parentNode = null;
+        }
+        return c;
+      },
+      remove() { if (this.parentElement) this.parentElement.removeChild(this); },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'id') node.id = String(v); if (k === 'class') node.className = String(v); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      toggleAttribute(k, f) { const on = f === undefined ? !attrs.has(k) : Boolean(f); if (on) attrs.set(k, ''); else attrs.delete(k); return on; },
+      addEventListener() {},
+      removeEventListener() {},
+      matches(sel) { return matchesSel(this, sel); },
+      closest(sel) { let c = this; while (c) { if (matchesSel(c, sel)) return c; c = c.parentElement; } return null; },
+      getBoundingClientRect: () => ({ left: 10, top: 100, right: 310, bottom: 130, width: 300, height: 30 }),
+      animate: () => ({ cancel() {}, finished: Promise.resolve() }),
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+        const out = [];
+        const walk = (n, depth) => {
+          for (const ch of n.children) {
+            const matched = parts.some((p) => {
+              if (p.startsWith(':scope >')) return depth === 0 && matchesSel(ch, p);
+              return matchesSel(ch, p);
+            });
+            if (matched) out.push(ch);
+            walk(ch, depth + 1);
+          }
+        };
+        walk(this, 0);
+        return out;
+      },
+    };
+    return node;
+  };
+
+  const html = makeNode('html');
+  const head = makeNode('head');
+  const body = makeNode('body', { className: 'theme-dark' });
+  html.appendChild(head);
+  html.appendChild(body);
+
+  const cascadeId = '66666666-6666-4666-8666-666666666666';
+  const subCascadeId = '77777777-7777-4777-8777-777777777777';
+  const convView = makeNode('div', { attrs: { 'data-testid': 'conversation-view', 'data-cascade-id': cascadeId } });
+  const host = makeNode('div', { className: 'flex flex-col gap-0.5 w-full scroll-mt-4', attrs: { 'data-turn-content': '1' } });
+  const userMsg = makeNode('div', { attrs: { 'data-testid': 'user-message' }, text: 'Turn 1 prompt' });
+  const agentResp = makeNode('div', { attrs: { 'data-testid': 'agent-response' }, text: 'Turn 1 done' });
+  agentResp.__reactFiber$test = {
+    memoizedProps: {
+      cascadeId,
+      stepIndex: 1,
+      container: {
+        cascadeId,
+        steps: [{ stepIndex: 1, status: 3, metadata: { createdAt: { seconds: '1700001005' } } }],
+      },
+    },
+    return: null,
+  };
+  // Nested descendant container with its own .ag-cs-turn-bar; host must never steal/hoist it
+  const nestedWrap = makeNode('div', { attrs: { 'data-testid': 'subagent-tab-conversation' } });
+  const nestedHost = makeNode('div', { attrs: { 'data-turn-content': 'sub-1' } });
+  const nestedResp = makeNode('div', { attrs: { 'data-testid': 'agent-response' }, text: 'Subagent done' });
+  nestedResp.__reactFiber$test = {
+    memoizedProps: {
+      cascadeId: subCascadeId,
+      stepIndex: 1,
+      container: {
+        cascadeId: subCascadeId,
+        steps: [
+          {
+            stepIndex: 1,
+            status: 3,
+            metadata: { modelUsage: { inputTokens: '400', cacheReadTokens: '600', outputTokens: '50' } },
+            step: { case: 'plannerResponse', value: { response: 'Subagent done' } },
+          },
+        ],
+      },
+    },
+    return: null,
+  };
+  nestedHost.appendChild(nestedResp);
+  nestedWrap.appendChild(nestedHost);
+
+  host.appendChild(userMsg);
+  host.appendChild(agentResp);
+  host.appendChild(nestedWrap);
+  convView.appendChild(host);
+
+  const nodeLabels = new Map([
+    [host, 'host'],
+    [userMsg, 'userMsg'],
+    [agentResp, 'agentResp'],
+    [nestedWrap, 'nestedWrap'],
+    [nestedHost, 'nestedHost'],
+    [nestedResp, 'nestedResp'],
+  ]);
+  const labelNode = (n) => (n ? nodeLabels.get(n) || `${n.tagName.toLowerCase()}.${n.className || ''}` : 'null');
+  const labelNodes = (nodes) => nodes.map(labelNode);
+
+  let barAppendCount = 0;
+  const origHostAppendChild = host.appendChild.bind(host);
+  host.appendChild = (c) => {
+    if (c?.classList?.contains('ag-cs-turn-bar')) barAppendCount += 1;
+    return origHostAppendChild(c);
+  };
+
+  const inputBox = makeNode('div', { id: 'antigravity.agentSidePanelInputBox', attrs: { 'data-testid': 'agent-input-box' } });
+  const card = makeNode('div', { className: 'surface-composer-card' });
+  const editorEl = makeNode('div', { attrs: { contenteditable: 'true', 'data-lexical-editor': 'true' } });
+  const footer = makeNode('div', { className: 'agy-composer-footer' });
+  footer.appendChild(makeNode('button', { attrs: { 'data-testid': 'model-selector-trigger' }, text: 'Gemini 4 Neon' }));
+  card.appendChild(editorEl);
+  card.appendChild(footer);
+  inputBox.appendChild(card);
+  convView.appendChild(inputBox);
+  body.appendChild(convView);
+
+  const traj = {
+    trajectory: {
+      steps: [
+        { status: 3, metadata: { createdAt: { seconds: '1700001000' } }, step: { case: 'userInput', value: { query: 'Turn 1 prompt' } } },
+        { status: 3, metadata: { createdAt: { seconds: '1700001005' } }, step: { case: 'plannerResponse', value: { response: 'Turn 1 done' } } },
+      ],
+      generatorMetadata: [
+        { stepIndices: [0, 1], metadata: { value: { modelDisplayName: 'Gemini 4 Neon', usage: { inputTokens: '5000', cacheReadTokens: '10000', outputTokens: '300' } } } },
+      ],
+    },
+  };
+
+  const rootStore = {
+    getState: () => ({
+      trajectorySummaries: {
+        summaries: { [cascadeId]: { stepCount: 2, status: 1, lastModifiedTime: { seconds: '1700001005' } } },
+      },
+    }),
+    subscribe: () => () => {},
+  };
+  const rootFiber = {
+    memoizedProps: { store: rootStore },
+    dependencies: {
+      firstContext: {
+        memoizedValue: {
+          async getCascadeTrajectory() { return traj; },
+          async retrieveUserQuotaSummary() { return { groups: [] }; },
+        },
+      },
+    },
+    return: null,
+  };
+  inputBox.__reactFiber$test = {
+    memoizedProps: { cascadeId },
+    return: rootFiber,
+  };
+
+  const doc = {
+    documentElement: html,
+    head,
+    body,
+    hidden: false,
+    readyState: 'complete',
+    createElement: (t) => makeNode(t),
+    getElementById: (id) => {
+      const find = (n) => (n.id === id ? n : n.children.map(find).find(Boolean) || null);
+      return find(html);
+    },
+    querySelector: (s) => html.querySelector(s),
+    querySelectorAll: (s) => html.querySelectorAll(s),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const sandbox = {
+    window: null,
+    globalThis: null,
+    document: doc,
+    navigator: { language: 'en-US' },
+    location: { pathname: `/c/${cascadeId}` },
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    MutationObserver: class {
+      constructor(cb) { this._cb = cb; this._subscriptions = []; observers.push(this); }
+      observe(target, options = {}) { this._subscriptions.push({ target, options: { ...options } }); }
+      disconnect() { this._subscriptions = []; }
+    },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: (fn) => { const id = setTimeout(() => fn(Date.now()), 8); timers.add(id); return id; },
+    cancelAnimationFrame: (id) => { timers.delete(id); clearTimeout(id); },
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timers.add(id); return id; },
+    clearTimeout: (id) => { timers.delete(id); clearTimeout(id); },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    performance: { now: () => Date.now() },
+    electronApi: {
+      async getCascadeTrajectory() { return traj; },
+      async getAllCascadeTrajectories() { return {}; },
+    },
+    Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const isNodeInSubtree = (root, target) => {
+    let cur = target;
+    while (cur) {
+      if (cur === root) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+  const dispatchChildListMutation = (target, addedNodes = [], removedNodes = []) => {
+    let notified = 0;
+    for (const obs of observers) {
+      const subscribed = obs._subscriptions.some(
+        ({ target: obsTarget, options }) =>
+          Boolean(options?.childList) &&
+          (obsTarget === target || (Boolean(options?.subtree) && isNodeInSubtree(obsTarget, target)))
+      );
+      if (subscribed) {
+        notified += 1;
+        obs._cb([{ type: 'childList', target, addedNodes, removedNodes }]);
+      }
+    }
+    return notified;
+  };
+
+  try {
+    const res = vm.runInNewContext(
+      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, turnBadges: true }),
+      sandbox
+    );
+    assert.equal(res.status, 'ok');
+    await new Promise((r) => setTimeout(r, 80));
+
+    const directHostBars = host.children.filter((c) => c.classList.contains('ag-cs-turn-bar'));
+    assert.equal(directHostBars.length, 1, 'Expected host to mount its own direct #T1 bar');
+    const bar = directHostBars[0];
+    nodeLabels.set(bar, 'bar');
+    const nestedHostBars = nestedHost.children.filter((c) => c.classList.contains('ag-cs-turn-bar'));
+    assert.equal(nestedHostBars.length, 1, 'Expected nested descendant host to mount its own #T1 bar');
+    const nestedBar = nestedHostBars[0];
+    nodeLabels.set(nestedBar, 'nestedBar');
+    assert.ok(bar !== nestedBar, 'Host bar and nested descendant bar must be distinct elements');
+    assert.equal(labelNode(bar.parentElement), 'host');
+    assert.equal(labelNode(nestedBar.parentElement), 'nestedHost');
+    assert.equal(labelNode(nestedHost.lastElementChild), 'nestedBar');
+    assert.ok(bar.innerHTML.includes('#T1'));
+    assert.equal(labelNode(host.lastElementChild), 'bar');
+    assert.equal(barAppendCount, 1);
+
+    // Simulate React subsequently committing trailing native siblings after .ag-cs-turn-bar
+    const taskRunningRow = makeNode('div', { text: '1 task running' });
+    const fieldset = makeNode('fieldset', { className: 'min-w-0', text: '1m ago' });
+    nodeLabels.set(taskRunningRow, 'taskRunningRow');
+    nodeLabels.set(fieldset, 'fieldset');
+    host.appendChild(taskRunningRow);
+    host.appendChild(fieldset);
+    assert.equal(labelNode(host.lastElementChild), 'fieldset');
+
+    const notified = dispatchChildListMutation(host, [taskRunningRow, fieldset]);
+    assert.ok(notified > 0, 'Expected childList MutationObserver subscription to receive host mutation');
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.deepEqual(labelNodes(host.children), ['userMsg', 'agentResp', 'nestedWrap', 'taskRunningRow', 'fieldset', 'bar']);
+    assert.equal(labelNode(host.lastElementChild), 'bar');
+    assert.equal(host.children.filter((c) => c.classList.contains('ag-cs-turn-bar')).length, 1);
+    assert.equal(labelNode(nestedBar.parentElement), 'nestedHost');
+    assert.equal(barAppendCount, 2);
+
+    // Re-syncing again when bar is already the last child must cause 0 additional appendChild calls on bar
+    const appendCountBeforeResync = barAppendCount;
+    const timestampNote = makeNode('span', { text: 'just now' });
+    fieldset.appendChild(timestampNote);
+    dispatchChildListMutation(fieldset, [timestampNote]);
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, turnBadges: true });
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(
+      barAppendCount,
+      appendCountBeforeResync,
+      'Re-syncing when bar is already last child must not re-append bar'
+    );
+    assert.deepEqual(labelNodes(host.children), ['userMsg', 'agentResp', 'nestedWrap', 'taskRunningRow', 'fieldset', 'bar']);
+    assert.equal(labelNode(host.lastElementChild), 'bar');
+    assert.equal(labelNode(nestedBar.parentElement), 'nestedHost');
+
+    // If host loses its own direct bar while nestedHost already holds nestedBar,
+    // re-mounting host's bar must create a fresh direct bar and NEVER steal/hoist nestedBar.
+    bar.remove();
+    assert.equal(host.children.filter((c) => c.classList.contains('ag-cs-turn-bar')).length, 0);
+    assert.equal(labelNode(nestedBar.parentElement), 'nestedHost');
+    dispatchChildListMutation(host, [], [bar]);
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, turnBadges: true });
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    const remountedHostBars = host.children.filter((c) => c.classList.contains('ag-cs-turn-bar'));
+    assert.equal(remountedHostBars.length, 1, 'Expected host to mount a fresh direct #T1 bar');
+    const remountedBar = remountedHostBars[0];
+    nodeLabels.set(remountedBar, 'remountedBar');
+    assert.ok(remountedBar !== nestedBar, 'Host must not steal/hoist nested descendant .ag-cs-turn-bar');
+    assert.equal(labelNode(remountedBar.parentElement), 'host');
+    assert.equal(labelNode(host.lastElementChild), 'remountedBar');
+    assert.equal(labelNode(nestedBar.parentElement), 'nestedHost', 'Nested .ag-cs-turn-bar must stay in its own container');
+    assert.equal(labelNode(nestedHost.lastElementChild), 'nestedBar');
+    assert.deepEqual(labelNodes(host.children), ['userMsg', 'agentResp', 'nestedWrap', 'taskRunningRow', 'fieldset', 'remountedBar']);
+
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox);
+    assert.equal(host.querySelectorAll('.ag-cs-turn-bar').length, 0);
+    assert.deepEqual(labelNodes(host.children), ['userMsg', 'agentResp', 'nestedWrap', 'taskRunningRow', 'fieldset']);
+  } finally {
+    for (const id of timers) clearTimeout(id);
+  }
+});
