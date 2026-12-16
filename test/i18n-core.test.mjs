@@ -840,7 +840,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const cloudPack = {
       schemaVersion: 1,
       lang: 'zh-CN',
-      agyVersion: '2.40.1',
+      agyVersion: '2.41.1',
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { s: '秒', m: '分钟', h: '小时', d: '天', day: '天', hour: '小时', joiner: '' },
@@ -856,7 +856,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const packSha = crypto.createHash('sha256').update(packText, 'utf8').digest('hex');
     const mockManifest = {
       schemaVersion: 1,
-      agyVersion: '2.40.1',
+      agyVersion: '2.41.1',
       updatedAt: '2099-01-01',
       locales: { 'zh-CN': { file: 'zh-CN.json', sha256: packSha } },
     };
@@ -877,7 +877,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     });
     assert.equal(syncRes.ok, true);
     assert.equal(syncRes.source, 'cloud');
-    assert.equal(syncRes.agyVersion, '2.40.1');
+    assert.equal(syncRes.agyVersion, '2.41.1');
     assert.equal(syncRes.dictCount, 2);
 
     const statusCloud = i18nSync.getLocalePackStatus('zh-CN', dataDir);
@@ -961,7 +961,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
       lang: 'zh-CN',
       label: '简体中文',
       bundled: true,
-      agyVersion: '2.40.1',
+      agyVersion: '2.41.1',
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { sec: '秒' },
@@ -974,7 +974,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
     const newPackSha = crypto.createHash('sha256').update(newPackText, 'utf8').digest('hex');
     const newerManifest = {
       schemaVersion: 1,
-      agyVersion: '2.40.1',
+      agyVersion: '2.41.1',
       updatedAt: '2099-01-01',
       locales: {
         ...bundledManifest.locales,
@@ -1810,6 +1810,82 @@ test('AGY v2.40.1 sweep translates browser tab mute, scroll to top, seasonal tou
     assert.equal(muteTab.textContent, 'Mute Tab');
     assert.equal(scrollTop.textContent, 'Scroll to Top');
     assert.equal(subagents.textContent, 'Started 3 subagents');
+    translator.destroy();
+  } finally {
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+  }
+});
+
+test('AGY v2.41.1 sweep translates manual plan refresh, upload limits, Reveal, enterprise policies, inline widgets, streaming tool calls, and reverts cleanly', () => {
+  const { doc, body, makeEl, NodeFilter, MutationObserver } = createMiniDom();
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = MutationObserver;
+  try {
+    const refreshPlan = makeEl('button', { text: 'Refresh plan and quota' });
+    const nowOn = makeEl('div', { text: 'You are now on Google AI Ultra' });
+    const reveal = makeEl('button', { text: 'Show in File Explorer' });
+    const uploadLimit = makeEl('div', { text: 'Too many files to upload' });
+    const folderLimit = makeEl('div', { text: 'The folder "assets" exceeds the 50 file upload limit.' });
+    const inlineWidget = makeEl('span', { text: 'Inline Widget' });
+    const orgBlocked = makeEl('span', { text: 'Blocked by Organization Policy' });
+    const mcpBlocked = makeEl('span', { text: 'github-mcp blocked by organization policy' });
+    const prepTools = makeEl('span', { text: 'Preparing tool calls (4)' });
+    const openPlugin = makeEl('button', { text: 'Open the Firecrawl plugin' });
+    const outOfQuota = makeEl('span', { text: 'Out of quota · resets in 2h 15m' });
+    body.append(
+      refreshPlan,
+      nowOn,
+      reveal,
+      uploadLimit,
+      folderLimit,
+      inlineWidget,
+      orgBlocked,
+      mcpBlocked,
+      prepTools,
+      openPlugin,
+      outOfQuota
+    );
+
+    const translator = i18nCore.createDomTranslator(i18nLocales.resolveLocaleBundle);
+    translator.setLanguage('zh-CN', doc);
+    assert.equal(refreshPlan.textContent, '刷新套餐与配额');
+    assert.equal(nowOn.textContent, '你当前已切换至 Google AI Ultra');
+    assert.equal(reveal.textContent, '在文件资源管理器中显示');
+    assert.equal(uploadLimit.textContent, '要上传的文件数量过多');
+    assert.equal(folderLimit.textContent, '文件夹“assets”超出了 50 个文件的上传数量限制。');
+    assert.equal(inlineWidget.textContent, '内联小组件');
+    assert.equal(orgBlocked.textContent, '已被组织策略阻止');
+    assert.equal(mcpBlocked.textContent, 'github-mcp 已被组织策略阻止');
+    assert.equal(prepTools.textContent, '正在准备工具调用 (4)');
+    assert.equal(openPlugin.textContent, '打开 Firecrawl 插件');
+    assert.equal(outOfQuota.textContent, '配额已用尽 · 2小时15分钟后重置');
+
+    translator.setLanguage('zh-TW', doc);
+    assert.equal(refreshPlan.textContent, '重新整理方案與配額');
+    assert.equal(reveal.textContent, '在檔案總管中顯示');
+    assert.equal(prepTools.textContent, '正在準備工具呼叫 (4)');
+    assert.equal(openPlugin.textContent, '開啟 Firecrawl 外掛');
+
+    translator.setLanguage('yue', doc);
+    assert.equal(refreshPlan.textContent, '重新整理方案同配額');
+    assert.equal(uploadLimit.textContent, '要上載嘅檔案太多');
+    assert.equal(prepTools.textContent, '準備緊工具呼叫 (4)');
+    assert.equal(openPlugin.textContent, '打開 Firecrawl 插件');
+
+    translator.setLanguage('ja', doc);
+    assert.equal(refreshPlan.textContent, 'プランとクォータを更新');
+    assert.equal(inlineWidget.textContent, 'インラインウィジェット');
+    assert.equal(prepTools.textContent, 'ツール呼び出しを準備中 (4)');
+    assert.equal(openPlugin.textContent, 'Firecrawl プラグインを開く');
+
+    translator.setLanguage('en', doc);
+    assert.equal(refreshPlan.textContent, 'Refresh plan and quota');
+    assert.equal(folderLimit.textContent, 'The folder "assets" exceeds the 50 file upload limit.');
+    assert.equal(prepTools.textContent, 'Preparing tool calls (4)');
+    assert.equal(outOfQuota.textContent, 'Out of quota · resets in 2h 15m');
     translator.destroy();
   } finally {
     globalThis.NodeFilter = prevNF;
