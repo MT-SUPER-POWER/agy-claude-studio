@@ -1079,9 +1079,29 @@
       Math.max(0, Number(x?.ctxDelta || 0)) + Math.max(0, Number(x?.output || 0)) + Math.max(0, Number(x?.thinking || 0));
     const maxTurnWeight = polishedHud ? turns.reduce((m, x) => Math.max(m, turnWeight(x)), 0) : 0;
 
+    const findDirectTurnBar = (host) => {
+      const kids = host?.children;
+      if (kids && typeof kids[Symbol.iterator] === 'function') {
+        for (const el of kids) {
+          const isTurnBar = typeof el?.classList?.contains === 'function'
+            ? el.classList.contains('ag-cs-turn-bar')
+            : /(?:^|\s)ag-cs-turn-bar(?:\s|$)/.test(String(el?.className || ''));
+          if (isTurnBar) {
+            return el;
+          }
+        }
+        return null;
+      }
+      try {
+        return host?.querySelector?.(':scope > .ag-cs-turn-bar') || null;
+      } catch {
+        return null;
+      }
+    };
+
     const renderBadgeOnHost = (host, t) => {
       if (!host || !t || t.inProgress) return;
-      let bar = host.querySelector(':scope > .ag-cs-turn-bar') || host.querySelector('.ag-cs-turn-bar');
+      let bar = findDirectTurnBar(host);
       if (!bar) {
         bar = document.createElement('div');
         bar.className = 'ag-cs-turn-bar';
