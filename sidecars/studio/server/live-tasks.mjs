@@ -688,73 +688,75 @@ async function getLiveTasksApi({
 
   // Reconcile fresh summaries against a potentially stale cached CDP side-question snapshot:
   // track deleted persisted IDs across requests (bounded) so lingering closed/history CDP
-  // entries stay suppressed until host CDP drops them or explicitly reopens/repersists them.
+  // entries stay suppressed until host CDP drops them completely or they reappear in persisted
+  // annotations. Keep loading already-confirmed deleted IDs even on transient summary failures.
   const deletedSideQuestionIds = new Set();
-  if (hasSummaries && activeConvoId && persistedMeta.hasParentSummary) {
+  if (activeConvoId) {
     const tracker = getPersistedSideQuestionTracker(fetchFn);
     const trackerKey = JSON.stringify([env.ANTIGRAVITY_LS_ADDRESS, env.ANTIGRAVITY_CSRF_TOKEN, activeConvoId]);
     const prevState = tracker?.get(trackerKey) || null;
     if (prevState?.deletedIds) {
       for (const oldDelId of prevState.deletedIds) deletedSideQuestionIds.add(oldDelId);
     }
-    let newlyDeleted = false;
-    if (prevState) {
-      for (const oldId of prevState.ids) {
-        if (!persistedMeta.ids.has(oldId)) {
-          if (!deletedSideQuestionIds.has(oldId)) newlyDeleted = true;
-          deletedSideQuestionIds.delete(oldId);
-          deletedSideQuestionIds.add(oldId);
+
+    const hasAuthoritativeParentSummary = Boolean(hasSummaries && persistedMeta.hasParentSummary);
+    if (hasAuthoritativeParentSummary) {
+      let newlyDeleted = false;
+      if (prevState) {
+        for (const oldId of prevState.ids) {
+          if (!persistedMeta.ids.has(oldId)) {
+            if (!deletedSideQuestionIds.has(oldId)) newlyDeleted = true;
+            deletedSideQuestionIds.delete(oldId);
+            deletedSideQuestionIds.add(oldId);
+          }
         }
       }
-    }
-    for (const curId of persistedMeta.ids) {
-      deletedSideQuestionIds.delete(curId);
-    }
-    while (deletedSideQuestionIds.size > 32) {
-      deletedSideQuestionIds.delete(deletedSideQuestionIds.values().next().value);
-    }
+      for (const curId of persistedMeta.ids) {
+        deletedSideQuestionIds.delete(curId);
+      }
+      while (deletedSideQuestionIds.size > 32) {
+        deletedSideQuestionIds.delete(deletedSideQuestionIds.values().next().value);
+      }
 
-    const cdpRawItems = sideQMatchesReq && Array.isArray(sideQ?.items) ? sideQ.items : [];
-    const cdpHasDeletedItem = cdpRawItems.some((item) => {
-      const cid = String(item?.cascadeId || '').trim();
-      return Boolean(cid && !item?.isOpenTab && !item?.isRunning && deletedSideQuestionIds.has(cid));
-    });
-    const persistedChanged = Boolean(prevState && prevState.signature !== persistedMeta.signature);
-    if (newlyDeleted || persistedChanged || cdpHasDeletedItem) {
-      invalidateSideQuestionsCacheFn(activeConvoId);
-      if (allowCdpFallback && !isUnbound && sideQFromCache) {
-        sideQ = await querySideQuestionsFn(reqConvoId || activeConvoId, {
-          forceRefresh: true,
-          cacheVersion: persistedMeta.signature,
-        }).catch(() => ({ ok: false, conversationId: reqConvoId || activeConvoId, items: [] }));
-        sideQMatchesReq = !reqConvoId || !sideQ?.conversationId || sideQ.conversationId === reqConvoId;
-        sideQFromCache = false;
+      const cdpRawItems = sideQMatchesReq && Array.isArray(sideQ?.items) ? sideQ.items : [];
+      const cdpHasDeletedItem = cdpRawItems.some((item) => {
+        const cid = String(item?.cascadeId || '').trim();
+        return Boolean(cid && !item?.isOpenTab && !item?.isRunning && deletedSideQuestionIds.has(cid));
+      });
+      const persistedChanged = Boolean(prevState && prevState.signature !== persistedMeta.signature);
+      if (newlyDeleted || persistedChanged || cdpHasDeletedItem) {
+        invalidateSideQuestionsCacheFn(activeConvoId);
+        if (allowCdpFallback && !isUnbound && sideQFromCache) {
+          sideQ = await querySideQuestionsFn(reqConvoId || activeConvoId, {
+            forceRefresh: true,
+            cacheVersion: persistedMeta.signature,
+          }).catch(() => ({ ok: false, conversationId: reqConvoId || activeConvoId, items: [] }));
+          sideQMatchesReq = !reqConvoId || !sideQ?.conversationId || sideQ.conversationId === reqConvoId;
+          sideQFromCache = false;
+        }
       }
     }
 
     if (sideQ?.ok === true && sideQMatchesReq && !sideQFromCache && deletedSideQuestionIds.size > 0) {
-      const finalCdpItems = Array.isArray(sideQ?.items) ? sideQ.items : [];
-      const cdpById = new Map();
-      for (const item of finalCdpItems) {
-        const cid = String(item?.cascadeId || '').trim();
-        if (!cid) continue;
-        const prev = cdpById.get(cid);
-        const active = Boolean(item?.isOpenTab || item?.isRunning);
-        cdpById.set(cid, { active: Boolean(prev?.active || active) });
-      }
+      const finalCdpIds = new Set(
+        (Array.isArray(sideQ?.items) ? sideQ.items : [])
+          .map((item) => String(item?.cascadeId || '').trim())
+          .filter(Boolean)
+      );
+      // Clear a deletion record only once fresh CDP confirms the ID is completely gone;
+      // display protection for genuinely open/running tabs stays in mergeSideQuestionItems.
       for (const delId of [...deletedSideQuestionIds]) {
-        const info = cdpById.get(delId);
-        if (!info || info.active) {
+        if (!finalCdpIds.has(delId)) {
           deletedSideQuestionIds.delete(delId);
         }
       }
     }
 
-    if (tracker) {
+    if (tracker && (hasAuthoritativeParentSummary || prevState)) {
       tracker.delete(trackerKey);
       tracker.set(trackerKey, {
-        ids: persistedMeta.ids,
-        signature: persistedMeta.signature,
+        ids: hasAuthoritativeParentSummary ? persistedMeta.ids : prevState.ids,
+        signature: hasAuthoritativeParentSummary ? persistedMeta.signature : prevState.signature,
         deletedIds: new Set(deletedSideQuestionIds),
       });
       if (tracker.size > 64) tracker.delete(tracker.keys().next().value);

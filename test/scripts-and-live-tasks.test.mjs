@@ -2709,3 +2709,116 @@ test('cdp-bridge guards out-of-order concurrent cacheVersion writes and isolates
   assert.deepEqual(cachedB.items.map((x) => x.cascadeId), ['sq-b1']);
   assert.equal(probesB, 1);
 });
+
+test('deleted /btw stays suppressed after initial open-tab deletion race and across transient GetAllCascadeTrajectories 503 failures', async (t) => {
+  const { invalidateSideQuestionsCache, queryHostSideQuestions } = await import('../sidecars/studio/server/cdp-bridge.mjs');
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-sq-race-503-')));
+  t.after(() => {
+    invalidateSideQuestionsCache('');
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 40, 0) });
+
+  const parentId = 'parent-open-race-1';
+  const sqOpenDeleted = 'sq-open-race-1111';
+  let persistedIds = [sqOpenDeleted];
+  let persistedTitles = { [sqOpenDeleted]: 'Open Tab Deleted' };
+  let failSummaries = false;
+  let hostCdpItems = [
+    { cascadeId: sqOpenDeleted, tabId: `side_question__${sqOpenDeleted}`, question: 'Open Tab Deleted', minimized: false, isOpenTab: true, isRunning: false, index: 0 },
+  ];
+
+  const mockCdp = {
+    readActivePorts: () => [6772],
+    listPages: async () => [{ webSocketDebuggerUrl: 'ws://127.0.0.1:6772/devtools/page/1', url: `http://127.0.0.1/c/${parentId}` }],
+    isAntigravityPageTarget: () => true,
+    CdpSession: {
+      connect: async () => ({
+        evaluate: async () => ({ ok: true, conversationId: parentId, items: hostCdpItems.map((x) => ({ ...x })) }),
+        close() {},
+      }),
+    },
+  };
+
+  const fetchFn = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(init.body) : {};
+    if (u.includes('GetAllCascadeTrajectories')) {
+      if (failSummaries) return { ok: false, status: 503, json: async () => ({}) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          trajectorySummaries: {
+            [parentId]: {
+              summary: 'Main Chat',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              stepCount: 12,
+              annotations: {
+                title: 'Main Chat',
+                sideQuestionCascadeIds: [...persistedIds],
+                sideQuestionTitles: { ...persistedTitles },
+              },
+            },
+          },
+        }),
+      };
+    }
+    if (u.includes('ListConversations')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          conversations: body.parentConversationId
+            ? []
+            : [{ id: parentId, annotations: { title: 'Main Chat' }, state: { runState: 'RUN_STATE_IDLE' } }],
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const callLive = (opts = {}) =>
+    studioMain.getLiveTasksApi({
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9460', ANTIGRAVITY_CSRF_TOKEN: 'sq-race-503-tok' },
+      fetchFn,
+      dataDir: tmpDir,
+      conversationId: parentId,
+      allowCdpFallback: true,
+      querySideQuestionsFn: (id, qOpts) => queryHostSideQuestions(id, { ...qOpts, cdpClient: mockCdp, useCache: true }),
+      ...opts,
+    });
+
+  // Baseline: open persisted side question
+  const r0 = await callLive({ fresh: true });
+  assert.deepEqual(r0.sideQuestions.map((q) => q.cascadeId), [sqOpenDeleted]);
+
+  // Poll 1 after delete: summary already dropped sqOpenDeleted while parallel CDP still momentarily reports isOpenTab: true
+  persistedIds = [];
+  persistedTitles = {};
+  const r1 = await callLive({ fresh: true });
+  assert.deepEqual(r1.sideQuestions.map((q) => q.cascadeId), [sqOpenDeleted], 'genuinely open tab remains displayed on parallel race poll');
+
+  // Polls 2 & 3: CDP converges to closed history (index: 0) -> deletion record must NOT have been wiped on poll 1!
+  hostCdpItems = [
+    { cascadeId: sqOpenDeleted, tabId: `side_question__${sqOpenDeleted}`, question: 'Open Tab Deleted', minimized: true, isOpenTab: false, isRunning: false, index: 0 },
+  ];
+  const r2 = await callLive({ fresh: true });
+  assert.deepEqual(r2.sideQuestions, [], 'poll 2: deleted item stays suppressed once CDP converges to closed history');
+  const r3 = await callLive({ fresh: true });
+  assert.deepEqual(r3.sideQuestions, [], 'poll 3: deleted item stays suppressed across subsequent fresh refreshes');
+
+  // Transient GetAllCascadeTrajectories HTTP 503 must NOT drop already-confirmed deletedSideQuestionIds
+  failSummaries = true;
+  const r4 = await callLive({ fresh: true });
+  assert.deepEqual(r4.sideQuestions, [], 'transient GetAllCascadeTrajectories 503 must keep previously confirmed deletion suppressed');
+
+  // Recovery after 503 still suppresses lingering history, and clears once host CDP drops it completely
+  failSummaries = false;
+  const r5 = await callLive({ fresh: true });
+  assert.deepEqual(r5.sideQuestions, [], 'after 503 recovery, lingering closed history stays suppressed');
+
+  hostCdpItems = [];
+  const r6 = await callLive({ fresh: true });
+  assert.deepEqual(r6.sideQuestions, []);
+});
