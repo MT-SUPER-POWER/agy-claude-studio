@@ -5079,7 +5079,7 @@
     ['^(\\d+) subagents?$', '', '$1 个子智能体', '$1 個子代理', '$1 個子代理', '$1 件のサブエージェント'],
     ['^Delete side question:\\s*(.+)$', '', '删除旁支提问：$1', '刪除旁支提問：$1', '刪除旁支提問：$1', 'サイドクエスチョンを削除：$1'],
     // ── AGY 2.41.0–2.41.1 Dynamic Rules (Plan Refresh, Streaming Tool Calls, Upload Limits, Org Policy, Browser & Plugins) ──
-    ['^You are now on ((?:Google\\s+|Gemini\\s+|Antigravity\\s+)?(?:Free|Pro|Ultra|AI\\s+(?:Pro|Ultra)|Team(?:\\s+(?:Standard|Premium))?|Enterprise|Business|Workspace|Pay-as-you-go|PAYG)[^.!?\\n]{0,40})$', '', '你当前已切换至 $1', '您目前已切換至 $1', '你而家已經轉咗做 $1', '現在のプランが $1 に更新されました'],
+    ['^You are now on ((?:Google\\s+|Gemini\\s+|Antigravity\\s+)?(?:Free|Pro|Ultra|AI\\s+(?:Pro|Ultra)|Team(?:\\s+(?:Standard|Premium))?|Enterprise|Business|Workspace|Pay-as-you-go|PAYG)\\b(?:\\s+(?:Plan|Tier|Edition|Standard|Premium|Plus|Monthly|Annual|Trial|Preview|Subscription)){0,3})$', '', '你当前已切换至 $1', '您目前已切換至 $1', '你而家已經轉咗做 $1', '現在のプランが $1 に更新されました'],
     ['^Out of quota · resets in (.+)$', '', '配额已用尽 · $D1后重置', '配額已用盡 · $D1後重設', '配額用晒 · $D1後重設', 'クォータ上限 · $D1後にリセット'],
     ['^Resets in (.+)$', '', '$D1后重置', '$D1後重設', '$D1後重設', '$D1後にリセット'],
     ['^Available AI credits: (.+)$', '', '可用 AI 额度：$1', '可用 AI 點數：$1', '可用 AI 額度：$1', '利用可能 AI クレジット：$1'],
@@ -5104,7 +5104,7 @@
     ['^Uploading (.+?)…$', '', '正在上传 $1…', '正在上傳 $1…', '上載緊 $1…', '$1 をアップロード中…'],
     ['^Upload failed for (.+)$', '', '$1 上传失败', '$1 上傳失敗', '$1 上載失敗', '$1 のアップロードに失敗しました'],
     ['^Retry uploading (.+)$', '', '重试上传 $1', '重試上傳 $1', '重試上載 $1', '$1 のアップロードを再試行'],
-    ['^((?!.*\\b(?:not|never|was|were|is|are|been|be)\\b)[^.!?\\n]{1,64}) blocked by organization policy$', '', '$1 已被组织策略阻止', '$1 已被組織原則封鎖', '$1 俾組織策略封鎖咗', '$1 は組織ポリシーによりブロックされています'],
+    ['^((?!.*(?:\\b(?:not|never|was|were|is|are|been|be)\\b|n[\'’]t\\b))[^.!?\\n]{1,64}) blocked by organization policy$', 'i', '$1 已被组织策略阻止', '$1 已被組織原則封鎖', '$1 俾組織策略封鎖咗', '$1 は組織ポリシーによりブロックされています'],
     ['^(.+?) \\(disabled by admin\\)$', '', '$1（管理员已禁用）', '$1（管理員已停用）', '$1（管理員停用咗）', '$1（管理者により無効）'],
     ['^Organization: (.+)$', '', '组织：$1', '組織：$1', '組織：$1', '組織：$1'],
     ['^Using browser · (.+?) \\((\\d+)s\\)$', '', '正在使用浏览器 · $1（$2秒）', '正在使用瀏覽器 · $1（$2秒）', '用緊瀏覽器 · $1（$2秒）', 'ブラウザを使用中 · $1（$2秒）'],

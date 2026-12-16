@@ -1826,6 +1826,7 @@ test('AGY v2.41.1 sweep translates manual plan refresh, upload limits, Reveal, e
   try {
     const refreshPlan = makeEl('button', { text: 'Refresh plan and quota' });
     const nowOn = makeEl('div', { text: 'You are now on Google AI Ultra' });
+    const nowOnTeam = makeEl('div', { text: 'You are now on Team Premium' });
     const reveal = makeEl('button', { text: 'Show in File Explorer' });
     const uploadLimit = makeEl('div', { text: 'Too many files to upload' });
     const folderLimit = makeEl('div', { text: 'The folder "assets" exceeds the 50 file upload limit.' });
@@ -1842,11 +1843,16 @@ test('AGY v2.41.1 sweep translates manual plan refresh, upload limits, Reveal, e
     const namedModelResetsAt = makeEl('div', { text: 'Your quota for Gemini Pro resets at 4:00 PM.' });
     const signInProvider = makeEl('button', { text: 'Sign in to GitHub' });
     const negNotBlocked = makeEl('div', { text: 'This request was not blocked by organization policy' });
+    const negWasntBlocked = makeEl('div', { text: "This request wasn't blocked by organization policy" });
+    const negUpperNotBlocked = makeEl('div', { text: 'Access NOT blocked by organization policy' });
     const negPageNum = makeEl('div', { text: 'You are now on page 2 of 3.' });
+    const negProjectSettings = makeEl('div', { text: 'You are now on Project Settings' });
+    const negProfile = makeEl('div', { text: 'You are now on Profile' });
     const negSignInContinue = makeEl('div', { text: 'Sign in to continue.' });
     body.append(
       refreshPlan,
       nowOn,
+      nowOnTeam,
       reveal,
       uploadLimit,
       folderLimit,
@@ -1861,14 +1867,29 @@ test('AGY v2.41.1 sweep translates manual plan refresh, upload limits, Reveal, e
       namedModelResetsAt,
       signInProvider,
       negNotBlocked,
+      negWasntBlocked,
+      negUpperNotBlocked,
       negPageNum,
+      negProjectSettings,
+      negProfile,
       negSignInContinue
     );
+
+    const assertNegativesUntouched = () => {
+      assert.equal(negNotBlocked.textContent, 'This request was not blocked by organization policy');
+      assert.equal(negWasntBlocked.textContent, "This request wasn't blocked by organization policy");
+      assert.equal(negUpperNotBlocked.textContent, 'Access NOT blocked by organization policy');
+      assert.equal(negPageNum.textContent, 'You are now on page 2 of 3.');
+      assert.equal(negProjectSettings.textContent, 'You are now on Project Settings');
+      assert.equal(negProfile.textContent, 'You are now on Profile');
+      assert.equal(negSignInContinue.textContent, 'Sign in to continue.');
+    };
 
     const translator = i18nCore.createDomTranslator(i18nLocales.resolveLocaleBundle);
     translator.setLanguage('zh-CN', doc);
     assert.equal(refreshPlan.textContent, '刷新套餐与配额');
     assert.equal(nowOn.textContent, '你当前已切换至 Google AI Ultra');
+    assert.equal(nowOnTeam.textContent, '你当前已切换至 Team Premium');
     assert.equal(reveal.textContent, '在文件资源管理器中显示');
     assert.equal(uploadLimit.textContent, '要上传的文件数量过多');
     assert.equal(folderLimit.textContent, '文件夹“assets”超出了 50 个文件的上传数量限制。');
@@ -1882,13 +1903,12 @@ test('AGY v2.41.1 sweep translates manual plan refresh, upload limits, Reveal, e
     assert.equal(thisModelResetsAt.textContent, '此模型的配额将于 4:00 PM 重置。');
     assert.equal(namedModelResetsAt.textContent, 'Gemini Pro 的配额将于 4:00 PM 重置。');
     assert.equal(signInProvider.textContent, '登录 GitHub');
-    assert.equal(negNotBlocked.textContent, 'This request was not blocked by organization policy');
-    assert.equal(negPageNum.textContent, 'You are now on page 2 of 3.');
-    assert.equal(negSignInContinue.textContent, 'Sign in to continue.');
+    assertNegativesUntouched();
 
     translator.setLanguage('zh-TW', doc);
     assert.equal(refreshPlan.textContent, '重新整理方案與配額');
     assert.equal(nowOn.textContent, '您目前已切換至 Google AI Ultra');
+    assert.equal(nowOnTeam.textContent, '您目前已切換至 Team Premium');
     assert.equal(reveal.textContent, '在檔案總管中顯示');
     assert.equal(mcpBlocked.textContent, 'github-mcp 已被組織原則封鎖');
     assert.equal(prepTools.textContent, '正在準備工具呼叫 (4)');
@@ -1896,13 +1916,12 @@ test('AGY v2.41.1 sweep translates manual plan refresh, upload limits, Reveal, e
     assert.equal(thisModelResetSwitch.textContent, '此模型的配額將於 Dec 17 重設，請切換至其他可用模型繼續。');
     assert.equal(thisModelResetsAt.textContent, '此模型的配額將於 4:00 PM 重設。');
     assert.equal(signInProvider.textContent, '登入 GitHub');
-    assert.equal(negNotBlocked.textContent, 'This request was not blocked by organization policy');
-    assert.equal(negPageNum.textContent, 'You are now on page 2 of 3.');
-    assert.equal(negSignInContinue.textContent, 'Sign in to continue.');
+    assertNegativesUntouched();
 
     translator.setLanguage('yue', doc);
     assert.equal(refreshPlan.textContent, '重新整理方案同配額');
     assert.equal(nowOn.textContent, '你而家已經轉咗做 Google AI Ultra');
+    assert.equal(nowOnTeam.textContent, '你而家已經轉咗做 Team Premium');
     assert.equal(uploadLimit.textContent, '要上載嘅檔案太多');
     assert.equal(mcpBlocked.textContent, 'github-mcp 俾組織策略封鎖咗');
     assert.equal(prepTools.textContent, '準備緊工具呼叫 (4)');
@@ -1910,13 +1929,12 @@ test('AGY v2.41.1 sweep translates manual plan refresh, upload limits, Reveal, e
     assert.equal(thisModelResetSwitch.textContent, '呢個模型嘅配額會喺 Dec 17 重設，請轉用其他可用模型繼續。');
     assert.equal(thisModelResetsAt.textContent, '呢個模型嘅配額將於 4:00 PM 重設。');
     assert.equal(signInProvider.textContent, '登入 GitHub');
-    assert.equal(negNotBlocked.textContent, 'This request was not blocked by organization policy');
-    assert.equal(negPageNum.textContent, 'You are now on page 2 of 3.');
-    assert.equal(negSignInContinue.textContent, 'Sign in to continue.');
+    assertNegativesUntouched();
 
     translator.setLanguage('ja', doc);
     assert.equal(refreshPlan.textContent, 'プランとクォータを更新');
     assert.equal(nowOn.textContent, '現在のプランが Google AI Ultra に更新されました');
+    assert.equal(nowOnTeam.textContent, '現在のプランが Team Premium に更新されました');
     assert.equal(inlineWidget.textContent, 'インラインウィジェット');
     assert.equal(mcpBlocked.textContent, 'github-mcp は組織ポリシーによりブロックされています');
     assert.equal(prepTools.textContent, 'ツール呼び出しを準備中 (4)');
@@ -1924,9 +1942,7 @@ test('AGY v2.41.1 sweep translates manual plan refresh, upload limits, Reveal, e
     assert.equal(thisModelResetSwitch.textContent, 'このモデルのクォータは Dec 17 にリセットされます。別の利用可能なモデルに切り替えて続行してください。');
     assert.equal(thisModelResetsAt.textContent, 'このモデルのクォータは 4:00 PM にリセットされます。');
     assert.equal(signInProvider.textContent, 'GitHub にログイン');
-    assert.equal(negNotBlocked.textContent, 'This request was not blocked by organization policy');
-    assert.equal(negPageNum.textContent, 'You are now on page 2 of 3.');
-    assert.equal(negSignInContinue.textContent, 'Sign in to continue.');
+    assertNegativesUntouched();
 
     translator.setLanguage('en', doc);
     assert.equal(refreshPlan.textContent, 'Refresh plan and quota');

@@ -3810,7 +3810,7 @@
       "刪除旁支提問：$1"
     ],
     [
-      "^You are now on ((?:Google\\s+|Gemini\\s+|Antigravity\\s+)?(?:Free|Pro|Ultra|AI\\s+(?:Pro|Ultra)|Team(?:\\s+(?:Standard|Premium))?|Enterprise|Business|Workspace|Pay-as-you-go|PAYG)[^.!?\\n]{0,40})$",
+      "^You are now on ((?:Google\\s+|Gemini\\s+|Antigravity\\s+)?(?:Free|Pro|Ultra|AI\\s+(?:Pro|Ultra)|Team(?:\\s+(?:Standard|Premium))?|Enterprise|Business|Workspace|Pay-as-you-go|PAYG)\\b(?:\\s+(?:Plan|Tier|Edition|Standard|Premium|Plus|Monthly|Annual|Trial|Preview|Subscription)){0,3})$",
       "",
       "你而家已經轉咗做 $1"
     ],
@@ -3935,8 +3935,8 @@
       "重試上載 $1"
     ],
     [
-      "^((?!.*\\b(?:not|never|was|were|is|are|been|be)\\b)[^.!?\\n]{1,64}) blocked by organization policy$",
-      "",
+      "^((?!.*(?:\\b(?:not|never|was|were|is|are|been|be)\\b|n['’]t\\b))[^.!?\\n]{1,64}) blocked by organization policy$",
+      "i",
       "$1 俾組織策略封鎖咗"
     ],
     [

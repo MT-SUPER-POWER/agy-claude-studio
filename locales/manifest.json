@@ -11,8 +11,8 @@
       "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 204359,
-      "sha256": "511d25f13de35f152d505b6cf85b94a5aa1f43e09be3a38d9c7b1f24cb297eb2"
+      "bytes": 204462,
+      "sha256": "9b3ff13c925349f1eee1f267b0cc13c7685af05b9e91cdb4951598998c2cd030"
     },
     "zh-TW": {
       "file": "zh-TW.json",
@@ -22,8 +22,8 @@
       "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 206073,
-      "sha256": "3995504ac1c627c39f6f3fdcb44cd4b10ce0a9875e35cca485dcde66a121e8ce"
+      "bytes": 206176,
+      "sha256": "37eec8308d72550759fca78fb508746e0b2092a549accd52a053d2fbef064eab"
     },
     "yue": {
       "file": "yue.json",
@@ -33,8 +33,8 @@
       "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 202962,
-      "sha256": "7d9a511293b0260313694d42a4ac270f7e5271d578df2e7deef85bbda6bbcab4"
+      "bytes": 203065,
+      "sha256": "6c867deae211bcedc3be922d5f2e4c8a1694f4799ace5755640901962aa550fb"
     },
     "ja": {
       "file": "ja.json",
@@ -44,8 +44,8 @@
       "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 247123,
-      "sha256": "fc0b97a087a08dac2b0b60263e757b10c03cc018ef229e3bcb615f94a518f511"
+      "bytes": 247226,
+      "sha256": "7807481d1aa13ba6bf15248f60dfba27dd24cf2fdf8e2fda4a848a3902c3d84c"
     }
   }
 }
