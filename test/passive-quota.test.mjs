@@ -371,12 +371,19 @@ function quotaHarness(t) {
   const usageCore = require('../src/usage-core');
   const factory = require('../src/runtime/composer-hud');
   const subscribers = new Set(), timers = new Map(), listeners = new Set();
+  const storageMap = new Map();
+  let storageSetCount = 0;
+  const quotaStorage = {
+    getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageSetCount += 1; storageMap.set(k, String(v)); },
+    removeItem: k => { storageMap.delete(k); },
+  };
   let now = 1900000000000;
   t.mock.method(Date, 'now', () => now);
   const user = { userId: 'A', cascadeModelConfigData: { clientModelConfigs: [model(82)] } };
   let state = { userStatus: { userStatus: user }, modelQuotaApi: { queries: {} } };
-  const store = { getState: () => state, subscribe: cb => { subscribers.add(cb); return () => subscribers.delete(cb); } };
-  const runtime = { usageCore, getLang: () => 'en', ensureHooks: () => ({ store }),
+  let activeStore = { getState: () => state, subscribe: cb => { subscribers.add(cb); return () => subscribers.delete(cb); } };
+  const runtime = { usageCore, quotaStorage, getLang: () => 'en', ensureHooks: () => ({ store: activeStore }),
     setTimeout: (cb, ms) => { const id = Symbol(); timers.set(id, { cb, ms }); return id; },
     clearTimeout: id => timers.delete(id) };
   const hud = factory(runtime);
@@ -389,19 +396,27 @@ function quotaHarness(t) {
   };
   const card = { querySelector: () => trigger };
   const set = (modelQuotaApi, userStatus = user) => {
-    state = { modelQuotaApi, userStatus: { userStatus } };
+    state = { modelQuotaApi, userStatus: userStatus ? { userStatus } : null };
     for (const cb of [...subscribers]) cb();
+    hud.syncPassiveQuotaCache();
+  };
+  const swapStore = (nextState) => {
+    state = nextState;
+    activeStore = { getState: () => state, subscribe: cb => { subscribers.add(cb); return () => subscribers.delete(cb); } };
     hud.syncPassiveQuotaCache();
   };
   return {
     get now() { return now; }, advance: ms => { now += ms; },
-    get clicks() { return clicks; }, card, trigger, attrs, user, hud, runtime, set, subscribers, timers, listeners,
+    get clicks() { return clicks; }, card, trigger, attrs, user, hud, runtime, set, swapStore,
+    subscribers, timers, listeners, storageMap, quotaStorage,
+    get storageSetCount() { return storageSetCount; },
+    resetStorageSetCount: () => { storageSetCount = 0; },
     fire: ms => { for (const { cb, ms: delay } of [...timers.values()]) if (ms === delay) cb(); },
     refresh: () => hud.refreshQuotaManually(card, { turns: 1 }, 'active'),
   };
 }
 
-test('fresh same-pool dual data survives ref churn, eviction, and stale or incomplete RTK updates', async t => {
+test('fresh same-pool dual data survives ref churn, eviction, and stale RTK updates; fresher partial passive reads merge by window without inheriting manual origin', async t => {
   const h = quotaHarness(t);
   const start = h.refresh();
   const first = pool(0, 75);
@@ -419,46 +434,64 @@ test('fresh same-pool dual data survives ref churn, eviction, and stale or incom
   check('manual', 0, 75);
   const old = h.now;
   h.advance(10_000);
+  // Stale, pending, failed, uninitialized, empty, or rejected RTK updates cannot corrupt the valid manual snapshot.
   for (const bad of [
     api(pool(3, 4), old - 1000), api(pool(4, 5), old + 1, { status: 'pending' }),
     api({ response: { ...pool(1, 1), readFailed: true } }, h.now),
     api({ ...pool(1, 1), isInitialized: false }, h.now),
-    api(pool(15), h.now), api({ groups: [pool(20).groups[0], pool(null, 30).groups[0]] }, h.now),
-    api({ groups: [pool(5).groups[0], { ...pool(6, 7).groups[0], displayName: 'Claude' }] }, h.now),
     api({ groups: [] }, h.now), api(pool(2, 3), h.now, { status: 'rejected' }),
   ]) {
     h.set(bad, churn);
     check('manual', 0, 75);
   }
+  // Fresher partial passive update merges fresher 5h (15%) with unexpired weekly (75%) and stays origin='native'.
+  h.set(api(pool(15), h.now), churn);
+  check('modelQuotaApi', 15, 75);
+  assert.equal(h.hud.activeQuotaSnapshot?.origin, 'native');
+  assert.equal(h.hud.manualQuotaSnapshot, null, 'passive update must not inherit manual origin');
+  h.set({ queries: {} }, churn);
+  check('snapshot', 15, 75);
+
+  // Fresher full passive update supersedes both windows and stays 'snapshot' after eviction.
+  h.advance(5_000);
   h.set(api(pool(31, 64), h.now), churn);
   check('modelQuotaApi', 31, 64);
   h.set({ queries: {} }, churn);
-  check('manual', 31, 64); // superseded snapshot must not reappear
+  check('snapshot', 31, 64);
   // Refresh cooldown (180s) is decoupled from snapshot validity TTL (30m): snapshot stays valid past 180s.
   h.advance(180_000);
   h.hud.syncPassiveQuotaCache();
-  check('manual', 31, 64);
+  check('snapshot', 31, 64);
   assert.equal(h.hud.getQuotaManualCooldown().inCooldown, false);
   // Once snapshot TTL (30m) elapses, snapshot expires cleanly back to userStatus.
   h.advance(30 * 60 * 1000 - 180_000);
   h.hud.syncPassiveQuotaCache();
   assert.equal(h.hud.quotaCacheSource, 'userStatus');
-  assert.equal(h.hud.manualQuotaSnapshot, null);
+  assert.equal(h.hud.activeQuotaSnapshot, null);
   assert.equal(h.hud.cachedQuotaData.groups[0].effectiveRemainingPct, 71);
 });
 
-test('a bucket reset invalidates its manual snapshot before the hard TTL', async t => {
+test('a bucket reset prunes only the expired window and falls back to userStatus once all windows expire', async t => {
   const h = quotaHarness(t);
   const data = pool(21, 42);
-  data.groups[0].buckets[0].resetTime = { seconds: (h.now + 30000) / 1000 };
+  data.groups[0].buckets[0].resetTime = { seconds: (h.now + 30_000) / 1000 };
+  data.groups[0].buckets[1].resetTime = { seconds: (h.now + 90_000) / 1000 };
   const done = h.refresh();
   h.set(api(data, h.now));
   assert.equal((await done).ok, true);
   h.set({ queries: {} });
   assert.equal(h.hud.quotaCacheSource, 'manual');
-  h.advance(30000);
+  // At +30s: 5h expires and is pruned, while unexpired weekly (42%) stays usable as single-window
+  h.advance(30_000);
+  h.hud.syncPassiveQuotaCache();
+  assert.equal(h.hud.quotaCacheSource, 'manual');
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h, null);
+  assert.equal(h.hud.cachedQuotaData.groups[0].bWeek.remainingPct, 42);
+  // At +90s: weekly also expires -> entire snapshot expires cleanly back to userStatus
+  h.advance(60_000);
   h.hud.syncPassiveQuotaCache();
   assert.equal(h.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h.hud.activeQuotaSnapshot, null);
 });
 
 test('an account change invalidates even a fresh dual snapshot', async t => {
@@ -548,4 +581,161 @@ test('style.css defines .ag-cs-ctx-quota-members badge styling with nowrap and h
   assert.match(membersRule[1], /margin-left:\s*auto/);
   assert.match(membersRule[1], /white-space:\s*nowrap/);
   assert.match(membersRule[1], /cursor:\s*help/);
+});
+
+test('Issue #45 regression: A->B switch quarantines preserved host queries and aborts A in-flight manual refresh', async t => {
+  const usageCore = require('../src/usage-core');
+  const h = quotaHarness(t);
+  const userB = { userId: 'B', cascadeModelConfigData: { clientModelConfigs: [model(91)] } };
+  const keyA = usageCore.resolveQuotaAccountKey(h.user);
+  const keyB = usageCore.resolveQuotaAccountKey(userB);
+
+  // 1. Account A ingests dual quota from host modelQuotaApi
+  const queriesA = api(pool(20, 80), h.now, { requestId: 'req-a-1' });
+  h.set(queriesA, h.user);
+  assert.equal(h.hud.quotaCacheSource, 'modelQuotaApi');
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 20);
+  const stored1 = JSON.parse(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY));
+  assert.ok(stored1.accounts[keyA]);
+  assert.equal(stored1.accounts[keyB], undefined);
+
+  // 2. Account switches A -> B while Redux STILL preserves A's fulfilled queriesA!
+  //    B must NOT ingest or persist A's data; falls back cleanly to B's userStatus (91%).
+  h.set(queriesA, userB);
+  assert.equal(h.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h.hud.activeQuotaSnapshot, null);
+  assert.equal(h.hud.cachedQuotaData.groups[0].effectiveRemainingPct, 91);
+  const stored2 = JSON.parse(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY));
+  assert.equal(stored2.accounts[keyB], undefined, 'A query must never be persisted under account B');
+
+  // Repeated sync while queriesA stays in Redux must keep quarantining queriesA
+  h.hud.syncPassiveQuotaCache();
+  assert.equal(h.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h.hud.activeQuotaSnapshot, null);
+
+  // 3. Switch back to A -> A restores its persisted snapshot, then starts an in-flight manual refresh.
+  //    While A's refresh is in flight, account switches to B and A's response completes!
+  h.set({ queries: {} }, h.user);
+  assert.equal(h.hud.quotaCacheSource, 'snapshot');
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 20);
+  const tStartA = h.now;
+  const inFlightA = h.refresh();
+  h.advance(100);
+  // B logs in and A's in-flight request completes in the same update -> must abort & quarantine!
+  h.set(api(pool(11, 22), h.now, { requestId: 'req-a-2', startedTimeStamp: tStartA }), userB);
+  assert.equal((await inFlightA).status, 'aborted');
+  assert.equal(h.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h.hud.activeQuotaSnapshot, null);
+  const stored3 = JSON.parse(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY));
+  assert.equal(stored3.accounts[keyB], undefined, 'A in-flight refresh result must never be attributed to B');
+
+  // 4. Even if A starts a second refresh, B logs in first (empty queries), and A's late response arrives later
+  //    with startedTimeStamp < switch time, B must still reject it.
+  h.advance(181_000);
+  h.set({ queries: {} }, h.user);
+  const tStartA2 = h.now;
+  const inFlightA2 = h.refresh();
+  h.advance(50);
+  h.set({ queries: {} }, userB);
+  assert.equal((await inFlightA2).status, 'aborted');
+  h.advance(50);
+  h.set(api(pool(13, 26), h.now, { requestId: 'req-a-3', startedTimeStamp: tStartA2 }), userB);
+  assert.equal(h.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h.hud.activeQuotaSnapshot, null);
+
+  // 5. Once a genuinely NEW query arrives for B (started after switch, new data + requestId), quarantine lifts!
+  h.advance(100);
+  h.set(api(pool(65, 95), h.now, { requestId: 'req-b-1', startedTimeStamp: h.now - 10 }), userB);
+  assert.equal(h.hud.quotaCacheSource, 'modelQuotaApi');
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 65);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.deltaPct, undefined, 'B must not compute delta against A');
+  const stored4 = JSON.parse(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY));
+  assert.ok(stored4.accounts[keyB]);
+});
+
+test('Issue #45 regression: anon<->logged-in transitions and anon session switches isolate snapshots and suppress cross-session deltaPct', t => {
+  const usageCore = require('../src/usage-core');
+  const h = quotaHarness(t);
+  const anon1 = { userTier: { name: 'Free' }, cascadeModelConfigData: { clientModelConfigs: [model(60)] } };
+  const anon2 = { userTier: { name: 'Pro' }, cascadeModelConfigData: { clientModelConfigs: [model(85)] } };
+  const userB = { userId: 'B', cascadeModelConfigData: { clientModelConfigs: [model(90)] } };
+
+  // 1. Start in anon1 and ingest dual quota -> strictly in-memory, zero localStorage writes
+  const qAnon1 = api(pool(40, 70), h.now, { requestId: 'anon-1' });
+  h.set(qAnon1, anon1);
+  assert.equal(h.hud.quotaCacheSource, 'modelQuotaApi');
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 40);
+  assert.equal(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY), null);
+
+  // 2. Anon1 -> anon2 on the same store (tier/profile change) with preserved queries:
+  //    drops anon1 snapshot, quarantines qAnon1, and new anon2 reading omits cross-session deltaPct.
+  h.set(qAnon1, anon2);
+  assert.equal(h.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h.hud.activeQuotaSnapshot, null);
+  h.advance(1000);
+  h.set(api(pool(50, 80), h.now, { requestId: 'anon-2', startedTimeStamp: h.now }), anon2);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 50);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.deltaPct, undefined, 'must not compute delta across anon sessions');
+
+  // 3. Anon2 logout (userStatus: null) -> login (new anon without tier) drops snapshot & suppresses deltaPct
+  h.set({ queries: {} }, null);
+  assert.equal(h.hud.activeQuotaSnapshot, null);
+  const anonPlain = { cascadeModelConfigData: { clientModelConfigs: [model(77)] } };
+  h.set({ queries: {} }, anonPlain);
+  h.advance(1000);
+  const qAnonPlain = api(pool(45, 75), h.now, { requestId: 'anon-3', startedTimeStamp: h.now });
+  h.set(qAnonPlain, anonPlain);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 45);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.deltaPct, undefined);
+
+  // 4. Anon -> logged-in userB with preserved qAnonPlain: quarantines anon query, never persists it under B
+  h.set(qAnonPlain, userB);
+  assert.equal(h.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h.hud.activeQuotaSnapshot, null);
+  assert.equal(h.quotaStorage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY), null);
+
+  // 5. Logged-in userB ingests own quota -> switches to anon with preserved queriesB -> quarantines B's query
+  h.advance(1000);
+  const qUserB = api(pool(55, 88), h.now, { requestId: 'b-1', startedTimeStamp: h.now });
+  h.set(qUserB, userB);
+  assert.equal(h.hud.quotaCacheSource, 'modelQuotaApi');
+  h.set(qUserB, anon1);
+  assert.equal(h.hud.quotaCacheSource, 'userStatus');
+  assert.equal(h.hud.activeQuotaSnapshot, null);
+
+  // 6. Store swap while anonymous drops prior in-memory snapshot and suppresses cross-store deltaPct
+  h.advance(1000);
+  h.set(api(pool(33, 66), h.now, { requestId: 'anon-store-1', startedTimeStamp: h.now }), anon1);
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h.remainingPct, 33);
+  h.swapStore({ userStatus: { userStatus: anon1 }, modelQuotaApi: { queries: {} } });
+  assert.equal(h.hud.activeQuotaSnapshot, null);
+  assert.equal(h.hud.quotaCacheSource, 'userStatus');
+});
+
+test('Issue #45 regression: repeated passive sync after partial pruning performs only 1 localStorage.setItem', t => {
+  const h = quotaHarness(t);
+  const expired5h = Math.floor((h.now - 10_000) / 1000);
+  const futureWeek = Math.floor((h.now + 86400_000) / 1000);
+  const partialRaw = {
+    groups: [{
+      displayName: 'Gemini',
+      buckets: [
+        { window: '5h', remainingPct: 10, resetTime: { seconds: expired5h } },
+        { window: 'weekly', remainingPct: 78, resetTime: { seconds: futureWeek } },
+      ],
+    }],
+  };
+  h.resetStorageSetCount();
+  h.set(api(partialRaw, h.now, { requestId: 'partial-1' }), h.user);
+  assert.equal(h.hud.quotaCacheSource, 'modelQuotaApi');
+  assert.equal(h.hud.cachedQuotaData.groups[0].b5h, null);
+  assert.equal(h.hud.cachedQuotaData.groups[0].bWeek.remainingPct, 78);
+  assert.equal(h.storageSetCount, 1, 'initial ingest of partially-pruned host query writes localStorage once');
+
+  // Repeated passive syncs with the same partially-pruned host query must NOT re-write localStorage
+  for (let i = 0; i < 6; i += 1) {
+    h.advance(5_000);
+    h.hud.syncPassiveQuotaCache();
+  }
+  assert.equal(h.storageSetCount, 1, 'repeated passive syncs after partial pruning must perform strictly 1 setItem');
 });

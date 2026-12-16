@@ -280,6 +280,9 @@ test('passive cache updates both HUDs and the open quota tab; toggling and remov
     assert.equal(ring().querySelector('.ag-cs-ring-inner').getAttribute('stroke-opacity'), '1');
     assert.match(pill().textContent, /5h 0% · 7d 25%/);
 
+    // Advance past prior snapshot TTL before switching the mock host pool to single-window 5h-only and weekly-only shapes
+    env.advanceTimeMs(core.QUOTA_SNAPSHOT_TTL_MS + 1000);
+    ts = env.sandbox.Date.now();
     update(h);
     await waitFor(() => pill()?.textContent.includes('5h 0%') && !ring()?.hasAttribute('data-ring-dual'), '5h only');
     assert.equal(ring().hasAttribute('data-ring-dual'), false);
@@ -289,6 +292,8 @@ test('passive cache updates both HUDs and the open quota tab; toggling and remov
       assert.match(el.textContent, /5h/);
       assert.doesNotMatch(el.textContent, /7d|周配额/);
     }
+    env.advanceTimeMs(core.QUOTA_SNAPSHOT_TTL_MS + 1000);
+    ts = env.sandbox.Date.now();
     update(w);
     await waitFor(() => pill()?.textContent.includes('7d 72%'), 'weekly only');
     assert.match(pill().textContent, /7d 72%/);
@@ -419,8 +424,11 @@ test('reset labels and localized hover text tick in place without a new host rea
     update(untouched, week);
     await waitFor(() => pill()?.textContent === '5h 100% · 52% 6d11h', 'per-window fallback');
     assert.equal(pill().querySelectorAll('.ag-cs-quota-reset').length, 1);
+    update(untouched, bucket('weekly', 100, { resetTime: null }));
+    await waitFor(() => pill()?.textContent === '5h 100% · 7d 100%', 'both windows without reset');
+    assert.equal(pill().querySelector('.ag-cs-quota-reset'), null);
     update(untouched, bucket('weekly', 100, { resetTime: { seconds: now() - 1 } }));
-    await waitFor(() => pill()?.textContent === '5h 100% · 7d 100%', 'expired reset');
+    await waitFor(() => pill()?.textContent === '5h 100%' && !pill()?.querySelector('.ag-cs-quota-reset'), 'expired weekly reset pruned to single 5h window');
     assert.equal(pill().querySelector('.ag-cs-quota-reset'), null);
 
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, env.sandbox);
@@ -730,12 +738,17 @@ test('Issue #45: passive View Usage snapshot persists across restart with zero P
     assert.equal(env2.sandbox.__agClaudeStudio.getState().quotaSource, 'userStatus');
     assert.equal(env2.getQuotaRpcCalls(), 0);
 
-    // Switching back to account A restores A's still-valid snapshot, then passing 5h resetTime expires it cleanly
+    // Switching back to account A restores A's still-valid snapshot; passing 5h resetTime prunes only 5h
+    // while keeping the still-valid weekly window (80%) as single-ring, then TTL expiry falls back to userStatus (62%).
     env2.setStoreState({ userStatus: userA, modelQuotaApi: { queries: {} } });
     await waitFor(() => ring2()?.getAttribute('data-ring-dual') === '1', 'account A re-restored');
-    env2.advanceTimeMs(15 * 60 * 1000); // now past t0 + 20m resetTime
+    env2.advanceTimeMs(15 * 60 * 1000); // now past t0 + 20m 5h resetTime, still within 30m TTL
     env2.fireAllIntervals();
-    await waitFor(() => !ring2()?.hasAttribute('data-ring-dual') && pill2()?.textContent.includes('62%'), 'expired past resetTime falls back to single ring');
+    await waitFor(() => !ring2()?.hasAttribute('data-ring-dual') && pill2()?.textContent.includes('80%'), 'single-window expiry keeps valid weekly window');
+    assert.equal(env2.sandbox.__agClaudeStudio.getState().quotaSource, 'snapshot');
+    env2.advanceTimeMs(15 * 60 * 1000); // now past 30m snapshot TTL
+    env2.fireAllIntervals();
+    await waitFor(() => pill2()?.textContent.includes('62%'), 'TTL expiry falls back to userStatus');
     assert.equal(env2.sandbox.__agClaudeStudio.getState().quotaSource, 'userStatus');
     assert.equal(env2.getQuotaRpcCalls(), 0);
 

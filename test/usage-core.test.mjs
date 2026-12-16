@@ -1072,7 +1072,7 @@ test('extractHostQuotaCache, getQuotaCooldownStatus, fmtCooldownWait, and BigInt
         },
       },
     },
-  });
+  }, { nowMs: 2500 });
   assert.equal(hostHit.source, 'modelQuotaApi');
   assert.equal(hostHit.raw, newerData);
   assert.equal(hostHit.updatedAt, 2000);
@@ -2945,9 +2945,15 @@ test('Issue #45: quota snapshot hashing, unified expiry, delta calculation, and 
   assert.equal(restored.groups[0].buckets[0].deltaPct, -5);
   assert.equal(restored.groups[0].buckets[1].deltaPct, 15);
 
-  // Dual snapshot whose 5h window expired past resetTime is pruned on load (no stale dual resurrection)
+  // Single-window expiry retains the still-valid weekly window uniformly across host, memory, and persisted paths
   const afterResetLoad = usageCore.loadPersistedQuotaSnapshot(storage, kEmail1, now + 10 * 60 * 1000);
-  assert.equal(afterResetLoad, null);
+  assert.ok(afterResetLoad);
+  assert.deepEqual(afterResetLoad.dualPools, []);
+  assert.equal(afterResetLoad.groups[0].buckets.length, 1);
+  assert.equal(afterResetLoad.groups[0].buckets[0].window, 'weekly');
+  assert.equal(afterResetLoad.groups[0].buckets[0].remainingPct, 100);
+  // Once TTL (30m) elapses, persisted snapshot expires completely
+  assert.equal(usageCore.loadPersistedQuotaSnapshot(storage, kEmail1, now + 60_000 + ttl), null);
 
   // Bounded max accounts
   for (let i = 0; i < 12; i += 1) {
@@ -2979,4 +2985,191 @@ test('Issue #45: quota snapshot hashing, unified expiry, delta calculation, and 
   assert.equal(usageCore.fmtQuotaAge(now, now + 120_000, 'en'), '2m ago');
   assert.equal(usageCore.fmtQuotaAge(now, now + 10_000, 'zh-CN'), '刚刚');
   assert.equal(usageCore.fmtQuotaAge(now, now + 120_000, 'zh-CN'), '2分钟前');
+});
+
+test('Issue #45 regression: timestamp boundaries, already-past resetTime, single-window symmetry, PII stripping, hostile JSON isolation, duplicate pools, and cross-reset delta omission', () => {
+  const now = 1_900_000_000_000;
+  const ttl = usageCore.QUOTA_SNAPSHOT_TTL_MS;
+  const skew = usageCore.QUOTA_SNAPSHOT_MAX_FUTURE_SKEW_MS;
+  const acctA = usageCore.hashQuotaPrincipal('id:acct-a');
+  const acctB = usageCore.hashQuotaPrincipal('id:acct-b');
+
+  // 1. Unified timestamp validation edge cases (missing, 0, stale >=30m, +60s valid, +61s/+24h rejected)
+  assert.equal(usageCore.isValidQuotaTimestamp(undefined, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(null, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(0, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(-100, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp('1900000000000', now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp({ toString: 0 }, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(now - ttl, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(now - ttl + 1, now, ttl), true);
+  assert.equal(usageCore.isValidQuotaTimestamp(now + skew, now, ttl), true);
+  assert.equal(usageCore.isValidQuotaTimestamp(now + skew + 1, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(now + 24 * 3600 * 1000, now, ttl), false);
+
+  const simpleRaw = { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 70 }] }] };
+  for (const badTs of [undefined, 0, now - ttl, now + skew + 1, now + 24 * 3600 * 1000]) {
+    const hit = usageCore.extractHostQuotaCache(
+      { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: badTs, data: simpleRaw } } } },
+      { nowMs: now },
+    );
+    assert.equal(hit.source, 'none', `host cache must reject timestamp ${String(badTs)}`);
+    assert.equal(usageCore.sanitizeQuotaSnapshotFromRaw(simpleRaw, { fetchedAt: badTs, accountKey: acctA, nowMs: now }), null);
+  }
+  // Exact +60s future skew boundary is accepted uniformly
+  const atSkewHost = usageCore.extractHostQuotaCache(
+    { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now + skew, data: simpleRaw } } } },
+    { nowMs: now },
+  );
+  assert.equal(atSkewHost.source, 'modelQuotaApi');
+  const atSkewSnap = usageCore.sanitizeQuotaSnapshotFromRaw(simpleRaw, { fetchedAt: now + skew, accountKey: acctA, nowMs: now });
+  assert.ok(atSkewSnap);
+
+  // 2. Already-past resetTime (resetTime < fetchedAt < now) is treated as expired uniformly across all paths
+  const pastResetSec = Math.floor((now - 120_000) / 1000);
+  const futureResetSec = Math.floor((now + 3600_000) / 1000);
+  const pastResetRaw = {
+    groups: [{
+      displayName: 'Gemini',
+      buckets: [
+        { window: '5h', remainingPct: 10, resetTime: { seconds: pastResetSec } },
+        { window: 'weekly', remainingPct: 80, resetTime: { seconds: futureResetSec } },
+      ],
+    }],
+  };
+  assert.equal(usageCore.isQuotaBucketExpired(pastResetRaw.groups[0].buckets[0], now - 10_000, now, ttl), true);
+  const hostPastReset = usageCore.extractHostQuotaCache(
+    { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now - 10_000, data: pastResetRaw } } } },
+    { nowMs: now },
+  );
+  assert.equal(hostPastReset.source, 'modelQuotaApi');
+  assert.equal(hostPastReset.prunedWindows, 1);
+  assert.equal(hostPastReset.raw.groups[0].buckets.length, 1);
+  assert.equal(hostPastReset.raw.groups[0].buckets[0].window, 'weekly');
+
+  // 3. Single-window expiry symmetry (both 5h-expired/weekly-valid AND weekly-expired/5h-valid)
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+  for (const [expWin, keepWin, keepPct] of [['5h', 'weekly', 82], ['weekly', '5h', 44]]) {
+    const rawSym = {
+      groups: [{
+        displayName: 'Gemini',
+        buckets: [
+          { window: '5h', remainingPct: 44, resetTime: { seconds: Math.floor((now + (expWin === '5h' ? 60_000 : 3600_000)) / 1000) } },
+          { window: 'weekly', remainingPct: 82, resetTime: { seconds: Math.floor((now + (expWin === 'weekly' ? 60_000 : 3600_000)) / 1000) } },
+        ],
+      }],
+    };
+    const snapSym = usageCore.sanitizeQuotaSnapshotFromRaw(rawSym, { fetchedAt: now, accountKey: acctA, nowMs: now });
+    usageCore.savePersistedQuotaSnapshot(storage, acctA, snapSym, now);
+    const tCheck = now + 60_000;
+    const hRes = usageCore.extractHostQuotaCache(
+      { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now, data: rawSym } } } },
+      { nowMs: tCheck },
+    );
+    const mRes = usageCore.pruneExpiredQuotaData(snapSym.raw, snapSym.fetchedAt, tCheck, ttl);
+    const pRes = usageCore.loadPersistedQuotaSnapshot(storage, acctA, tCheck, ttl);
+    assert.equal(hRes.raw.groups[0].buckets.length, 1);
+    assert.equal(mRes.groups[0].buckets.length, 1);
+    assert.equal(pRes.groups[0].buckets.length, 1);
+    assert.equal(hRes.raw.groups[0].buckets[0].window, keepWin);
+    assert.equal(mRes.groups[0].buckets[0].window, keepWin);
+    assert.equal(pRes.groups[0].buckets[0].window, keepWin);
+    assert.equal(pRes.groups[0].buckets[0].remainingPct, keepPct);
+  }
+
+  // 4. Privacy regression: zero plaintext PII persisted from group.displayName/name or bucket.bucketId/displayName/window
+  const piiRaw = {
+    groups: [{
+      displayName: 'Team a@example.com user_secret_123',
+      name: 'org-a@example.com-user_secret_123',
+      buckets: [{
+        bucketId: 'bucket-a@example.com-user_secret_123',
+        displayName: 'Quota for a@example.com (user_secret_123)',
+        window: 'a@example.com:user_secret_123',
+        remainingPct: 63,
+        resetTime: { seconds: futureResetSec },
+      }],
+    }],
+  };
+  const piiSnap = usageCore.sanitizeQuotaSnapshotFromRaw(piiRaw, { fetchedAt: now, accountKey: acctA, nowMs: now });
+  assert.ok(piiSnap);
+  assert.equal(piiSnap.groups[0].buckets[0].window, 'other');
+  assert.equal(piiSnap.groups[0].buckets[0].bucketId, undefined);
+  assert.equal(piiSnap.groups[0].buckets[0].displayName, undefined);
+  usageCore.savePersistedQuotaSnapshot(storage, acctA, piiSnap, now);
+  const serialized = storage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY);
+  assert.ok(serialized);
+  assert.equal(serialized.includes('a@example.com'), false);
+  assert.equal(serialized.includes('user_secret_123'), false);
+  assert.equal(serialized.includes('displayName'), false);
+  assert.equal(serialized.includes('bucketId'), false);
+  const restoredPii = usageCore.loadPersistedQuotaSnapshot(storage, acctA, now + 1000);
+  assert.ok(restoredPii);
+  assert.equal(restoredPii.groups[0].displayName, 'Pool #1');
+  assert.equal(restoredPii.groups[0].buckets[0].window, 'other');
+  assert.equal(restoredPii.groups[0].buckets[0].remainingPct, 63);
+
+  // 5. Hostile JSON schema validation & per-account error isolation (never throws TypeError)
+  const validSnapB = usageCore.sanitizeQuotaSnapshotFromRaw(simpleRaw, { fetchedAt: now, accountKey: acctB, nowMs: now });
+  usageCore.savePersistedQuotaSnapshot(storage, acctB, validSnapB, now);
+  const validStoredB = JSON.parse(storage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY)).accounts[acctB];
+  const hostileEnvelope = JSON.stringify({
+    version: 1,
+    accounts: {
+      [acctA]: {
+        fetchedAt: { toString: 0 },
+        origin: 'native',
+        groups: [{ poolKey: 'pool:gemini:0123456789abcdef', buckets: [{ window: '5h', remainingFraction: 0.5, resetTime: { toString: 0 } }] }],
+      },
+      [usageCore.hashQuotaPrincipal('id:bad-range')]: {
+        fetchedAt: now,
+        origin: 'native',
+        groups: [{ poolKey: 'pool:gemini:0123456789abcdef', buckets: [{ window: '5h', remainingFraction: 1.5, deltaPct: 250 }] }],
+      },
+      [usageCore.hashQuotaPrincipal('id:bad-reset')]: {
+        fetchedAt: now,
+        origin: 'native',
+        groups: [{ poolKey: 'pool:gemini:0123456789abcdef', buckets: [{ window: '5h', remainingFraction: 0.5, resetTime: { toString: 0 } }] }],
+      },
+      [acctB]: validStoredB,
+    },
+  });
+  const parsedHostile = usageCore.parseQuotaSnapshotEnvelope(hostileEnvelope, now + 1000, ttl);
+  assert.equal(parsedHostile.hadInvalidOrExpired, true);
+  assert.equal(parsedHostile.accounts[acctA], undefined);
+  assert.ok(parsedHostile.accounts[acctB], 'valid account B must survive corrupt account A');
+  assert.equal(parsedHostile.accounts[acctB].groups[0].buckets[0].remainingPct, 70);
+
+  // 6. Duplicate pool names omit ambiguous deltaPct, and cross-reset-cycle refresh omits deltaPct
+  const dupRaw1 = {
+    groups: [
+      { displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 80, resetTime: { seconds: futureResetSec } }] },
+      { displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 40, resetTime: { seconds: futureResetSec } }] },
+    ],
+  };
+  const dupRaw2 = {
+    groups: [
+      { displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 70, resetTime: { seconds: futureResetSec } }] },
+      { displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 30, resetTime: { seconds: futureResetSec } }] },
+    ],
+  };
+  const dupSnap1 = usageCore.sanitizeQuotaSnapshotFromRaw(dupRaw1, { fetchedAt: now, accountKey: acctA, nowMs: now });
+  const dupSnap2 = usageCore.sanitizeQuotaSnapshotFromRaw(dupRaw2, { fetchedAt: now + 30_000, accountKey: acctA, prevSnapshot: dupSnap1, nowMs: now + 30_000 });
+  assert.equal(dupSnap2.groups[0].buckets[0].deltaPct, undefined);
+  assert.equal(dupSnap2.groups[1].buckets[0].deltaPct, undefined);
+
+  const cycle1 = usageCore.sanitizeQuotaSnapshotFromRaw(
+    { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 20, resetTime: { seconds: futureResetSec } }] }] },
+    { fetchedAt: now, accountKey: acctA, nowMs: now },
+  );
+  const cycle2 = usageCore.sanitizeQuotaSnapshotFromRaw(
+    { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 100, resetTime: { seconds: futureResetSec + 5 * 3600 } }] }] },
+    { fetchedAt: now + 60_000, accountKey: acctA, prevSnapshot: cycle1, nowMs: now + 60_000 },
+  );
+  assert.equal(cycle2.groups[0].buckets[0].deltaPct, undefined, 'cross-reset-cycle refresh must omit deltaPct');
 });

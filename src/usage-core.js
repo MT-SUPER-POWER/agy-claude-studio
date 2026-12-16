@@ -2676,8 +2676,23 @@
   const QUOTA_SNAPSHOT_TTL_MS = 30 * 60 * 1000;
   const QUOTA_SNAPSHOT_STORAGE_KEY = 'ag-cs-quota-snapshots-v1';
   const QUOTA_SNAPSHOT_MAX_ACCOUNTS = 8;
+  const QUOTA_SNAPSHOT_MAX_RAW_ACCOUNTS = 64;
+  const QUOTA_SNAPSHOT_MAX_GROUPS = 20;
+  const QUOTA_SNAPSHOT_MAX_BUCKETS = 8;
   const QUOTA_SNAPSHOT_MAX_FUTURE_SKEW_MS = 60000;
+  const QUOTA_RESET_CYCLE_SHIFT_MS = 60000;
   const QUOTA_ACCOUNT_KEY_RE = /^acct:[0-9a-f]{24}$/;
+  const QUOTA_POOL_KEY_RE = /^pool:(gemini|gemini_argon|gemini_flash|claude_gpt|claude|gpt|other):[0-9a-f]{16}$/;
+  const QUOTA_WINDOW_ENUM = new Set(['5h', 'weekly', 'daily', 'other']);
+  const QUOTA_POOL_KIND_LABELS = Object.freeze({
+    gemini: 'Gemini',
+    gemini_argon: 'Gemini 4 Argon',
+    gemini_flash: 'Gemini Flash',
+    claude_gpt: 'Claude / GPT',
+    claude: 'Claude',
+    gpt: 'GPT',
+    other: 'Pool',
+  });
 
   const SHA256_K = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -2796,67 +2811,239 @@
   }
 
   function normalizeQuotaPoolKey(name) {
-    return String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (typeof name !== 'string') return '';
+    return name.trim().toLowerCase().replace(/\s+/g, ' ');
   }
 
-  function readBucketRemainingPct(b) {
-    if (!b || typeof b !== 'object') return null;
-    if (b.remaining?.case === 'remainingFraction' && Number.isFinite(b.remaining.value)) {
-      return Math.max(0, Math.min(100, Number(b.remaining.value) * 100));
+  function classifyCanonicalQuotaPoolKind(name) {
+    const raw = typeof name === 'string' ? name.trim() : '';
+    if (!raw) return 'other';
+    const hasArgon = /\bargon\b/i.test(raw);
+    const hasFlash = /\bflash\b/i.test(raw);
+    const hasGemini = /\b(?:gemini|orchestrator)\b/i.test(raw);
+    const hasClaude = /\b(?:claude|sonnet|opus|haiku)\b/i.test(raw);
+    const hasGpt = /\b(?:gpt|openai)\b/i.test(raw);
+    if (hasClaude && hasGpt) return 'claude_gpt';
+    if (hasClaude) return 'claude';
+    if (hasGpt) return 'gpt';
+    if (hasArgon) return 'gemini_argon';
+    if (hasFlash && hasGemini) return 'gemini_flash';
+    if (hasGemini) return 'gemini';
+    return 'other';
+  }
+
+  function resolveQuotaPoolKey(nameOrGroup) {
+    if (nameOrGroup && typeof nameOrGroup === 'object' && !Array.isArray(nameOrGroup)) {
+      if (typeof nameOrGroup.poolKey === 'string' && QUOTA_POOL_KEY_RE.test(nameOrGroup.poolKey)) {
+        return nameOrGroup.poolKey;
+      }
+      const nm = typeof nameOrGroup.displayName === 'string'
+        ? nameOrGroup.displayName
+        : typeof nameOrGroup.name === 'string'
+        ? nameOrGroup.name
+        : '';
+      return resolveQuotaPoolKey(nm);
+    }
+    const norm = normalizeQuotaPoolKey(nameOrGroup);
+    const kind = classifyCanonicalQuotaPoolKind(norm);
+    if (!norm) return `pool:${kind}:0000000000000000`;
+    const digest = sha256Hex('ag-cs-quota-pool-v1:' + norm).slice(0, 16);
+    return `pool:${kind}:${digest}`;
+  }
+
+  function resolveSafePoolDisplayName(poolKey, usedCounts) {
+    const m = typeof poolKey === 'string' ? QUOTA_POOL_KEY_RE.exec(poolKey) : null;
+    const kind = m ? m[1] : 'other';
+    const base = QUOTA_POOL_KIND_LABELS[kind] || 'Pool';
+    if (!usedCounts) return kind === 'other' ? 'Pool #1' : base;
+    const count = (usedCounts.get(kind) || 0) + 1;
+    usedCounts.set(kind, count);
+    if (kind === 'other') return `Pool #${count}`;
+    return count === 1 ? base : `${base} #${count}`;
+  }
+
+  function normalizeQuotaWindow(rawWindow) {
+    if (typeof rawWindow !== 'string') return 'other';
+    const w = rawWindow.trim().toLowerCase();
+    if (QUOTA_WINDOW_ENUM.has(w)) return w;
+    return 'other';
+  }
+
+  // Unified timestamp validation used identically across host modelQuotaApi.queries,
+  // in-memory Studio snapshots, and persisted localStorage snapshots.
+  function isValidQuotaTimestamp(fetchedAt, nowMs = Date.now(), ttlMs = QUOTA_SNAPSHOT_TTL_MS) {
+    if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt) || fetchedAt <= 0) return false;
+    if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) return false;
+    if (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0) return false;
+    if (fetchedAt > nowMs + QUOTA_SNAPSHOT_MAX_FUTURE_SKEW_MS) return false;
+    if (nowMs - fetchedAt >= ttlMs) return false;
+    return true;
+  }
+
+  function readBucketRemainingFractionSafe(b) {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return null;
+    if (
+      b.remaining &&
+      typeof b.remaining === 'object' &&
+      !Array.isArray(b.remaining) &&
+      b.remaining.case === 'remainingFraction' &&
+      typeof b.remaining.value === 'number' &&
+      Number.isFinite(b.remaining.value)
+    ) {
+      return Math.max(0, Math.min(1, b.remaining.value));
+    }
+    if (typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction)) {
+      return Math.max(0, Math.min(1, b.remainingFraction));
     }
     if (typeof b.remainingPct === 'number' && Number.isFinite(b.remainingPct)) {
-      return Math.max(0, Math.min(100, b.remainingPct));
+      return Math.max(0, Math.min(1, b.remainingPct / 100));
     }
     return null;
   }
 
-  function readBucketResetSeconds(b) {
-    if (!b || typeof b !== 'object') return 0;
-    const raw = b.resetTime !== undefined ? b.resetTime : b.resetSeconds;
-    const sec = Math.floor(tsSec(raw));
-    return Number.isFinite(sec) && sec > 0 ? sec : 0;
+  function fractionToPct(frac) {
+    if (typeof frac !== 'number' || !Number.isFinite(frac)) return null;
+    const clamped = Math.max(0, Math.min(1, frac));
+    return Math.round(clamped * 100 * 1e6) / 1e6;
   }
 
-  // Real host fulfilledTimeStamp values are Unix epoch ms (>= 2020-01-01).
-  // Tiny synthetic test timestamps (e.g. 1000, 2000) omit wall-clock TTL expiry unless ttlMs is explicitly passed.
-  const QUOTA_EPOCH_MS_FLOOR = 1_577_836_800_000;
+  function readBucketRemainingPct(b) {
+    const frac = readBucketRemainingFractionSafe(b);
+    return frac === null ? null : fractionToPct(frac);
+  }
 
-  function isQuotaBucketExpired(b, fetchedAt, nowMs = Date.now(), ttlMs = QUOTA_SNAPSHOT_TTL_MS, opts = {}) {
-    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
-    const fetched = Number(fetchedAt || 0);
-    const ttl = Math.max(0, Number(ttlMs) || 0);
-    const enforceTtl = Boolean(opts?.explicitTtl || fetched >= QUOTA_EPOCH_MS_FLOOR);
-    if (enforceTtl && fetched > 0 && ttl > 0 && now - fetched >= ttl) return true;
-    if (!b || typeof b !== 'object' || b.disabled) return false;
-    const resetSec = readBucketResetSeconds(b);
-    const resetMs = resetSec > 0 ? resetSec * 1000 : 0;
-    if (resetMs > 0 && fetched > 0 && resetMs > fetched && now >= resetMs) return true;
+  function readBucketResetMsSafe(b) {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return 0;
+    const raw = b.resetTime !== undefined ? b.resetTime : b.resetSeconds;
+    if (raw === null || raw === undefined || raw === '') return 0;
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw) || raw <= 0) return 0;
+      return raw > 1e11 ? Math.floor(raw) : Math.floor(raw) * 1000;
+    }
+    if (typeof raw === 'bigint') {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      return n > 1e11 ? Math.floor(n) : Math.floor(n) * 1000;
+    }
+    if (typeof raw === 'string') {
+      const s = raw.trim();
+      if (!s) return 0;
+      const asNum = Number(s);
+      if (Number.isFinite(asNum) && asNum > 0) {
+        return asNum > 1e11 ? Math.floor(asNum) : Math.floor(asNum) * 1000;
+      }
+      const parsed = Date.parse(s);
+      return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+    }
+    if (raw instanceof Date) {
+      const t = raw.getTime();
+      return Number.isFinite(t) && t > 0 ? Math.floor(t) : 0;
+    }
+    if (typeof raw === 'object' && !Array.isArray(raw)) {
+      const sec = raw.seconds;
+      const nanos = raw.nanos;
+      let totalSec = 0;
+      if (typeof sec === 'number' && Number.isFinite(sec)) totalSec += sec;
+      else if (typeof sec === 'bigint') totalSec += Number(sec);
+      else if (typeof sec === 'string' && sec.trim() !== '') {
+        const n = Number(sec.trim());
+        if (Number.isFinite(n)) totalSec += n;
+        else return 0;
+      } else if (sec !== undefined && sec !== null) {
+        return 0;
+      }
+      if (typeof nanos === 'number' && Number.isFinite(nanos)) totalSec += nanos / 1e9;
+      else if (typeof nanos === 'string' && nanos.trim() !== '') {
+        const n = Number(nanos.trim());
+        if (Number.isFinite(n)) totalSec += n / 1e9;
+        else return 0;
+      } else if (nanos !== undefined && nanos !== null) {
+        return 0;
+      }
+      return Number.isFinite(totalSec) && totalSec > 0 ? Math.floor(totalSec) * 1000 : 0;
+    }
+    return 0;
+  }
+
+  function readBucketResetSeconds(b) {
+    const ms = readBucketResetMsSafe(b);
+    return ms > 0 ? Math.floor(ms / 1000) : 0;
+  }
+
+  function isQuotaBucketExpired(b, fetchedAt, nowMs = Date.now(), ttlMs = QUOTA_SNAPSHOT_TTL_MS) {
+    const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const bFetched = b && typeof b === 'object' && typeof b.fetchedAt === 'number' && Number.isFinite(b.fetchedAt) && b.fetchedAt > 0
+      ? b.fetchedAt
+      : fetchedAt;
+    if (!isValidQuotaTimestamp(bFetched, now, ttlMs)) return true;
+    if (!b || typeof b !== 'object' || Array.isArray(b) || b.disabled) return false;
+    const resetMs = readBucketResetMsSafe(b);
+    if (resetMs > 0 && now >= resetMs) return true;
     return false;
   }
 
-  function sanitizeQuotaBucket(b) {
-    if (!b || typeof b !== 'object') return null;
-    const remainingPct = readBucketRemainingPct(b);
-    const resetSeconds = readBucketResetSeconds(b);
+  function computeActiveWindowSig(groups) {
+    if (!Array.isArray(groups) || groups.length === 0) return '';
+    const parts = [];
+    for (const g of groups) {
+      if (!g || typeof g !== 'object' || Array.isArray(g)) continue;
+      const pk = resolveQuotaPoolKey(g);
+      const bParts = [];
+      for (const b of (Array.isArray(g.buckets) ? g.buckets : [])) {
+        if (!b || typeof b !== 'object' || Array.isArray(b)) continue;
+        const w = normalizeQuotaWindow(b.window);
+        const pct = readBucketRemainingPct(b);
+        const resetMs = readBucketResetMsSafe(b);
+        const dis = b.disabled ? 1 : 0;
+        const pctKey = typeof pct === 'number' ? Math.round(pct * 100) : 'n';
+        bParts.push(`${w}:${pctKey}:${resetMs}:${dis}`);
+      }
+      parts.push(`${pk}[${bParts.join(',')}]`);
+    }
+    return parts.join('|');
+  }
+
+  function sanitizeQuotaBucket(b, fetchedAt = 0) {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return null;
+    const remainingFraction = readBucketRemainingFractionSafe(b);
+    const remainingPct = remainingFraction === null ? null : fractionToPct(remainingFraction);
+    const resetMs = readBucketResetMsSafe(b);
+    const resetSeconds = resetMs > 0 ? Math.floor(resetMs / 1000) : 0;
+    const bucketFetchedAt = typeof b.fetchedAt === 'number' && Number.isFinite(b.fetchedAt) && b.fetchedAt > 0
+      ? b.fetchedAt
+      : (typeof fetchedAt === 'number' && Number.isFinite(fetchedAt) && fetchedAt > 0 ? fetchedAt : 0);
     const out = {
-      bucketId: String(b.bucketId || b.id || '').slice(0, 80),
-      displayName: String(b.displayName || b.name || '').slice(0, 80),
-      window: String(b.window || '').slice(0, 32),
+      window: normalizeQuotaWindow(b.window),
       disabled: Boolean(b.disabled),
+      remainingFraction,
       remainingPct,
+      resetTime: resetMs > 0 ? resetMs : null,
       resetSeconds,
     };
-    if (typeof b.deltaPct === 'number' && Number.isFinite(b.deltaPct) && Math.abs(b.deltaPct) >= 0.1) {
+    if (bucketFetchedAt > 0) out.fetchedAt = bucketFetchedAt;
+    if (typeof b.deltaPct === 'number' && Number.isFinite(b.deltaPct) &&
+        b.deltaPct >= -100 && b.deltaPct <= 100 && Math.abs(b.deltaPct) >= 0.1) {
       out.deltaPct = Math.round(b.deltaPct * 10) / 10;
     }
     return out;
   }
 
-  function pruneExpiredQuotaData(rawQuota, fetchedAt, nowMs = Date.now(), ttlMs = QUOTA_SNAPSHOT_TTL_MS, opts = {}) {
-    const empty = { usable: false, expiredByTtl: false, groups: [], dualPools: [], hadDualPools: false, prunedWindows: 0, raw: null };
+  function pruneExpiredQuotaData(rawQuota, fetchedAt, nowMs = Date.now(), ttlMs = QUOTA_SNAPSHOT_TTL_MS) {
+    const empty = {
+      usable: false,
+      expiredByTtl: false,
+      groups: [],
+      dualPools: [],
+      hadDualPools: false,
+      prunedWindows: 0,
+      prunedWindowsByPool: new Map(),
+      activeWindowSig: '',
+      raw: null,
+    };
     if (
       !rawQuota ||
       typeof rawQuota !== 'object' ||
+      Array.isArray(rawQuota) ||
       rawQuota.readFailed ||
       rawQuota.response?.readFailed ||
       rawQuota.isInitialized === false ||
@@ -2866,13 +3053,11 @@
     }
     const rawGroups = rawQuota.response?.groups || rawQuota.groups;
     if (!Array.isArray(rawGroups)) return empty;
-    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
-    const fetched = Number(fetchedAt || 0);
-    const ttl = Math.max(0, Number(ttlMs) || 0);
-    const enforceTtl = Boolean(opts.explicitTtl || fetched >= QUOTA_EPOCH_MS_FLOOR);
-    if (opts.rejectFuture && fetched > now + QUOTA_SNAPSHOT_MAX_FUTURE_SKEW_MS) return empty;
-    if (enforceTtl && fetched > 0 && ttl > 0 && now - fetched >= ttl) {
-      return { ...empty, expiredByTtl: true };
+    const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const ttl = typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : 0;
+    if (!isValidQuotaTimestamp(fetchedAt, now, ttl)) {
+      const expiredByTtl = typeof fetchedAt === 'number' && Number.isFinite(fetchedAt) && fetchedAt > 0 && ttl > 0 && now - fetchedAt >= ttl;
+      return { ...empty, expiredByTtl };
     }
 
     let usable = false;
@@ -2880,9 +3065,12 @@
     let prunedWindows = 0;
     const dualPools = [];
     const prunedGroups = [];
+    const prunedWindowsByPool = new Map();
+    const cappedGroups = rawGroups.slice(0, QUOTA_SNAPSHOT_MAX_GROUPS);
 
-    for (const g of rawGroups) {
-      if (!g || typeof g !== 'object' || !Array.isArray(g.buckets)) return empty;
+    for (const g of cappedGroups) {
+      if (!g || typeof g !== 'object' || Array.isArray(g) || !Array.isArray(g.buckets)) return empty;
+      const poolKey = resolveQuotaPoolKey(g);
       let hadFive = false;
       let hadWeek = false;
       let five = false;
@@ -2890,38 +3078,58 @@
       let groupPruned = 0;
       let groupSurvivingUsable = 0;
       const survivingBuckets = [];
+      const cappedBuckets = g.buckets.slice(0, QUOTA_SNAPSHOT_MAX_BUCKETS);
 
-      for (const b of g.buckets) {
-        if (!b || typeof b !== 'object') return empty;
+      for (const b of cappedBuckets) {
+        if (!b || typeof b !== 'object' || Array.isArray(b)) return empty;
+        const win = normalizeQuotaWindow(b.window);
         const pct = readBucketRemainingPct(b);
         const enabledNumeric = !b.disabled && typeof pct === 'number';
         if (enabledNumeric) {
-          if (b.window === '5h') hadFive = true;
-          if (b.window === 'weekly') hadWeek = true;
+          if (win === '5h') hadFive = true;
+          if (win === 'weekly') hadWeek = true;
         }
-        if (isQuotaBucketExpired(b, fetched, now, ttl, opts)) {
+        if (isQuotaBucketExpired(b, fetchedAt, now, ttl)) {
           prunedWindows += 1;
           groupPruned += 1;
+          if (!prunedWindowsByPool.has(poolKey)) prunedWindowsByPool.set(poolKey, new Set());
+          prunedWindowsByPool.get(poolKey).add(win);
           continue;
         }
         survivingBuckets.push(b);
         if (enabledNumeric) {
           usable = true;
           groupSurvivingUsable += 1;
-          if (b.window === '5h') five = true;
-          if (b.window === 'weekly') week = true;
+          if (win === '5h') five = true;
+          if (win === 'weekly') week = true;
         }
       }
       if (hadFive && hadWeek) hadDualPools = true;
       if (groupPruned > 0 && groupSurvivingUsable === 0) continue;
-      const gName = String(g.displayName || g.name || '');
+      const gName = typeof g.displayName === 'string' && g.displayName
+        ? g.displayName
+        : typeof g.name === 'string' && g.name
+        ? g.name
+        : resolveSafePoolDisplayName(poolKey);
       if (five && week) dualPools.push(gName);
-      prunedGroups.push(groupPruned > 0 ? { ...g, buckets: survivingBuckets } : g);
+      const bucketSliced = cappedBuckets.length !== g.buckets.length;
+      prunedGroups.push(groupPruned > 0 || bucketSliced ? { ...g, buckets: survivingBuckets } : g);
     }
 
     if (!usable) {
-      return { usable: false, expiredByTtl: false, groups: [], dualPools: [], hadDualPools, prunedWindows, raw: null };
+      return {
+        usable: false,
+        expiredByTtl: false,
+        groups: [],
+        dualPools: [],
+        hadDualPools,
+        prunedWindows,
+        prunedWindowsByPool,
+        activeWindowSig: '',
+        raw: null,
+      };
     }
+    const groupsChanged = prunedWindows > 0 || cappedGroups.length !== rawGroups.length;
     return {
       usable: true,
       expiredByTtl: false,
@@ -2929,8 +3137,28 @@
       dualPools,
       hadDualPools,
       prunedWindows,
-      raw: prunedWindows > 0 ? { groups: prunedGroups } : rawQuota,
+      prunedWindowsByPool,
+      activeWindowSig: computeActiveWindowSig(prunedGroups),
+      raw: groupsChanged ? { groups: prunedGroups } : rawQuota,
     };
+  }
+
+  function countPoolKeys(groups) {
+    const counts = new Map();
+    for (const g of groups || []) {
+      const pk = resolveQuotaPoolKey(g);
+      counts.set(pk, (counts.get(pk) || 0) + 1);
+    }
+    return counts;
+  }
+
+  function countBucketWindows(buckets) {
+    const counts = new Map();
+    for (const b of buckets || []) {
+      const w = normalizeQuotaWindow(b?.window);
+      counts.set(w, (counts.get(w) || 0) + 1);
+    }
+    return counts;
   }
 
   function sanitizeQuotaSnapshotFromRaw(
@@ -2939,68 +3167,357 @@
       fetchedAt = 0,
       origin = 'native',
       accountKey = '',
+      sessionKey = '',
       prevSnapshot = null,
+      prunedWindowsByPool = null,
       nowMs = Date.now(),
       ttlMs = QUOTA_SNAPSHOT_TTL_MS,
     } = {},
   ) {
-    const ts = Number(fetchedAt || 0);
-    if (!(Number.isFinite(ts) && ts > 0)) return null;
-    const pruned = pruneExpiredQuotaData(rawQuota, ts, nowMs, ttlMs);
+    if (!isValidQuotaTimestamp(fetchedAt, nowMs, ttlMs)) return null;
+    const pruned = pruneExpiredQuotaData(rawQuota, fetchedAt, nowMs, ttlMs);
     if (!pruned.usable) return null;
-
-    const prevGroupsByKey = new Map();
-    const canCompareDelta = Boolean(
-      prevSnapshot &&
-      prevSnapshot.accountKey === accountKey &&
-      Array.isArray(prevSnapshot.groups),
-    );
-    const sameFetchTs = canCompareDelta && Number(prevSnapshot.fetchedAt || 0) === ts;
-    const isNewerFetch = canCompareDelta && ts > Number(prevSnapshot.fetchedAt || 0);
-    if (canCompareDelta) {
-      for (const pg of prevSnapshot.groups) {
-        if (!pg || typeof pg !== 'object') continue;
-        const pk = normalizeQuotaPoolKey(pg.poolKey || pg.displayName || pg.name);
-        if (pk && !prevGroupsByKey.has(pk)) prevGroupsByKey.set(pk, pg);
+    const mergedPrunedByPool = new Map(pruned.prunedWindowsByPool);
+    if (prunedWindowsByPool instanceof Map) {
+      for (const [pk, wins] of prunedWindowsByPool.entries()) {
+        if (!mergedPrunedByPool.has(pk)) mergedPrunedByPool.set(pk, new Set());
+        const target = mergedPrunedByPool.get(pk);
+        for (const w of wins) target.add(w);
       }
     }
 
+    const effectiveAccountKey = typeof accountKey === 'string' ? accountKey : '';
+    const effectiveSessionKey = typeof sessionKey === 'string' && sessionKey
+      ? sessionKey
+      : effectiveAccountKey;
+
+    // Re-validate & prune previous snapshot against nowMs before computing deltaPct.
+    // For anonymous sessions with no explicit sessionKey, never compute cross-session delta.
+    let validPrevGroups = null;
+    let prevFetchedAt = 0;
+    if (
+      prevSnapshot &&
+      typeof prevSnapshot === 'object' &&
+      effectiveSessionKey &&
+      (prevSnapshot.sessionKey || prevSnapshot.accountKey || '') === effectiveSessionKey &&
+      (prevSnapshot.accountKey || '') === effectiveAccountKey
+    ) {
+      const prevPruned = pruneExpiredQuotaData(
+        prevSnapshot.raw || prevSnapshot,
+        prevSnapshot.fetchedAt,
+        nowMs,
+        ttlMs,
+      );
+      if (prevPruned.usable) {
+        validPrevGroups = prevPruned.groups;
+        prevFetchedAt = prevSnapshot.fetchedAt;
+      }
+    }
+
+    const prevPoolCounts = validPrevGroups ? countPoolKeys(validPrevGroups) : new Map();
+    const prevGroupsByKey = new Map();
+    if (validPrevGroups) {
+      for (const pg of validPrevGroups) {
+        const pk = resolveQuotaPoolKey(pg);
+        if (prevPoolCounts.get(pk) === 1) prevGroupsByKey.set(pk, pg);
+      }
+    }
+
+    const inPoolCounts = countPoolKeys(pruned.groups);
     const groups = [];
-    for (const g of pruned.groups.slice(0, 20)) {
-      const displayName = String(g.displayName || g.name || '').slice(0, 80);
-      const poolKey = normalizeQuotaPoolKey(displayName);
-      const prevGroup = poolKey ? prevGroupsByKey.get(poolKey) : null;
+    for (const g of pruned.groups.slice(0, QUOTA_SNAPSHOT_MAX_GROUPS)) {
+      const poolKey = resolveQuotaPoolKey(g);
+      const rawName = typeof g.displayName === 'string' && g.displayName
+        ? g.displayName.slice(0, 80)
+        : typeof g.name === 'string' && g.name
+        ? g.name.slice(0, 80)
+        : resolveSafePoolDisplayName(poolKey);
+      const prevGroup = inPoolCounts.get(poolKey) === 1 ? prevGroupsByKey.get(poolKey) || null : null;
+      const inWinCounts = countBucketWindows(g.buckets);
+      const prevWinCounts = prevGroup ? countBucketWindows(prevGroup.buckets) : new Map();
       const buckets = [];
-      for (const b of (g.buckets || []).slice(0, 8)) {
-        const clean = sanitizeQuotaBucket(b);
+      for (const b of (g.buckets || []).slice(0, QUOTA_SNAPSHOT_MAX_BUCKETS)) {
+        const clean = sanitizeQuotaBucket(b, fetchedAt);
         if (!clean) continue;
         delete clean.deltaPct;
-        if (prevGroup && Array.isArray(prevGroup.buckets) && typeof clean.remainingPct === 'number' && !clean.disabled) {
+        if (
+          prevGroup &&
+          Array.isArray(prevGroup.buckets) &&
+          typeof clean.remainingPct === 'number' &&
+          !clean.disabled &&
+          inWinCounts.get(clean.window) === 1 &&
+          prevWinCounts.get(clean.window) === 1
+        ) {
           const prevBucket = prevGroup.buckets.find(
-            (pb) => pb && !pb.disabled && String(pb.window || '') === clean.window && typeof pb.remainingPct === 'number',
+            (pb) => pb && !pb.disabled && normalizeQuotaWindow(pb.window) === clean.window &&
+              typeof readBucketRemainingPct(pb) === 'number',
           );
-          if (sameFetchTs && prevBucket && typeof prevBucket.deltaPct === 'number' && Number.isFinite(prevBucket.deltaPct)) {
-            if (Math.abs(prevBucket.deltaPct) >= 0.1) clean.deltaPct = Math.round(prevBucket.deltaPct * 10) / 10;
-          } else if (isNewerFetch && prevBucket) {
-            const diff = Math.round((clean.remainingPct - prevBucket.remainingPct) * 10) / 10;
-            if (Math.abs(diff) >= 0.1) clean.deltaPct = diff;
+          if (prevBucket) {
+            const prevPct = readBucketRemainingPct(prevBucket);
+            const prevBucketTs = typeof prevBucket.fetchedAt === 'number' && Number.isFinite(prevBucket.fetchedAt) && prevBucket.fetchedAt > 0
+              ? prevBucket.fetchedAt
+              : prevFetchedAt;
+            const inBucketTs = clean.fetchedAt || fetchedAt;
+            if (inBucketTs === prevBucketTs) {
+              if (
+                typeof prevBucket.deltaPct === 'number' &&
+                Number.isFinite(prevBucket.deltaPct) &&
+                prevBucket.deltaPct >= -100 &&
+                prevBucket.deltaPct <= 100 &&
+                Math.abs(prevBucket.deltaPct) >= 0.1
+              ) {
+                clean.deltaPct = Math.round(prevBucket.deltaPct * 10) / 10;
+              }
+            } else if (inBucketTs > prevBucketTs) {
+              const prevResetMs = readBucketResetMsSafe(prevBucket);
+              const nextResetMs = readBucketResetMsSafe(clean);
+              const crossedResetCycle =
+                prevResetMs > 0 &&
+                nextResetMs > 0 &&
+                Math.abs(nextResetMs - prevResetMs) > QUOTA_RESET_CYCLE_SHIFT_MS;
+              const prevAlreadyExpired = prevResetMs > 0 && nowMs >= prevResetMs;
+              if (!crossedResetCycle && !prevAlreadyExpired) {
+                const diff = Math.round((clean.remainingPct - prevPct) * 10) / 10;
+                if (Math.abs(diff) >= 0.1 && diff >= -100 && diff <= 100) {
+                  clean.deltaPct = diff;
+                }
+              }
+            }
           }
         }
         buckets.push(clean);
       }
-      groups.push({ poolKey, displayName, buckets });
+      groups.push({ poolKey, displayName: rawName, buckets });
     }
 
     return {
       version: 1,
-      accountKey: String(accountKey || ''),
-      fetchedAt: ts,
+      accountKey: effectiveAccountKey,
+      sessionKey: effectiveSessionKey,
+      fetchedAt,
       origin: origin === 'manual' ? 'manual' : 'native',
       hadDualPools: pruned.hadDualPools,
       dualPools: [...pruned.dualPools],
+      activeWindowSig: computeActiveWindowSig(groups),
+      prunedWindowsByPool: mergedPrunedByPool,
       groups,
       raw: { groups },
     };
+  }
+
+  // Merge valid unexpired pools and windows by per-bucket timestamp so a fresher
+  // partial passive update takes effect without dropping unexpired secondary windows
+  // or inheriting 'manual' origin onto subsequent passive reads.
+  function mergeQuotaSnapshots(prevSnapshot, incomingSnapshot, nowMs = Date.now(), ttlMs = QUOTA_SNAPSHOT_TTL_MS) {
+    if (!incomingSnapshot || typeof incomingSnapshot !== 'object' || !Array.isArray(incomingSnapshot.groups)) {
+      return null;
+    }
+    const effectiveSessionKey = incomingSnapshot.sessionKey || incomingSnapshot.accountKey || '';
+    const canMergePrev = Boolean(
+      prevSnapshot &&
+      typeof prevSnapshot === 'object' &&
+      effectiveSessionKey &&
+      (prevSnapshot.sessionKey || prevSnapshot.accountKey || '') === effectiveSessionKey &&
+      (prevSnapshot.accountKey || '') === (incomingSnapshot.accountKey || ''),
+    );
+    if (!canMergePrev) return incomingSnapshot;
+    if (incomingSnapshot.fetchedAt === (prevSnapshot.fetchedAt || 0)) return incomingSnapshot;
+
+    const prevPruned = pruneExpiredQuotaData(
+      prevSnapshot.raw || prevSnapshot,
+      prevSnapshot.fetchedAt,
+      nowMs,
+      ttlMs,
+    );
+    if (!prevPruned.usable) return incomingSnapshot;
+
+    const prevPoolCounts = countPoolKeys(prevPruned.groups);
+    const inPoolCounts = countPoolKeys(incomingSnapshot.groups);
+    const prevByKey = new Map();
+    for (const pg of prevPruned.groups) {
+      const pk = resolveQuotaPoolKey(pg);
+      if (prevPoolCounts.get(pk) === 1) prevByKey.set(pk, pg);
+    }
+
+    const prunedInIncoming = incomingSnapshot.prunedWindowsByPool instanceof Map
+      ? incomingSnapshot.prunedWindowsByPool
+      : new Map();
+    const mergedPrevKeys = new Set();
+    const mergedGroups = [];
+
+    for (const inGroup of incomingSnapshot.groups) {
+      const pk = resolveQuotaPoolKey(inGroup);
+      const prevGroup = inPoolCounts.get(pk) === 1 ? prevByKey.get(pk) || null : null;
+      if (!prevGroup) {
+        mergedGroups.push(inGroup);
+        continue;
+      }
+      mergedPrevKeys.add(pk);
+      const inWinCounts = countBucketWindows(inGroup.buckets);
+      const prevWinCounts = countBucketWindows(prevGroup.buckets);
+      const prevBucketByWin = new Map();
+      for (const pb of prevGroup.buckets) {
+        const w = normalizeQuotaWindow(pb.window);
+        if (prevWinCounts.get(w) === 1) prevBucketByWin.set(w, pb);
+      }
+
+      const mergedBuckets = [];
+      const seenWins = new Set();
+      for (const inB of inGroup.buckets) {
+        const w = normalizeQuotaWindow(inB.window);
+        seenWins.add(w);
+        const prevB = inWinCounts.get(w) === 1 ? prevBucketByWin.get(w) || null : null;
+        if (prevB) {
+          const inTs = typeof inB.fetchedAt === 'number' && inB.fetchedAt > 0 ? inB.fetchedAt : incomingSnapshot.fetchedAt;
+          const prevTs = typeof prevB.fetchedAt === 'number' && prevB.fetchedAt > 0 ? prevB.fetchedAt : prevSnapshot.fetchedAt;
+          if (prevTs > inTs) {
+            const cleanPrev = sanitizeQuotaBucket(prevB, prevTs);
+            if (cleanPrev) {
+              mergedBuckets.push(cleanPrev);
+              continue;
+            }
+          }
+        }
+        mergedBuckets.push(inB);
+      }
+
+      // Preserve still-unexpired windows from prevGroup that were omitted (not expired) in incoming.
+      const explicitlyPrunedWins = prunedInIncoming.get(pk);
+      for (const pb of prevGroup.buckets) {
+        if (mergedBuckets.length >= QUOTA_SNAPSHOT_MAX_BUCKETS) break;
+        const w = normalizeQuotaWindow(pb.window);
+        if (seenWins.has(w) || prevWinCounts.get(w) !== 1) continue;
+        if (explicitlyPrunedWins && explicitlyPrunedWins.has(w)) continue;
+        const prevTs = typeof pb.fetchedAt === 'number' && pb.fetchedAt > 0 ? pb.fetchedAt : prevSnapshot.fetchedAt;
+        if (isQuotaBucketExpired(pb, prevTs, nowMs, ttlMs)) continue;
+        const cleanPrev = sanitizeQuotaBucket(pb, prevTs);
+        if (cleanPrev) {
+          mergedBuckets.push(cleanPrev);
+          seenWins.add(w);
+        }
+      }
+
+      mergedGroups.push({
+        poolKey: pk,
+        displayName: inGroup.displayName || prevGroup.displayName || resolveSafePoolDisplayName(pk),
+        buckets: mergedBuckets,
+      });
+    }
+
+    // Preserve unexpired separate pools from prevSnapshot that were omitted in a partial update.
+    for (const pg of prevPruned.groups) {
+      if (mergedGroups.length >= QUOTA_SNAPSHOT_MAX_GROUPS) break;
+      const pk = resolveQuotaPoolKey(pg);
+      if (mergedPrevKeys.has(pk) || inPoolCounts.has(pk)) continue;
+      const cleanBuckets = (pg.buckets || [])
+        .slice(0, QUOTA_SNAPSHOT_MAX_BUCKETS)
+        .map((pb) => sanitizeQuotaBucket(pb, pb.fetchedAt || prevSnapshot.fetchedAt))
+        .filter(Boolean);
+      if (cleanBuckets.length > 0) {
+        mergedGroups.push({
+          poolKey: pk,
+          displayName: pg.displayName || pg.name || resolveSafePoolDisplayName(pk),
+          buckets: cleanBuckets,
+        });
+      }
+    }
+
+    const dualPools = [];
+    for (const g of mergedGroups) {
+      let five = false;
+      let week = false;
+      for (const b of g.buckets) {
+        if (!b.disabled && typeof b.remainingPct === 'number') {
+          if (b.window === '5h') five = true;
+          if (b.window === 'weekly') week = true;
+        }
+      }
+      if (five && week) dualPools.push(g.displayName);
+    }
+
+    return {
+      version: 1,
+      accountKey: incomingSnapshot.accountKey,
+      sessionKey: effectiveSessionKey,
+      fetchedAt: Math.max(prevSnapshot.fetchedAt || 0, incomingSnapshot.fetchedAt || 0),
+      origin: incomingSnapshot.origin === 'manual' ? 'manual' : 'native',
+      hadDualPools: Boolean(dualPools.length > 0 || incomingSnapshot.hadDualPools),
+      dualPools,
+      activeWindowSig: computeActiveWindowSig(mergedGroups),
+      groups: mergedGroups,
+      raw: { groups: mergedGroups },
+    };
+  }
+
+  function parsePersistedQuotaBucketStrict(rawBucket, entryFetchedAt, nowMs, ttlMs) {
+    if (!rawBucket || typeof rawBucket !== 'object' || Array.isArray(rawBucket)) return { valid: false, expired: false, bucket: null };
+    if (typeof rawBucket.window !== 'string' || !QUOTA_WINDOW_ENUM.has(rawBucket.window)) {
+      return { valid: false, expired: false, bucket: null };
+    }
+    if (rawBucket.disabled !== undefined && typeof rawBucket.disabled !== 'boolean') {
+      return { valid: false, expired: false, bucket: null };
+    }
+    const disabled = Boolean(rawBucket.disabled);
+    let remainingFraction = null;
+    if (rawBucket.remainingFraction === null) {
+      if (!disabled) return { valid: false, expired: false, bucket: null };
+    } else if (
+      typeof rawBucket.remainingFraction === 'number' &&
+      Number.isFinite(rawBucket.remainingFraction) &&
+      rawBucket.remainingFraction >= 0 &&
+      rawBucket.remainingFraction <= 1
+    ) {
+      remainingFraction = rawBucket.remainingFraction;
+    } else {
+      return { valid: false, expired: false, bucket: null };
+    }
+
+    let resetTime = null;
+    if (rawBucket.resetTime !== undefined && rawBucket.resetTime !== null) {
+      if (typeof rawBucket.resetTime !== 'number' || !Number.isFinite(rawBucket.resetTime) || rawBucket.resetTime <= 0) {
+        return { valid: false, expired: false, bucket: null };
+      }
+      resetTime = Math.floor(rawBucket.resetTime);
+    }
+
+    let bucketFetchedAt = entryFetchedAt;
+    if (rawBucket.fetchedAt !== undefined) {
+      if (typeof rawBucket.fetchedAt !== 'number' || !isValidQuotaTimestamp(rawBucket.fetchedAt, nowMs, ttlMs)) {
+        return { valid: false, expired: true, bucket: null };
+      }
+      bucketFetchedAt = rawBucket.fetchedAt;
+    }
+
+    let deltaPct;
+    let droppedInvalidDelta = false;
+    if (rawBucket.deltaPct !== undefined) {
+      if (
+        typeof rawBucket.deltaPct === 'number' &&
+        Number.isFinite(rawBucket.deltaPct) &&
+        rawBucket.deltaPct >= -100 &&
+        rawBucket.deltaPct <= 100 &&
+        Math.abs(rawBucket.deltaPct) >= 0.1
+      ) {
+        deltaPct = Math.round(rawBucket.deltaPct * 10) / 10;
+      } else {
+        droppedInvalidDelta = true;
+      }
+    }
+
+    const hydrated = {
+      window: rawBucket.window,
+      disabled,
+      remainingFraction,
+      remainingPct: remainingFraction === null ? null : fractionToPct(remainingFraction),
+      resetTime,
+      resetSeconds: resetTime ? Math.floor(resetTime / 1000) : 0,
+      fetchedAt: bucketFetchedAt,
+    };
+    if (deltaPct !== undefined) hydrated.deltaPct = deltaPct;
+    if (isQuotaBucketExpired(hydrated, bucketFetchedAt, nowMs, ttlMs)) {
+      return { valid: true, expired: true, bucket: null };
+    }
+    return { valid: true, expired: false, droppedInvalidDelta, bucket: hydrated };
   }
 
   function parseQuotaSnapshotEnvelope(rawJson, nowMs = Date.now(), ttlMs = QUOTA_SNAPSHOT_TTL_MS) {
@@ -3017,53 +3534,94 @@
       return { ...empty, hadInvalidOrExpired: true };
     }
 
+    const rawEntries = Object.entries(parsed.accounts);
+    let hadInvalidOrExpired = rawEntries.length > QUOTA_SNAPSHOT_MAX_RAW_ACCOUNTS;
     const validEntries = [];
-    let hadInvalidOrExpired = false;
-    for (const [acctKey, entry] of Object.entries(parsed.accounts)) {
-      if (!QUOTA_ACCOUNT_KEY_RE.test(acctKey) || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+
+    for (const [acctKey, entry] of rawEntries.slice(0, QUOTA_SNAPSHOT_MAX_RAW_ACCOUNTS)) {
+      try {
+        if (!QUOTA_ACCOUNT_KEY_RE.test(acctKey) || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          hadInvalidOrExpired = true;
+          continue;
+        }
+        const fetchedAt = entry.fetchedAt;
+        const origin = entry.origin === 'manual' ? 'manual' : entry.origin === 'native' ? 'native' : '';
+        if (typeof fetchedAt !== 'number' || !isValidQuotaTimestamp(fetchedAt, nowMs, ttlMs) || !origin || !Array.isArray(entry.groups)) {
+          hadInvalidOrExpired = true;
+          continue;
+        }
+        if (entry.groups.length > QUOTA_SNAPSHOT_MAX_GROUPS) hadInvalidOrExpired = true;
+
+        const usedKindCounts = new Map();
+        const sanitizedGroups = [];
+        const dualPools = [];
+        let usable = false;
+        let entryMalformed = false;
+
+        for (const g of entry.groups.slice(0, QUOTA_SNAPSHOT_MAX_GROUPS)) {
+          if (!g || typeof g !== 'object' || Array.isArray(g) ||
+              typeof g.poolKey !== 'string' || !QUOTA_POOL_KEY_RE.test(g.poolKey) ||
+              !Array.isArray(g.buckets)) {
+            hadInvalidOrExpired = true;
+            entryMalformed = true;
+            break;
+          }
+          if (g.buckets.length > QUOTA_SNAPSHOT_MAX_BUCKETS) hadInvalidOrExpired = true;
+          const buckets = [];
+          let groupPruned = 0;
+          let groupUsable = 0;
+          let five = false;
+          let week = false;
+          for (const rawB of g.buckets.slice(0, QUOTA_SNAPSHOT_MAX_BUCKETS)) {
+            const res = parsePersistedQuotaBucketStrict(rawB, fetchedAt, nowMs, ttlMs);
+            if (!res.valid) {
+              hadInvalidOrExpired = true;
+              entryMalformed = true;
+              break;
+            }
+            if (res.expired) {
+              hadInvalidOrExpired = true;
+              groupPruned += 1;
+              continue;
+            }
+            if (res.droppedInvalidDelta) hadInvalidOrExpired = true;
+            buckets.push(res.bucket);
+            if (!res.bucket.disabled && typeof res.bucket.remainingPct === 'number') {
+              usable = true;
+              groupUsable += 1;
+              if (res.bucket.window === '5h') five = true;
+              if (res.bucket.window === 'weekly') week = true;
+            }
+          }
+          if (entryMalformed) break;
+          if (groupPruned > 0 && groupUsable === 0) continue;
+          if (buckets.length === 0) continue;
+          const displayName = resolveSafePoolDisplayName(g.poolKey, usedKindCounts);
+          if (five && week) dualPools.push(displayName);
+          sanitizedGroups.push({ poolKey: g.poolKey, displayName, buckets });
+        }
+
+        if (entryMalformed || !usable || sanitizedGroups.length === 0) {
+          hadInvalidOrExpired = true;
+          continue;
+        }
+        validEntries.push([
+          acctKey,
+          {
+            version: 1,
+            accountKey: acctKey,
+            sessionKey: acctKey,
+            fetchedAt,
+            origin,
+            hadDualPools: dualPools.length > 0,
+            dualPools,
+            activeWindowSig: computeActiveWindowSig(sanitizedGroups),
+            groups: sanitizedGroups,
+          },
+        ]);
+      } catch {
         hadInvalidOrExpired = true;
-        continue;
       }
-      const fetchedAt = Number(entry.fetchedAt);
-      const origin = entry.origin === 'manual' ? 'manual' : entry.origin === 'native' ? 'native' : '';
-      if (!Number.isFinite(fetchedAt) || fetchedAt <= 0 || !origin || !Array.isArray(entry.groups)) {
-        hadInvalidOrExpired = true;
-        continue;
-      }
-      const pruned = pruneExpiredQuotaData(
-        { groups: entry.groups },
-        fetchedAt,
-        nowMs,
-        ttlMs,
-        { rejectFuture: true },
-      );
-      if (!pruned.usable) {
-        hadInvalidOrExpired = true;
-        continue;
-      }
-      const hadDual = Boolean(entry.hadDualPools || pruned.hadDualPools);
-      if (hadDual && pruned.dualPools.length === 0) {
-        hadInvalidOrExpired = true;
-        continue;
-      }
-      if (pruned.prunedWindows > 0) hadInvalidOrExpired = true;
-      const sanitizedGroups = pruned.groups.slice(0, 20).map((g) => {
-        const displayName = String(g.displayName || g.name || '').slice(0, 80);
-        const buckets = (g.buckets || []).slice(0, 8).map(sanitizeQuotaBucket).filter(Boolean);
-        return { poolKey: normalizeQuotaPoolKey(displayName), displayName, buckets };
-      });
-      validEntries.push([
-        acctKey,
-        {
-          version: 1,
-          accountKey: acctKey,
-          fetchedAt,
-          origin,
-          hadDualPools: hadDual,
-          dualPools: [...pruned.dualPools],
-          groups: sanitizedGroups,
-        },
-      ]);
     }
 
     validEntries.sort((a, b) => b[1].fetchedAt - a[1].fetchedAt);
@@ -3076,24 +3634,50 @@
     return { version: 1, accounts, hadInvalidOrExpired };
   }
 
+  // Strictly PII-free persisted schema: ONLY opaque poolKey + allowlisted enum/numeric/boolean fields.
+  // NEVER persists group displayName, group name, bucketId, or bucket displayName.
   function serializeQuotaSnapshotForStorage(snapshot) {
     if (!snapshot || typeof snapshot !== 'object' || !Array.isArray(snapshot.groups)) return null;
-    const fetchedAt = Number(snapshot.fetchedAt);
-    if (!Number.isFinite(fetchedAt) || fetchedAt <= 0) return null;
-    const groups = snapshot.groups.slice(0, 20).map((g) => ({
-      displayName: String(g.displayName || g.name || '').slice(0, 80),
-      buckets: (g.buckets || []).slice(0, 8).map(sanitizeQuotaBucket).filter(Boolean),
-    }));
+    const fetchedAt = snapshot.fetchedAt;
+    if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt) || fetchedAt <= 0) return null;
+    const origin = snapshot.origin === 'manual' ? 'manual' : 'native';
+    const groups = [];
+    for (const g of snapshot.groups.slice(0, QUOTA_SNAPSHOT_MAX_GROUPS)) {
+      if (!g || typeof g !== 'object' || Array.isArray(g) || !Array.isArray(g.buckets)) continue;
+      const poolKey = resolveQuotaPoolKey(g);
+      if (!QUOTA_POOL_KEY_RE.test(poolKey)) continue;
+      const buckets = [];
+      for (const b of g.buckets.slice(0, QUOTA_SNAPSHOT_MAX_BUCKETS)) {
+        const clean = sanitizeQuotaBucket(b, fetchedAt);
+        if (!clean) continue;
+        if (!clean.disabled && clean.remainingFraction === null) continue;
+        const serB = {
+          window: clean.window,
+          remainingFraction: clean.remainingFraction,
+        };
+        if (clean.resetTime && clean.resetTime > 0) serB.resetTime = clean.resetTime;
+        if (clean.fetchedAt && clean.fetchedAt > 0 && clean.fetchedAt !== fetchedAt) {
+          serB.fetchedAt = clean.fetchedAt;
+        }
+        if (clean.disabled) serB.disabled = true;
+        if (typeof clean.deltaPct === 'number' && Number.isFinite(clean.deltaPct) &&
+            clean.deltaPct >= -100 && clean.deltaPct <= 100 && Math.abs(clean.deltaPct) >= 0.1) {
+          serB.deltaPct = clean.deltaPct;
+        }
+        buckets.push(serB);
+      }
+      if (buckets.length > 0) groups.push({ poolKey, buckets });
+    }
+    if (groups.length === 0) return null;
     return {
       fetchedAt,
-      origin: snapshot.origin === 'manual' ? 'manual' : 'native',
-      hadDualPools: Boolean(snapshot.hadDualPools),
+      origin,
       groups,
     };
   }
 
   function loadPersistedQuotaSnapshot(storage, accountKey, nowMs = Date.now(), ttlMs = QUOTA_SNAPSHOT_TTL_MS) {
-    if (!storage || typeof storage.getItem !== 'function' || !QUOTA_ACCOUNT_KEY_RE.test(String(accountKey || ''))) {
+    if (!storage || typeof storage.getItem !== 'function' || typeof accountKey !== 'string' || !QUOTA_ACCOUNT_KEY_RE.test(accountKey)) {
       return null;
     }
     let raw = null;
@@ -3112,7 +3696,10 @@
           else if (typeof storage.setItem === 'function') storage.setItem(QUOTA_SNAPSHOT_STORAGE_KEY, JSON.stringify({ version: 1, accounts: {} }));
         } else if (typeof storage.setItem === 'function') {
           const compactAccounts = {};
-          for (const k of remainingKeys) compactAccounts[k] = serializeQuotaSnapshotForStorage(env.accounts[k]);
+          for (const k of remainingKeys) {
+            const ser = serializeQuotaSnapshotForStorage(env.accounts[k]);
+            if (ser) compactAccounts[k] = ser;
+          }
           storage.setItem(QUOTA_SNAPSHOT_STORAGE_KEY, JSON.stringify({ version: 1, accounts: compactAccounts }));
         }
       } catch {}
@@ -3123,7 +3710,7 @@
   }
 
   function savePersistedQuotaSnapshot(storage, accountKey, snapshot, nowMs = Date.now(), ttlMs = QUOTA_SNAPSHOT_TTL_MS) {
-    if (!storage || typeof storage.setItem !== 'function' || !QUOTA_ACCOUNT_KEY_RE.test(String(accountKey || ''))) {
+    if (!storage || typeof storage.setItem !== 'function' || typeof accountKey !== 'string' || !QUOTA_ACCOUNT_KEY_RE.test(accountKey)) {
       return false;
     }
     let existingRaw = null;
@@ -3140,12 +3727,11 @@
       if (ser) nextAccounts[k] = ser;
     }
     if (snapshot) {
-      const pruned = pruneExpiredQuotaData(snapshot.raw || snapshot, snapshot.fetchedAt, nowMs, ttlMs, { rejectFuture: true });
+      const pruned = pruneExpiredQuotaData(snapshot.raw || snapshot, snapshot.fetchedAt, nowMs, ttlMs);
       if (pruned.usable) {
         const ser = serializeQuotaSnapshotForStorage({
           fetchedAt: snapshot.fetchedAt,
           origin: snapshot.origin,
-          hadDualPools: snapshot.hadDualPools || pruned.hadDualPools,
           groups: pruned.groups,
         });
         if (ser) nextAccounts[accountKey] = ser;
@@ -3286,9 +3872,8 @@
       if (!Array.isArray(g?.buckets)) return null;
       let five = false, week = false;
       for (const b of g.buckets) {
-        if (!b) return null;
-        if (b.disabled || !(Number.isFinite(b.remainingPct) ||
-            (b.remaining?.case === 'remainingFraction' && Number.isFinite(b.remaining.value)))) continue;
+        if (!b || typeof b !== 'object') return null;
+        if (b.disabled || readBucketRemainingPct(b) === null) continue;
         usable = true;
         if (b.window === '5h') five = true;
         if (b.window === 'weekly') week = true;
@@ -3306,11 +3891,12 @@
   // Applies the exact same TTL and per-window resetTime expiry rules as persisted Studio snapshots.
   function extractHostQuotaCache(storeState, opts = {}) {
     if (!storeState || typeof storeState !== 'object') {
-      return { raw: null, source: 'none', updatedAt: 0, readFailed: false, cacheKey: '' };
+      return { raw: null, sourceRawRef: null, requestId: '', activeWindowSig: '', source: 'none', updatedAt: 0, readFailed: false, cacheKey: '' };
     }
-    const nowMs = Number.isFinite(Number(opts?.nowMs)) ? Number(opts.nowMs) : Date.now();
-    const explicitTtl = opts && Object.prototype.hasOwnProperty.call(opts, 'ttlMs') && Number.isFinite(Number(opts.ttlMs));
-    const ttlMs = explicitTtl ? Number(opts.ttlMs) : QUOTA_SNAPSHOT_TTL_MS;
+    const nowMs = typeof opts?.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+    const ttlMs = typeof opts?.ttlMs === 'number' && Number.isFinite(opts.ttlMs) && opts.ttlMs > 0
+      ? opts.ttlMs
+      : QUOTA_SNAPSHOT_TTL_MS;
     const queries = storeState.modelQuotaApi?.queries;
     if (queries && typeof queries === 'object') {
       let best = null;
@@ -3326,8 +3912,9 @@
         if (!quotaCoverage(entry.data)) continue;
         // A refetch can keep old data while it is pending. Its start time
         // must never make the *previous* response look newly fulfilled.
-        const ts = Number(entry.fulfilledTimeStamp) || 0;
-        const pruned = pruneExpiredQuotaData(entry.data, ts, nowMs, ttlMs, { explicitTtl });
+        const ts = entry.fulfilledTimeStamp;
+        if (!isValidQuotaTimestamp(ts, nowMs, ttlMs)) continue;
+        const pruned = pruneExpiredQuotaData(entry.data, ts, nowMs, ttlMs);
         if (!pruned.usable) continue;
         if (!best || ts > bestTs || (ts === bestTs && pruned.dualPools.length >= bestPruned.dualPools.length)) {
           best = entry;
@@ -3339,6 +3926,10 @@
       if (best && bestPruned) {
         return {
           raw: bestPruned.prunedWindows > 0 ? bestPruned.raw : best.data,
+          sourceRawRef: best.data,
+          requestId: typeof best.requestId === 'string' ? best.requestId : '',
+          activeWindowSig: bestPruned.activeWindowSig,
+          prunedWindowsByPool: bestPruned.prunedWindowsByPool,
           source: 'modelQuotaApi',
           updatedAt: bestTs,
           readFailed: false,
@@ -3358,6 +3949,9 @@
     if (hasModelQuota) {
       return {
         raw: null,
+        sourceRawRef: null,
+        requestId: '',
+        activeWindowSig: '',
         source: 'userStatus',
         updatedAt: 0,
         readFailed: false,
@@ -3365,7 +3959,7 @@
       };
     }
 
-    return { raw: null, source: 'none', updatedAt: 0, readFailed: false, cacheKey: '' };
+    return { raw: null, sourceRawRef: null, requestId: '', activeWindowSig: '', source: 'none', updatedAt: 0, readFailed: false, cacheKey: '' };
   }
 
   function getQuotaCooldownStatus(lastManualRefreshAt, nowMs = Date.now(), cooldownMs = QUOTA_MANUAL_REFRESH_COOLDOWN_MS) {
@@ -3408,12 +4002,7 @@
           name: String(b.displayName || b.name || ''),
           window: String(b.window || ''),
           disabled: Boolean(b.disabled),
-          remainingPct:
-            b.remaining?.case === 'remainingFraction'
-              ? Math.max(0, Math.min(100, Number(b.remaining.value || 0) * 100))
-              : typeof b.remainingPct === 'number'
-              ? b.remainingPct
-              : null,
+          remainingPct: readBucketRemainingPct(b),
           resetSeconds,
           resetIn: resetSeconds > 0 ? fmtResetTime(resetSeconds, lang) : '',
           desc: String(b.description || ''),
@@ -4031,13 +4620,18 @@
     QUOTA_SNAPSHOT_TTL_MS,
     QUOTA_SNAPSHOT_STORAGE_KEY,
     QUOTA_SNAPSHOT_MAX_ACCOUNTS,
+    QUOTA_SNAPSHOT_MAX_FUTURE_SKEW_MS,
     unwrapUserStatus,
     hashQuotaPrincipal,
     resolveQuotaAccountKey,
     normalizeQuotaPoolKey,
+    resolveQuotaPoolKey,
+    resolveSafePoolDisplayName,
+    isValidQuotaTimestamp,
     isQuotaBucketExpired,
     pruneExpiredQuotaData,
     sanitizeQuotaSnapshotFromRaw,
+    mergeQuotaSnapshots,
     parseQuotaSnapshotEnvelope,
     loadPersistedQuotaSnapshot,
     savePersistedQuotaSnapshot,
