@@ -1,51 +1,51 @@
 {
   "schemaVersion": 1,
-  "agyVersion": "2.40.1",
-  "updatedAt": "2026-12-15",
+  "agyVersion": "2.41.1",
+  "updatedAt": "2026-12-16",
   "locales": {
     "zh-CN": {
       "file": "zh-CN.json",
       "label": "简体中文",
       "bundled": true,
-      "dictCount": 2534,
-      "ruleCount": 186,
+      "dictCount": 2806,
+      "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 174953,
-      "sha256": "a942e2d30ad757faa76a532596e627eec644c85973e3ef81dc666a7574c60f1e"
+      "bytes": 204462,
+      "sha256": "9b3ff13c925349f1eee1f267b0cc13c7685af05b9e91cdb4951598998c2cd030"
     },
     "zh-TW": {
       "file": "zh-TW.json",
       "label": "繁體中文",
       "bundled": false,
-      "dictCount": 2534,
-      "ruleCount": 186,
+      "dictCount": 2806,
+      "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 176634,
-      "sha256": "e3f2550424c3b19e7716ab5e588bf5da74d64ad5ce7f8fbfd0d11e50ecb1aad1"
+      "bytes": 206176,
+      "sha256": "37eec8308d72550759fca78fb508746e0b2092a549accd52a053d2fbef064eab"
     },
     "yue": {
       "file": "yue.json",
       "label": "粵語",
       "bundled": false,
-      "dictCount": 2534,
-      "ruleCount": 186,
+      "dictCount": 2806,
+      "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 173740,
-      "sha256": "edb34a78501bd6f5c3ebfb9fcc1e5befb492884e6a790e429c1ed9747681629d"
+      "bytes": 203065,
+      "sha256": "6c867deae211bcedc3be922d5f2e4c8a1694f4799ace5755640901962aa550fb"
     },
     "ja": {
       "file": "ja.json",
       "label": "日本語",
       "bundled": false,
-      "dictCount": 2534,
-      "ruleCount": 186,
+      "dictCount": 2806,
+      "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 209983,
-      "sha256": "0a94616905d112e1014c7c367ceaf7a3a6cf7084afeb980652d002404ee6a9a6"
+      "bytes": 247226,
+      "sha256": "7807481d1aa13ba6bf15248f60dfba27dd24cf2fdf8e2fda4a848a3902c3d84c"
     }
   }
 }

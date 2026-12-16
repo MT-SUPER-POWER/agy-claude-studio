@@ -850,7 +850,7 @@ test('v2.38.0 new UI strings and dynamic rules translate across all 4 locale pac
   ];
 
   const zhPack = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'locales/zh-CN.json'), 'utf8'));
-  assert.equal(zhPack.agyVersion, '2.40.1');
+  assert.equal(zhPack.agyVersion, '2.41.1');
   const zhTr = i18nCore.createDomTranslator(() => zhPack);
   zhTr.setLanguage('zh-CN', null);
   for (const [src, expected] of cases) {
@@ -859,7 +859,7 @@ test('v2.38.0 new UI strings and dynamic rules translate across all 4 locale pac
 
   for (const lang of ['zh-TW', 'yue', 'ja']) {
     const bundle = i18nLocales.resolveLocaleBundle(lang);
-    assert.equal(bundle.agyVersion, '2.40.1');
+    assert.equal(bundle.agyVersion, '2.41.1');
     const tr = i18nCore.createDomTranslator(() => bundle);
     tr.setLanguage(lang, null);
     for (const [src] of cases) {
@@ -1508,7 +1508,7 @@ test('locales/manifest.json matches generated locale packs (zh-CN, zh-TW, yue, j
   const localesDir = path.join(ROOT_DIR, 'locales');
   const manifest = JSON.parse(fs.readFileSync(path.join(localesDir, 'manifest.json'), 'utf8'));
 
-  assert.equal(manifest.agyVersion, '2.40.1');
+  assert.equal(manifest.agyVersion, '2.41.1');
   assert.deepEqual(Object.keys(manifest.locales), ['zh-CN', 'zh-TW', 'yue', 'ja']);
   assert.equal(fs.existsSync(path.join(localesDir, 'ko.json')), false, 'ko.json does not exist in this repo');
 
@@ -1519,7 +1519,7 @@ test('locales/manifest.json matches generated locale packs (zh-CN, zh-TW, yue, j
     const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
 
     assert.equal(pack.lang, lang);
-    assert.equal(pack.agyVersion, '2.40.1');
+    assert.equal(pack.agyVersion, '2.41.1');
     assert.equal(meta.bytes, rawBuf.length, `${lang} bytes mismatch`);
     assert.equal(meta.sha256, sha256, `${lang} sha256 mismatch`);
     assert.equal(meta.dictCount, Object.keys(pack.dict || {}).length, `${lang} dictCount mismatch`);
