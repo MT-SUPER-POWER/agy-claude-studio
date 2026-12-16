@@ -65,17 +65,23 @@ function extractChangelogSection(changelogMd, targetTag) {
   const text = String(changelogMd || '').replace(/\r\n?/g, '\n');
   if (!text) return '';
   const wantVer = bareVer.toLowerCase();
-  const headingRe = /^##\s+(?:\[(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]|(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?))(?:\s|$)/i;
+  const headingRe = /^##\s+(?:\[(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(\s+\([^\]\r\n]+\))?\]|(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?))(?:\s|$)/i;
   const lines = text.split('\n');
   let startIdx = -1;
+  let fallbackStartIdx = -1;
   for (let i = 0; i < lines.length; i += 1) {
     const m = lines[i].match(headingRe);
-    const token = (m?.[1] || m?.[2] || '').replace(/^v/i, '').toLowerCase();
+    const token = (m?.[1] || m?.[3] || '').replace(/^v/i, '').toLowerCase();
     if (token && token === wantVer) {
-      startIdx = i + 1;
-      break;
+      if (m?.[2]) {
+        if (fallbackStartIdx < 0) fallbackStartIdx = i + 1;
+      } else {
+        startIdx = i + 1;
+        break;
+      }
     }
   }
+  if (startIdx < 0) startIdx = fallbackStartIdx;
   if (startIdx < 0) return '';
   let endIdx = lines.length;
   for (let i = startIdx; i < lines.length; i += 1) {

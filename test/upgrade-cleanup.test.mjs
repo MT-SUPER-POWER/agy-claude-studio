@@ -897,11 +897,16 @@ test('release notes parser strips install boilerplate, extracts CHANGELOG tag se
     '# Changelog',
     '## [v2.7.0-beta.1] - 2026-12-16',
     'BETA_ONLY',
+    '## [v2.7.0 (Upstream)] - 2026-12-16',
+    'UPSTREAM_ONLY',
     '## [v2.7.0] - 2026-12-17',
     'STABLE_ONLY',
+    '## [v2.8.0 (Upstream)] - 2026-12-18',
+    'FALLBACK_UPSTREAM_ONLY',
   ].join('\n');
   assert.equal(extractChangelogSection(mixedChangelog, 'v2.7.0'), 'STABLE_ONLY');
   assert.equal(extractChangelogSection(mixedChangelog, 'v2.7.0-beta.1'), 'BETA_ONLY');
+  assert.equal(extractChangelogSection(mixedChangelog, 'v2.8.0'), 'FALLBACK_UPSTREAM_ONLY');
 });
 
 test('checkStudioUpdate surfaces cleaned releaseNotes and fetchReleaseNotes falls back cleanly across raw CHANGELOG and tag API', async () => {
