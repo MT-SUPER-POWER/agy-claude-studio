@@ -299,7 +299,7 @@ function createPolishHarness({
             outputTokens: String(t.output ?? 300),
             ...(t.thinking != null ? { thinkingTokens: String(t.thinking) } : {}),
           },
-          chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: t.ctxUsed || 20000, maxContextTokens: 200000 } },
+          chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: t.ctxUsed || 20000, maxContextTokens: t.ctxMax || 200000 } },
           ...(lastStepEpochMs && i === turns.length - 1 ? { completedAt: new Date(lastStepEpochMs).toISOString() } : {}),
         },
       },
@@ -540,8 +540,10 @@ test('orchestratorCompactIcon defaults off, toggles compact prefix and orbit ico
   }
 });
 
-test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, and Context HUD 75% tick cleanly', async () => {
+test('hudPolish defaults off, toggles Lucide inline stats, Lucide turn badge icons, and Context HUD 75% tick cleanly without forcing turn heat bar', async () => {
   assert.equal(cdp.DEFAULT_CONFIG.hudPolish, false);
+  assert.equal(cdp.DEFAULT_CONFIG.turnBadgeHeatBar, false);
+  assert.equal(cdp.DEFAULT_CONFIG.turnBadgeHeatMode, 'default');
   const h = createPolishHarness({
     turns: [{ prompt: 'Analyze', model: 'Gemini 4 Neon (High)', input: 40000, cache: 80000, output: 1200, toolCalls: 2, ctxUsed: 120000 }],
   });
@@ -551,11 +553,13 @@ test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, a
       usageStatsEnabled: true,
       inlineStats: true,
       turnBadges: true,
+      turnBadgeHeatBar: false,
       hudPolish: false,
     }), h.sandbox);
     await new Promise((r) => setTimeout(r, 80));
 
     assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'off');
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'off');
     const statsBtn = h.footer.querySelector('.ag-cs-inline-stats');
     assert.ok(statsBtn);
     assert.equal(statsBtn.querySelector('.ag-cs-stat-svg'), null, 'classic inline stats has no Lucide SVG');
@@ -564,6 +568,7 @@ test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, a
     const turnBar = h.body.querySelector('.ag-cs-turn-bar');
     assert.ok(turnBar);
     assert.equal(turnBar.getAttribute('data-heat-level'), null, 'classic turn bar has no heat level');
+    assert.equal(turnBar.style.getPropertyValue('--ag-cs-turn-heat'), '');
     assert.equal(turnBar.querySelector('.ag-cs-tb-ico'), null);
     assert.ok(turnBar.textContent.includes('🔧'));
 
@@ -573,17 +578,18 @@ test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, a
     assert.equal(pop.querySelector('.ag-cs-ctx-compact-tick'), null, 'classic HUD popover has no 75% tick');
     assert.equal(pop.querySelector('.ag-cs-ctx-row.has-fill'), null, 'classic HUD rows have no proportion fill');
 
-    // Toggle hudPolish ON
+    // Toggle hudPolish ON while turnBadgeHeatBar stays OFF
     h.sandbox.window.__agClaudeStudio.refreshConfig({ hudPolish: true });
     await new Promise((r) => setTimeout(r, 80));
 
     assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'on');
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'off');
     assert.ok(statsBtn.querySelector('.ag-cs-stat-svg'), 'polished inline stats renders Lucide SVGs');
     assert.equal(statsBtn.querySelector('.ag-cs-stat-turns .ag-cs-stat-val')?.textContent, '1/4');
     assert.match(statsBtn.getAttribute('title') || '', /1 轮 · 4 步/);
 
-    assert.ok(turnBar.getAttribute('data-heat-level'), 'polished turn bar sets heat level');
-    assert.ok(turnBar.style.getPropertyValue('--ag-cs-turn-heat'));
+    assert.equal(turnBar.getAttribute('data-heat-level'), null, 'hudPolish alone does not enable decoupled turn heat bar');
+    assert.equal(turnBar.style.getPropertyValue('--ag-cs-turn-heat'), '');
     assert.ok(turnBar.querySelector('.ag-cs-tb-ico'), 'polished turn bar renders Lucide SVGs');
     assert.equal(turnBar.textContent.includes('🔧'), false);
 
@@ -595,6 +601,7 @@ test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, a
     await new Promise((r) => setTimeout(r, 80));
 
     assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'off');
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'off');
     assert.equal(statsBtn.querySelector('.ag-cs-stat-svg'), null);
     assert.equal(statsBtn.getAttribute('title'), null);
     assert.match(statsBtn.textContent, /1 轮 4 步/);
@@ -952,6 +959,8 @@ test('hudPolish preserves narrow-width @container rules, centered effort order, 
       inlineStats: true,
       cacheTtlHint: true,
       turnBadges: true,
+      turnBadgeHeatBar: true,
+      turnBadgeHeatMode: 'default',
       effortSliderStyle: 'chatgpt',
       effortDockPill: true,
       hudPolish: true,
@@ -1631,5 +1640,120 @@ test('orchestratorCompactIcon accepts all official Orchestrator locale prefixes 
     );
   } finally {
     hStd.cleanup();
+  }
+});
+
+test('turnBadgeHeatBar toggles independently of hudPolish, supports default and context modes across 5 locales, and preserves legacy hudPolish upgrade', async () => {
+  // 1. Validators, legacy upgrade preservation, and explicit opt-out retention
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatBar', true), true);
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatBar', false), true);
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatBar', 'yes'), false);
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatMode', 'default'), true);
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatMode', 'context'), true);
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatMode', 'tokens'), false);
+
+  assert.equal(cdp.sanitizeConfig({ hudPolish: true }).turnBadgeHeatBar, true, 'legacy hudPolish=true preserves heat bar when turnBadgeHeatBar is omitted');
+  assert.equal(cdp.sanitizeConfig({ hudPolish: true, turnBadgeHeatBar: false }).turnBadgeHeatBar, false, 'explicit turnBadgeHeatBar=false overrides legacy hudPolish=true');
+  assert.equal(cdp.sanitizeConfig({ hudPolish: false }).turnBadgeHeatBar, false);
+
+  const up1 = cdp.upgradePersistedConfig({ configSchemaVersion: 3, hudPolish: true });
+  assert.equal(up1.migrated, true);
+  assert.equal(up1.config.turnBadgeHeatBar, true);
+  assert.equal(cdp.upgradePersistedConfig(up1.config).migrated, false);
+
+  // 2. CSS contract: independent data-ag-cs-turn-heat gate with no :has()
+  const tokenHudCss = fs.readFileSync(path.join(ROOT, 'src', 'styles', 'token-hud.css'), 'utf8');
+  assert.doesNotMatch(tokenHudCss, /:has\(/i);
+  assert.match(tokenHudCss, /html\[data-ag-cs-turn-heat="on"\]\s+\.ag-cs-turn-bar\[data-heat-level\]::after/);
+  assert.doesNotMatch(tokenHudCss, /html\[data-ag-cs-hud-polish="on"\]\s+\.ag-cs-turn-bar::after/);
+
+  // 3. Independent runtime rendering in classic (hudPolish=false) and polished (hudPolish=true) modes + default vs context formula
+  const h = createPolishHarness({
+    turns: [
+      { prompt: 'Turn 1 (1%)', model: 'Gemini 4 Neon (High)', input: 500, cache: 9000, output: 500, toolCalls: 1, ctxUsed: 10000, ctxMax: 1000000 },
+      { prompt: 'Turn 2 (49%)', model: 'Gemini 4 Neon (High)', input: 500, cache: 489500, output: 500, toolCalls: 1, ctxUsed: 490500, ctxMax: 1000000 },
+      { prompt: 'Turn 3 (52%)', model: 'Gemini 4 Neon (High)', input: 500, cache: 519000, output: 500, toolCalls: 1, ctxUsed: 520000, ctxMax: 1000000 },
+      { prompt: 'Turn 4 (76%)', model: 'Gemini 4 Neon (High)', input: 500, cache: 759000, output: 500, toolCalls: 1, ctxUsed: 760000, ctxMax: 1000000 },
+    ],
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      language: 'zh-CN',
+      usageStatsEnabled: true,
+      turnBadges: true,
+      turnBadgeHeatBar: true,
+      turnBadgeHeatMode: 'default',
+      hudPolish: false,
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'off');
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'on');
+    const bars = h.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 4);
+    assert.ok(bars[0].textContent.includes('🔧'), 'classic icons preserved while heat bar is enabled');
+    // Turn 2 has largest relative weight (ctxDelta=480500 + output=500 = 481000 -> 100%)
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '100%');
+    assert.equal(bars[1].getAttribute('data-heat-level'), 'high');
+    assert.match(bars[1].getAttribute('title') || '', /本轮相对权重估算：最重轮次的 100%/);
+
+    // Switch calculation formula to 'context' while hudPolish stays OFF
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadgeHeatMode: 'context' });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(bars[0].style.getPropertyValue('--ag-cs-turn-heat'), '8%', '1% context clamps visual bar to 8%');
+    assert.equal(bars[0].getAttribute('data-heat-level'), 'low');
+    assert.match(bars[0].getAttribute('title') || '', /本轮上下文占比：1%（10\.0K \/ 1\.00M）/);
+
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '49%');
+    assert.equal(bars[1].getAttribute('data-heat-level'), 'low', '49% < 50% stays low');
+    assert.match(bars[1].getAttribute('title') || '', /本轮上下文占比：49%（490\.5K \/ 1\.00M）/);
+
+    assert.equal(bars[2].style.getPropertyValue('--ag-cs-turn-heat'), '52%');
+    assert.equal(bars[2].getAttribute('data-heat-level'), 'mid', '52% in [50, 74] is mid');
+
+    assert.equal(bars[3].style.getPropertyValue('--ag-cs-turn-heat'), '76%');
+    assert.equal(bars[3].getAttribute('data-heat-level'), 'high', '76% >= 75% is high');
+
+    // Verify 5-locale context tooltips
+    for (const [lang, expectedRe] of [
+      ['zh-TW', /本輪上下文佔比：49%（490\.5K \/ 1\.00M）/],
+      ['yue', /今輪上下文佔比：49%（490\.5K \/ 1\.00M）/],
+      ['ja', /このターンのコンテキスト使用率：49%（490\.5K \/ 1\.00M）/],
+      ['en', /Turn context usage: 49% \(490\.5K \/ 1\.00M\)/],
+    ]) {
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ language: lang });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.match(bars[1].getAttribute('title') || '', expectedRe, `${lang} context tooltip matches`);
+    }
+
+    // Toggle hudPolish ON -> Lucide icons appear while context heat bar stays active
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ hudPolish: true });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'on');
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'on');
+    assert.ok(bars[0].querySelector('.ag-cs-tb-ico'));
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '49%');
+
+    // Toggle turnBadgeHeatBar OFF -> clears hairline attributes/style while hudPolish stays ON
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadgeHeatBar: false });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'off');
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(bars[1].getAttribute('data-heat-level'), null);
+    assert.equal(bars[1].getAttribute('title'), null);
+    assert.ok(bars[0].querySelector('.ag-cs-tb-ico'), 'hudPolish Lucide icons remain active when heat bar is disabled');
+
+    // Turn turnBadgeHeatBar back ON, then turnBadges OFF -> clean teardown
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadgeHeatBar: true });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'on');
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadges: false });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'off');
+    assert.equal(h.body.querySelectorAll('.ag-cs-turn-bar').length, 0);
+  } finally {
+    h.cleanup();
   }
 });

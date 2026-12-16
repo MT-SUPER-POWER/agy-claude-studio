@@ -857,6 +857,11 @@
     setHtmlAttr('data-ag-cs-orch-icon', runtime.cfg.orchestratorSwitch !== false && runtime.cfg.orchestratorCompactIcon === true ? 'on' : 'off');
     const nextHudPolishAttr = isUsageStatsEnabled() && runtime.cfg.hudPolish === true ? 'on' : 'off';
     setHtmlAttr('data-ag-cs-hud-polish', nextHudPolishAttr);
+    const nextTurnHeatAttr =
+      isUsageStatsEnabled() && runtime.cfg.turnBadges !== false && runtime.cfg.turnBadgeHeatBar === true
+        ? 'on'
+        : 'off';
+    setHtmlAttr('data-ag-cs-turn-heat', nextTurnHeatAttr);
     if (lastHudPolishAttr && lastHudPolishAttr !== nextHudPolishAttr) {
       refreshOpenContextPopover();
     }

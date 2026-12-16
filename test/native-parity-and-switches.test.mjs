@@ -987,7 +987,7 @@ test('dormancy classification accounts for every default and config validator', 
   const disabled = vm.runInNewContext(`(${RUNTIME.slice(a, b)})`);
   const passive = ['configSchemaVersion', 'pollIntervalMs', 'autoRelaunchWithCdp', 'exitOnHostClose',
     'paletteFollowSystem', 'sidebarGlassOpacity', 'homeRipple', 'placeholderStyle', 'effortDockPill', 'effortAccent',
-    'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'quotaAutoWarmup', 'nativeContextRing', 'ringOrder', 'turnBadges', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish',
+    'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'quotaAutoWarmup', 'nativeContextRing', 'ringOrder', 'turnBadges', 'turnBadgeHeatBar', 'turnBadgeHeatMode', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish',
     'orchestratorCompactIcon', 'compactPreset', 'compactCustomText',
     'pluginPageTranslate', 'translationDepth', 'i18nIgnoreSelectors', 'pinnedToolbarPlugins', 'receivePrerelease',
     'thoughtAutoTranslate', 'thoughtAutoExpand'];
@@ -1019,7 +1019,7 @@ test('dormancy classification accounts for every default and config validator', 
     assert.equal(disabled({ ...ALL_OFF_CONFIG, [ctxKey]: true }), false, `${ctxKey}=true wakes runtime`);
   }
   assert.equal(
-    disabled({ ...ALL_OFF_CONFIG, usageStatsEnabled: false, inlineStats: true, ringMode: 'quota', turnBadges: true, hudTopBar: true, hudBottomBar: true, hudRimProgress: true }),
+    disabled({ ...ALL_OFF_CONFIG, usageStatsEnabled: false, inlineStats: true, ringMode: 'quota', turnBadges: true, turnBadgeHeatBar: true, turnBadgeHeatMode: 'context', hudTopBar: true, hudBottomBar: true, hudRimProgress: true }),
     true,
     'all-off stays dormant when usageStatsEnabled is false even if hidden HUD child preferences remain truthy',
   );

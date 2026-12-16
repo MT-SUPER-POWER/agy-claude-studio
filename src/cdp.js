@@ -171,6 +171,8 @@ const DEFAULT_CONFIG = {
   nativeContextRing: 'auto',
   ringOrder: 'native-left',
   turnBadges: true,
+  turnBadgeHeatBar: false,
+  turnBadgeHeatMode: 'default',
   hudTopBar: true,
   hudTopBarMode: 'remaining',
   hudTopBarQuota: true,
@@ -244,6 +246,8 @@ const CONFIG_VALIDATORS = {
   nativeContextRing: ['hide', 'auto'],
   ringOrder: ['native-left', 'studio-left'],
   turnBadges: 'boolean',
+  turnBadgeHeatBar: 'boolean',
+  turnBadgeHeatMode: ['default', 'context'],
   hudTopBar: 'boolean',
   hudTopBarMode: ['remaining', 'used'],
   hudTopBarQuota: 'boolean',
@@ -441,6 +445,12 @@ function sanitizeConfig(raw) {
       }
     }
   }
+  if (
+    (!Object.prototype.hasOwnProperty.call(raw, 'turnBadgeHeatBar') || raw.turnBadgeHeatBar === undefined) &&
+    out.hudPolish === true
+  ) {
+    out.turnBadgeHeatBar = true;
+  }
   if (!Number.isInteger(out.pollIntervalMs) || out.pollIntervalMs < 250 || out.pollIntervalMs > 60000) {
     out.pollIntervalMs = DEFAULT_CONFIG.pollIntervalMs;
   }
@@ -487,7 +497,8 @@ function upgradePersistedConfig(raw) {
   const config = sanitizeConfig(raw);
   let migrated =
     (raw?.smartRenameMenu === undefined && config.smartRenameMenu === false) ||
-    (raw?.workingDots === undefined && config.workingDots === false);
+    (raw?.workingDots === undefined && config.workingDots === false) ||
+    (raw?.turnBadgeHeatBar === undefined && config.turnBadgeHeatBar === true);
   if (prevSchema < 2) {
     // Schema v2: independent 3-column Claude Studio dock no longer blocks browser/files/terminal,
     // so enable pinRightPane ('studio') once when upgrading from v1 configs.
