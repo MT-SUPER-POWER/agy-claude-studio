@@ -283,6 +283,46 @@
       transform: none;
     }
 
+    /* Pending-Restart Persistent Banner (Flat Claude Aesthetics) */
+    .restart-banner {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      margin: 10px 0 6px;
+    }
+    .restart-banner[hidden] {
+      display: none !important;
+    }
+    .restart-banner-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--fg);
+      line-height: 1.35;
+    }
+    .restart-banner-desc {
+      margin-top: 3px;
+      font-size: 11.5px;
+      color: var(--muted-fg);
+      line-height: 1.45;
+    }
+    .restart-banner-actions {
+      margin-top: 8px;
+    }
+    .restart-banner-actions button.primary {
+      min-height: 30px;
+      padding: 5px 10px;
+      font-size: 12px;
+    }
+    .restart-banner-actions button:focus-visible {
+      outline: 2px solid var(--brand-accent);
+      outline-offset: 2px;
+    }
+    .studio-shell[data-restart-locked="1"] #sections,
+    .studio-shell[data-restart-locked="1"] #notify-section-body {
+      opacity: 0.72;
+    }
+
     /* CDP Alert Banner */
     .banner {
       display: none;

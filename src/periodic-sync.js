@@ -705,8 +705,19 @@ async function syncAndSavePeriodicElements({
   fetchFn = globalThis.fetch,
   timeoutMs = 15000,
   baseSpecs = periodicCore.GEMINI4_SPECS,
+  canCommit = null,
 } = {}) {
+  if (typeof canCommit === 'function' && !canCommit()) {
+    const err = new Error('restart_required');
+    err.code = 'RESTART_REQUIRED';
+    throw err;
+  }
   const result = await fetchPeriodicFromAiStudio({ fetchFn, timeoutMs, baseSpecs });
+  if (typeof canCommit === 'function' && !canCommit()) {
+    const err = new Error('restart_required');
+    err.code = 'RESTART_REQUIRED';
+    throw err;
+  }
   if (pluginDataDir) {
     result.override = writePeriodicOverride(pluginDataDir, result.override);
   }

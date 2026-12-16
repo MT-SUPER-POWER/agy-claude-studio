@@ -474,7 +474,13 @@ async function syncLocalePack({
   fetchFn = typeof fetch === 'function' ? fetch : null,
   timeoutMs = 12000,
   userAgent = 'agy-claude-studio',
+  canCommit = null,
 } = {}) {
+  if (typeof canCommit === 'function' && !canCommit()) {
+    const err = new Error('restart_required');
+    err.code = 'RESTART_REQUIRED';
+    throw err;
+  }
   const norm = normalizePackLang(lang);
   if (!norm) {
     throw new Error('Current language is English (native); no translation pack required');
@@ -521,6 +527,11 @@ async function syncLocalePack({
   }
   validated.sourceSha256 = expectedSha || actualSha;
 
+  if (typeof canCommit === 'function' && !canCommit()) {
+    const err = new Error('restart_required');
+    err.code = 'RESTART_REQUIRED';
+    throw err;
+  }
   const targetPath = getCloudPackPath(norm, pluginDataDir);
   atomicWriteJson(targetPath, validated);
 

@@ -249,7 +249,53 @@
     let currentConfig = { language: 'zh-CN' };
     let lastStatus = null;
     let lastUpdateCheck = null;
+    let upgradeState = {
+      phase: 'ready',
+      runningVersion: '',
+      installedVersion: '',
+      backendChanged: false,
+      reinjectOk: null,
+      reason: '',
+      incompleteRollback: false,
+      restartRequired: false,
+      updating: false,
+    };
     let toastTimer = null;
+
+    function isRestartRequiredState() {
+      return Boolean(upgradeState && (upgradeState.phase === 'restart_required' || upgradeState.restartRequired === true));
+    }
+
+    function isUpgradeUpdatingState() {
+      return Boolean(upgradeState && (upgradeState.phase === 'updating' || upgradeState.updating === true));
+    }
+
+    function applyUpgradeStatePatch(nextState) {
+      if (!nextState || typeof nextState !== 'object') return upgradeState;
+      const alreadyRestart = isRestartRequiredState();
+      const nextRestart = nextState.phase === 'restart_required' || nextState.restartRequired === true;
+      // Once restart_required is active, ignore stale out-of-order ready/updating status payloads
+      // so installedVersion, reason, and incompleteRollback are never clobbered.
+      if (alreadyRestart && !nextRestart) {
+        return upgradeState;
+      }
+      const phase = alreadyRestart || nextRestart
+        ? 'restart_required'
+        : nextState.phase === 'updating' || nextState.updating === true
+        ? 'updating'
+        : 'ready';
+      upgradeState = {
+        ...upgradeState,
+        ...nextState,
+        installedVersion: nextState.installedVersion || upgradeState.installedVersion,
+        reason: nextState.reason || upgradeState.reason,
+        phase,
+        restartRequired: phase === 'restart_required',
+        updating: phase === 'updating',
+        incompleteRollback: Boolean(upgradeState.incompleteRollback || nextState.incompleteRollback),
+      };
+      return upgradeState;
+    }
 
     let activeTab = loadActiveTab();
     const collapsedGroups = loadCollapsedGroups();

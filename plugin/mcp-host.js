@@ -5,7 +5,7 @@
 //   and host shutdown (LS /healthz unreachable or parent exit -> immediate clean exit with zero orphans).
 const fs = require('fs');
 const path = require('path');
-const { STATE_DIR: CDP_STATE_DIR, parseJsonText, isAntigravityCliHost, createWatcherEnabledReader, resolveHostPluginConfigPath } = require('../src/cdp');
+const { STATE_DIR: CDP_STATE_DIR, parseJsonText, isAntigravityCliHost, createWatcherEnabledReader, resolveHostPluginConfigPath, createBackendGenerationGuard } = require('../src/cdp');
 const {
   isBrokenPipeError,
   isPidAlive,
@@ -187,8 +187,13 @@ async function shouldRemoveUiOnShutdown({
 }
 
 function startDesktopLifecycle() {
-  const { updateConfigSetting } = require('../src/inject');
+  const { updateConfigSetting: rawUpdateConfigSetting } = require('../src/inject');
   const { startWatchController, removeInjectedUiFromReachablePages } = require('../src/watcher-core');
+  const generationGuard = createBackendGenerationGuard({ rootDir: PLUGIN_ROOT });
+  const updateConfigSetting = (key, value, configPath) => {
+    if (!generationGuard.canWriteConfig(configPath)) return false;
+    return rawUpdateConfigSetting(key, value, configPath);
+  };
   const pluginName = readPluginName();
   const healthzUrl = normalizeLsHealthzUrl(process.env.ANTIGRAVITY_LS_ADDRESS);
   const customStateDir = process.env.AGY_CLAUDE_STUDIO_STATE_DIR || process.env.AGY_CLAUDE_STYLE_STATE_DIR;
@@ -306,6 +311,8 @@ function startDesktopLifecycle() {
         lockFile,
         logFile,
         updateConfigSetting,
+        generationGuard,
+        rootDir: PLUGIN_ROOT,
       });
 
       if (shuttingDown) {
