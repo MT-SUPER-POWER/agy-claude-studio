@@ -2824,3 +2824,159 @@ test('Astra P2-03: aggregateUsageRollup recovers uncovered inherited delta when 
   assert.equal(heatByDate['2026-12-15'], 50);
   assert.equal(heatByDate['2026-12-16'], 0, 'Stale Dec 16 fallback bucket must not appear in heatmap');
 });
+
+test('Issue #45: quota snapshot hashing, unified expiry, delta calculation, and bounded storage hygiene', () => {
+  const now = 1_796_200_000_000;
+  const ttl = usageCore.QUOTA_SNAPSHOT_TTL_MS;
+  assert.equal(ttl, 30 * 60 * 1000);
+  assert.notEqual(ttl, usageCore.QUOTA_MANUAL_REFRESH_COOLDOWN_MS);
+
+  // 1. Account key hashing is deterministic, opaque, case-normalized for emails, and contains zero plaintext PII
+  const rawEmail = 'Alice.Secret@Example.COM';
+  const kEmail1 = usageCore.resolveQuotaAccountKey({ userStatus: { email: rawEmail } });
+  const kEmail2 = usageCore.resolveQuotaAccountKey({ email: '  alice.secret@example.com ' });
+  assert.equal(kEmail1, kEmail2);
+  assert.match(kEmail1, /^acct:[0-9a-f]{24}$/);
+  assert.equal(kEmail1.toLowerCase().includes('alice'), false);
+  assert.equal(kEmail1.toLowerCase().includes('example'), false);
+
+  const kUserId = usageCore.resolveQuotaAccountKey({ userId: 'user-42', email: rawEmail });
+  assert.match(kUserId, /^acct:[0-9a-f]{24}$/);
+  assert.notEqual(kUserId, kEmail1);
+  assert.equal(usageCore.resolveQuotaAccountKey({}), '');
+  assert.equal(usageCore.resolveQuotaAccountKey(null), '');
+
+  // 2. Unified expiry: TTL exceeded OR bucket resetTime passed invalidates identically for host queries & snapshots
+  const reset5hSec = Math.floor((now + 10 * 60 * 1000) / 1000);
+  const resetWeekSec = Math.floor((now + 3 * 86400 * 1000) / 1000);
+  const dualRaw = {
+    groups: [{
+      displayName: 'Gemini',
+      buckets: [
+        { bucketId: 'b5h', window: '5h', remainingPct: 60, resetTime: { seconds: reset5hSec } },
+        { bucketId: 'bw', window: 'weekly', remainingPct: 85, resetTime: { seconds: resetWeekSec } },
+      ],
+    }],
+  };
+
+  // Fresh at now + 5m: both windows survive
+  const hostFresh = usageCore.extractHostQuotaCache(
+    { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now, data: dualRaw } } } },
+    { nowMs: now + 5 * 60 * 1000 },
+  );
+  assert.equal(hostFresh.source, 'modelQuotaApi');
+  assert.deepEqual(hostFresh.dualPools, ['Gemini']);
+
+  // At now + 10m (5h resetTime reached): 5h window is pruned from host query; weekly remains
+  const hostAfter5hReset = usageCore.extractHostQuotaCache(
+    { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now, data: dualRaw } } } },
+    { nowMs: now + 10 * 60 * 1000 },
+  );
+  assert.equal(hostAfter5hReset.source, 'modelQuotaApi');
+  assert.equal(hostAfter5hReset.prunedWindows, 1);
+  assert.deepEqual(hostAfter5hReset.dualPools, []);
+  assert.equal(hostAfter5hReset.raw.groups[0].buckets.length, 1);
+  assert.equal(hostAfter5hReset.raw.groups[0].buckets[0].window, 'weekly');
+
+  // At now + 30m (TTL reached): host query expires completely and falls back to userStatus / none
+  const hostAfterTtl = usageCore.extractHostQuotaCache(
+    {
+      modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now, data: dualRaw } } },
+      userStatus: { cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini 4 Neon', quotaInfo: { remainingFraction: 0.7 } }] } },
+    },
+    { nowMs: now + ttl },
+  );
+  assert.equal(hostAfterTtl.source, 'userStatus');
+  assert.equal(hostAfterTtl.raw, null);
+
+  // 3. Delta computation on newer refresh of same account & pool/window
+  const snap1 = usageCore.sanitizeQuotaSnapshotFromRaw(dualRaw, {
+    fetchedAt: now,
+    origin: 'native',
+    accountKey: kEmail1,
+    nowMs: now,
+  });
+  assert.ok(snap1);
+  assert.equal(snap1.groups[0].buckets[0].deltaPct, undefined);
+
+  const dualRaw2 = {
+    groups: [{
+      displayName: 'Gemini',
+      buckets: [
+        { bucketId: 'b5h', window: '5h', remainingPct: 55, resetTime: { seconds: reset5hSec } },
+        { bucketId: 'bw', window: 'weekly', remainingPct: 100, resetTime: { seconds: resetWeekSec } },
+      ],
+    }],
+  };
+  const snap2 = usageCore.sanitizeQuotaSnapshotFromRaw(dualRaw2, {
+    fetchedAt: now + 60_000,
+    origin: 'manual',
+    accountKey: kEmail1,
+    prevSnapshot: snap1,
+    nowMs: now + 60_000,
+  });
+  assert.equal(snap2.groups[0].buckets[0].deltaPct, -5);
+  assert.equal(snap2.groups[0].buckets[1].deltaPct, 15);
+  assert.equal(usageCore.fmtQuotaDelta(-5), '-5%');
+  assert.equal(usageCore.fmtQuotaDelta(100), '+100%');
+  assert.equal(usageCore.fmtQuotaDelta(0.04), '');
+
+  // 4. Local persistence: zero PII stored, corrupted JSON ignored cleanly, bounded to MAX_ACCOUNTS, expired pruned
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+  assert.equal(usageCore.savePersistedQuotaSnapshot(storage, kEmail1, snap2, now + 60_000), true);
+  const rawStored = storage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY);
+  assert.ok(rawStored);
+  assert.equal(rawStored.toLowerCase().includes('alice'), false, 'must never persist plaintext email');
+  assert.equal(rawStored.toLowerCase().includes('example.com'), false, 'must never persist email domain');
+
+  // Unidentified account key cannot persist
+  assert.equal(usageCore.savePersistedQuotaSnapshot(storage, '', snap2, now + 60_000), false);
+  assert.equal(usageCore.savePersistedQuotaSnapshot(storage, rawEmail, snap2, now + 60_000), false);
+
+  // Restore valid snapshot before expiry
+  const restored = usageCore.loadPersistedQuotaSnapshot(storage, kEmail1, now + 120_000);
+  assert.ok(restored);
+  assert.equal(restored.groups[0].buckets[0].remainingPct, 55);
+  assert.equal(restored.groups[0].buckets[0].deltaPct, -5);
+  assert.equal(restored.groups[0].buckets[1].deltaPct, 15);
+
+  // Dual snapshot whose 5h window expired past resetTime is pruned on load (no stale dual resurrection)
+  const afterResetLoad = usageCore.loadPersistedQuotaSnapshot(storage, kEmail1, now + 10 * 60 * 1000);
+  assert.equal(afterResetLoad, null);
+
+  // Bounded max accounts
+  for (let i = 0; i < 12; i += 1) {
+    const ak = usageCore.hashQuotaPrincipal(`id:user-${i}`);
+    const s = usageCore.sanitizeQuotaSnapshotFromRaw(dualRaw, {
+      fetchedAt: now + i * 1000,
+      origin: 'native',
+      accountKey: ak,
+      nowMs: now + i * 1000,
+    });
+    usageCore.savePersistedQuotaSnapshot(storage, ak, s, now + i * 1000);
+  }
+  const parsedMulti = JSON.parse(storage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY));
+  assert.equal(Object.keys(parsedMulti.accounts).length, usageCore.QUOTA_SNAPSHOT_MAX_ACCOUNTS);
+  assert.ok(parsedMulti.accounts[usageCore.hashQuotaPrincipal('id:user-11')]);
+  assert.equal(parsedMulti.accounts[usageCore.hashQuotaPrincipal('id:user-0')], undefined);
+
+  // Corrupted storage JSON falls back gracefully without throwing
+  storage.setItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY, '{corrupted-json');
+  assert.equal(usageCore.loadPersistedQuotaSnapshot(storage, kEmail1, now), null);
+  assert.equal(storage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY), null);
+
+  // Age formatter across all 5 languages
+  for (const lang of ['zh-CN', 'zh-TW', 'yue', 'en', 'ja']) {
+    assert.ok(usageCore.fmtQuotaAge(now, now + 10_000, lang));
+    assert.ok(usageCore.fmtQuotaAge(now, now + 180_000, lang));
+  }
+  assert.equal(usageCore.fmtQuotaAge(now, now + 10_000, 'en'), 'just now');
+  assert.equal(usageCore.fmtQuotaAge(now, now + 120_000, 'en'), '2m ago');
+  assert.equal(usageCore.fmtQuotaAge(now, now + 10_000, 'zh-CN'), '刚刚');
+  assert.equal(usageCore.fmtQuotaAge(now, now + 120_000, 'zh-CN'), '2分钟前');
+});

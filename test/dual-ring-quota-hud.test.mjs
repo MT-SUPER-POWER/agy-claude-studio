@@ -604,3 +604,193 @@ test('standalone CDP removal sweeps a body tooltip when the controller is alread
     env.cleanup();
   }
 });
+
+test('Issue #45: passive View Usage snapshot persists across restart with zero PII, account isolation, unified expiry, and freshness/delta UI', async () => {
+  const modelLabel = 'Gemini 4 Hydrogen (Medium)';
+  const userA = {
+    userId: 'acct-alpha-secret-id',
+    email: 'alpha.private@example.com',
+    cascadeModelConfigData: { clientModelConfigs: [{ label: modelLabel, quotaInfo: { remainingFraction: 0.62 } }] },
+  };
+  const userB = {
+    userId: 'acct-beta-secret-id',
+    email: 'beta.private@example.com',
+    cascadeModelConfigData: { clientModelConfigs: [{ label: modelLabel, quotaInfo: { remainingFraction: 0.91 } }] },
+  };
+  const cfg = { ...cdp.DEFAULT_CONFIG, mascot: 'off', language: 'zh-CN', hudBottomBar: true };
+  const sharedStorageMap = {};
+  const sharedLocalStorage = {
+    getItem(k) { return Object.prototype.hasOwnProperty.call(sharedStorageMap, k) ? sharedStorageMap[k] : null; },
+    setItem(k, v) { sharedStorageMap[k] = String(v); },
+    removeItem(k) { delete sharedStorageMap[k]; },
+  };
+
+  // Session 1: passive native View Usage populates modelQuotaApi for account A, then refreshes with delta
+  const env1 = createPassiveQuotaSandbox({
+    modelLabel,
+    initialStoreState: { userStatus: userA, modelQuotaApi: { queries: {} } },
+  });
+  env1.sandbox.localStorage = sharedLocalStorage;
+  try {
+    assert.equal(vm.runInNewContext(cdp.buildInjectExpression(cfg), env1.sandbox).status, 'ok');
+    const pill1 = () => env1.card.querySelector('.ag-cs-hud-quota-pill');
+    const ring1 = () => env1.footer.querySelector('.ag-cs-context-ring');
+    const pop1 = () => env1.body.querySelector('.ag-cs-ctx-popover');
+    await waitFor(() => pill1()?.textContent.includes('62%'), 'cold fallback for user A');
+    assert.equal(ring1().hasAttribute('data-ring-dual'), false);
+    assert.equal(env1.getQuotaRpcCalls(), 0);
+
+    const t0 = env1.sandbox.Date.now();
+    const reset5h = { seconds: Math.floor((t0 + 20 * 60 * 1000) / 1000) };
+    const resetWeek = { seconds: Math.floor((t0 + 4 * 86400 * 1000) / 1000) };
+    const publish = (ts, p5h, pWeek, user = userA) => env1.setStoreState({
+      userStatus: user,
+      modelQuotaApi: {
+        queries: {
+          all: {
+            status: 'fulfilled',
+            endpointName: 'getModelQuota',
+            fulfilledTimeStamp: ts,
+            data: {
+              groups: [{
+                displayName: 'Gemini',
+                buckets: [
+                  bucket('5h', p5h, { resetTime: reset5h }),
+                  bucket('weekly', pWeek, { resetTime: resetWeek }),
+                ],
+              }],
+            },
+          },
+        },
+      },
+    });
+
+    // Passive native read 1 (70% / 80%)
+    publish(t0, 70, 80);
+    await waitFor(() => ring1()?.hasAttribute('data-ring-dual') && pill1()?.textContent.includes('5h 70% · 7d 80%'), 'passive native dual');
+
+    // Passive native read 2 two minutes later (65% / 80% -> delta -5% on 5h)
+    env1.advanceTimeMs(120_000);
+    publish(env1.sandbox.Date.now(), 65, 80);
+    await waitFor(() => pill1()?.textContent.includes('5h 65% · 7d 80%'), 'updated passive dual');
+    pill1().dispatch('click');
+    await waitFor(() => Boolean(pop1()?.querySelector('.ag-cs-ctx-quota-delta')), 'delta indicator in popover');
+    assert.equal(pop1().querySelector('.ag-cs-ctx-quota-delta').textContent, '-5%');
+    assert.match(pop1().querySelector('.ag-cs-ctx-quota-source').textContent, /本地缓存 · 刚刚/);
+    assert.match(pill1().getAttribute('data-quota-tip'), /5小时 · 剩余 65% \(-5%\)/);
+
+    // RTK query evicted later: passive snapshot stays intact past 180s cooldown (e.g. 5 minutes)
+    env1.setStoreState({ userStatus: userA, modelQuotaApi: { queries: {} } });
+    env1.advanceTimeMs(5 * 60 * 1000);
+    env1.fireAllIntervals();
+    await waitFor(() => env1.sandbox.__agClaudeStudio.getState().quotaSource === 'snapshot', 'retained passive snapshot');
+    assert.equal(ring1().getAttribute('data-ring-dual'), '1');
+    assert.match(pill1().textContent, /5h 65% · 7d 80%/);
+    assert.match(pill1().getAttribute('data-quota-tip'), /已缓存 · 5分钟前/);
+    assert.equal(env1.getQuotaRpcCalls(), 0);
+
+    // Verify localStorage payload has zero plaintext PII
+    const persistedJson = sharedStorageMap[core.QUOTA_SNAPSHOT_STORAGE_KEY] || '';
+    assert.ok(persistedJson, 'snapshot persisted to localStorage');
+    assert.equal(persistedJson.toLowerCase().includes('alpha'), false);
+    assert.equal(persistedJson.toLowerCase().includes('example.com'), false);
+    assert.equal(persistedJson.includes('acct-alpha-secret-id'), false);
+
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, env1.sandbox);
+  } finally {
+    env1.sandbox.__agClaudeStudio?.destroy();
+    env1.cleanup();
+  }
+
+  // Session 2 (simulated Antigravity restart, cold modelQuotaApi.queries = {}):
+  // Account A restores dual-ring immediately from persisted snapshot with ZERO RPC calls!
+  const env2 = createPassiveQuotaSandbox({
+    modelLabel,
+    initialStoreState: { userStatus: userA, modelQuotaApi: { queries: {} } },
+  });
+  env2.sandbox.localStorage = sharedLocalStorage;
+  env2.advanceTimeMs(7 * 60 * 1000); // 5 minutes after the t0+2m fetch
+  try {
+    assert.equal(vm.runInNewContext(cdp.buildInjectExpression(cfg), env2.sandbox).status, 'ok');
+    const pill2 = () => env2.card.querySelector('.ag-cs-hud-quota-pill');
+    const ring2 = () => env2.footer.querySelector('.ag-cs-context-ring');
+    const pop2 = () => env2.body.querySelector('.ag-cs-ctx-popover');
+    await waitFor(() => ring2()?.getAttribute('data-ring-dual') === '1' && pill2()?.textContent.includes('5h 65% · 7d 80%'), 'cold restart dual restore');
+    assert.equal(env2.sandbox.__agClaudeStudio.getState().quotaSource, 'snapshot');
+    assert.equal(env2.getQuotaRpcCalls(), 0, 'restart restore must fire zero RPC calls');
+
+    pill2().dispatch('click');
+    await waitFor(() => Boolean(pop2()?.querySelector('.ag-cs-ctx-quota-source')), 'restored source meta');
+    assert.match(pop2().querySelector('.ag-cs-ctx-quota-source').textContent, /已缓存 · 5分钟前/);
+    assert.equal(pop2().querySelector('.ag-cs-ctx-quota-delta')?.textContent, '-5%');
+
+    // Switching to account B immediately isolates/clears account A's dual snapshot and falls back to B's single ring
+    env2.setStoreState({ userStatus: userB, modelQuotaApi: { queries: {} } });
+    await waitFor(() => !ring2()?.hasAttribute('data-ring-dual') && pill2()?.textContent.includes('91%'), 'account B isolation');
+    assert.equal(env2.sandbox.__agClaudeStudio.getState().quotaSource, 'userStatus');
+    assert.equal(env2.getQuotaRpcCalls(), 0);
+
+    // Switching back to account A restores A's still-valid snapshot, then passing 5h resetTime expires it cleanly
+    env2.setStoreState({ userStatus: userA, modelQuotaApi: { queries: {} } });
+    await waitFor(() => ring2()?.getAttribute('data-ring-dual') === '1', 'account A re-restored');
+    env2.advanceTimeMs(15 * 60 * 1000); // now past t0 + 20m resetTime
+    env2.fireAllIntervals();
+    await waitFor(() => !ring2()?.hasAttribute('data-ring-dual') && pill2()?.textContent.includes('62%'), 'expired past resetTime falls back to single ring');
+    assert.equal(env2.sandbox.__agClaudeStudio.getState().quotaSource, 'userStatus');
+    assert.equal(env2.getQuotaRpcCalls(), 0);
+
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, env2.sandbox);
+  } finally {
+    env2.sandbox.__agClaudeStudio?.destroy();
+    env2.cleanup();
+  }
+});
+
+test('Issue #45: missing account identifier stays strictly in-memory and never writes to localStorage', async () => {
+  const modelLabel = 'Gemini 4 Hydrogen (Medium)';
+  const anonUser = {
+    cascadeModelConfigData: { clientModelConfigs: [{ label: modelLabel, quotaInfo: { remainingFraction: 0.7 } }] },
+  };
+  const cfg = { ...cdp.DEFAULT_CONFIG, mascot: 'off', language: 'en' };
+  const env = createPassiveQuotaSandbox({
+    modelLabel,
+    initialStoreState: { userStatus: anonUser, modelQuotaApi: { queries: {} } },
+  });
+  try {
+    assert.equal(vm.runInNewContext(cdp.buildInjectExpression(cfg), env.sandbox).status, 'ok');
+    const t0 = env.sandbox.Date.now();
+    env.setStoreState({
+      userStatus: anonUser,
+      modelQuotaApi: {
+        queries: {
+          all: {
+            status: 'fulfilled',
+            endpointName: 'getModelQuota',
+            fulfilledTimeStamp: t0,
+            data: {
+              groups: [{
+                displayName: 'Gemini',
+                buckets: [
+                  bucket('5h', 50, { resetTime: { seconds: Math.floor((t0 + 3600_000) / 1000) } }),
+                  bucket('weekly', 80, { resetTime: { seconds: Math.floor((t0 + 86400_000) / 1000) } }),
+                ],
+              }],
+            },
+          },
+        },
+      },
+    });
+    const ring = () => env.footer.querySelector('.ag-cs-context-ring');
+    await waitFor(() => ring()?.getAttribute('data-ring-dual') === '1', 'in-memory dual active');
+    assert.equal(env.sandbox.localStorage.getItem(core.QUOTA_SNAPSHOT_STORAGE_KEY), null, 'anonymous session must never persist to localStorage');
+    // Still survives RTK eviction in-memory within the same session
+    env.setStoreState({ userStatus: anonUser, modelQuotaApi: { queries: {} } });
+    await waitFor(() => env.sandbox.__agClaudeStudio.getState().quotaSource === 'snapshot', 'in-memory retention');
+    assert.equal(ring().getAttribute('data-ring-dual'), '1');
+    assert.equal(env.sandbox.localStorage.getItem(core.QUOTA_SNAPSHOT_STORAGE_KEY), null);
+    assert.equal(env.getQuotaRpcCalls(), 0);
+  } finally {
+    env.sandbox.__agClaudeStudio?.destroy();
+    env.cleanup();
+  }
+});

@@ -1498,7 +1498,25 @@
     return true;
   }
 
-  function syncTopQuota(hud, card, buckets, windows, ui, quotaLabelMode, key) {
+  function resolveQuotaTipFreshnessLine(ui, lang) {
+    const updatedAt = Number(runtime.quotaCacheUpdatedAt || 0);
+    if (!(updatedAt > 0) || typeof usageCore?.fmtQuotaAge !== 'function') return '';
+    const src = runtime.quotaCacheSource;
+    const nowMs = Date.now();
+    const showLine = src === 'snapshot' || src === 'manual' || (nowMs - updatedAt >= 120000);
+    if (!showLine) return '';
+    const age = usageCore.fmtQuotaAge(updatedAt, nowMs, lang);
+    if (!age) return '';
+    const label =
+      src === 'manual'
+        ? ui.quotaSourceManual || 'Refreshed'
+        : src === 'snapshot'
+        ? ui.quotaSourceSnapshot || 'Cached'
+        : ui.quotaSourceHost || 'Local cache';
+    return `${label} · ${age}`;
+  }
+
+  function syncTopQuota(hud, card, buckets, windows, ui, quotaLabelMode, key, freshLine = '') {
     let btn = hud.quota;
     if (!buckets.length) {
       if (btn) {
@@ -1530,10 +1548,12 @@
       hud.row.setAttribute('data-hud-quota', '1');
     }
     const ringStyle = runtime.cfg?.quotaRingStyle === 'apple' ? 'apple' : 'claude';
-    const fullKey = `${key}|${ringStyle}|${quotaLabelMode}`;
+    const fullKey = `${key}|${ringStyle}|${quotaLabelMode}|${freshLine}`;
     const intact = isQuotaPillIntact(btn, buckets, quotaLabelMode);
     if (btn._agCsQuotaKey === fullKey && intact) return;
-    const tip = buckets.map(b => ui.quotaTipRow(b)).join('\n');
+    const tipLines = buckets.map(b => ui.quotaTipRow(b));
+    if (freshLine) tipLines.push(freshLine);
+    const tip = tipLines.join('\n');
     btn.setAttribute('data-quota-tip', tip);
     btn.setAttribute('aria-label', ui.tabQuotas + ': ' + tip);
     if (runtime.quotaTipOwner === btn && runtime.quotaTip.textContent !== tip) runtime.quotaTip.textContent = tip;
@@ -1630,9 +1650,10 @@
         }
       }
       const quotaLabelMode = runtime.cfg?.hudTopBarQuotaLabel === 'reset' ? 'reset' : 'window';
-      const quotaKey = buckets.map(b => `${b.window}:${b.remainingPct}:${b.resetIn}:${b.resetCompact}`).join('|');
+      const freshLine = buckets.length ? resolveQuotaTipFreshnessLine(ui, lang) : '';
+      const quotaKey = buckets.map(b => `${b.window}:${b.remainingPct}:${b.resetIn}:${b.resetCompact}:${b.deltaPct ?? ''}`).join('|');
       const ringStyle = runtime.cfg.quotaRingStyle === 'apple' ? 'apple' : 'claude';
-      const topKey = `${topBarMode}|${ctxRemPctRound}|${ctxUsedPctRound}|${lowCtxAttr}|${ring.remainingTokens}|${totalW}|${ring.usedTokens}|${d.sysTokens || 0}|${d.toolsTokens || 0}|${chatMsgs}|${d.toolResultsTokens || 0}|${d.overheadTokens || 0}|${draftEst.tokens}|${Math.round(d.cacheHitPct || 0)}|${topSpeed}|${lang}|${runtime.cfg.hudTopBarQuota}|${remaining}|${quotaKey}|${ringStyle}|${quotaLabelMode}`;
+      const topKey = `${topBarMode}|${ctxRemPctRound}|${ctxUsedPctRound}|${lowCtxAttr}|${ring.remainingTokens}|${totalW}|${ring.usedTokens}|${d.sysTokens || 0}|${d.toolsTokens || 0}|${chatMsgs}|${d.toolResultsTokens || 0}|${d.overheadTokens || 0}|${draftEst.tokens}|${Math.round(d.cacheHitPct || 0)}|${topSpeed}|${lang}|${runtime.cfg.hudTopBarQuota}|${remaining}|${quotaKey}|${ringStyle}|${quotaLabelMode}|${freshLine}`;
       if (topBar.getAttribute('data-ag-cs-top-key') !== topKey) {
         topBar.setAttribute('data-ag-cs-top-key', topKey);
         const hud = topBar._agCsHud;
@@ -1652,9 +1673,9 @@
         });
         if (lowCtxAttr) runtime.setAttrIfChanged(hud.compact, 'data-ctx-low', lowCtxAttr);
         else runtime.removeAttrIfPresent(hud.compact, 'data-ctx-low');
-        syncTopQuota(hud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey);
+        syncTopQuota(hud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey, freshLine);
       } else if (buckets.length > 0 && topBar._agCsHud?.quota && !isQuotaPillIntact(topBar._agCsHud.quota, buckets, quotaLabelMode)) {
-        syncTopQuota(topBar._agCsHud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey);
+        syncTopQuota(topBar._agCsHud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey, freshLine);
       }
     } else if (topBar) {
       topBar.remove();

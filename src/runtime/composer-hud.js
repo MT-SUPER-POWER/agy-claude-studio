@@ -26,12 +26,16 @@
   const expandedHudGroups = new Set();
   const QUOTA_MANUAL_REFRESH_COOLDOWN_MS =
     Number(usageCore?.QUOTA_MANUAL_REFRESH_COOLDOWN_MS) || 180000;
+  const QUOTA_SNAPSHOT_TTL_MS =
+    Number(usageCore?.QUOTA_SNAPSHOT_TTL_MS) || 30 * 60 * 1000;
   let cachedQuotaData = null;
   let quotaFetchPromise = null;
   let lastManualQuotaRefreshAt = 0;
-  let manualQuotaSnapshot = null; // last verified native result, retained briefly across RTK eviction
+  let activeQuotaSnapshot = null; // unified snapshot from passive native reads, manual refreshes, or persisted storage
+  let lastQuotaAccountKey = null;
+  let hydratedQuotaAccountKey = null;
   let cancelNativeQuotaRequest = null;
-  let quotaCacheSource = 'none'; // 'modelQuotaApi' | 'userStatus' | 'manual' | 'none'
+  let quotaCacheSource = 'none'; // 'modelQuotaApi' | 'userStatus' | 'manual' | 'snapshot' | 'none'
   let quotaCacheUpdatedAt = 0;
   let quotaPassiveSig = null;
   let quotaFeedback = null; // { text, kind, until }
@@ -295,12 +299,71 @@
     return m > 0 ? (s > 0 ? `${m}m ${s}s` : `${m}m`) : `${s}s`;
   }
 
+  function getQuotaStorage() {
+    try {
+      if (runtime && Object.prototype.hasOwnProperty.call(runtime, 'quotaStorage')) {
+        return runtime.quotaStorage || null;
+      }
+      return typeof localStorage !== 'undefined' ? localStorage : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resetQuotaSnapshotState() {
+    activeQuotaSnapshot = null;
+    lastQuotaAccountKey = null;
+    hydratedQuotaAccountKey = null;
+  }
+
+  function ingestQuotaSnapshot(hit, store, userStatusObj, origin = 'native', nowMs = Date.now()) {
+    if (!hit || !hit.raw || !(Number(hit.updatedAt) > 0)) return null;
+    const accountKey =
+      typeof usageCore?.resolveQuotaAccountKey === 'function'
+        ? usageCore.resolveQuotaAccountKey(userStatusObj)
+        : '';
+    const sanitized =
+      typeof usageCore?.sanitizeQuotaSnapshotFromRaw === 'function'
+        ? usageCore.sanitizeQuotaSnapshotFromRaw(hit.raw, {
+            fetchedAt: hit.updatedAt,
+            origin,
+            accountKey,
+            prevSnapshot: activeQuotaSnapshot && activeQuotaSnapshot.accountKey === accountKey ? activeQuotaSnapshot : null,
+            nowMs,
+            ttlMs: QUOTA_SNAPSHOT_TTL_MS,
+          })
+        : null;
+    if (!sanitized) return null;
+    activeQuotaSnapshot = {
+      ...sanitized,
+      store,
+      liveRawRef: hit.raw,
+      restored: false,
+    };
+    lastQuotaAccountKey = accountKey;
+    if (accountKey) {
+      hydratedQuotaAccountKey = accountKey;
+      if (typeof usageCore?.savePersistedQuotaSnapshot === 'function') {
+        usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, activeQuotaSnapshot, nowMs, QUOTA_SNAPSHOT_TTL_MS);
+      }
+    }
+    return activeQuotaSnapshot;
+  }
+
+  function coversSnapshot(hit, snapshot) {
+    if (!snapshot || !Array.isArray(snapshot.dualPools)) return true;
+    const hitPools = Array.isArray(hit?.dualPools) ? hit.dualPools : [];
+    return snapshot.dualPools.every((pool) => hitPools.includes(pool));
+  }
+
   // Strictly passive quota reader: reads Antigravity host Redux cache (`modelQuotaApi.queries`
-  // or `userStatus.cascadeModelConfigData.clientModelConfigs`) with zero RPC calls or timers.
+  // or `userStatus.cascadeModelConfigData.clientModelConfigs`) and unifies it with the
+  // account-isolated Studio snapshot cache with zero RPC calls or timers.
   function syncPassiveQuotaCache(forceRecompute = false) {
     if (typeof usageCore?.normalizeQuotaData !== 'function') {
       return { data: cachedQuotaData, changed: false };
     }
+    const nowMs = Date.now();
     const h = ensureHooks(true);
     const store = h?.store || findHostReduxStore();
     let st = null;
@@ -319,35 +382,124 @@
     const userTierRef = userStatusObj?.userTier || null;
     const planStatusRef = userStatusObj?.planStatus || null;
 
+    const accountKey =
+      typeof usageCore.resolveQuotaAccountKey === 'function'
+        ? usageCore.resolveQuotaAccountKey(userStatusObj)
+        : '';
+    const hasUserStatus = Boolean(userStatusObj && (accountKey || modelConfigsRef || userTierRef || planStatusRef));
+
+    // Switching accounts immediately isolates/drops the previous account's active quota state.
+    if (lastQuotaAccountKey !== null && accountKey !== lastQuotaAccountKey) {
+      activeQuotaSnapshot = null;
+      hydratedQuotaAccountKey = null;
+      quotaPassiveSig = null;
+    }
+    if (activeQuotaSnapshot && !activeQuotaSnapshot.accountKey && activeQuotaSnapshot.store !== store) {
+      activeQuotaSnapshot = null;
+    }
+    lastQuotaAccountKey = accountKey;
+
+    // Cold-start hydration from sanitized, hashed-account localStorage snapshot (zero RPC).
+    if (accountKey && !activeQuotaSnapshot && hydratedQuotaAccountKey !== accountKey) {
+      hydratedQuotaAccountKey = accountKey;
+      const loaded =
+        typeof usageCore.loadPersistedQuotaSnapshot === 'function'
+          ? usageCore.loadPersistedQuotaSnapshot(getQuotaStorage(), accountKey, nowMs, QUOTA_SNAPSHOT_TTL_MS)
+          : null;
+      if (loaded) {
+        activeQuotaSnapshot = {
+          ...loaded,
+          accountKey,
+          store,
+          liveRawRef: null,
+          restored: true,
+        };
+      }
+    }
+
+    // Apply unified TTL + per-window resetTime expiry to activeQuotaSnapshot.
+    if (activeQuotaSnapshot && typeof usageCore.pruneExpiredQuotaData === 'function') {
+      const prunedSnap = usageCore.pruneExpiredQuotaData(
+        activeQuotaSnapshot.raw,
+        activeQuotaSnapshot.fetchedAt,
+        nowMs,
+        QUOTA_SNAPSHOT_TTL_MS,
+      );
+      if (!prunedSnap.usable) {
+        activeQuotaSnapshot = null;
+        if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
+          usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, null, nowMs, QUOTA_SNAPSHOT_TTL_MS);
+        }
+      } else if (prunedSnap.prunedWindows > 0) {
+        const lostDual = activeQuotaSnapshot.hadDualPools &&
+          (!Array.isArray(prunedSnap.dualPools) || prunedSnap.dualPools.length === 0);
+        if (lostDual) {
+          activeQuotaSnapshot = null;
+          if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
+            usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, null, nowMs, QUOTA_SNAPSHOT_TTL_MS);
+          }
+        } else {
+          activeQuotaSnapshot = {
+            ...activeQuotaSnapshot,
+            groups: prunedSnap.raw.groups,
+            raw: prunedSnap.raw,
+            dualPools: prunedSnap.dualPools,
+          };
+          if (accountKey && typeof usageCore.savePersistedQuotaSnapshot === 'function') {
+            usageCore.savePersistedQuotaSnapshot(getQuotaStorage(), accountKey, activeQuotaSnapshot, nowMs, QUOTA_SNAPSHOT_TTL_MS);
+          }
+        }
+      }
+    }
+
     const hostCache =
       typeof usageCore.extractHostQuotaCache === 'function'
-        ? usageCore.extractHostQuotaCache(st)
+        ? usageCore.extractHostQuotaCache(st, { nowMs, ttlMs: QUOTA_SNAPSHOT_TTL_MS })
         : { raw: null, source: 'none', updatedAt: 0, readFailed: false, cacheKey: '' };
 
-    const principal = userStatusObj?.userId || userStatusObj?.email || '';
-    if (manualQuotaSnapshot && (manualQuotaSnapshot.store !== store ||
-        manualQuotaSnapshot.principal !== principal || Date.now() >= manualQuotaSnapshot.expiresAt)) {
-      manualQuotaSnapshot = null;
+    // If the host store cleared both userStatus and modelQuotaApi (signed out / store reset), drop in-memory snapshot.
+    if (!hasUserStatus && !accountKey && hostCache.source === 'none') {
+      activeQuotaSnapshot = null;
     }
+
+    const hostIsApi = hostCache.source === 'modelQuotaApi';
+    const hostEntryStatus = hostIsApi ? (st?.modelQuotaApi?.queries?.[hostCache.cacheKey]?.status || 'fulfilled') : '';
+    const hostFulfilled = hostIsApi && hostEntryStatus === 'fulfilled';
 
     // Redux replaces clientModelConfigs after ordinary turns. Its identity is
     // useful for re-rendering credits/models, not for dating quota windows.
     let chosenRaw = hostCache.raw;
     let chosenSource = hostCache.source;
     let chosenUpdatedAt = hostCache.updatedAt;
-    if (manualQuotaSnapshot) {
-      const snapshot = manualQuotaSnapshot;
-      const currentApi = hostCache.source === 'modelQuotaApi' &&
-        hostCache.updatedAt >= snapshot.fetchedAt && coversSnapshot(hostCache, snapshot) &&
-        (hostCache.raw === snapshot.raw || st?.modelQuotaApi?.queries?.[hostCache.cacheKey]?.status === 'fulfilled');
-      if (!currentApi) {
-        chosenRaw = snapshot.raw;
-        chosenSource = 'manual';
-        chosenUpdatedAt = snapshot.fetchedAt;
-      } else if (hostCache.raw !== snapshot.raw || hostCache.updatedAt !== snapshot.fetchedAt) {
-        // Don't resurrect the older reading if the newer RTK entry is evicted.
-        manualQuotaSnapshot = makeQuotaSnapshot(hostCache, store, userStatusObj);
+
+    if (hostFulfilled) {
+      const snap = activeQuotaSnapshot;
+      const isOlderThanSnap = Boolean(snap && hostCache.updatedAt < snap.fetchedAt);
+      const blocksManualDowngrade = Boolean(snap && snap.origin === 'manual' && !coversSnapshot(hostCache, snap));
+      if (isOlderThanSnap || blocksManualDowngrade) {
+        chosenRaw = snap.raw;
+        chosenSource = snap.origin === 'manual' && !snap.restored ? 'manual' : 'snapshot';
+        chosenUpdatedAt = snap.fetchedAt;
+      } else {
+        const needsIngest =
+          !snap ||
+          hostCache.updatedAt > snap.fetchedAt ||
+          (hostCache.updatedAt === snap.fetchedAt && hostCache.raw !== snap.liveRawRef);
+        if (needsIngest) {
+          const keepManualOrigin = Boolean(snap && snap.origin === 'manual' && !snap.restored);
+          ingestQuotaSnapshot(hostCache, store, userStatusObj, keepManualOrigin ? 'manual' : 'native', nowMs);
+        }
+        chosenRaw = activeQuotaSnapshot ? activeQuotaSnapshot.raw : hostCache.raw;
+        chosenSource = 'modelQuotaApi';
+        chosenUpdatedAt = hostCache.updatedAt;
       }
+    } else if (activeQuotaSnapshot) {
+      // If the host still has an unfulfilled/expired modelQuotaApi query whose timestamp is older than or equal to
+      // our snapshot, check whether our snapshot is itself valid (already pruned above) and keep it;
+      // if no active snapshot survives, fall back to userStatus / none.
+      chosenRaw = activeQuotaSnapshot.raw;
+      chosenSource = activeQuotaSnapshot.origin === 'manual' && !activeQuotaSnapshot.restored ? 'manual' : 'snapshot';
+      chosenUpdatedAt = activeQuotaSnapshot.fetchedAt;
     }
 
     if (
@@ -356,6 +508,7 @@
       quotaPassiveSig.raw === chosenRaw &&
       quotaPassiveSig.source === chosenSource &&
       quotaPassiveSig.updatedAt === chosenUpdatedAt &&
+      quotaPassiveSig.accountKey === accountKey &&
       quotaPassiveSig.modelConfigs === modelConfigsRef &&
       quotaPassiveSig.credits === creditsRef &&
       quotaPassiveSig.userTier === userTierRef &&
@@ -376,6 +529,7 @@
       Boolean(cachedQuotaData) !== Boolean(nextData) ||
       (cachedQuotaData?.groups?.length || 0) !== (nextData?.groups?.length || 0) ||
       quotaPassiveSig?.raw !== chosenRaw ||
+      quotaPassiveSig?.accountKey !== accountKey ||
       quotaPassiveSig?.modelConfigs !== modelConfigsRef ||
       quotaPassiveSig?.credits !== creditsRef ||
       quotaPassiveSig?.userTier !== userTierRef ||
@@ -389,6 +543,7 @@
       raw: chosenRaw,
       source: chosenSource,
       updatedAt: chosenUpdatedAt,
+      accountKey,
       modelConfigs: modelConfigsRef,
       credits: creditsRef,
       userTier: userTierRef,
@@ -396,24 +551,6 @@
       lang,
     };
     return { data: cachedQuotaData, changed };
-  }
-
-  function makeQuotaSnapshot(hit, store, userStatus) {
-    let expiresAt = hit.updatedAt + QUOTA_MANUAL_REFRESH_COOLDOWN_MS;
-    for (const group of hit.raw.response?.groups || hit.raw.groups) {
-      for (const bucket of group.buckets) {
-        const resetAt = !bucket.disabled && usageCore.tsSec(bucket.resetTime) * 1000;
-        if (resetAt > hit.updatedAt) expiresAt = Math.min(expiresAt, resetAt);
-      }
-    }
-    return {
-      raw: hit.raw, dualPools: hit.dualPools, fetchedAt: hit.updatedAt, expiresAt,
-      store, principal: userStatus?.userId || userStatus?.email || '',
-    };
-  }
-
-  function coversSnapshot(hit, snapshot) {
-    return snapshot.dualPools.every(pool => hit.dualPools.includes(pool));
   }
 
   // A nested subagent composer can live inside the primary card. Descendant
@@ -530,17 +667,20 @@
     const check = () => {
       if (done || runtime.destroyed) return;
       try {
+        const nowMs = Date.now();
         const state = store.getState();
-        const hit = usageCore.extractHostQuotaCache(state);
+        const hit = usageCore.extractHostQuotaCache(state, { nowMs, ttlMs: QUOTA_SNAPSHOT_TTL_MS });
         if (hit.source !== 'modelQuotaApi' || hit.updatedAt < startedAt) return;
         const entry = state.modelQuotaApi.queries[hit.cacheKey];
         const old = before?.[hit.cacheKey];
         if (entry.status !== 'fulfilled' || (old && !(hit.updatedAt > (old.fulfilledTimeStamp || 0)) &&
             !(hit.updatedAt === old.fulfilledTimeStamp && entry.requestId && entry.requestId !== old.requestId))) return;
         // A partial native update can't downgrade a fresh dual-window snapshot.
-        const prior = manualQuotaSnapshot;
-        if (prior && Date.now() < prior.expiresAt && !coversSnapshot(hit, prior)) return;
-        manualQuotaSnapshot = makeQuotaSnapshot(hit, store, usageCore.unwrapUserStatus(state));
+        const prior = activeQuotaSnapshot;
+        const priorValid = prior && prior.origin === 'manual' &&
+          usageCore.pruneExpiredQuotaData(prior.raw, prior.fetchedAt, nowMs, QUOTA_SNAPSHOT_TTL_MS).usable;
+        if (priorValid && !coversSnapshot(hit, prior)) return;
+        ingestQuotaSnapshot(hit, store, usageCore.unwrapUserStatus(state), 'manual', nowMs);
         syncPassiveQuotaCache(true);
         // React may still be committing the very click that published the cache.
         Promise.resolve().then(() => finish('refreshed'));
@@ -3451,7 +3591,7 @@
     pruneMapCache, knownModelMaxCtx, expandedHudGroups, normalizeModelCtxKey,
     getKnownMaxContextForCard, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
     formatCompactK, escapeHtml, getCurrentModelLabel, clearQuotaFeedback, setQuotaFeedback,
-    getQuotaManualCooldown, formatQuotaCooldownWait, syncPassiveQuotaCache, fmtBucketResetCompact,
+    getQuotaManualCooldown, formatQuotaCooldownWait, syncPassiveQuotaCache, resetQuotaSnapshotState, fmtBucketResetCompact,
     nativeRingTrigger, nativeTriggerExpanded, cancelNativeQuotaRefresh, refreshQuotaManually, resolveEffectiveRingMode, isQuotaRingMode, getRingTelemetryForCard,
     teardownCompactGuideHints, syncCompactGuideHint, fillBtwCommand, findHostReduxStore,
     findVisibleConversationView, foregroundConversationId, resolveActiveConversationIdForHost, getSideQuestionsState,
@@ -3463,8 +3603,10 @@
     set quotaFetchPromise(value) { quotaFetchPromise = value; },
     get lastManualQuotaRefreshAt() { return lastManualQuotaRefreshAt; },
     set lastManualQuotaRefreshAt(value) { lastManualQuotaRefreshAt = value; },
-    get manualQuotaSnapshot() { return manualQuotaSnapshot; },
-    set manualQuotaSnapshot(value) { manualQuotaSnapshot = value; },
+    get activeQuotaSnapshot() { return activeQuotaSnapshot; },
+    set activeQuotaSnapshot(value) { activeQuotaSnapshot = value; },
+    get manualQuotaSnapshot() { return activeQuotaSnapshot && activeQuotaSnapshot.origin === 'manual' ? activeQuotaSnapshot : null; },
+    set manualQuotaSnapshot(value) { activeQuotaSnapshot = value; },
     get quotaCacheSource() { return quotaCacheSource; },
     set quotaCacheSource(value) { quotaCacheSource = value; },
     get quotaCacheUpdatedAt() { return quotaCacheUpdatedAt; },

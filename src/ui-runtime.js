@@ -1704,6 +1704,7 @@
     runtime.cachedQuotaData = null;
     runtime.quotaFetchPromise = null;
     runtime.lastManualQuotaRefreshAt = 0;
+    runtime.resetQuotaSnapshotState?.();
     runtime.manualQuotaSnapshot = null;
     runtime.quotaCacheSource = 'none';
     runtime.quotaCacheUpdatedAt = 0;
@@ -2027,6 +2028,7 @@
         hasContextPopover: Boolean(runtime.openPopover && runtime.openPopover.isConnected),
         hasPeriodicSelector: Boolean(runtime.openPsDrawer && runtime.openPsDrawer.isConnected),
         quotaSource: runtime.quotaCacheSource,
+        quotaUpdatedAt: runtime.quotaCacheUpdatedAt,
         quotaManualCooldownMs: getQuotaManualCooldown().remainingMs,
       };
     },

@@ -264,6 +264,7 @@ test('all 5 locales provide passive quota empty, source, and cooldown messages',
     assert.ok(ui.quotaManualRefreshTitle, `${lang} missing quotaManualRefreshTitle`);
     assert.ok(ui.quotaSourceHost, `${lang} missing quotaSourceHost`);
     assert.ok(ui.quotaSourceManual, `${lang} missing quotaSourceManual`);
+    assert.ok(ui.quotaSourceSnapshot, `${lang} missing quotaSourceSnapshot`);
     assert.ok(ui.quotaRefreshingLabel, `${lang} missing quotaRefreshingLabel`);
     for (const key of ['quotaRefreshUnavailable', 'quotaRefreshAfterTurn', 'quotaRefreshEnableIndicator', 'quotaRefreshPanelOpen']) {
       assert.ok(ui[key], `${lang} missing ${key}`);
@@ -433,7 +434,13 @@ test('fresh same-pool dual data survives ref churn, eviction, and stale or incom
   check('modelQuotaApi', 31, 64);
   h.set({ queries: {} }, churn);
   check('manual', 31, 64); // superseded snapshot must not reappear
+  // Refresh cooldown (180s) is decoupled from snapshot validity TTL (30m): snapshot stays valid past 180s.
   h.advance(180_000);
+  h.hud.syncPassiveQuotaCache();
+  check('manual', 31, 64);
+  assert.equal(h.hud.getQuotaManualCooldown().inCooldown, false);
+  // Once snapshot TTL (30m) elapses, snapshot expires cleanly back to userStatus.
+  h.advance(30 * 60 * 1000 - 180_000);
   h.hud.syncPassiveQuotaCache();
   assert.equal(h.hud.quotaCacheSource, 'userStatus');
   assert.equal(h.hud.manualQuotaSnapshot, null);
@@ -498,7 +505,10 @@ test('stale cache, pending/rejected/failed and unrelated updates cannot report r
   assert.equal((await attempt).status, 'unavailable');
   assert.equal(h.clicks, 2);
   assert.equal(h.hud.manualQuotaSnapshot, null);
-  assert.equal(h.hud.quotaCacheSource, 'userStatus');
+  // Passive reading from `stale` (30s old, within unified 30m TTL) is preserved as a unified snapshot
+  // without ever falsely reporting manual refresh success.
+  assert.equal(h.hud.quotaCacheSource, 'snapshot');
+  assert.equal(h.hud.activeQuotaSnapshot?.origin, 'native');
   assert.equal(h.subscribers.size + h.timers.size + h.listeners.size, 0);
   h.advance(181_000);
   const active = h.refresh();

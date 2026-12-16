@@ -794,8 +794,15 @@
       const baseData = cached || createEmptyConvoData(cascadeId, getKnownMaxContextForCard(card, null));
       if (isPrimary) activeInfoForCrab = cached;
 
-      syncPassiveQuotaCache();
+      const { changed: quotaChanged } = syncPassiveQuotaCache();
       commitComposerHud(card, footer, baseData, { isPrimary, turnBadgeData: cached });
+      if (quotaChanged && isPrimary && runtime.openPopover && runtime.openPopover.isConnected && runtime.activeHudTab === 'quotas') {
+        const latestPopData = runtime.openPopover._agCsRenderedData || baseData;
+        renderContextPopoverContent(runtime.openPopover, latestPopData, runtime.openPopoverCascadeId);
+        if (runtime.openPopoverAnchor && runtime.openPopoverAnchor.isConnected) {
+          positionPopoverAboveAnchor(runtime.openPopover, runtime.openPopoverAnchor);
+        }
+      }
       syncSeasonalOverlays(card);
 
       if (inConvo && cascadeId) {
