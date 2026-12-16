@@ -10,7 +10,7 @@ const usageCore = require('./usage-core.js');
 
 const STYLE_ID = 'ag-claude-studio-css';
 const LEGACY_STYLE_ID = 'ag-claude-style-css';
-const PLUGIN_VERSION = '2.6.0-beta.3';
+const PLUGIN_VERSION = '2.6.0-beta.4';
 const SETTING_BINDING = '__agClaudeStudioSetting';
 const STARTUP_GRACE_SECONDS = 90;
 const IS_MAC = process.platform === 'darwin';

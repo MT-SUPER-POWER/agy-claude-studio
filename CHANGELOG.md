@@ -2,6 +2,32 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.6.0-beta.4] - 2026-12-16
+
+> [中文](#v260-beta4-更新亮点) · [English](#whats-new-in-v260-beta4)
+
+### v2.6.0-beta.4 更新亮点
+
+- **单轮次 `#T` 徽章独立热力条与折叠配置抽屉**。新增独立开关 `turnBadgeHeatBar` 与计算模式 `turnBadgeHeatMode`（单轮负载 / 上下文占比），不再强绑定 HUD 视觉增强；在 Studio `Stats` 面板 `Per-Turn #T Badges` 下收纳入紧凑折叠抽屉，并兼容旧 `hudPolish` 配置迁移。
+- **Remote / 下拉菜单 Orchestrator 默认 orbit 图标修复**。修复无原生 SVG 图标的 Orchestrator 触发器与 `Model` 下拉菜单条目缺失 orbit 图标的问题，关闭紧凑图标时保持零 DOM 扫描，关闭或卸载插件时无损清理。
+- **顶栏更新入口与版本更新弹窗**。将 Studio 升级入口提升至顶栏药丸按钮，点击先预览更新日志弹窗再确认升级，并修复 `CHANGELOG.md` 带括号标注版本标题（如 `[v2.6.0 (Upstream)]`）的解析匹配。
+- **精简插件包升级与安全校验**。更新器优先下载 Release 精简插件 ZIP，并补充 SHA-256 校验与流式读取空闲/总超时保护。
+- **上游 PR #47 / #48 加固同步**。加固主题显式外观保存与回退桥接，并将回复底部统计栏复用限定在直接子节点范围内。
+
+---
+
+### What's New in v2.6.0-beta.4
+
+- **Configurable per-turn `#T` heat bar and collapsible Studio drawer.** Adds independent `turnBadgeHeatBar` and `turnBadgeHeatMode` (Turn Load / Context %) settings decoupled from `hudPolish`, organized inside a compact collapsible drawer under `Per-Turn #T Badges` in Studio `Stats` with legacy `hudPolish` migration support.
+- **Orchestrator orbit icons for Remote triggers and dropdown menus.** Restores the default orbit icon on Orchestrator triggers and `Model` dropdown items lacking a native leading SVG, preserving zero-scan overhead when disabled and full teardown cleanup.
+- **Header upgrade pill and release-notes preview modal.** Moves the Studio upgrade trigger into a top-bar pill with an interactive changelog preview modal before upgrading, and fixes updater heading matching for annotated entries such as `[v2.6.0 (Upstream)]`.
+- **Slim plugin ZIP updater with SHA-256 verification.** Prefers the slim release plugin ZIP archive during updates with SHA-256 digest checks and streaming idle/total timeouts.
+- **Upstream PR #47 / #48 hardening.** Hardens explicit theme appearance persistence with fallback bridge handling and scopes per-turn stats bar reuse to direct children.
+
+[完整变更 / Full changelog](https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.6.0-beta.3...v2.6.0-beta.4)
+
+---
+
 ## [v2.6.0-beta.3] - 2026-12-16
 
 > [中文](#v260-beta3-更新亮点) · [English](#whats-new-in-v260-beta3)
