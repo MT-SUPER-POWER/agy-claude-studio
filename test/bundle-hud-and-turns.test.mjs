@@ -2272,3 +2272,254 @@ test('turn stats bar defines flex order 9999 and re-anchors to the end of host w
     for (const id of timers) clearTimeout(id);
   }
 });
+
+test('syncTurnBadges suppresses #T badge locally when agent-response has shimmer or agent-loading without affecting completed turns', async () => {
+  const timers = new Set();
+  const makeNode = (tag, opts = {}) => {
+    const attrs = new Map(Object.entries(opts.attrs || {}));
+    const classes = new Set((opts.className || '').split(/\s+/).filter(Boolean));
+    const children = [];
+    const matchesSel = (n, sel) =>
+      sel.split(',').some((part) => {
+        const cleaned = part.trim().replace(/^:scope\s*>\s*/, '');
+        const tokens = cleaned.split(/\s+/).filter(Boolean);
+        if (tokens.length === 0 || !matchesElement(n, tokens[tokens.length - 1])) return false;
+        let cur = n.parentElement;
+        let idx = tokens.length - 2;
+        while (cur && idx >= 0) {
+          if (matchesElement(cur, tokens[idx])) idx -= 1;
+          cur = cur.parentElement;
+        }
+        return idx < 0;
+      });
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id: opts.id || attrs.get('id') || '',
+      children,
+      parentElement: null,
+      parentNode: null,
+      isConnected: true,
+      clientWidth: 400,
+      offsetWidth: 400,
+      clientHeight: 30,
+      offsetHeight: 30,
+      _text: opts.text || '',
+      _html: '',
+      style: { setProperty() {}, getPropertyValue() { return ''; }, removeProperty() {} },
+      classList: { contains: (c) => classes.has(c), add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
+      get className() { return Array.from(classes).join(' '); },
+      set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      get textContent() { return children.length ? children.map((c) => c.textContent).join('') : this._text; },
+      set textContent(v) { children.length = 0; this._text = String(v); },
+      set innerHTML(v) { this._html = String(v); children.length = 0; },
+      get innerHTML() { return this._html; },
+      get lastElementChild() { return children[children.length - 1] || null; },
+      appendChild(c) { c.parentElement = this; c.parentNode = this; children.push(c); return c; },
+      removeChild(c) {
+        const i = children.indexOf(c);
+        if (i >= 0) children.splice(i, 1);
+        c.parentElement = null;
+        c.parentNode = null;
+        return c;
+      },
+      remove() { if (this.parentElement) this.parentElement.removeChild(this); },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'id') node.id = String(v); if (k === 'class') node.className = String(v); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener() {},
+      removeEventListener() {},
+      matches(sel) { return matchesSel(this, sel); },
+      closest(sel) { let c = this; while (c) { if (matchesSel(c, sel)) return c; c = c.parentElement; } return null; },
+      getBoundingClientRect: () => ({ left: 10, top: 100, right: 310, bottom: 130, width: 300, height: 30 }),
+      animate: () => ({ cancel() {}, finished: Promise.resolve() }),
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+        const out = [];
+        const walk = (n, depth) => {
+          for (const ch of n.children) {
+            const matched = parts.some((p) => (p.startsWith(':scope >') ? depth === 0 && matchesSel(ch, p) : matchesSel(ch, p)));
+            if (matched) out.push(ch);
+            walk(ch, depth + 1);
+          }
+        };
+        walk(this, 0);
+        return out;
+      },
+    };
+    return node;
+  };
+
+  try {
+    const html = makeNode('html');
+    const head = makeNode('head');
+    const body = makeNode('body', { className: 'theme-dark' });
+    html.appendChild(head);
+    html.appendChild(body);
+
+    const cascadeId = '77777777-7777-4777-8777-777777777777';
+    const convView = makeNode('div', { attrs: { 'data-testid': 'conversation-view', 'data-cascade-id': cascadeId } });
+
+    const u1 = makeNode('div', { attrs: { 'data-testid': 'user-input-step' }, text: 'Turn 1' });
+    const h1 = makeNode('div', { attrs: { 'data-turn-content': '1' } });
+    const r1 = makeNode('div', { attrs: { 'data-testid': 'agent-response' }, text: 'Done 1' });
+    // Hidden shimmer + shimmer inside prose on completed Turn 1 must NOT suppress #T1
+    const r1HiddenShimmer = makeNode('span', { className: 'animate-shimmer-text hidden', text: 'Hidden' });
+    const r1Prose = makeNode('div', { attrs: { 'data-testid': 'planner-response-text' } });
+    r1Prose.appendChild(makeNode('span', { className: 'animate-shimmer-text', text: 'Prose mention' }));
+    r1.appendChild(r1HiddenShimmer);
+    r1.appendChild(r1Prose);
+    r1.__reactFiber$test = {
+      memoizedProps: {
+        cascadeId,
+        container: { cascadeId, steps: [{ stepIndex: 1, status: 3, step: { case: 'plannerResponse', value: { response: 'Done 1' } } }] },
+      },
+    };
+    h1.appendChild(r1);
+
+    const u2 = makeNode('div', { attrs: { 'data-testid': 'user-input-step' }, text: 'Turn 2' });
+    const h2 = makeNode('div', { attrs: { 'data-turn-content': '2' } });
+    const r2 = makeNode('div', { attrs: { 'data-testid': 'agent-response' } });
+    const r2Shimmer = makeNode('span', { className: 'animate-shimmer-text', text: 'Running command...' });
+    r2.appendChild(r2Shimmer);
+    // Simulate mid-turn gap where Fiber steps momentarily all have status:3
+    r2.__reactFiber$test = {
+      memoizedProps: {
+        cascadeId,
+        container: { cascadeId, steps: [{ stepIndex: 3, status: 3, step: { case: 'plannerResponse', value: { response: 'Working...' } } }] },
+      },
+    };
+    h2.appendChild(r2);
+
+    convView.appendChild(u1);
+    convView.appendChild(h1);
+    convView.appendChild(u2);
+    convView.appendChild(h2);
+    body.appendChild(convView);
+
+    const inputBox = makeNode('div', { id: 'antigravity.agentSidePanelInputBox', attrs: { 'data-testid': 'agent-input-box', 'data-cascade-id': cascadeId } });
+    const card = makeNode('div', { className: 'surface-composer-card' });
+    const editorEl = makeNode('div', { attrs: { contenteditable: 'true', 'data-lexical-editor': 'true' } });
+    const footer = makeNode('div', { className: 'agy-composer-footer' });
+    footer.appendChild(makeNode('button', { attrs: { 'data-testid': 'model-selector-trigger' }, text: 'Neon' }));
+    card.appendChild(editorEl);
+    card.appendChild(footer);
+    inputBox.appendChild(card);
+    convView.appendChild(inputBox);
+
+    const store = {
+      getState: () => ({
+        trajectorySummaries: { summaries: { [cascadeId]: { status: 1, stepCount: 4, lastModifiedTime: { seconds: '1700001010' } } } },
+        cascadeTrajectorySummaries: {},
+      }),
+      subscribe: () => () => {},
+    };
+    const traj = {
+      trajectory: {
+        cascadeId,
+        steps: [
+          { status: 3, metadata: { createdAt: { seconds: '1700001000' } }, step: { case: 'userInput', value: { items: [{ text: 'Turn 1' }] } } },
+          { status: 3, metadata: { createdAt: { seconds: '1700001002' } }, step: { case: 'plannerResponse', value: { response: 'Done 1' } } },
+          { status: 3, metadata: { createdAt: { seconds: '1700001005' } }, step: { case: 'userInput', value: { items: [{ text: 'Turn 2' }] } } },
+          { status: 3, metadata: { createdAt: { seconds: '1700001010' } }, step: { case: 'plannerResponse', value: { response: 'Working...' } } },
+        ],
+        generatorMetadata: [
+          { stepIndices: [1], metadata: { value: { modelDisplayName: 'Neon', usage: { inputTokens: '1000', outputTokens: '100', cacheReadTokens: '0' } } } },
+          { stepIndices: [3], metadata: { value: { modelDisplayName: 'Neon', usage: { inputTokens: '2000', outputTokens: '120', cacheReadTokens: '0' } } } },
+        ],
+      },
+    };
+    const rootFiber = {
+      memoizedProps: { store },
+      dependencies: {
+        firstContext: {
+          memoizedValue: {
+            async getCascadeTrajectory() { return traj; },
+            async retrieveUserQuotaSummary() { return { groups: [] }; },
+          },
+        },
+      },
+      return: null,
+    };
+    inputBox.__reactFiber$test = {
+      memoizedProps: { cascadeId },
+      return: rootFiber,
+    };
+
+    const sandbox = {
+      window: null,
+      globalThis: null,
+      document: {
+        documentElement: html,
+        head,
+        body,
+        hidden: false,
+        readyState: 'complete',
+        createElement: (t) => makeNode(t),
+        createElementNS: (_ns, t) => makeNode(t),
+        getElementById: (id) => html.querySelector(`[id="${id}"]`),
+        querySelector: (s) => html.querySelector(s),
+        querySelectorAll: (s) => html.querySelectorAll(s),
+        addEventListener() {},
+        removeEventListener() {},
+        createTreeWalker: () => ({ nextNode: () => null }),
+      },
+      location: { href: `http://127.0.0.1:6776/c/${cascadeId}`, pathname: `/c/${cascadeId}`, protocol: 'http:', hostname: '127.0.0.1' },
+      navigator: { language: 'en-US', userAgent: 'Chrome' },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      MutationObserver: class { observe() {} disconnect() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      NodeFilter: { SHOW_TEXT: 4, SHOW_ELEMENT: 1 },
+      CSS: { supports: () => true },
+      performance: { now: () => Date.now() },
+      getComputedStyle: () => ({ backgroundColor: 'rgb(20,20,20)', color: 'rgb(240,240,240)' }),
+      requestAnimationFrame: (fn) => { const id = setTimeout(() => { timers.delete(id); fn(Date.now()); }, 0); timers.add(id); return id; },
+      cancelAnimationFrame: (id) => { clearTimeout(id); timers.delete(id); },
+      setTimeout: (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, Math.min(ms || 0, 25)); timers.add(id); return id; },
+      clearTimeout: (id) => { clearTimeout(id); timers.delete(id); },
+      setInterval: () => 0,
+      clearInterval: () => {},
+      console, Math, Date, Set, Map, WeakMap, WeakSet, JSON, Object, Array, Number, String, Boolean, RegExp, Error, Promise,
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      usageStatsEnabled: true,
+      turnBadges: true,
+      workingDots: false,
+      mascot: 'off',
+      homeLayout: 'off',
+      quotaAutoRetry: false,
+    }), sandbox);
+    await new Promise((r) => setTimeout(r, 90));
+
+    // Phase 1: Turn 2 has local .animate-shimmer-text -> #T1 mounted, #T2 suppressed!
+    assert.equal(h1.querySelectorAll('.ag-cs-turn-bar').length, 1, 'Completed Turn 1 keeps #T1 badge');
+    assert.equal(h2.querySelectorAll('.ag-cs-turn-bar').length, 0, 'Turn 2 with local shimmer must not flash #T2 badge');
+
+    // Phase 2: Replace shimmer with [data-testid="agent-loading"] -> #T2 stays suppressed!
+    r2Shimmer.remove();
+    const r2Loading = makeNode('div', { attrs: { 'data-testid': 'agent-loading' }, text: 'Thinking...' });
+    r2.appendChild(r2Loading);
+    sandbox.window.__agClaudeStudio.refreshConfig({ turnBadges: true });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(h1.querySelectorAll('.ag-cs-turn-bar').length, 1);
+    assert.equal(h2.querySelectorAll('.ag-cs-turn-bar').length, 0, 'Turn 2 with local agent-loading must not flash #T2 badge');
+
+    // Phase 3: Remove loading indicator -> #T2 mounts cleanly!
+    r2Loading.remove();
+    sandbox.window.__agClaudeStudio.refreshConfig({ turnBadges: true });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(h1.querySelectorAll('.ag-cs-turn-bar').length, 1);
+    assert.equal(h2.querySelectorAll('.ag-cs-turn-bar').length, 1, 'Completed Turn 2 mounts #T2 once local loading clears');
+    assert.ok(h2.querySelector('.ag-cs-turn-bar').innerHTML.includes('#T2'));
+
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox);
+  } finally {
+    for (const id of timers) clearTimeout(id);
+  }
+});

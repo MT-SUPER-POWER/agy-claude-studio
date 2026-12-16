@@ -272,6 +272,22 @@
       !el.closest(`${PLANNER_PROSE}, ${WEAK_PROSE}, ${COLLAPSIBLE}, [data-testid="agent-loading"], [data-testid="step-plan-chip"], pre, code`);
   }
 
+  function isOwnedSystemTaskHeader(el, stepEl) {
+    return el && el.tagName === 'DIV' && !runtime.isOwnPluginNode(el) &&
+      el.closest('[data-step-index]') === stepEl &&
+      !stepEl.contains(el.closest(AGENT_SHELL)) &&
+      !el.closest(`${PLANNER_PROSE}, ${WEAK_PROSE}, ${COLLAPSIBLE}, [data-testid="agent-loading"], [data-testid="step-plan-chip"], pre, code`);
+  }
+
+  function findSystemTaskHeader(stepEl) {
+    const flexRow = stepEl.querySelector('.flex.items-center');
+    if (isOwnedSystemTaskHeader(flexRow, stepEl)) return flexRow;
+    const children = Array.from(stepEl.children).filter(el => !runtime.isOwnPluginNode(el));
+    const direct = children.find(el => isOwnedSystemTaskHeader(el, stepEl));
+    if (direct) return direct;
+    return null;
+  }
+
   function findStepHeader(stepEl) {
     // Keep the established row layout first. In a class-free layout look only at
     // the direct row (or a sole layout wrapper), never action buttons deep in output.
@@ -433,7 +449,9 @@
         cachedStep &&
         cachedStep.stepIdx === stepIdx &&
         cachedStep.stepChildCount === stepChildCount &&
-        isOwnedStepHeader(cachedStep.headerRow, stepEl) &&
+        (cachedStep.isSysTaskHeader
+          ? isOwnedSystemTaskHeader(cachedStep.headerRow, stepEl)
+          : isOwnedStepHeader(cachedStep.headerRow, stepEl)) &&
         cachedStep.headerRow.isConnected !== false &&
         (typeof stepEl.contains !== 'function' || stepEl.contains(cachedStep.headerRow))
       ) {
@@ -454,19 +472,36 @@
           streamStepCache.set(stepEl, { stepIdx, stepChildCount, nonTool });
           continue;
         }
+        let isSysTaskHeader = false;
+        let stepObj = null;
         headerRow = findStepHeader(stepEl);
+        if (!headerRow) {
+          stepObj = findStepObjectFromFiber(stepEl);
+          if (stepObj?.step?.case === 'systemMessage') {
+            const candidate = findSystemTaskHeader(stepEl);
+            if (candidate) {
+              const candText = (candidate.textContent || '').trim().slice(0, 160);
+              const candKind = streamStepsCore.classifyStepAction({ step: stepObj, text: candText });
+              if (candKind) {
+                headerRow = candidate;
+                isSysTaskHeader = true;
+              }
+            }
+          }
+        }
         if (!headerRow || nextIconEls.has(headerRow)) continue;
 
         const hrChildCount = headerRow.childElementCount ?? headerRow.children?.length ?? -1;
         const textPreview = (headerRow.textContent || '').trim().slice(0, 160);
         if (!hasLeadingNativeIcon(headerRow)) {
-          const stepObj = findStepObjectFromFiber(stepEl);
+          if (!stepObj) stepObj = findStepObjectFromFiber(stepEl);
           iconKind = streamStepsCore.classifyStepAction({ step: stepObj, text: textPreview });
         }
         streamStepCache.set(stepEl, {
           stepIdx,
           stepChildCount,
           headerRow,
+          isSysTaskHeader,
           hrChildCount,
           textPreview,
           iconKind: iconKind || null,

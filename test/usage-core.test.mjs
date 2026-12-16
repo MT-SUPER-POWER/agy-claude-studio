@@ -2320,3 +2320,263 @@ test('fork slice does not alias inherited step 0 to absolute step 100', () => {
   assert.deepEqual(Object.keys(rec.ownDays), ['2026-12-09']);
   assert.equal(rec.ownDays['2026-12-09'].total, 200);
 });
+
+test('analyzeActiveConversation keeps open tail turn inProgress during mid-turn plannerResponse gap (toolCalls or empty response)', () => {
+  const mkGm = (stepIndices, inp, out) => ({
+    stepIndices,
+    metadata: {
+      value: {
+        modelDisplayName: 'Gemini 4 Neon',
+        usage: { inputTokens: String(inp), outputTokens: String(out), cacheReadTokens: '0' },
+      },
+    },
+  });
+
+  // 1. Mid-turn gap: trajectory agentStatus:2 (running), all steps temporarily status:3,
+  //    tail step is plannerResponse WITH toolCalls (even with intermediate progress text).
+  const withToolCalls = usageCore.analyzeActiveConversation(
+    {
+      trajectory: {
+        agentStatus: 2,
+        steps: [
+          { status: 3, step: { case: 'userInput', value: { items: [{ text: 'Turn 1' }] } } },
+          { status: 3, step: { case: 'plannerResponse', value: { response: 'Done 1.' } } },
+          { status: 3, step: { case: 'userInput', value: { items: [{ text: 'Turn 2' }] } } },
+          {
+            status: 3,
+            step: {
+              case: 'plannerResponse',
+              value: {
+                thinking: 'Checking files...',
+                response: 'Let me run tests now.',
+                toolCalls: [{ name: 'run_command', argumentsJson: '{}' }],
+              },
+            },
+          },
+        ],
+        generatorMetadata: [mkGm([1], 1000, 100), mkGm([3], 2000, 150)],
+      },
+    },
+    { cascadeId: 'mid-turn-tc' }
+  );
+  assert.equal(withToolCalls.turnDetails.length, 2);
+  assert.equal(withToolCalls.turnDetails[0].inProgress, false, 'Completed Turn 1 stays not inProgress');
+  assert.equal(withToolCalls.turnDetails[1].inProgress, true, 'Open tail Turn 2 with toolCalls stays inProgress during gap');
+
+  // 2. Mid-turn gap: thinking-only plannerResponse with empty response text and no toolCalls yet.
+  const emptyResp = usageCore.analyzeActiveConversation(
+    {
+      trajectory: {
+        fullyIdle: false,
+        steps: [
+          { status: 3, step: { case: 'userInput', value: { items: [{ text: 'Turn 1' }] } } },
+          { status: 3, step: { case: 'plannerResponse', value: { thinking: 'Still reasoning...', response: '' } } },
+        ],
+        generatorMetadata: [mkGm([1], 1500, 80)],
+      },
+    },
+    { cascadeId: 'mid-turn-empty-resp' }
+  );
+  assert.equal(emptyResp.turnDetails.length, 1);
+  assert.equal(emptyResp.turnDetails[0].inProgress, true, 'Thinking-only plannerResponse stays inProgress while running');
+
+  // 3. Final plannerResponse with non-empty response and no toolCalls is NOT stuck inProgress even if conversation isRunning.
+  const finalResp = usageCore.analyzeActiveConversation(
+    {
+      trajectory: {
+        agentStatus: 2,
+        steps: [
+          { status: 3, step: { case: 'userInput', value: { items: [{ text: 'Turn 1' }] } } },
+          { status: 3, step: { case: 'plannerResponse', value: { response: 'All finished.', toolCalls: [] } } },
+        ],
+        generatorMetadata: [mkGm([1], 1500, 120)],
+      },
+    },
+    { cascadeId: 'mid-turn-final-resp' }
+  );
+  assert.equal(finalResp.turnDetails.length, 1);
+  assert.equal(finalResp.turnDetails[0].inProgress, false, 'Completed final plannerResponse is not stuck inProgress');
+
+  // 4. Stopped/cancelled conversation (agentStatus:1) never keeps an empty/toolCalls plannerResponse stuck inProgress.
+  const stopped = usageCore.analyzeActiveConversation(
+    {
+      trajectory: {
+        agentStatus: 1,
+        steps: [
+          { status: 3, step: { case: 'userInput', value: { items: [{ text: 'Turn 1' }] } } },
+          { status: 3, step: { case: 'plannerResponse', value: { response: '', toolCalls: [{ name: 'run_command' }] } } },
+        ],
+        generatorMetadata: [mkGm([1], 1500, 80)],
+      },
+    },
+    { cascadeId: 'mid-turn-stopped' }
+  );
+  assert.equal(stopped.turnDetails[0].inProgress, false);
+});
+
+test('Astra P2-03: aggregateUsageRollup recovers uncovered inherited delta when fork parent cache lags, without sibling double-counting', () => {
+  const ts = (day, hour = 10) => ({ seconds: String(Math.floor(new Date(2026, 11, day, hour, 0, 0).getTime() / 1000)), nanos: 0 });
+  const callGm = (stepIdx, tok, model = 'Gemini 4 Neon') => ({
+    stepIndices: [stepIdx],
+    chatModel: { modelDisplayName: model, usage: { inputTokens: String(tok), outputTokens: '0', cacheReadTokens: '0' } },
+  });
+  const now = new Date(2026, 11, 10, 18, 0, 0);
+
+  // Exact Astra P2-03 repro: Parent A cached 1 call (10); Child B inherited 10 + 100 (2 calls) + 50 own (1 call) = 160 (3 calls).
+  const parentA = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [{ metadata: { createdAt: ts(8, 10) } }],
+        generatorMetadata: [callGm(0, 10)],
+      },
+    },
+    { stepCount: 1, createdTime: ts(8, 10), lastModifiedTime: ts(8, 10) },
+    'parent-A'
+  );
+  const childB = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10), callGm(1, 100), callGm(2, 50)],
+      },
+    },
+    { stepCount: 3, forkParentConversationId: 'parent-A', createdTime: ts(9, 9), lastModifiedTime: ts(9, 10) },
+    'child-B'
+  );
+  assert.equal(childB.inheritedCalls, 2);
+  assert.equal(childB.inheritedTokens, 110);
+  assert.equal(childB.ownCalls, 1);
+
+  const onlyB = usageCore.aggregateUsageRollup([childB], 'all', 0.0, true, now);
+  const aPlusB = usageCore.aggregateUsageRollup([parentA, childB], 'all', 0.0, true, now);
+  const bPlusA = usageCore.aggregateUsageRollup([childB, parentA], 'all', 0.0, true, now);
+  assert.equal(onlyB.calls, 3);
+  assert.equal(onlyB.tokens, 160);
+  assert.equal(aPlusB.calls, 3, 'Adding stale parent A must not lose 100 uncovered inherited tokens');
+  assert.equal(aPlusB.tokens, 160);
+  assert.equal(aPlusB.sessions, 2);
+  assert.equal(aPlusB.models[0].tokens, 160);
+  assert.equal(aPlusB.models[0].calls, 3);
+  assert.equal(bPlusA.calls, 3);
+  assert.equal(bPlusA.tokens, 160);
+  assert.equal(usageCore.findLaggingForkParents([parentA, childB]).has('parent-A'), true);
+
+  // Legacy cache record stripped of inheritedCalls/inheritedTokens still recovers the exact delta from days - ownDays.
+  const legacyChildB = { ...childB };
+  delete legacyChildB.inheritedCalls;
+  delete legacyChildB.inheritedTokens;
+  const legacyAgg = usageCore.aggregateUsageRollup([parentA, legacyChildB], 'all', 0.0, true, now);
+  assert.equal(legacyAgg.calls, 3);
+  assert.equal(legacyAgg.tokens, 160);
+
+  // Multiple sibling forks B1 and B2 sharing stale parent A (B2 forked later with an extra inherited call 70) -> NO double counting!
+  const childB2 = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 8) } },
+          { metadata: { createdAt: ts(10, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10), callGm(1, 100), callGm(2, 70), callGm(3, 40)],
+      },
+    },
+    { stepCount: 4, forkParentConversationId: 'parent-A', createdTime: ts(10, 9), lastModifiedTime: ts(10, 10) },
+    'child-B2'
+  );
+  // True total: A history (10 + 100 + 70 = 180, 3 calls) + B1 own (50, 1 call) + B2 own (40, 1 call) = 270 tokens, 5 calls.
+  for (const perm of [
+    [parentA, childB, childB2],
+    [childB2, childB, parentA],
+    [childB, parentA, childB2],
+  ]) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, now);
+    assert.equal(agg.calls, 5);
+    assert.equal(agg.tokens, 270);
+    assert.equal(agg.sessions, 3);
+  }
+
+  // Once parent A catches up (10 + 100 + 70 + post-fork 200 = 380, 4 calls), deficit drops to 0 and lagging set clears.
+  const freshParentA = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 8) } },
+          { metadata: { createdAt: ts(10, 12) } },
+        ],
+        generatorMetadata: [callGm(0, 10), callGm(1, 100), callGm(2, 70), callGm(3, 200)],
+      },
+    },
+    { stepCount: 4, createdTime: ts(8, 10), lastModifiedTime: ts(10, 12) },
+    'parent-A'
+  );
+  assert.equal(usageCore.findLaggingForkParents([freshParentA, childB, childB2]).size, 0);
+  const freshAgg = usageCore.aggregateUsageRollup([freshParentA, childB, childB2], 'all', 0.0, true, now);
+  assert.equal(freshAgg.calls, 6);
+  assert.equal(freshAgg.tokens, 470); // 380 + 50 + 40
+
+  // Multi-level fork A -> B -> C with BOTH A and B stale: exact telescoping sum!
+  // A cached: d8=10; B cached: d8=110 (inherited), d9=20 (own) [missing B's 2nd own call d9=70];
+  // C cached: d8=110, d9=90 (inherited), d10=30 (own).
+  // True total: 110 (d8) + 90 (d9) + 30 (d10) = 230 tokens, 5 calls.
+  const midB = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10), callGm(1, 100), callGm(2, 20)],
+      },
+    },
+    { stepCount: 3, forkParentConversationId: 'parent-A', createdTime: ts(9, 9), lastModifiedTime: ts(9, 10) },
+    'mid-B'
+  );
+  const grandC = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 10) } },
+          { metadata: { createdAt: ts(9, 11) } },
+          { metadata: { createdAt: ts(10, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10), callGm(1, 100), callGm(2, 20), callGm(3, 70), callGm(4, 30)],
+      },
+    },
+    { stepCount: 5, forkParentConversationId: 'mid-B', createdTime: ts(10, 9), lastModifiedTime: ts(10, 10) },
+    'grand-C'
+  );
+  const multiAgg = usageCore.aggregateUsageRollup([parentA, midB, grandC], 'all', 0.0, true, now);
+  assert.equal(multiAgg.calls, 5);
+  assert.equal(multiAgg.tokens, 230);
+  const multiLag = usageCore.findLaggingForkParents([parentA, midB, grandC]);
+  assert.equal(multiLag.has('parent-A'), true);
+  assert.equal(multiLag.has('mid-B'), true);
+
+  // Model-name mismatch between stale parent and child: model breakdown never exceeds day total.
+  const parentOldModel = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [{ metadata: { createdAt: ts(8, 10) } }],
+        generatorMetadata: [callGm(0, 10, 'Legacy Model')],
+      },
+    },
+    { stepCount: 1, createdTime: ts(8, 10), lastModifiedTime: ts(8, 10) },
+    'parent-A'
+  );
+  const mismatchAgg = usageCore.aggregateUsageRollup([parentOldModel, childB], 'all', 0.0, true, now);
+  assert.equal(mismatchAgg.tokens, 160);
+  assert.equal(mismatchAgg.calls, 3);
+  const modelTokenSum = mismatchAgg.models.reduce((s, m) => s + m.tokens, 0);
+  assert.equal(modelTokenSum, 160, 'Clamped model breakdown sum must equal totalTokens even across model rename');
+});

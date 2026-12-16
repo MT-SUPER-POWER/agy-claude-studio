@@ -1981,11 +1981,30 @@
     const passiveCanContinue = () => !runtime.destroyed && !document.hidden &&
       runtime.cfg.homeLayout === 'studio' && visit === homeVisitEpoch && (!home || home.isConnected);
     try {
-      // Newest first, finite work on each visit. Do not drain an entire account in
-      // batches; only a new visit or an explicit forced refresh opens a fresh budget.
-      staleEntries.sort((a, b) => b[2] - a[2]);
+      const prioritizeLaggingParents = (list, startIdx, timeIdx) => {
+        const laggingParents =
+          typeof usageCore?.findLaggingForkParents === 'function'
+            ? usageCore.findLaggingForkParents(Array.from(usageRecords.values()))
+            : null;
+        if (startIdx > 0 && (!laggingParents || laggingParents.size === 0)) return;
+        const tail = startIdx > 0 ? list.slice(startIdx) : list;
+        tail.sort((a, b) => {
+          const aLag = laggingParents && laggingParents.has(a[0]) ? 1 : 0;
+          const bLag = laggingParents && laggingParents.has(b[0]) ? 1 : 0;
+          if (aLag !== bLag) return bLag - aLag;
+          return b[timeIdx] - a[timeIdx];
+        });
+        if (startIdx > 0) {
+          for (let k = 0; k < tail.length; k += 1) list[startIdx + k] = tail[k];
+        }
+      };
+      // Prioritize lagging fork parents ahead of newer unrelated conversations, then newest first,
+      // within the finite per-visit budget. Do not drain an entire account in batches; only a new
+      // visit or an explicit forced refresh opens a fresh budget.
+      prioritizeLaggingParents(staleEntries, 0, 2);
       for (let i = 0; i < staleEntries.length && homeVisitUsed < HOME_VISIT_BUDGET &&
           homeVisitScanned < HOME_VISIT_SCAN_CAP && !historySync && passiveCanContinue();) {
+        if (i > 0) prioritizeLaggingParents(staleEntries, i, 2);
         const batch = [];
         const limit = Math.min(HOME_BATCH_SIZE, HOME_VISIT_BUDGET - homeVisitUsed);
         while (i < staleEntries.length && batch.length < limit && homeVisitScanned < HOME_VISIT_SCAN_CAP) {
@@ -2117,7 +2136,16 @@
         const sum = unwrapHomeSummary(raw);
         if (isManualSyncEligible(id, sum, now)) work.push([id, timeSec(sum.lastModifiedTime)]);
       }
-      work.sort((a, b) => b[1] - a[1]);
+      const laggingParents =
+        typeof usageCore?.findLaggingForkParents === 'function'
+          ? usageCore.findLaggingForkParents(Array.from(usageRecords.values()))
+          : null;
+      work.sort((a, b) => {
+        const aLag = laggingParents && laggingParents.has(a[0]) ? 1 : 0;
+        const bLag = laggingParents && laggingParents.has(b[0]) ? 1 : 0;
+        if (aLag !== bLag) return bLag - aLag;
+        return b[1] - a[1];
+      });
       job.total = work.length;
       let dirtySinceSave = 0;
       let lastSaveAt = Date.now();

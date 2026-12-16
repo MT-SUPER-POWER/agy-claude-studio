@@ -131,8 +131,47 @@
   function extractStepRenderInfo(step) {
     const val = step && step.step && step.step.value;
     if (!val || typeof val !== 'object') return null;
-    const sri = val.result && val.result.stepRenderInfo;
+    const sri = (val.result && val.result.stepRenderInfo) || val.renderInfo;
     return sri && typeof sri === 'object' ? sri : null;
+  }
+
+  const TASK_NOTIFICATION_EVENT_TYPES = new Set([
+    'task_notification',
+    'background_task_notification',
+    'command_notification',
+    'subagent_notification',
+  ]);
+
+  function classifySystemMessageStep(step, text) {
+    const val = step && step.step && step.step.value;
+    if (!val || typeof val !== 'object') return null;
+    const ri = val.renderInfo && typeof val.renderInfo === 'object' ? val.renderInfo : null;
+    if (ri && ri.hidden === true) return null;
+
+    const eventType = typeof val.eventType === 'string' ? val.eventType.trim().toLowerCase() : '';
+    const blocks = Array.isArray(ri?.contentBlocks) ? ri.contentBlocks : [];
+    const hasTerminalBlock = blocks.some((b) => b && b.block && b.block.case === 'terminal');
+    const riIcon = typeof ri?.icon === 'string' ? ri.icon.trim().toLowerCase() : '';
+    const riAgg = typeof ri?.aggregationKey === 'string' ? ri.aggregationKey.trim().toLowerCase() : '';
+    const title = typeof ri?.title === 'string' ? ri.title.trim() : '';
+    const effectiveText = title || (typeof text === 'string' ? text.trim() : '');
+
+    const isTaskNotification = Boolean(eventType && TASK_NOTIFICATION_EVENT_TYPES.has(eventType));
+    const isTerminalCompletionRow =
+      !eventType &&
+      Boolean(ri) &&
+      ri.showOnError !== true &&
+      hasTerminalBlock &&
+      /(?:\bfinished\b|\bcompleted\b|已完成|已结束|已結束|完了)/i.test(effectiveText);
+
+    if (!isTaskNotification && !isTerminalCompletionRow) return null;
+    if (!ri && !effectiveText) return null;
+
+    if (hasTerminalBlock || riIcon === 'terminal' || riAgg === 'terminal') return 'terminal';
+    if (riIcon === 'edit' || riAgg === 'edits') return 'edit';
+    if (riIcon === 'search') return 'search';
+    if (riIcon === 'description' || riAgg === 'files') return 'file';
+    return 'agent';
   }
 
   function extractStepToolName(step) {
@@ -211,6 +250,9 @@
     const sriTitle = sri && typeof sri.title === 'string' ? sri.title : '';
 
     if (stepCase === 'thinking') return 'thought';
+    if (stepCase === 'systemMessage') {
+      return classifySystemMessageStep(step, text);
+    }
     if (NON_TOOL_CASES.has(stepCase)) {
       return null;
     }

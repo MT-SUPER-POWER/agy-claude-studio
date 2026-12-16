@@ -1093,3 +1093,119 @@ test('only closing the final Worked-for trims its turn; reopen, new turn, toggle
     assert.match(STYLE_CSS, /\[data-ag-cs-collapsed-last-turn="1"\]:last-child\s*\{\s*min-height: 0 !important;/);
   } finally { dom.cleanup(); }
 });
+
+test('systemMessage background-task finished rows get monochrome step icons while ordinary system messages stay untouched', async () => {
+  const makeSysTaskStep = ({ eventType = 'task_notification', title = 'Run full unit test suite finished', hidden = false, icon = '', aggregationKey = '', blocks = [{ block: { case: 'terminal', value: { command: 'npm test', exitCode: 0 } } }] } = {}) => ({
+    type: 101,
+    status: 3,
+    step: {
+      case: 'systemMessage',
+      value: {
+        eventType,
+        message: '[Message] sender=cid/task-1 content=Task finished',
+        renderInfo: { title, hidden, showOnError: false, icon, aggregationKey, contentBlocks: blocks },
+      },
+    },
+  });
+
+  // 1. Core classification: terminal task_notification -> 'terminal', non-terminal task_notification -> 'agent'
+  const termTaskStep = makeSysTaskStep({ title: 'Run full unit test suite in review-pr43 finished' });
+  const subTaskStep = makeSysTaskStep({ title: 'Final GPT-6.3-Astra verification of PR 43 hardening finished', blocks: [] });
+  const hiddenTaskStep = makeSysTaskStep({ hidden: true });
+  const plainSysStep = { type: 101, status: 3, step: { case: 'systemMessage', value: { message: 'Reminder: work efficiently.' } } };
+  const errorSysStep = { type: 101, status: 3, step: { case: 'systemMessage', value: { eventType: 'error_notice', renderInfo: { title: 'Command failed', hidden: false } } } };
+
+  assert.equal(core.classifyStepAction({ step: termTaskStep, text: 'Run full unit test suite in review-pr43 finished' }), 'terminal');
+  assert.equal(core.classifyStepAction({ step: subTaskStep, text: 'Final GPT-6.3-Astra verification of PR 43 hardening finished' }), 'agent');
+  assert.equal(core.classifyStepAction({ step: hiddenTaskStep, text: 'Hidden task finished' }), null);
+  assert.equal(core.classifyStepAction({ step: plainSysStep, text: 'Reminder: work efficiently.' }), null);
+  assert.equal(core.classifyStepAction({ step: errorSysStep, text: 'Command failed' }), null);
+  assert.equal(core.classifyStepAction({ stepCase: 'systemMessage', text: 'Something finished' }), null);
+
+  // Worked-for / tool-group counters must still exclude systemMessage from tool counts
+  assert.equal(core.isVisibleToolStep(termTaskStep), false);
+  assert.equal(core.isVisibleToolStep(subTaskStep), false);
+  assert.deepEqual(core.summarizeWorkedForSteps([termTaskStep, subTaskStep, makeGenericStep('run_command')]), {
+    progress: 0,
+    tools: 1,
+    thoughts: 0,
+  });
+
+  // 2. Runtime DOM tagging, native icon guard, workingDots coexistence, and clean teardown
+  const dom = createMiniDom();
+  try {
+    const view = dom.makeEl('div', { attrs: { 'data-testid': 'conversation-view' } });
+
+    // Collapsible terminal task_notification row (.group.flex.items-center)
+    const stepTerm = dom.makeEl('div', { attrs: { 'data-step-index': '301' } });
+    const rowTerm = dom.makeEl('div', {
+      className: 'group flex items-center',
+      attrs: { role: 'button', 'aria-expanded': 'false' },
+      text: 'Run full unit test suite in review-pr43 finished',
+    });
+    stepTerm.__reactFiber$test = { return: { memoizedProps: { step: termTaskStep } } };
+    stepTerm.appendChild(rowTerm);
+
+    // Non-collapsible single-line sub-task notification row (div.flex.items-center without .group/button)
+    const stepSub = dom.makeEl('div', { attrs: { 'data-step-index': '302' } });
+    const rowSub = dom.makeEl('div', {
+      className: 'flex items-center',
+      text: 'Final GPT-6.3-Astra verification of PR 43 hardening finished',
+    });
+    stepSub.__reactFiber$test = { return: { memoizedProps: { step: subTaskStep } } };
+    stepSub.appendChild(rowSub);
+
+    // Ordinary systemMessage row -> must NOT be tagged
+    const stepPlain = dom.makeEl('div', { attrs: { 'data-step-index': '303' } });
+    const rowPlain = dom.makeEl('div', { className: 'group flex items-center', text: 'Model switched' });
+    stepPlain.__reactFiber$test = { return: { memoizedProps: { step: plainSysStep } } };
+    stepPlain.appendChild(rowPlain);
+
+    // Task notification that already has a leading native <svg> -> must NOT double-tag
+    const stepNative = dom.makeEl('div', { attrs: { 'data-step-index': '304' } });
+    const rowNative = dom.makeEl('div', { className: 'group flex items-center' });
+    rowNative.append(dom.makeEl('svg'), dom.makeEl('span', { text: 'Native icon task finished' }));
+    stepNative.__reactFiber$test = { return: { memoizedProps: { step: termTaskStep } } };
+    stepNative.appendChild(rowNative);
+
+    view.append(stepTerm, stepSub, stepPlain, stepNative);
+    dom.body.appendChild(view);
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      language: 'en',
+      stepTimelineStyle: 'card',
+      workedForSummary: false,
+      homeLayout: 'off',
+      mascot: 'off',
+      usageStatsEnabled: false,
+      quotaAutoRetry: false,
+    }), dom.sandbox);
+
+    assert.equal(rowTerm.getAttribute('data-ag-cs-step-icon'), 'terminal');
+    assert.equal(rowTerm.children.length, 0, 'pure ::before mask adds zero DOM children');
+    assert.equal(rowSub.getAttribute('data-ag-cs-step-icon'), 'agent');
+    assert.equal(rowPlain.hasAttribute('data-ag-cs-step-icon'), false);
+    assert.equal(rowNative.hasAttribute('data-ag-cs-step-icon'), false, 'native leading icon prevents duplicate icon');
+
+    // Working dots CSS rule cleanly hides ::before on any [data-ag-cs-step-icon] host
+    assert.match(STYLE_CSS, /\[data-ag-cs-working-dots-host="1"\]\[data-ag-cs-step-icon\]::before/);
+
+    // Disable & REMOVE_EXPRESSION clean teardown
+    dom.sandbox.__agClaudeStudio.refreshConfig({ stepTimelineStyle: 'off' });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(rowTerm.hasAttribute('data-ag-cs-step-icon'), false);
+    assert.equal(rowSub.hasAttribute('data-ag-cs-step-icon'), false);
+
+    dom.sandbox.__agClaudeStudio.refreshConfig({ stepTimelineStyle: 'guide' });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(rowTerm.getAttribute('data-ag-cs-step-icon'), 'terminal');
+    assert.equal(rowSub.getAttribute('data-ag-cs-step-icon'), 'agent');
+
+    vm.runInContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    assert.equal(rowTerm.hasAttribute('data-ag-cs-step-icon'), false);
+    assert.equal(rowSub.hasAttribute('data-ag-cs-step-icon'), false);
+  } finally {
+    dom.cleanup();
+  }
+});
