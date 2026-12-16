@@ -608,6 +608,9 @@
       if (hasForkOwnSplit) {
         record.ownCalls = ownCalls;
         record.ownDays = ownDays;
+        const cov = getForkInheritedCoverage(record);
+        record.inheritedCalls = cov.inheritedCalls;
+        record.inheritedTokens = cov.inheritedTokens;
       }
     }
     return record;
@@ -634,6 +637,165 @@
     return { cells, peak };
   }
 
+  function usageNonNegNum(v) {
+    const n = Number(v || 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function usageDaysCalls(daysObj) {
+    if (!daysObj || typeof daysObj !== 'object' || Array.isArray(daysObj)) return 0;
+    let total = 0;
+    const vals = Object.values(daysObj);
+    for (let j = 0; j < vals.length; j += 1) {
+      const day = vals[j];
+      if (day && typeof day === 'object') {
+        total += usageNonNegNum(day.calls);
+      }
+    }
+    return total;
+  }
+
+  function usageDaysTokens(daysObj) {
+    if (!daysObj || typeof daysObj !== 'object' || Array.isArray(daysObj)) return 0;
+    let total = 0;
+    const vals = Object.values(daysObj);
+    for (let j = 0; j < vals.length; j += 1) {
+      const day = vals[j];
+      if (day && typeof day === 'object') {
+        total += usageNonNegNum(day.total);
+      }
+    }
+    return total;
+  }
+
+  function usageRecordTotalCalls(rec) {
+    if (!rec || typeof rec !== 'object') return 0;
+    const dayCalls = usageDaysCalls(rec.days);
+    if (dayCalls > 0) return dayCalls;
+    const raw = Number(rec.calls);
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  }
+
+  function subtractDayBucket(a, b) {
+    if (!a || typeof a !== 'object') return null;
+    const hasB = Boolean(b && typeof b === 'object');
+    const calls = Math.max(0, usageNonNegNum(a.calls) - (hasB ? usageNonNegNum(b.calls) : 0));
+    const input = Math.max(0, usageNonNegNum(a.input) - (hasB ? usageNonNegNum(b.input) : 0));
+    const output = Math.max(0, usageNonNegNum(a.output) - (hasB ? usageNonNegNum(b.output) : 0));
+    const cacheRead = Math.max(0, usageNonNegNum(a.cacheRead) - (hasB ? usageNonNegNum(b.cacheRead) : 0));
+    const cacheWrite = Math.max(0, usageNonNegNum(a.cacheWrite) - (hasB ? usageNonNegNum(b.cacheWrite) : 0));
+    const total = Math.max(0, usageNonNegNum(a.total) - (hasB ? usageNonNegNum(b.total) : 0));
+    if (calls === 0 && total === 0 && input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0) {
+      return null;
+    }
+
+    const hours = new Array(24).fill(0);
+    if (Array.isArray(a.hours)) {
+      const bHours = hasB && Array.isArray(b.hours) ? b.hours : null;
+      for (let h = 0; h < 24; h += 1) {
+        hours[h] = Math.max(0, usageNonNegNum(a.hours[h]) - (bHours ? usageNonNegNum(bHours[h]) : 0));
+      }
+    }
+
+    const models = {};
+    if (a.models && typeof a.models === 'object') {
+      const bModels = hasB && b.models && typeof b.models === 'object' ? b.models : null;
+      for (const [mId, am] of Object.entries(a.models)) {
+        if (!am || typeof am !== 'object') continue;
+        const bm = bModels && Object.prototype.hasOwnProperty.call(bModels, mId) ? bModels[mId] : null;
+        const mc = Math.max(0, usageNonNegNum(am.calls) - (bm ? usageNonNegNum(bm.calls) : 0));
+        const mi = Math.max(0, usageNonNegNum(am.input) - (bm ? usageNonNegNum(bm.input) : 0));
+        const mo = Math.max(0, usageNonNegNum(am.output) - (bm ? usageNonNegNum(bm.output) : 0));
+        const mcr = Math.max(0, usageNonNegNum(am.cacheRead) - (bm ? usageNonNegNum(bm.cacheRead) : 0));
+        const mcw = Math.max(0, usageNonNegNum(am.cacheWrite) - (bm ? usageNonNegNum(bm.cacheWrite) : 0));
+        const mt = Math.max(0, usageNonNegNum(am.total) - (bm ? usageNonNegNum(bm.total) : 0));
+        if (mc > 0 || mt > 0 || mi > 0 || mo > 0 || mcr > 0 || mcw > 0) {
+          models[mId] = { input: mi, output: mo, cacheRead: mcr, cacheWrite: mcw, total: mt, calls: mc };
+        }
+      }
+    }
+
+    return { calls, input, output, cacheRead, cacheWrite, total, hours, models };
+  }
+
+  function subtractUsageDays(aDays, bDays) {
+    const out = {};
+    if (!aDays || typeof aDays !== 'object' || Array.isArray(aDays)) return out;
+    const hasB = Boolean(bDays && typeof bDays === 'object' && !Array.isArray(bDays));
+    for (const [dk, aDay] of Object.entries(aDays)) {
+      const bDay = hasB && Object.prototype.hasOwnProperty.call(bDays, dk) ? bDays[dk] : null;
+      const diff = subtractDayBucket(aDay, bDay);
+      if (diff) out[dk] = diff;
+    }
+    return out;
+  }
+
+  function getForkInheritedCoverage(rec) {
+    if (!rec || typeof rec !== 'object' || !rec.days || typeof rec.days !== 'object' || Array.isArray(rec.days)) {
+      return { hasOwn: false, inheritedDays: null, inheritedCalls: 0, inheritedTokens: 0 };
+    }
+    const hasOwn = Boolean(rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays));
+    if (!hasOwn) {
+      return { hasOwn: false, inheritedDays: null, inheritedCalls: 0, inheritedTokens: 0 };
+    }
+    const inheritedDays = subtractUsageDays(rec.days, rec.ownDays);
+    return {
+      hasOwn: true,
+      inheritedDays,
+      inheritedCalls: usageDaysCalls(inheritedDays),
+      inheritedTokens: usageDaysTokens(inheritedDays),
+    };
+  }
+
+  function getLaggingForkParentDeficits(records) {
+    const deficits = new Map();
+    if (!records) return deficits;
+    const list = Array.isArray(records) ? records : Array.from(records);
+    const byId = new Map();
+    for (let i = 0; i < list.length; i += 1) {
+      const rec = list[i];
+      if (!rec || typeof rec !== 'object') continue;
+      const id = typeof rec.cascadeId === 'string' ? rec.cascadeId.trim() : '';
+      if (!id) continue;
+      const prev = byId.get(id);
+      if (!prev || compareUsageRecordFreshness(rec, prev) > 0) {
+        byId.set(id, rec);
+      }
+    }
+    for (let i = 0; i < list.length; i += 1) {
+      const rec = list[i];
+      if (!rec || !rec.days) continue;
+      const forkParentId = typeof rec.forkParentId === 'string' ? rec.forkParentId.trim() : '';
+      if (!forkParentId || !byId.has(forkParentId)) continue;
+      const cov = getForkInheritedCoverage(rec);
+      if (!cov.hasOwn || (cov.inheritedCalls <= 0 && cov.inheritedTokens <= 0)) continue;
+      const parentRec = byId.get(forkParentId);
+      const parentCalls = usageRecordTotalCalls(parentRec);
+      const parentTokens = usageDaysTokens(parentRec?.days);
+      if (parentCalls < cov.inheritedCalls || parentTokens < cov.inheritedTokens) {
+        const prev = deficits.get(forkParentId);
+        if (
+          !prev ||
+          cov.inheritedCalls > prev.inheritedCalls ||
+          (cov.inheritedCalls === prev.inheritedCalls && cov.inheritedTokens > prev.inheritedTokens)
+        ) {
+          deficits.set(forkParentId, {
+            parentCalls,
+            parentTokens,
+            inheritedCalls: cov.inheritedCalls,
+            inheritedTokens: cov.inheritedTokens,
+            deficitKey: `${parentCalls}:${parentTokens}|${cov.inheritedCalls}:${cov.inheritedTokens}`,
+          });
+        }
+      }
+    }
+    return deficits;
+  }
+
+  function findLaggingForkParents(records) {
+    return new Set(getLaggingForkParentDeficits(records).keys());
+  }
+
   function aggregateUsageRollup(records, rangeId, bookPick, zh, nowDate) {
     const list = Array.isArray(records) ? records : [];
     const rangeObj = HOME_RANGES.find((r) => r.id === rangeId) || HOME_RANGES[0];
@@ -652,41 +814,19 @@
     // Deduplicate inherited parent calls on forked conversations when the parent (or a
     // deterministically selected sibling fork) is already present in the rollup.
     const presentIds = new Set();
+    const presentRecById = new Map();
     for (let i = 0; i < list.length; i++) {
       const rec = list[i];
       if (!rec || !rec.days) continue;
       const id = typeof rec.cascadeId === 'string' ? rec.cascadeId.trim() : '';
       if (id && (Number(rec.calls || 0) > 0 || Object.keys(rec.days).length > 0)) {
         presentIds.add(id);
+        const prev = presentRecById.get(id);
+        if (!prev || compareUsageRecordFreshness(rec, prev) > 0) {
+          presentRecById.set(id, rec);
+        }
       }
     }
-
-    const usageDaysCalls = (daysObj) => {
-      if (!daysObj || typeof daysObj !== 'object' || Array.isArray(daysObj)) return 0;
-      let total = 0;
-      const vals = Object.values(daysObj);
-      for (let j = 0; j < vals.length; j += 1) {
-        const day = vals[j];
-        if (day && typeof day === 'object') {
-          const c = Number(day.calls || 0);
-          if (Number.isFinite(c) && c > 0) total += c;
-        }
-      }
-      return total;
-    };
-    const usageDaysTokens = (daysObj) => {
-      if (!daysObj || typeof daysObj !== 'object' || Array.isArray(daysObj)) return 0;
-      let total = 0;
-      const vals = Object.values(daysObj);
-      for (let j = 0; j < vals.length; j += 1) {
-        const day = vals[j];
-        if (day && typeof day === 'object') {
-          const t = Number(day.total || 0);
-          if (Number.isFinite(t) && t > 0) total += t;
-        }
-      }
-      return total;
-    };
 
     // For missing parents, deterministically pick ONE sibling representative per forkParentId
     // to contribute full `days` (independent of input array order).
@@ -695,26 +835,52 @@
     // unsplit sibling covering the same parent history prevents double-counting without ever
     // letting a zero-call or shorter unsplit sibling drop a longer split sibling's history.
     const missingParentBest = new Map();
+    // For present parents whose local cache lags behind a forked child's inherited history,
+    // deterministically select ONE best split inherited representative per forkParentId.
+    const presentParentBestInherited = new Map();
     for (let i = 0; i < list.length; i++) {
       const rec = list[i];
       if (!rec || !rec.days) continue;
       const forkParentId = typeof rec.forkParentId === 'string' ? rec.forkParentId.trim() : '';
-      if (!forkParentId || presentIds.has(forkParentId)) continue;
+      if (!forkParentId) continue;
       const hasOwn = Boolean(rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays));
       const isUnsplit = !hasOwn;
-      const rawCalls = Number(rec.calls);
-      const totalCalls = Number.isFinite(rawCalls) && rawCalls > 0 ? rawCalls : usageDaysCalls(rec.days);
+      const totalCallsRec = usageRecordTotalCalls(rec);
       const totalTokensRec = usageDaysTokens(rec.days);
-      if (totalCalls <= 0 && totalTokensRec <= 0) continue;
-      const rawOwnCalls = Number(rec.ownCalls);
-      const ownCalls = hasOwn
-        ? (rec.ownCalls !== undefined && Number.isFinite(rawOwnCalls) && rawOwnCalls >= 0 ? rawOwnCalls : usageDaysCalls(rec.ownDays))
-        : 0;
-      const inheritedCalls = hasOwn ? Math.max(0, totalCalls - ownCalls) : totalCalls;
-      const ownTokensRec = hasOwn ? usageDaysTokens(rec.ownDays) : 0;
-      const inheritedTokens = hasOwn ? Math.max(0, totalTokensRec - ownTokensRec) : totalTokensRec;
+      if (totalCallsRec <= 0 && totalTokensRec <= 0) continue;
       const id = typeof rec.cascadeId === 'string' ? rec.cascadeId.trim() : '';
-      const cand = { idx: i, isUnsplit, inheritedCalls, inheritedTokens, totalCalls, id };
+
+      if (presentIds.has(forkParentId)) {
+        if (!isUnsplit) {
+          const cov = getForkInheritedCoverage(rec);
+          if (cov.inheritedCalls <= 0 && cov.inheritedTokens <= 0) continue;
+          const cand = {
+            inheritedDays: cov.inheritedDays,
+            inheritedCalls: cov.inheritedCalls,
+            inheritedTokens: cov.inheritedTokens,
+            totalCalls: totalCallsRec,
+            id,
+          };
+          const prev = presentParentBestInherited.get(forkParentId);
+          const better =
+            !prev ||
+            cand.inheritedCalls > prev.inheritedCalls ||
+            (cand.inheritedCalls === prev.inheritedCalls && (
+              cand.inheritedTokens > prev.inheritedTokens ||
+              (cand.inheritedTokens === prev.inheritedTokens && (
+                cand.totalCalls > prev.totalCalls ||
+                (cand.totalCalls === prev.totalCalls && cand.id < prev.id)
+              ))
+            ));
+          if (better) presentParentBestInherited.set(forkParentId, cand);
+        }
+        continue;
+      }
+
+      const cov = hasOwn ? getForkInheritedCoverage(rec) : null;
+      const inheritedCalls = cov ? cov.inheritedCalls : totalCallsRec;
+      const inheritedTokens = cov ? cov.inheritedTokens : totalTokensRec;
+      const cand = { idx: i, isUnsplit, inheritedCalls, inheritedTokens, totalCalls: totalCallsRec, id };
       const prev = missingParentBest.get(forkParentId);
       const better =
         !prev ||
@@ -732,17 +898,29 @@
       if (better) missingParentBest.set(forkParentId, cand);
     }
 
-    for (let i = 0; i < list.length; i++) {
-      const rec = list[i];
-      if (!rec || !rec.days) continue;
-      let recDays = rec.days;
-      const forkParentId = typeof rec.forkParentId === 'string' ? rec.forkParentId.trim() : '';
-      if (forkParentId && rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays)) {
-        const rep = missingParentBest.get(forkParentId);
-        if (presentIds.has(forkParentId) || (rep && rep.idx !== i)) {
-          recDays = rec.ownDays;
-        }
+    // For each present parent P:
+    // - If a split child's inherited history exceeds P's cached totals, upgrade P's
+    //   contributed days to bestSplit.inheritedDays (preserving P's session attribution
+    //   and avoiding stale fallback dates / cross-model clamping corruption).
+    // - Record P's effective full history (ancestors up through P) in effectiveParentFullDays
+    //   so any unsplit child of P subtracts P's effective full history instead of skipping P
+    //   or double-counting shared ancestor calls.
+    const parentReplaceDaysById = new Map();
+    const effectiveParentFullDays = new Map();
+    for (const [parentId, parentRec] of presentRecById.entries()) {
+      if (!parentRec || !parentRec.days) continue;
+      const parentCalls = usageRecordTotalCalls(parentRec);
+      const parentTokens = usageDaysTokens(parentRec.days);
+      const bestSplit = presentParentBestInherited.get(parentId) || null;
+      if (bestSplit && (parentCalls < bestSplit.inheritedCalls || parentTokens < bestSplit.inheritedTokens)) {
+        parentReplaceDaysById.set(parentId, bestSplit.inheritedDays);
+        effectiveParentFullDays.set(parentId, bestSplit.inheritedDays);
+      } else {
+        effectiveParentFullDays.set(parentId, parentRec.days);
       }
+    }
+
+    const accumulateDays = (recDays, sessionId, isSubagent) => {
       let countedSessionInRange = false;
       const dayKeys = Object.keys(recDays);
       for (let d = 0; d < dayKeys.length; d++) {
@@ -762,8 +940,8 @@
         if (!inRange(dk)) continue;
         if (dTotal > 0 || (day.calls || 0) > 0) {
           activeDaySet.add(dk);
-          if (!rec.subagent && !countedSessionInRange) {
-            sessionSet.add(rec.cascadeId || String(i));
+          if (!isSubagent && !countedSessionInRange) {
+            sessionSet.add(sessionId);
             countedSessionInRange = true;
           }
         }
@@ -796,10 +974,43 @@
             entry.cacheWrite += Number(mData.cacheWrite || 0);
             entry.tokens += Number(mData.total || 0);
             entry.calls += Number(mData.calls || 0);
-            if (!rec.subagent) entry.sessionsSet.add(rec.cascadeId || String(i));
+            if (!isSubagent) entry.sessionsSet.add(sessionId);
           }
         }
       }
+    };
+
+    for (let i = 0; i < list.length; i++) {
+      const rec = list[i];
+      if (!rec || !rec.days) continue;
+      const id = typeof rec.cascadeId === 'string' ? rec.cascadeId.trim() : '';
+      const forkParentId = typeof rec.forkParentId === 'string' ? rec.forkParentId.trim() : '';
+      const hasOwn = Boolean(rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays));
+      const replaceDays = id && presentRecById.get(id) === rec ? parentReplaceDaysById.get(id) : null;
+
+      // Step 1: Determine rec's effective full days (upgraded by replaceDays if rec is a lagging parent).
+      let recDays = replaceDays || rec.days;
+
+      // Step 2: Deduplicate rec against its parent (or missing-parent representative).
+      if (forkParentId) {
+        if (hasOwn) {
+          const rep = missingParentBest.get(forkParentId);
+          if (presentIds.has(forkParentId) || (rep && rep.idx !== i)) {
+            if (replaceDays) {
+              const ownCov = getForkInheritedCoverage(rec);
+              recDays = subtractUsageDays(replaceDays, ownCov.inheritedDays);
+            } else {
+              recDays = rec.ownDays;
+            }
+          }
+        } else if (presentIds.has(forkParentId)) {
+          const parentFullDays = effectiveParentFullDays.get(forkParentId);
+          if (parentFullDays) {
+            recDays = subtractUsageDays(recDays, parentFullDays);
+          }
+        }
+      }
+      accumulateDays(recDays, id || String(i), Boolean(rec.subagent));
     }
 
     let bestHour = 0;
@@ -2187,6 +2398,18 @@
       }
 
       if (buckets.length > 0) {
+        const isUnfinishedPlannerResponse = (st) => {
+          const pv = st?.step?.value;
+          if (!pv || typeof pv !== 'object') return true;
+          if (Array.isArray(pv.toolCalls) && pv.toolCalls.length > 0) return true;
+          const respText =
+            typeof pv.modifiedResponse === 'string' && pv.modifiedResponse.trim().length > 0
+              ? pv.modifiedResponse
+              : typeof pv.response === 'string'
+              ? pv.response
+              : '';
+          return respText.trim().length === 0;
+        };
         let prevCtx = sysTokens + toolsTokens;
         for (const b of buckets) {
           if (b.calls.length === 0) continue;
@@ -2200,6 +2423,7 @@
           let turnToolCalls = 0;
           let turnInProgress = false;
           let lastNonSysCase = '';
+          let lastNonSysStep = null;
           const endIdx = Math.min(steps.length, b.nextUserStepIdx);
           for (let sIdx = Math.max(0, b.userStepIdx); sIdx < endIdx; sIdx++) {
             const st = steps[sIdx];
@@ -2209,6 +2433,7 @@
             const sc = st?.step?.case;
             if (sc && sc !== 'systemMessage' && sc !== 'checkpoint') {
               lastNonSysCase = sc;
+              lastNonSysStep = st;
               if (sc !== 'plannerResponse') {
                 turnToolCalls++;
               }
@@ -2220,7 +2445,7 @@
             !hasUnconsumedTurn &&
             isRunning &&
             lastNonSysCase &&
-            lastNonSysCase !== 'plannerResponse'
+            (lastNonSysCase !== 'plannerResponse' || isUnfinishedPlannerResponse(lastNonSysStep))
           ) {
             turnInProgress = true;
           }
@@ -3231,6 +3456,9 @@
     compareUsageRecordFreshness,
     isUsageRecordFresher,
     getForkParentId,
+    getForkInheritedCoverage,
+    getLaggingForkParentDeficits,
+    findLaggingForkParents,
     normalizeAgentStateToTrajectory,
     analyzeTrajectoryForUsage,
     homeHeatGrid,

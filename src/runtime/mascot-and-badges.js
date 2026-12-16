@@ -1023,6 +1023,7 @@
       const item = {
         host,
         resp,
+        resps: [resp],
         fiberInfo,
         domTurnGroup: hasDomUserSteps && domTurnGroupByResp.has(resp) ? domTurnGroupByResp.get(resp) : -1,
       };
@@ -1033,6 +1034,7 @@
           const existing = mainByContainer.get(containerRef);
           existing.host = host;
           existing.resp = resp;
+          existing.resps.push(resp);
           existing.fiberInfo = mergeFiberInfo(existing.fiberInfo, fiberInfo);
           continue;
         }
@@ -1040,6 +1042,7 @@
           const existing = mainByDomGroup.get(item.domTurnGroup);
           existing.host = host;
           existing.resp = resp;
+          existing.resps.push(resp);
           existing.fiberInfo = mergeFiberInfo(existing.fiberInfo, fiberInfo);
           if (containerRef) mainByContainer.set(containerRef, existing);
           continue;
@@ -1053,6 +1056,7 @@
           const existing = otherByContainer.get(containerRef);
           existing.host = host;
           existing.resp = resp;
+          existing.resps.push(resp);
           existing.fiberInfo = mergeFiberInfo(existing.fiberInfo, fiberInfo);
           continue;
         }
@@ -1192,9 +1196,46 @@
     const convoRunning = Boolean(
       data.isRunning || data.isThinking || getDomConvoSignal(data.cascadeId).domRunning
     );
+    const hasLocalInProgressDom = (resp) => {
+      if (!resp || resp.isConnected === false) return false;
+      const isOwnedIndicator = (el) => {
+        if (!el || isNodeHiddenForDots(el) || runtime.isOwnPluginNode(el)) return false;
+        if (typeof el.closest === 'function') {
+          const ownerResp = el.closest('[data-testid="agent-response"]');
+          if (ownerResp && ownerResp !== resp) return false;
+        }
+        return true;
+      };
+      if (typeof resp.querySelectorAll === 'function') {
+        const shimmers = resp.querySelectorAll('.animate-shimmer-text');
+        for (let i = 0; i < shimmers.length; i += 1) {
+          if (isOwnedIndicator(shimmers[i]) && !isInsideForbiddenDotsAncestor(shimmers[i])) return true;
+        }
+        const loadings = resp.querySelectorAll('[data-testid="agent-loading"]');
+        for (let i = 0; i < loadings.length; i += 1) {
+          if (isOwnedIndicator(loadings[i]) && !isInsideForbiddenDotsAncestor(loadings[i])) return true;
+        }
+        return false;
+      }
+      const shimmer = resp.querySelector?.('.animate-shimmer-text');
+      if (shimmer && isOwnedIndicator(shimmer) && !isInsideForbiddenDotsAncestor(shimmer)) return true;
+      const loading = resp.querySelector?.('[data-testid="agent-loading"]');
+      if (loading && isOwnedIndicator(loading) && !isInsideForbiddenDotsAncestor(loading)) return true;
+      return false;
+    };
     const isTargetInProgress = (target) => {
       const fi = target?.fiberInfo;
-      return Boolean(fi?.hasRunningStep || fi?.isEmptySteps);
+      if (fi?.hasRunningStep || fi?.isEmptySteps) return true;
+      const resps =
+        Array.isArray(target?.resps) && target.resps.length > 0
+          ? target.resps
+          : target?.resp
+          ? [target.resp]
+          : [];
+      for (let i = 0; i < resps.length; i += 1) {
+        if (hasLocalInProgressDom(resps[i])) return true;
+      }
+      return false;
     };
 
     const hasIndexedTurns = turns.some((td) => td.userStepIdx >= 0);

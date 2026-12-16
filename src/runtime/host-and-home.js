@@ -937,6 +937,11 @@
   const manualFailedUsage = new Map(); // id -> { version, retryAt }; suppresses ghost/unreadable manual failures during cooldown
   const UNSPLIT_FORK_MAX_RETRIES = 2;
   const unsplitForkRetries = new Map(); // cascadeId -> { lastModifiedSec, attempts }; bounded by active summaries/records
+  const LAGGING_PARENT_MAX_RETRIES = 1;
+  const laggingParentRetries = new Map(); // parentId -> { key: `${homeVersion}|${deficitKey}`, attempts }; bounded by active summaries/records
+  let cachedLaggingRevision = -1;
+  let cachedLaggingSize = -1;
+  let cachedLaggingDeficits = new Map();
   let homeVisitUsed = 0;
   let homeVisitScanned = 0;
   let homeVisitEpoch = 0;
@@ -1011,6 +1016,10 @@
       removedUsageIds.clear();
       repairedCloudIds.clear();
       unsplitForkRetries.clear();
+      laggingParentRetries.clear();
+      cachedLaggingRevision = -1;
+      cachedLaggingSize = -1;
+      cachedLaggingDeficits = new Map();
       usageCacheDirty = false;
     }
   }
@@ -1210,6 +1219,7 @@
             usageRecords.delete(id);
             deletedFlagMutations.delete(id);
             unsplitForkRetries.delete(id);
+            laggingParentRetries.delete(id);
             tombstoneEvictedIds.add(id);
             imported = true;
           }
@@ -1518,6 +1528,56 @@
     if (nextAttempts >= UNSPLIT_FORK_MAX_RETRIES) manualFailedRevision++;
   }
 
+  function getLaggingParentDeficits() {
+    if (cachedLaggingRevision === usageRevision && cachedLaggingSize === usageRecords.size) {
+      return cachedLaggingDeficits;
+    }
+    cachedLaggingRevision = usageRevision;
+    cachedLaggingSize = usageRecords.size;
+    cachedLaggingDeficits =
+      typeof usageCore?.getLaggingForkParentDeficits === 'function'
+        ? usageCore.getLaggingForkParentDeficits(Array.from(usageRecords.values()))
+        : new Map();
+    return cachedLaggingDeficits;
+  }
+
+  function getLaggingParentAttempts(id, retryKey) {
+    const entry = laggingParentRetries.get(id);
+    if (!entry) return 0;
+    if (entry.key !== retryKey) {
+      laggingParentRetries.delete(id);
+      return 0;
+    }
+    return entry.attempts;
+  }
+
+  function isLaggingParentNeedingRefresh(id, sum) {
+    if (!sum) return false;
+    const info = getLaggingParentDeficits().get(id);
+    if (!info) return false;
+    const retryKey = `${homeUsageVersion(id, sum)}|${info.deficitKey}`;
+    return getLaggingParentAttempts(id, retryKey) < LAGGING_PARENT_MAX_RETRIES;
+  }
+
+  function noteLaggingParentAttempt(id, sum, priorInfo) {
+    if (!priorInfo) return;
+    if (!getLaggingParentDeficits().has(id)) {
+      if (laggingParentRetries.delete(id)) manualFailedRevision++;
+      return;
+    }
+    const retryKey = `${homeUsageVersion(id, sum)}|${priorInfo.deficitKey}`;
+    const prev = laggingParentRetries.get(id);
+    const nextAttempts = prev && prev.key === retryKey ? prev.attempts + 1 : 1;
+    laggingParentRetries.set(id, { key: retryKey, attempts: nextAttempts });
+    if (nextAttempts >= LAGGING_PARENT_MAX_RETRIES) manualFailedRevision++;
+  }
+
+  function isUnsplitForkNeedingSplit(id, sum) {
+    if (!sum || !summaryForkParentId(sum, id)) return false;
+    const rec = usageRecords.get(id);
+    return Boolean(!rec || !hasForkOwnDays(rec));
+  }
+
   function isCurrentUsage(id, sum) {
     const rec = usageRecords.get(id);
     if (!rec) return false;
@@ -1528,6 +1588,7 @@
         return false;
       }
     }
+    if (isLaggingParentNeedingRefresh(id, sum)) return false;
     if (rec.homeVersion != null) return rec.homeVersion === homeUsageVersion(id, sum);
     return rec.lastModifiedSec === Math.floor(timeSec(sum.lastModifiedTime)) &&
       (isCloudUsage(id, sum) || (rec.summaryStepCount ?? rec.stepCount) === Number(sum.stepCount || 0));
@@ -1636,6 +1697,7 @@
       dirtyUsageIds.delete(id);
       deletedFlagMutations.delete(id);
       unsplitForkRetries.delete(id);
+      laggingParentRetries.delete(id);
       removedUsageIds.set(id, { lastModifiedSec, calls });
     }
   }
@@ -1889,6 +1951,9 @@
     for (const id of unsplitForkRetries.keys()) {
       if (!presentIds.has(id)) unsplitForkRetries.delete(id);
     }
+    for (const id of laggingParentRetries.keys()) {
+      if (!presentIds.has(id)) laggingParentRetries.delete(id);
+    }
     const hasCompleteLocalInventory = !hasUsageBridge() || Boolean(
       localFilesLoaded &&
       localFilesComplete &&
@@ -1981,11 +2046,45 @@
     const passiveCanContinue = () => !runtime.destroyed && !document.hidden &&
       runtime.cfg.homeLayout === 'studio' && visit === homeVisitEpoch && (!home || home.isConnected);
     try {
-      // Newest first, finite work on each visit. Do not drain an entire account in
-      // batches; only a new visit or an explicit forced refresh opens a fresh budget.
-      staleEntries.sort((a, b) => b[2] - a[2]);
+      const queuedIds = new Set(staleEntries.map((e) => e[0]));
+      const refreshPriority = (id, laggingDeficits) => {
+        if (laggingDeficits.has(id)) return 2;
+        const sum = currentHomeSummary(h.store, id);
+        if (isUnsplitForkNeedingSplit(id, sum)) return 1;
+        return 0;
+      };
+      const prioritizeStaleEntries = (list, startIdx, timeIdx) => {
+        const laggingDeficits = getLaggingParentDeficits();
+        if (startIdx > 0 && laggingDeficits.size > 0) {
+          for (const pid of laggingDeficits.keys()) {
+            if (queuedIds.has(pid)) continue;
+            const current = currentHomeSummary(h.store, pid);
+            if (!current || current.annotations?.archived || !isUnsyncedUsage(pid, current)) continue;
+            const ver = homeUsageVersion(pid, current);
+            const deferred = deferredUsage.get(pid);
+            if (force || deferred?.version !== ver || Date.now() >= deferred.retryAt) {
+              list.push([pid, ver, timeSec(current.lastModifiedTime)]);
+              queuedIds.add(pid);
+            }
+          }
+        }
+        const tail = startIdx > 0 ? list.slice(startIdx) : list;
+        tail.sort((a, b) => {
+          const aPri = refreshPriority(a[0], laggingDeficits);
+          const bPri = refreshPriority(b[0], laggingDeficits);
+          if (aPri !== bPri) return bPri - aPri;
+          return b[timeIdx] - a[timeIdx];
+        });
+        if (startIdx > 0) {
+          for (let k = 0; k < tail.length; k += 1) list[startIdx + k] = tail[k];
+        }
+      };
+      // Prioritize lagging fork parents and unsplit fork children ahead of newer unrelated
+      // conversations, then newest first, within the finite per-visit budget.
+      prioritizeStaleEntries(staleEntries, 0, 2);
       for (let i = 0; i < staleEntries.length && homeVisitUsed < HOME_VISIT_BUDGET &&
           homeVisitScanned < HOME_VISIT_SCAN_CAP && !historySync && passiveCanContinue();) {
+        if (i > 0) prioritizeStaleEntries(staleEntries, i, 2);
         const batch = [];
         const limit = Math.min(HOME_BATCH_SIZE, HOME_VISIT_BUDGET - homeVisitUsed);
         while (i < staleEntries.length && batch.length < limit && homeVisitScanned < HOME_VISIT_SCAN_CAP) {
@@ -2039,6 +2138,7 @@
 
   async function updateHomeUsage(id, sum, h, plan, canContinue = () => !runtime.destroyed, manual = false) {
     const previous = usageRecords.get(id);
+    const priorLaggingInfo = getLaggingParentDeficits().get(id) || null;
     const isCurrent = () => {
       if (!canContinue() || usageRecords.get(id) !== previous) return false;
       const current = currentHomeSummary(h.store, id);
@@ -2049,11 +2149,13 @@
       if (!isCurrent()) return;
       if (recordUsage(id, rec, sum)) {
         noteUnsplitForkAttempt(id, sum, rec);
+        noteLaggingParentAttempt(id, sum, priorLaggingInfo);
         return;
       }
     } catch {
       if (!isCurrent()) return;
     }
+    noteLaggingParentAttempt(id, sum, priorLaggingInfo);
     const version = homeUsageVersion(id, sum);
     const retryAt = Date.now() + 300000;
     if (manual) {
@@ -2117,7 +2219,19 @@
         const sum = unwrapHomeSummary(raw);
         if (isManualSyncEligible(id, sum, now)) work.push([id, timeSec(sum.lastModifiedTime)]);
       }
-      work.sort((a, b) => b[1] - a[1]);
+      const laggingDeficits = getLaggingParentDeficits();
+      const manualPriority = (id) => {
+        if (laggingDeficits.has(id)) return 2;
+        const sum = currentHomeSummary(h.store, id);
+        if (isUnsplitForkNeedingSplit(id, sum)) return 1;
+        return 0;
+      };
+      work.sort((a, b) => {
+        const aPri = manualPriority(a[0]);
+        const bPri = manualPriority(b[0]);
+        if (aPri !== bPri) return bPri - aPri;
+        return b[1] - a[1];
+      });
       job.total = work.length;
       let dirtySinceSave = 0;
       let lastSaveAt = Date.now();
