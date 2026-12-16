@@ -986,29 +986,28 @@
       const id = typeof rec.cascadeId === 'string' ? rec.cascadeId.trim() : '';
       const forkParentId = typeof rec.forkParentId === 'string' ? rec.forkParentId.trim() : '';
       const hasOwn = Boolean(rec.ownDays && typeof rec.ownDays === 'object' && !Array.isArray(rec.ownDays));
-      let useOwn = false;
-      let recDays = rec.days;
+      const replaceDays = id && presentRecById.get(id) === rec ? parentReplaceDaysById.get(id) : null;
+
+      // Step 1: Determine rec's effective full days (upgraded by replaceDays if rec is a lagging parent).
+      let recDays = replaceDays || rec.days;
+
+      // Step 2: Deduplicate rec against its parent (or missing-parent representative).
       if (forkParentId) {
         if (hasOwn) {
           const rep = missingParentBest.get(forkParentId);
           if (presentIds.has(forkParentId) || (rep && rep.idx !== i)) {
-            recDays = rec.ownDays;
-            useOwn = true;
+            if (replaceDays) {
+              const ownCov = getForkInheritedCoverage(rec);
+              recDays = subtractUsageDays(replaceDays, ownCov.inheritedDays);
+            } else {
+              recDays = rec.ownDays;
+            }
           }
         } else if (presentIds.has(forkParentId)) {
           const parentFullDays = effectiveParentFullDays.get(forkParentId);
           if (parentFullDays) {
-            recDays = subtractUsageDays(rec.days, parentFullDays);
+            recDays = subtractUsageDays(recDays, parentFullDays);
           }
-        }
-      }
-      const replaceDays = id && presentRecById.get(id) === rec ? parentReplaceDaysById.get(id) : null;
-      if (replaceDays) {
-        if (useOwn && hasOwn) {
-          const ownCov = getForkInheritedCoverage(rec);
-          recDays = subtractUsageDays(replaceDays, ownCov.inheritedDays);
-        } else {
-          recDays = replaceDays;
         }
       }
       accumulateDays(recDays, id || String(i), Boolean(rec.subagent));

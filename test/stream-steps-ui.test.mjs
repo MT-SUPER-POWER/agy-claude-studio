@@ -1150,6 +1150,9 @@ test('systemMessage background-task finished rows get monochrome step icons whil
   assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Task completed with exit code 1', blocks: [] }), text: 'Task completed with exit code 1' }), null);
   assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Task completed with exit code 0', blocks: [] }), text: 'Task completed with exit code 0' }), 'agent');
   assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Running tests finished', blocks: [] }), text: 'Running tests finished' }), 'agent');
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: '任务已完成，退出码 1', blocks: [] }), text: '任务已完成，退出码 1' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: '任務已完成，退出碼：2', blocks: [] }), text: '任務已完成，退出碼：2' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: '任务已完成，退出码 0', blocks: [] }), text: '任务已完成，退出码 0' }), 'agent');
 
   // Worked-for / tool-group counters must still exclude systemMessage from tool counts
   assert.equal(core.isVisibleToolStep(termTaskStep), false);

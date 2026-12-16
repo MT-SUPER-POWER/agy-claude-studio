@@ -2735,6 +2735,48 @@ test('Astra P2-03: aggregateUsageRollup recovers uncovered inherited delta when 
     assert.equal(heat['2026-12-15'], 90);
   }
 
+  // Scenario 5 (Astra P1-01b): Multi-level A(10) -> B(unsplit 60, lagging!) -> C(split inherited 130, own 40)
+  // Must upgrade B to C.inherited (130) FIRST and THEN subtract A (10) -> B contributes 120, total = 170 / 4 calls / 3 sessions in all 6 orders.
+  const s5ParentA = { cascadeId: 's5-A', calls: 1, days: { '2026-12-08': mkDayBucket(1, 10) } };
+  const s5UnsplitB = {
+    cascadeId: 's5-B',
+    forkParentId: 's5-A',
+    calls: 2,
+    days: {
+      '2026-12-08': mkDayBucket(1, 10),
+      '2026-12-09': mkDayBucket(1, 50),
+    },
+  };
+  const s5SplitC = {
+    cascadeId: 's5-C',
+    forkParentId: 's5-B',
+    calls: 4,
+    ownCalls: 1,
+    days: {
+      '2026-12-08': mkDayBucket(1, 10),
+      '2026-12-09': mkDayBucket(2, 120),
+      '2026-12-10': mkDayBucket(1, 40),
+    },
+    ownDays: { '2026-12-10': mkDayBucket(1, 40) },
+  };
+  for (const perm of perms3([s5ParentA, s5UnsplitB, s5SplitC])) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, now);
+    assert.equal(agg.tokens, 170, 'P1-01b: intermediate unsplit B must subtract A AFTER lagging-parent upgrade');
+    assert.equal(agg.calls, 4);
+    assert.equal(agg.sessions, 3);
+    assert.equal(agg.models[0].sessions, 3);
+  }
+
+  // Conservative non-double-counting bound for same-day legacy unsplit fork when parent also had same-day post-fork calls
+  // (prioritized for split refresh in host-and-home.js to obtain exact ownDays):
+  // Parent A: Dec15 = 10 (pre-fork) + 200 (post-fork) = 210 (2 calls); Legacy unsplit C: Dec15 = 10 (pre-fork) + 40 (own) = 50 (2 calls).
+  // Day-level subtraction conservatively clamps C's Dec15 contribution to 0 (never double-counts A's 10 or inflates above 210+50).
+  const sameDayParent = { cascadeId: 'sd-A', calls: 2, days: { '2026-12-15': mkDayBucket(2, 210, 'Neon') } };
+  const sameDayUnsplit = { cascadeId: 'sd-C', forkParentId: 'sd-A', calls: 2, days: { '2026-12-15': mkDayBucket(2, 50, 'Neon') } };
+  const sdAgg = usageCore.aggregateUsageRollup([sameDayParent, sameDayUnsplit], 'all', 0.0, true, dec16Now);
+  assert.equal(sdAgg.tokens, 210, 'Same-day legacy unsplit subtraction never double-counts parent');
+  assert.equal(sdAgg.calls, 2);
+
   // Astra P1-02: Cross-day timestamp fallback mismatch on lagging parent A.
   // Parent A cached 10 tokens on fallback Dec 16; Child B inherited accurate Dec 1 (10) + Dec 2 (100) and own Dec 15 (50).
   const parentFallbackDec16 = {
