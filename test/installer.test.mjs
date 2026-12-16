@@ -415,10 +415,15 @@ test('Windows C# sources define native plugin installer contract and stay strict
   assert.ok(csSetup.includes('nNumberOfLinks'));
   assert.ok(csSetup.includes('MoveFileExW'), 'Program.cs must swap directory entries via MoveFileExW');
   assert.ok(csSetup.includes('MOVEFILE_REPLACE_EXISTING'));
+  assert.ok(csSetup.includes('OpenPinnedDirectoryHandle'), 'Program.cs must pin parent directory handles without FILE_SHARE_DELETE');
+  assert.ok(csSetup.includes('EnsureSubdirectoryTreeSafe'), 'Program.cs must verify ancestor directories before creating subdirs');
+  assert.ok(csSetup.includes('StopLegacyStandaloneProcesses'), 'Program.cs must separate legacy process stop from post-deploy deletion');
   assert.ok(csSetup.includes('StageArchiveStream'));
   assert.ok(csSetup.includes('ValidateStagedPayload'));
   assert.ok(csSetup.includes('DeployStagedPayload'));
   assert.ok(csSetup.includes('DeployFileAtomically'));
+  assert.ok(csSetup.includes('OpsManifestFileName'), 'Program.cs must track bundled scripts/ops hashes in .ops-manifest.json');
+  assert.ok(csSetup.includes('rollbackIncomplete'), 'Program.cs must preserve backupDir if rollback is incomplete');
   assert.ok(csSetup.includes('FileMode.CreateNew'), 'Atomic deployment must write unique temp files with FileMode.CreateNew');
   assert.equal(
     csSetup.includes('new FileStream(destPath, FileMode.Create'),
@@ -1306,7 +1311,7 @@ test(
         $ErrorActionPreference = 'Stop'
         $setup = [Reflection.Assembly]::LoadFrom($env:AGY_TEST_SETUP)
         $core = $setup.GetType('AgyClaudeStudio.Installer.InstallerCore', $true)
-        $deploy = $core.GetMethod('ExtractAndDeployArchiveStream', [Reflection.BindingFlags]'Static, NonPublic')
+        $deploy = $core.GetMethod('ExtractAndDeployArchiveStream', [Reflection.BindingFlags]'Static, NonPublic', $null, @([IO.Stream], [string]), $null)
 
         function Invoke-ZipExpectFail([string]$zipPath, [string]$expectedSubstr) {
           $fs = [IO.File]::OpenRead($zipPath)
@@ -1357,9 +1362,21 @@ test(
       assert.equal(fs.readFileSync(editedBundledOpsPath, 'utf8'), '// user-edited bundled ops script\n');
       assertNoTempArtifacts();
 
-      // 4) Mid-deploy rollback test: mark plugin.json (first archive entry) with a v1 sentinel and
-      //    exclusively lock src/ui-runtime.js (later entry) while upgrading v1 -> v2.
-      //    plugin.json gets replaced mid-deploy and MUST roll back to its exact v1 sentinel!
+      // 4) Mid-deploy rollback test + P1-2 legacy preservation on deploy failure:
+      //    Seed legacy standalone dirs, mark plugin.json (first archive entry) with a v1 sentinel,
+      //    and exclusively lock src/ui-runtime.js (later entry) while upgrading v1 -> v2.
+      //    plugin.json gets replaced mid-deploy and MUST roll back to its exact v1 sentinel,
+      //    AND legacy standalone dirs MUST remain intact until deploy succeeds!
+      const localAppData = path.join(testSysRoot, 'LocalAppData');
+      const legacyStudioDir = path.join(localAppData, 'agy-claude-studio');
+      const legacyStyleDir = path.join(localAppData, 'agy-claude-style');
+      const legacyStudioMarker = path.join(legacyStudioDir, 'legacy-keep.txt');
+      const legacyStyleMarker = path.join(legacyStyleDir, 'legacy-style-keep.txt');
+      fs.mkdirSync(legacyStudioDir, { recursive: true });
+      fs.mkdirSync(legacyStyleDir, { recursive: true });
+      fs.writeFileSync(legacyStudioMarker, 'must-survive-failed-deploy', 'utf8');
+      fs.writeFileSync(legacyStyleMarker, 'must-survive-failed-deploy-style', 'utf8');
+
       const pluginJsonPath = path.join(installDir, 'plugin.json');
       const v1PluginJson = JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8'));
       v1PluginJson.version = '8.7.6-v1.0-sentinel';
@@ -1403,7 +1420,8 @@ test(
       );
       const resMidFail = JSON.parse(fs.readFileSync(outMidFail, 'utf8'));
       assert.equal(resMidFail.ok, false);
-      // Verify rollback restored already-deployed plugin.json & preserved manifest.json and scripts/ops/*
+      // Verify rollback restored already-deployed plugin.json, preserved manifest.json & scripts/ops/*,
+      // AND kept legacy standalone directories intact (P1-2)!
       assert.equal(
         JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8')).version,
         '8.7.6-v1.0-sentinel',
@@ -1414,6 +1432,8 @@ test(
         '8.7.6-v1.0',
         'Mid-deploy failure must leave manifest.json at v1'
       );
+      assert.equal(fs.readFileSync(legacyStudioMarker, 'utf8'), 'must-survive-failed-deploy', 'Legacy studio dir must stay intact when deploy fails');
+      assert.equal(fs.readFileSync(legacyStyleMarker, 'utf8'), 'must-survive-failed-deploy-style', 'Legacy style dir must stay intact when deploy fails');
       assert.equal(fs.readFileSync(customOpsPath, 'utf8'), '// user-only custom ops script\nexport const custom = 42;\n');
       assert.equal(fs.readFileSync(editedBundledOpsPath, 'utf8'), '// user-edited bundled ops script\n');
       assertNoTempArtifacts();
@@ -1426,7 +1446,7 @@ test(
       });
       fileLockProc = null;
 
-      // 5) Clean staged upgrade v1 -> v2 succeeds and preserves scripts/ops/*
+      // 5) Clean staged upgrade v1 -> v2 succeeds, cleans legacy dirs AFTER deploy, and preserves scripts/ops/*
       const outV2 = path.join(workDir, 'out-v2.json');
       await runExe(
         installerV2,
@@ -1436,9 +1456,182 @@ test(
       );
       assert.equal(JSON.parse(fs.readFileSync(outV2, 'utf8')).ok, true);
       assert.equal(JSON.parse(fs.readFileSync(path.join(installDir, 'manifest.json'), 'utf8')).version, '8.7.6-v2.0');
+      assert.equal(fs.existsSync(legacyStudioDir), false, 'Legacy studio dir should be cleaned after deploy succeeds');
+      assert.equal(fs.existsSync(legacyStyleDir), false, 'Legacy style dir should be cleaned after deploy succeeds');
       assert.equal(fs.readFileSync(customOpsPath, 'utf8'), '// user-only custom ops script\nexport const custom = 42;\n');
       assert.equal(fs.readFileSync(editedBundledOpsPath, 'utf8'), '// user-edited bundled ops script\n');
       assertNoTempArtifacts();
+
+      // 6) P2-4 + P1-1 + P2-7 compiled-assembly regression probes:
+      //    (a) Untouched bundled scripts/ops/* upgrades v1 -> v2 while user-edited & user-created scripts stay preserved.
+      //    (b) Secondary rollback failure preserves backupDir and reports its exact path in thrown error.
+      //    (c) Failed fresh install removes newly created empty root and nested parent directories.
+      const opsInstallDir = path.join(workDir, 'ops-upgrade-test');
+      const v1OpsZip = path.join(workDir, 'ops-v1.zip');
+      const v2OpsZip = path.join(workDir, 'ops-v2.zip');
+      const makeCoreEntries = (ver, untouchedOpsBody, editedOpsBody) => [
+        { name: 'plugin.json', data: Buffer.from(JSON.stringify({ name: 'agy-claude-studio', version: ver }), 'utf8') },
+        { name: 'src/cdp.js', data: Buffer.from(`// cdp ${ver}\n`, 'utf8') },
+        { name: 'src/ui-runtime.js', data: Buffer.from(`// ui-runtime ${ver}\n`, 'utf8') },
+        { name: 'src/style.css', data: Buffer.from(`/* style ${ver} */\n`, 'utf8') },
+        { name: 'sidecars/studio/main.mjs', data: Buffer.from(`// sidecar ${ver}\n`, 'utf8') },
+        { name: 'scripts/ops/bundled-untouched.mjs', data: Buffer.from(untouchedOpsBody, 'utf8') },
+        { name: 'scripts/ops/bundled-edited.mjs', data: Buffer.from(editedOpsBody, 'utf8') },
+        { name: 'manifest.json', data: Buffer.from(JSON.stringify({ version: ver }), 'utf8') },
+      ];
+      fs.writeFileSync(v1OpsZip, buildZip(makeCoreEntries('1.0.0', '// v1-untouched-bundled\n', '// v1-editable-bundled\n')));
+      fs.writeFileSync(v2OpsZip, buildZip(makeCoreEntries('2.0.0', '// v2-upgraded-bundled\n', '// v2-must-not-overwrite-edited\n')));
+
+      const freshFailRoot = path.join(workDir, 'fresh-rollback-root');
+      const freshFailTarget = path.join(freshFailRoot, 'nested', 'agy-claude-studio');
+      const rollbackPreserveReport = path.join(workDir, 'rollback-preserve-report.json');
+
+      const hardeningProbe = `
+        $ErrorActionPreference = 'Stop'
+        $setup = [Reflection.Assembly]::LoadFrom($env:AGY_TEST_SETUP)
+        $core = $setup.GetType('AgyClaudeStudio.Installer.InstallerCore', $true)
+        $bf = [Reflection.BindingFlags]'Static, NonPublic'
+        $deploy2 = $core.GetMethod('ExtractAndDeployArchiveStream', $bf, $null, @([IO.Stream], [string]), $null)
+        $deploy3 = $core.GetMethod('ExtractAndDeployArchiveStream', $bf, $null, @([IO.Stream], [string], [Action[string]]), $null)
+
+        # (a) P2-4: v1 install -> user edits bundled-edited.mjs & adds user-custom.mjs -> v2 upgrade
+        $s1 = [IO.File]::OpenRead($env:AGY_V1_OPS_ZIP)
+        try { [void]$deploy2.Invoke($null, @($s1, $env:AGY_OPS_DIR)) } finally { $s1.Dispose() }
+
+        $editedPath = Join-Path $env:AGY_OPS_DIR 'scripts\\ops\\bundled-edited.mjs'
+        $customPath = Join-Path $env:AGY_OPS_DIR 'scripts\\ops\\user-custom.mjs'
+        [IO.File]::WriteAllText($editedPath, "// user-modified-content\`n")
+        [IO.File]::WriteAllText($customPath, "// user-created-script\`n")
+
+        $s2 = [IO.File]::OpenRead($env:AGY_V2_OPS_ZIP)
+        try { [void]$deploy2.Invoke($null, @($s2, $env:AGY_OPS_DIR)) } finally { $s2.Dispose() }
+
+        # (b) P1-1: Deploy failure + secondary rollback failure preserves backupDir and reports its path
+        $uiPath = Join-Path $env:AGY_OPS_DIR 'src\\ui-runtime.js'
+        $pluginPath = Join-Path $env:AGY_OPS_DIR 'plugin.json'
+        $lockUi = [IO.File]::Open($uiPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $script:lockPlugin = $null
+        $script:capturedBackupDir = ''
+        $rbErrorMsg = ''
+        try {
+          $hook = [Action[string]]{
+            param([string]$bakDir)
+            $script:capturedBackupDir = $bakDir
+            $script:lockPlugin = [IO.File]::Open($pluginPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+          }
+          $s3 = [IO.File]::OpenRead($env:AGY_V1_OPS_ZIP)
+          try {
+            $caught = $false
+            try {
+              [void]$deploy3.Invoke($null, @($s3, $env:AGY_OPS_DIR, $hook))
+            } catch {
+              $caught = $true
+              $ex = $_.Exception
+              while ($null -ne $ex.InnerException -and $ex -is [Reflection.TargetInvocationException]) { $ex = $ex.InnerException }
+              $rbErrorMsg = [string]$ex.Message
+            }
+            if (-not $caught) { throw 'Expected deploy + rollback failure to throw' }
+          } finally {
+            $s3.Dispose()
+          }
+        } finally {
+          if ($null -ne $script:lockPlugin) { $script:lockPlugin.Dispose() }
+          $lockUi.Dispose()
+        }
+
+        # (c) P2-7: Failed fresh install cleans newly created empty root & parent directories
+        $stageDir = Join-Path ([IO.Path]::GetTempPath()) ('agy-cs-fresh-fail-stage-' + [Guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($stageDir)
+        try {
+          $entryType = $core.GetNestedType('StagedPayloadEntry', [Reflection.BindingFlags]'NonPublic')
+          $listType = [System.Collections.Generic.List\`1].MakeGenericType(@($entryType))
+          $entries = [Activator]::CreateInstance($listType)
+
+          $goodStageFile = Join-Path $stageDir 'plugin.json'
+          [IO.File]::WriteAllText($goodStageFile, '{"name":"agy-claude-studio","version":"1.0.0"}')
+          $e1 = [Activator]::CreateInstance($entryType)
+          $entryType.GetField('RelPath').SetValue($e1, 'plugin.json')
+          $entryType.GetField('StagedPath').SetValue($e1, $goodStageFile)
+          [void]$entries.Add($e1)
+
+          $e2 = [Activator]::CreateInstance($entryType)
+          $entryType.GetField('RelPath').SetValue($e2, 'src\\missing.js')
+          $entryType.GetField('StagedPath').SetValue($e2, (Join-Path $stageDir 'does-not-exist.js'))
+          [void]$entries.Add($e2)
+
+          $deployStaged = $core.GetMethod('DeployStagedPayload', $bf)
+          $invokeArgs = [object[]]@($stageDir, $entries, $env:AGY_FRESH_FAIL_TARGET, $false, $null)
+          $freshCaught = $false
+          try {
+            [void]$deployStaged.Invoke($null, $invokeArgs)
+          } catch {
+            $freshCaught = $true
+          }
+          if (-not $freshCaught) { throw 'Expected fresh install deploy failure' }
+        } finally {
+          if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+
+        [pscustomobject]@{
+          backupDir = $script:capturedBackupDir
+          backupExists = [bool]($script:capturedBackupDir -and (Test-Path -LiteralPath $script:capturedBackupDir))
+          backupFileCount = if ($script:capturedBackupDir -and (Test-Path -LiteralPath $script:capturedBackupDir)) { @(Get-ChildItem -LiteralPath $script:capturedBackupDir -File).Count } else { 0 }
+          errorMessage = $rbErrorMsg
+        } | ConvertTo-Json -Compress | Set-Content -LiteralPath $env:AGY_RB_REPORT -Encoding UTF8
+      `;
+
+      execFileSync(
+        powershell,
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(hardeningProbe, 'utf16le').toString('base64')],
+        {
+          windowsHide: true,
+          timeout: 20000,
+          env: {
+            ...process.env,
+            AGY_TEST_SETUP: installerV2,
+            AGY_V1_OPS_ZIP: v1OpsZip,
+            AGY_V2_OPS_ZIP: v2OpsZip,
+            AGY_OPS_DIR: opsInstallDir,
+            AGY_FRESH_FAIL_TARGET: freshFailTarget,
+            AGY_RB_REPORT: rollbackPreserveReport,
+          },
+        }
+      );
+
+      // Verify (a) P2-4
+      assert.equal(
+        fs.readFileSync(path.join(opsInstallDir, 'scripts', 'ops', 'bundled-untouched.mjs'), 'utf8'),
+        '// v2-upgraded-bundled\n',
+        'Untouched bundled ops script must upgrade cleanly from v1 -> v2'
+      );
+      assert.equal(
+        fs.readFileSync(path.join(opsInstallDir, 'scripts', 'ops', 'bundled-edited.mjs'), 'utf8'),
+        '// user-modified-content\n',
+        'User-modified bundled ops script must be preserved'
+      );
+      assert.equal(
+        fs.readFileSync(path.join(opsInstallDir, 'scripts', 'ops', 'user-custom.mjs'), 'utf8'),
+        '// user-created-script\n',
+        'User-created ops script must be preserved'
+      );
+
+      // Verify (b) P1-1
+      const rbReport = JSON.parse(fs.readFileSync(rollbackPreserveReport, 'utf8').replace(/^\uFEFF/, ''));
+      assert.ok(rbReport.backupDir, 'backupDir should be captured');
+      assert.equal(rbReport.backupExists, true, 'Incomplete rollback MUST preserve backupDir on disk');
+      assert.ok(rbReport.backupFileCount >= 1, 'Preserved backupDir must still contain original backup file(s)');
+      assert.ok(
+        rbReport.errorMessage.includes(rbReport.backupDir),
+        `Rollback failure error must report preserved backupDir path: ${rbReport.errorMessage}`
+      );
+      assert.ok(
+        rbReport.errorMessage.toLowerCase().includes('plugin.json'),
+        `Rollback failure error must list failed file: ${rbReport.errorMessage}`
+      );
+
+      // Verify (c) P2-7
+      assert.equal(fs.existsSync(freshFailTarget), false, 'Failed fresh install must remove newly created empty installDir');
+      assert.equal(fs.existsSync(freshFailRoot), false, 'Failed fresh install must remove newly created empty parent dirs');
     } finally {
       if (fileLockProc) {
         try { fileLockProc.kill(); } catch {}

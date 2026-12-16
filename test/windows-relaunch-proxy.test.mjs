@@ -163,7 +163,7 @@ test('Windows relaunch script is strictly static (zero dynamic interpolation) an
   );
   assert.match(
     staticA,
-    /Remove-Item -LiteralPath \$cfgPath -Force -ErrorAction SilentlyContinue/
+    /Remove-Item -LiteralPath \$ownCfgPath -Force -ErrorAction SilentlyContinue/
   );
   assert.match(
     staticA,
@@ -599,6 +599,100 @@ test(
         assert.equal(report.env.NODE_USE_ENV_PROXY, '1');
         assert.equal(report.env.SECRET_TOKEN, null, 'Non-whitelisted keys in JSON must not be applied');
       }
+
+      // Mode 3 (P2-5): $PSCommandPath-derived sibling .json takes precedence over unrelated AGY_RELAUNCH_CONFIG,
+      // and the unrelated env-pointed file MUST NOT be read or deleted!
+      {
+        const reportPath = path.join(sandboxDir, 'report-sibling-precedence.json');
+        const ps1Path = path.join(trickyDir, 'relaunch-precedence.ps1');
+        const siblingCfgPath = path.join(trickyDir, 'relaunch-precedence.json');
+        const unrelatedCfgPath = path.join(sandboxDir, 'unrelated-important.json');
+        const unrelatedOriginal = JSON.stringify({
+          exe: dummyExe,
+          procName: 'AgyDummyNonExistentProcNameForTest',
+          proxyEnv: { HTTP_PROXY: 'http://127.0.0.1:9999' },
+        });
+        fs.writeFileSync(unrelatedCfgPath, unrelatedOriginal, 'utf8');
+        fs.writeFileSync(
+          siblingCfgPath,
+          `${JSON.stringify({
+            exe: dummyExe,
+            procName: 'AgyDummyNonExistentProcNameForTest',
+            stalePortFiles: [],
+            proxyEnv: { HTTP_PROXY: 'http://127.0.0.1:7897' },
+            args: ['--remote-debugging-port=0'],
+          })}\n`,
+          'utf8'
+        );
+        fs.writeFileSync(ps1Path, `\uFEFF${lifecycle.buildWindowsRelaunchInnerScript()}\r\n`, 'utf8');
+
+        const envWithUnrelatedCfg = {
+          ...process.env,
+          AGY_RELAUNCH_CONFIG: unrelatedCfgPath,
+          AGY_RELAUNCH_DELAY_MS: '0',
+          AGY_DUMMY_REPORT_PATH: reportPath,
+        };
+        for (const k of [
+          'HTTP_PROXY',
+          'HTTPS_PROXY',
+          'ALL_PROXY',
+          'NO_PROXY',
+          'NODE_USE_ENV_PROXY',
+          'AGY_RELAUNCH_EXE',
+          'AGY_RELAUNCH_PROC_NAME',
+          'AGY_RELAUNCH_STALE_FILES_JSON',
+          'AGY_RELAUNCH_PROXY_ENV_JSON',
+          'AGY_RELAUNCH_ARGS_JSON',
+        ]) {
+          delete envWithUnrelatedCfg[k];
+        }
+
+        execFileSync(
+          powershell,
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ps1Path],
+          { windowsHide: true, timeout: 15000, env: envWithUnrelatedCfg }
+        );
+
+        assert.equal(await waitForFile(reportPath, 8000), true, 'Dummy probe should write report in Mode 3');
+        const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+        assert.equal(report.env.HTTP_PROXY, 'http://127.0.0.1:7897', 'Sibling JSON must win over unrelated AGY_RELAUNCH_CONFIG');
+        assert.equal(fs.existsSync(siblingCfgPath), false, 'Own sibling JSON must be cleaned up');
+        assert.equal(fs.existsSync(ps1Path), false, 'Own ps1 must be cleaned up');
+        assert.equal(fs.existsSync(unrelatedCfgPath), true, 'Unrelated AGY_RELAUNCH_CONFIG file must NOT be deleted');
+        assert.equal(fs.readFileSync(unrelatedCfgPath, 'utf8'), unrelatedOriginal);
+      }
     });
   }
 );
+
+test('resolveWindowsRelaunchDir uses user-private subdir and cleanupStaleWindowsRelaunchFiles prunes only expired relaunch files', async () => {
+  assert.equal(
+    lifecycle.resolveWindowsRelaunchDir({ env: { LOCALAPPDATA: 'C:\\Users\\Alice\\AppData\\Local' } }),
+    path.join('C:\\Users\\Alice\\AppData\\Local', 'Temp', 'agy-claude-studio-relaunch')
+  );
+  assert.equal(
+    lifecycle.resolveWindowsRelaunchDir({ tempDir: 'D:\\Custom\\StateDir', env: { LOCALAPPDATA: 'C:\\Users\\Alice\\AppData\\Local' } }),
+    'D:\\Custom\\StateDir'
+  );
+
+  await withTempDir(async (dir) => {
+    const stalePs1 = path.join(dir, 'agy-cs-relaunch-1234-11111111-1111-1111-1111-111111111111.ps1');
+    const staleJson = path.join(dir, 'agy-cs-relaunch-1234-11111111-1111-1111-1111-111111111111.json');
+    const freshPs1 = path.join(dir, 'agy-cs-relaunch-1234-22222222-2222-2222-2222-222222222222.ps1');
+    const unrelatedFile = path.join(dir, 'user-notes.json');
+    for (const f of [stalePs1, staleJson, freshPs1, unrelatedFile]) {
+      fs.writeFileSync(f, 'test', 'utf8');
+    }
+    const oldTime = new Date(Date.now() - 20 * 60 * 1000);
+    fs.utimesSync(stalePs1, oldTime, oldTime);
+    fs.utimesSync(staleJson, oldTime, oldTime);
+    fs.utimesSync(unrelatedFile, oldTime, oldTime);
+
+    const removed = lifecycle.cleanupStaleWindowsRelaunchFiles(dir, { maxAgeMs: 10 * 60 * 1000 });
+    assert.equal(removed.length, 2);
+    assert.equal(fs.existsSync(stalePs1), false);
+    assert.equal(fs.existsSync(staleJson), false);
+    assert.equal(fs.existsSync(freshPs1), true, 'Fresh relaunch file must not be deleted');
+    assert.equal(fs.existsSync(unrelatedFile), true, 'Old unrelated file must never be deleted');
+  });
+});

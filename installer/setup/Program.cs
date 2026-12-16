@@ -266,6 +266,7 @@ namespace AgyClaudeStudio.Installer
             return CdpHelper.ComputeHash(Path.GetFullPath(dir).TrimEnd('\\', '/').ToLowerInvariant());
         }
 
+        private const uint FILE_LIST_DIRECTORY = 0x00000001;
         private const uint FILE_SHARE_READ = 0x00000001;
         private const uint FILE_SHARE_WRITE = 0x00000002;
         private const uint FILE_SHARE_DELETE = 0x00000004;
@@ -354,6 +355,37 @@ namespace AgyClaudeStudio.Installer
             }
         }
 
+        private static string TryGetFinalPathByHandle(SafeFileHandle handle)
+        {
+            if (handle == null || handle.IsInvalid) return null;
+            try
+            {
+                StringBuilder sb = new StringBuilder(512);
+                uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, VOLUME_NAME_DOS);
+                if (len == 0) return null;
+                if (len >= sb.Capacity)
+                {
+                    sb = new StringBuilder((int)len + 2);
+                    len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, VOLUME_NAME_DOS);
+                    if (len == 0 || len >= sb.Capacity) return null;
+                }
+                string raw = sb.ToString(0, (int)len);
+                if (raw.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                {
+                    raw = @"\\" + raw.Substring(8);
+                }
+                else if (raw.StartsWith(@"\\?\", StringComparison.Ordinal))
+                {
+                    raw = raw.Substring(4);
+                }
+                return NormalizePathForCompare(raw);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private static string TryGetFinalPathExisting(string existingPath)
         {
             if (string.IsNullOrEmpty(existingPath)) return null;
@@ -368,26 +400,7 @@ namespace AgyClaudeStudio.Installer
                     FILE_FLAG_BACKUP_SEMANTICS,
                     IntPtr.Zero))
                 {
-                    if (handle == null || handle.IsInvalid) return null;
-                    StringBuilder sb = new StringBuilder(512);
-                    uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, VOLUME_NAME_DOS);
-                    if (len == 0) return null;
-                    if (len >= sb.Capacity)
-                    {
-                        sb = new StringBuilder((int)len + 2);
-                        len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, VOLUME_NAME_DOS);
-                        if (len == 0 || len >= sb.Capacity) return null;
-                    }
-                    string raw = sb.ToString(0, (int)len);
-                    if (raw.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
-                    {
-                        raw = @"\\" + raw.Substring(8);
-                    }
-                    else if (raw.StartsWith(@"\\?\", StringComparison.Ordinal))
-                    {
-                        raw = raw.Substring(4);
-                    }
-                    return NormalizePathForCompare(raw);
+                    return TryGetFinalPathByHandle(handle);
                 }
             }
             catch
@@ -965,6 +978,8 @@ namespace AgyClaudeStudio.Installer
             return destPath;
         }
 
+        private const string OpsManifestFileName = ".ops-manifest.json";
+
         private class StagedPayloadEntry
         {
             public string RelPath;
@@ -976,6 +991,260 @@ namespace AgyClaudeStudio.Installer
         {
             public string DestPath;
             public string BackupPath;
+            public FileAttributes OriginalAttributes;
+            public bool HasOriginalAttributes;
+        }
+
+        private static string ComputeFileSha256(string filePath)
+        {
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+            using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                byte[] hash = sha.ComputeHash(fs);
+                return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
+        private static Dictionary<string, string> ReadOpsManifest(string installDirNorm)
+        {
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(installDirNorm) || !Directory.Exists(installDirNorm)) return map;
+            string manifestPath = Path.Combine(installDirNorm, OpsManifestFileName);
+            if (!File.Exists(manifestPath) || IsReparsePoint(manifestPath)) return map;
+            try
+            {
+                string raw = File.ReadAllText(manifestPath, Encoding.UTF8);
+                Dictionary<string, object> parsed = MiniJson.ParseObject(raw);
+                if (parsed == null) return map;
+                object filesObj;
+                if (parsed.TryGetValue("files", out filesObj) && filesObj is Dictionary<string, object>)
+                {
+                    Dictionary<string, object> files = (Dictionary<string, object>)filesObj;
+                    foreach (KeyValuePair<string, object> kv in files)
+                    {
+                        if (kv.Value is string && !string.IsNullOrEmpty((string)kv.Value))
+                        {
+                            string normKey = kv.Key.Replace('/', '\\').TrimStart('\\');
+                            map[normKey] = ((string)kv.Value).Trim().ToLowerInvariant();
+                        }
+                    }
+                }
+            }
+            catch { }
+            return map;
+        }
+
+        private static void WriteOpsManifestFile(string filePath, Dictionary<string, string> opsHashes)
+        {
+            Dictionary<string, object> filesObj = new Dictionary<string, object>(StringComparer.Ordinal);
+            List<string> keys = new List<string>(opsHashes.Keys);
+            keys.Sort(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < keys.Count; i++)
+            {
+                filesObj[keys[i].Replace('\\', '/')] = opsHashes[keys[i]];
+            }
+            Dictionary<string, object> root = new Dictionary<string, object>(StringComparer.Ordinal);
+            root["schemaVersion"] = 1;
+            root["files"] = filesObj;
+            File.WriteAllText(filePath, MiniJson.Stringify(root, true) + "\n", new UTF8Encoding(false));
+        }
+
+        private static bool ShouldSkipProtectedUserScript(string normalizedRelPath, string destPath, Dictionary<string, string> existingOpsManifest)
+        {
+            if (!IsProtectedUserScriptPath(normalizedRelPath)) return false;
+            if (!File.Exists(destPath)) return false;
+            if (existingOpsManifest == null || existingOpsManifest.Count == 0) return true;
+            string recordedHash;
+            if (!existingOpsManifest.TryGetValue(normalizedRelPath, out recordedHash) || string.IsNullOrEmpty(recordedHash))
+            {
+                return true;
+            }
+            try
+            {
+                if (IsReparsePoint(destPath)) return false;
+                string actualHash = ComputeFileSha256(destPath);
+                return !string.Equals(actualHash, recordedHash, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static SafeFileHandle OpenPinnedDirectoryHandle(string dirPath, string expectedCanonicalRoot)
+        {
+            // Open with FILE_LIST_DIRECTORY and without FILE_SHARE_DELETE so the directory cannot be
+            // renamed, deleted, or swapped for a junction while atomic temp-write + MoveFileExW runs.
+            SafeFileHandle handle = CreateFileW(
+                dirPath,
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                IntPtr.Zero);
+            if (handle == null || handle.IsInvalid)
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException("无法锁定目标父目录句柄 (Win32 错误 " + err + "): " + dirPath);
+            }
+            try
+            {
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(handle, out info))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new IOException("无法读取目标父目录属性 (Win32 错误 " + err + "): " + dirPath);
+                }
+                if ((info.dwFileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new InvalidOperationException("检测到目标父目录为符号链接或目录联接，已中止安装: " + dirPath);
+                }
+                if ((info.dwFileAttributes & (uint)FileAttributes.Directory) == 0)
+                {
+                    throw new InvalidOperationException("目标父路径不是有效目录，已中止安装: " + dirPath);
+                }
+                if (!string.IsNullOrEmpty(expectedCanonicalRoot))
+                {
+                    string finalDir = TryGetFinalPathByHandle(handle);
+                    if (string.IsNullOrEmpty(finalDir) || !IsPathInsideOrEqualNormalized(finalDir, expectedCanonicalRoot))
+                    {
+                        throw new InvalidOperationException("检测到目标父目录解析至安装目录外部，已中止安装: " + dirPath);
+                    }
+                }
+                return handle;
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+
+        private static void EnsureMissingPathCreatedTracked(string targetDirNorm, List<string> createdDirs)
+        {
+            string normTarget = NormalizePathForCompare(targetDirNorm);
+            if (string.IsNullOrEmpty(normTarget)) return;
+            if (Directory.Exists(normTarget))
+            {
+                if (IsReparsePoint(normTarget))
+                {
+                    throw new InvalidOperationException("目标目录为符号链接或目录联接，已中止安装: " + normTarget);
+                }
+                return;
+            }
+            if (File.Exists(normTarget))
+            {
+                throw new InvalidOperationException("目标目录路径已被文件占用，已中止安装: " + normTarget);
+            }
+
+            List<string> missing = new List<string>();
+            string cur = normTarget;
+            while (!string.IsNullOrEmpty(cur) && !Directory.Exists(cur))
+            {
+                if (File.Exists(cur))
+                {
+                    throw new InvalidOperationException("目标目录祖先路径已被文件占用，已中止安装: " + cur);
+                }
+                missing.Add(cur);
+                string parent = Path.GetDirectoryName(cur);
+                if (string.IsNullOrEmpty(parent) || PathsEqual(parent, cur)) break;
+                cur = NormalizePathForCompare(parent);
+            }
+            if (!string.IsNullOrEmpty(cur) && Directory.Exists(cur) && IsReparsePoint(cur))
+            {
+                throw new InvalidOperationException("检测到目标父目录为符号链接或目录联接，已中止安装: " + cur);
+            }
+
+            for (int i = missing.Count - 1; i >= 0; i--)
+            {
+                string step = missing[i];
+                if (File.Exists(step))
+                {
+                    throw new InvalidOperationException("目标目录路径已被文件占用，已中止安装: " + step);
+                }
+                if (!Directory.Exists(step))
+                {
+                    Directory.CreateDirectory(step);
+                    if (createdDirs != null) createdDirs.Add(step);
+                }
+                if (IsReparsePoint(step))
+                {
+                    throw new InvalidOperationException("创建目录后检测到重解析点，已中止安装: " + step);
+                }
+            }
+        }
+
+        private static void EnsureSubdirectoryTreeSafe(string rootDirNorm, string canonicalRootDir, string targetDirNorm, List<string> createdDirs)
+        {
+            string normRoot = NormalizePathForCompare(rootDirNorm);
+            string normTarget = NormalizePathForCompare(targetDirNorm);
+            if (string.IsNullOrEmpty(normRoot) || string.IsNullOrEmpty(normTarget)) return;
+            if (!IsPathInsideOrEqualNormalized(normTarget, normRoot))
+            {
+                throw new InvalidOperationException("检测到目标子目录超出安装根目录，已中止安装: " + normTarget);
+            }
+
+            string canonRoot = !string.IsNullOrEmpty(canonicalRootDir) ? canonicalRootDir : normRoot;
+            if (Directory.Exists(normRoot))
+            {
+                if (IsReparsePoint(normRoot))
+                {
+                    throw new InvalidOperationException("目标目录为符号链接或目录联接，已中止安装: " + normRoot);
+                }
+                string resolvedRoot = ResolveCanonicalPath(normRoot);
+                if (!string.IsNullOrEmpty(resolvedRoot) && !PathsEqual(resolvedRoot, canonRoot))
+                {
+                    throw new InvalidOperationException("检测到目标根目录路径漂移，已中止安装: " + normRoot);
+                }
+            }
+            else
+            {
+                EnsureMissingPathCreatedTracked(normRoot, createdDirs);
+                canonRoot = ResolveCanonicalPath(normRoot);
+                if (string.IsNullOrEmpty(canonRoot)) canonRoot = normRoot;
+            }
+
+            if (PathsEqual(normTarget, normRoot)) return;
+
+            string prefix = normRoot.EndsWith("\\", StringComparison.Ordinal) ? normRoot : (normRoot + "\\");
+            string rel = normTarget.Substring(prefix.Length);
+            string[] segments = rel.Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            string cur = normRoot;
+            for (int i = 0; i < segments.Length; i++)
+            {
+                cur = Path.Combine(cur, segments[i]);
+                if (File.Exists(cur))
+                {
+                    throw new InvalidOperationException("目标子目录路径已被文件占用，已中止安装: " + cur);
+                }
+                if (Directory.Exists(cur))
+                {
+                    if (IsReparsePoint(cur))
+                    {
+                        throw new InvalidOperationException("检测到安装目录内存在目录联接或符号链接，已中止安装: " + cur);
+                    }
+                    string canonCur = ResolveCanonicalPath(cur);
+                    if (!string.IsNullOrEmpty(canonCur) && !IsPathStrictlyInsideNormalized(canonCur, canonRoot))
+                    {
+                        throw new InvalidOperationException("检测到安装目标子目录解析至安装目录外部，已中止安装: " + cur);
+                    }
+                }
+                else
+                {
+                    Directory.CreateDirectory(cur);
+                    if (createdDirs != null) createdDirs.Add(cur);
+                    if (IsReparsePoint(cur))
+                    {
+                        throw new InvalidOperationException("新建子目录后检测到重解析点，已中止安装: " + cur);
+                    }
+                    string canonCur = ResolveCanonicalPath(cur);
+                    if (!string.IsNullOrEmpty(canonCur) && !IsPathStrictlyInsideNormalized(canonCur, canonRoot))
+                    {
+                        throw new InvalidOperationException("新建子目录解析至安装目录外部，已中止安装: " + cur);
+                    }
+                }
+            }
         }
 
         private static string CreateSiblingTempDir(string installDirNorm, string prefix)
@@ -998,89 +1267,83 @@ namespace AgyClaudeStudio.Installer
             }
         }
 
-        private static void DeployFileAtomically(string sourceFilePath, string destPath)
+        private static void DeployFileAtomically(string sourceFilePath, string destPath, string canonicalRootDir, FileAttributes? restoreAttrsOnSuccess)
         {
             string parent = Path.GetDirectoryName(destPath);
             if (string.IsNullOrEmpty(parent))
             {
                 throw new InvalidOperationException("目标文件路径无效: " + destPath);
             }
-            AssertNotHardlinkedFile(destPath);
 
-            string tmpPath = Path.Combine(parent, ".agy-cs-tmp-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N"));
-            bool moved = false;
-            try
+            using (SafeFileHandle pinnedParent = OpenPinnedDirectoryHandle(parent, canonicalRootDir))
             {
-                using (FileStream inStream = new FileStream(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-                using (FileStream outStream = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    inStream.CopyTo(outStream);
-                    outStream.Flush(true);
-                }
-
                 AssertNotHardlinkedFile(destPath);
 
-                if (!MoveFileExW(tmpPath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                string tmpPath = Path.Combine(parent, ".agy-cs-tmp-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N"));
+                bool moved = false;
+                try
                 {
-                    int err = Marshal.GetLastWin32Error();
-                    if (err == 5 && File.Exists(destPath) && !IsReparsePoint(destPath) && GetFileLinkCount(destPath) == 1)
+                    using (FileStream inStream = new FileStream(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    using (FileStream outStream = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
-                        try
+                        inStream.CopyTo(outStream);
+                        outStream.Flush(true);
+                    }
+
+                    AssertNotHardlinkedFile(destPath);
+
+                    if (!MoveFileExW(tmpPath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err == 5 && File.Exists(destPath) && !IsReparsePoint(destPath) && GetFileLinkCount(destPath) == 1)
                         {
-                            FileAttributes attrs = File.GetAttributes(destPath);
-                            if ((attrs & FileAttributes.ReadOnly) != 0)
+                            FileAttributes savedAttrs = FileAttributes.Normal;
+                            bool clearedReadOnly = false;
+                            try
                             {
-                                File.SetAttributes(destPath, attrs & ~FileAttributes.ReadOnly);
+                                savedAttrs = File.GetAttributes(destPath);
+                                if ((savedAttrs & FileAttributes.ReadOnly) != 0)
+                                {
+                                    File.SetAttributes(destPath, savedAttrs & ~FileAttributes.ReadOnly);
+                                    clearedReadOnly = true;
+                                }
+                            }
+                            catch { }
+
+                            if (!clearedReadOnly || !MoveFileExW(tmpPath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                            {
+                                if (clearedReadOnly)
+                                {
+                                    try { File.SetAttributes(destPath, savedAttrs); } catch { }
+                                    err = Marshal.GetLastWin32Error();
+                                }
+                                throw new IOException("无法原子替换目标文件 (Win32 错误 " + err + "): " + destPath);
                             }
                         }
-                        catch { }
-                        if (!MoveFileExW(tmpPath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                        else
                         {
-                            err = Marshal.GetLastWin32Error();
                             throw new IOException("无法原子替换目标文件 (Win32 错误 " + err + "): " + destPath);
                         }
                     }
-                    else
+                    moved = true;
+
+                    if (restoreAttrsOnSuccess.HasValue)
                     {
-                        throw new IOException("无法原子替换目标文件 (Win32 错误 " + err + "): " + destPath);
+                        try
+                        {
+                            FileAttributes safeRestore = restoreAttrsOnSuccess.Value & ~(FileAttributes.Directory | FileAttributes.ReparsePoint);
+                            File.SetAttributes(destPath, safeRestore);
+                        }
+                        catch { }
                     }
                 }
-                moved = true;
-            }
-            finally
-            {
-                if (!moved)
+                finally
                 {
-                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    if (!moved)
+                    {
+                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    }
                 }
-            }
-        }
-
-        private static void EnsureParentDirectoriesTracked(string installDirNorm, string destPath, List<string> createdDirs)
-        {
-            string parent = Path.GetDirectoryName(destPath);
-            if (string.IsNullOrEmpty(parent)) return;
-            if (!Directory.Exists(parent))
-            {
-                List<string> missing = new List<string>();
-                string cur = NormalizePathForCompare(parent);
-                while (!string.IsNullOrEmpty(cur) && !Directory.Exists(cur) && IsPathStrictlyInsideNormalized(cur, installDirNorm))
-                {
-                    missing.Add(cur);
-                    string nextParent = Path.GetDirectoryName(cur);
-                    if (string.IsNullOrEmpty(nextParent) || PathsEqual(nextParent, cur)) break;
-                    cur = NormalizePathForCompare(nextParent);
-                }
-                Directory.CreateDirectory(parent);
-                for (int i = missing.Count - 1; i >= 0; i--)
-                {
-                    createdDirs.Add(missing[i]);
-                }
-            }
-            string rpAfterCreate = FindFirstReparsePointInSubpath(installDirNorm, parent);
-            if (!string.IsNullOrEmpty(rpAfterCreate))
-            {
-                throw new InvalidOperationException("检测到安装目录内存在目录联接或符号链接，已中止安装: " + rpAfterCreate);
             }
         }
 
@@ -1089,6 +1352,7 @@ namespace AgyClaudeStudio.Installer
             if (zipStream == null) throw new InvalidOperationException("安装包内嵌资源 AGY_PAYLOAD.zip 缺失");
             string canonicalInstallDir = ResolveCanonicalPath(installDirNorm);
             if (string.IsNullOrEmpty(canonicalInstallDir)) canonicalInstallDir = installDirNorm;
+            Dictionary<string, string> existingOpsManifest = ReadOpsManifest(installDirNorm);
 
             string stageDir = CreateSiblingTempDir(installDirNorm, ".agy-cs-stage-");
             string canonicalStageDir = ResolveCanonicalPath(stageDir);
@@ -1106,7 +1370,7 @@ namespace AgyClaudeStudio.Installer
                         if (string.IsNullOrEmpty(entry.Name)) continue;
                         string relPath = entry.FullName.Replace('/', '\\').TrimStart('\\');
                         string targetPath = AssertSafeExtractionPath(installDirNorm, canonicalInstallDir, entry.FullName);
-                        if (!(IsProtectedUserScriptPath(relPath) && File.Exists(targetPath)))
+                        if (!ShouldSkipProtectedUserScript(relPath, targetPath, existingOpsManifest))
                         {
                             AssertNotHardlinkedFile(targetPath);
                         }
@@ -1119,14 +1383,10 @@ namespace AgyClaudeStudio.Installer
                         string stagedParent = Path.GetDirectoryName(stagedPath);
                         if (!string.IsNullOrEmpty(stagedParent))
                         {
-                            Directory.CreateDirectory(stagedParent);
-                            string stageRp = FindFirstReparsePointInSubpath(stageDir, stagedParent);
-                            if (!string.IsNullOrEmpty(stageRp))
-                            {
-                                throw new InvalidOperationException("临时解压目录内检测到重解析点，已中止安装: " + stageRp);
-                            }
+                            EnsureSubdirectoryTreeSafe(stageDir, canonicalStageDir, stagedParent, null);
                         }
 
+                        using (SafeFileHandle pinnedStageParent = OpenPinnedDirectoryHandle(stagedParent, canonicalStageDir))
                         using (Stream inStream = entry.Open())
                         using (FileStream outStream = new FileStream(stagedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                         {
@@ -1207,7 +1467,12 @@ namespace AgyClaudeStudio.Installer
             }
         }
 
-        private static void DeployStagedPayload(string stageDir, List<StagedPayloadEntry> stagedEntries, string installDirNorm, out bool stageMoved)
+        private static void DeployStagedPayload(
+            string stageDir,
+            List<StagedPayloadEntry> stagedEntries,
+            string installDirNorm,
+            out bool stageMoved,
+            Action<string> beforeRollbackHook)
         {
             stageMoved = false;
             if (Directory.Exists(installDirNorm) && IsReparsePoint(installDirNorm))
@@ -1215,105 +1480,182 @@ namespace AgyClaudeStudio.Installer
                 throw new InvalidOperationException("目标目录为符号链接或目录联接，已中止安装以防路径穿越。");
             }
 
-            // Fresh install fast-path: atomic directory rename when staging dir is a sibling on the same volume.
-            if (!Directory.Exists(installDirNorm))
-            {
-                string parentDir = Path.GetDirectoryName(installDirNorm);
-                if (!string.IsNullOrEmpty(parentDir))
-                {
-                    Directory.CreateDirectory(parentDir);
-                    if (IsReparsePoint(parentDir))
-                    {
-                        throw new InvalidOperationException("目标父目录为符号链接或目录联接，已中止安装: " + parentDir);
-                    }
-                    string stageParent = Path.GetDirectoryName(stageDir);
-                    if (!string.IsNullOrEmpty(stageParent) && PathsEqual(stageParent, parentDir))
-                    {
-                        try
-                        {
-                            Directory.Move(stageDir, installDirNorm);
-                            stageMoved = true;
-                            return;
-                        }
-                        catch { }
-                    }
-                }
-            }
+            List<string> createdDirs = new List<string>();
+            bool installDirExisted = Directory.Exists(installDirNorm);
 
-            Directory.CreateDirectory(installDirNorm);
-            if (IsReparsePoint(installDirNorm))
-            {
-                throw new InvalidOperationException("目标目录为符号链接或目录联接，已中止安装以防路径穿越。");
-            }
-            string canonicalInstallDir = ResolveCanonicalPath(installDirNorm);
-            if (string.IsNullOrEmpty(canonicalInstallDir)) canonicalInstallDir = installDirNorm;
+            // Compute bundled ops hashes for fresh installs or upgraded untouched bundled scripts.
+            Dictionary<string, string> existingOpsManifest = ReadOpsManifest(installDirNorm);
+            Dictionary<string, string> nextOpsManifest = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            // Pre-deploy full pass: verify every target path, reparse point, and NTFS hardlink BEFORE modifying installDir.
-            List<StagedPayloadEntry> toDeploy = new List<StagedPayloadEntry>();
-            for (int i = 0; i < stagedEntries.Count; i++)
-            {
-                StagedPayloadEntry item = stagedEntries[i];
-                string destPath = AssertSafeExtractionPath(installDirNorm, canonicalInstallDir, item.RelPath);
-                if (IsProtectedUserScriptPath(item.RelPath) && File.Exists(destPath))
-                {
-                    continue;
-                }
-                if (File.Exists(destPath))
-                {
-                    AssertNotHardlinkedFile(destPath);
-                }
-                item.DestPath = destPath;
-                toDeploy.Add(item);
-            }
-
-            string backupDir = CreateSiblingTempDir(installDirNorm, ".agy-cs-backup-");
+            string backupDir = null;
+            bool rollbackIncomplete = false;
             List<DeployedFileBackup> backups = new List<DeployedFileBackup>();
             List<string> createdFiles = new List<string>();
-            List<string> createdDirs = new List<string>();
 
             try
             {
+                // Fresh install fast-path: atomic directory rename when staging dir is a sibling on the same volume.
+                if (!installDirExisted)
+                {
+                    for (int i = 0; i < stagedEntries.Count; i++)
+                    {
+                        if (IsProtectedUserScriptPath(stagedEntries[i].RelPath))
+                        {
+                            nextOpsManifest[stagedEntries[i].RelPath] = ComputeFileSha256(stagedEntries[i].StagedPath);
+                        }
+                    }
+                    string stagedOpsManifestPath = Path.Combine(stageDir, OpsManifestFileName);
+                    WriteOpsManifestFile(stagedOpsManifestPath, nextOpsManifest);
+
+                    string parentDir = Path.GetDirectoryName(installDirNorm);
+                    if (!string.IsNullOrEmpty(parentDir))
+                    {
+                        EnsureMissingPathCreatedTracked(parentDir, createdDirs);
+                        string stageParent = Path.GetDirectoryName(stageDir);
+                        if (!string.IsNullOrEmpty(stageParent) && PathsEqual(stageParent, parentDir))
+                        {
+                            try
+                            {
+                                Directory.Move(stageDir, installDirNorm);
+                                stageMoved = true;
+                                return;
+                            }
+                            catch { }
+                        }
+                    }
+                }
+
+                EnsureMissingPathCreatedTracked(installDirNorm, createdDirs);
+                if (IsReparsePoint(installDirNorm))
+                {
+                    throw new InvalidOperationException("目标目录为符号链接或目录联接，已中止安装以防路径穿越。");
+                }
+                string canonicalInstallDir = ResolveCanonicalPath(installDirNorm);
+                if (string.IsNullOrEmpty(canonicalInstallDir)) canonicalInstallDir = installDirNorm;
+
+                // Pre-deploy full pass: verify every target path, reparse point, and NTFS hardlink BEFORE modifying installDir.
+                List<StagedPayloadEntry> toDeploy = new List<StagedPayloadEntry>();
+                nextOpsManifest.Clear();
+                for (int i = 0; i < stagedEntries.Count; i++)
+                {
+                    StagedPayloadEntry item = stagedEntries[i];
+                    string destPath = AssertSafeExtractionPath(installDirNorm, canonicalInstallDir, item.RelPath);
+                    if (ShouldSkipProtectedUserScript(item.RelPath, destPath, existingOpsManifest))
+                    {
+                        continue;
+                    }
+                    if (File.Exists(destPath))
+                    {
+                        AssertNotHardlinkedFile(destPath);
+                    }
+                    if (IsProtectedUserScriptPath(item.RelPath))
+                    {
+                        nextOpsManifest[item.RelPath] = ComputeFileSha256(item.StagedPath);
+                    }
+                    item.DestPath = destPath;
+                    toDeploy.Add(item);
+                }
+
+                // Stage updated .ops-manifest.json and deploy it through the same backup/rollback pipeline.
+                string opsManifestStagePath = Path.Combine(stageDir, OpsManifestFileName);
+                WriteOpsManifestFile(opsManifestStagePath, nextOpsManifest);
+                string opsManifestDestPath = AssertSafeExtractionPath(installDirNorm, canonicalInstallDir, OpsManifestFileName);
+                if (File.Exists(opsManifestDestPath))
+                {
+                    AssertNotHardlinkedFile(opsManifestDestPath);
+                }
+                StagedPayloadEntry opsManifestEntry = new StagedPayloadEntry();
+                opsManifestEntry.RelPath = OpsManifestFileName;
+                opsManifestEntry.StagedPath = opsManifestStagePath;
+                opsManifestEntry.DestPath = opsManifestDestPath;
+                toDeploy.Add(opsManifestEntry);
+
+                backupDir = CreateSiblingTempDir(installDirNorm, ".agy-cs-backup-");
+
                 for (int i = 0; i < toDeploy.Count; i++)
                 {
                     StagedPayloadEntry item = toDeploy[i];
-                    EnsureParentDirectoriesTracked(installDirNorm, item.DestPath, createdDirs);
+                    string itemParent = Path.GetDirectoryName(item.DestPath);
+                    if (!string.IsNullOrEmpty(itemParent))
+                    {
+                        EnsureSubdirectoryTreeSafe(installDirNorm, canonicalInstallDir, itemParent, createdDirs);
+                    }
 
                     bool existed = File.Exists(item.DestPath);
                     if (existed)
                     {
                         AssertNotHardlinkedFile(item.DestPath);
+                        FileAttributes origAttrs = FileAttributes.Normal;
+                        bool hasOrigAttrs = false;
+                        try
+                        {
+                            origAttrs = File.GetAttributes(item.DestPath);
+                            hasOrigAttrs = true;
+                        }
+                        catch { }
+
                         string backupFile = Path.Combine(backupDir, "bak-" + i + "-" + Guid.NewGuid().ToString("N"));
                         File.Copy(item.DestPath, backupFile, false);
                         DeployedFileBackup rec = new DeployedFileBackup();
                         rec.DestPath = item.DestPath;
                         rec.BackupPath = backupFile;
+                        rec.OriginalAttributes = origAttrs;
+                        rec.HasOriginalAttributes = hasOrigAttrs;
                         backups.Add(rec);
                     }
 
-                    DeployFileAtomically(item.StagedPath, item.DestPath);
+                    DeployFileAtomically(item.StagedPath, item.DestPath, canonicalInstallDir, null);
                     if (!existed)
                     {
                         createdFiles.Add(item.DestPath);
                     }
                 }
             }
-            catch
+            catch (Exception deployEx)
             {
-                for (int i = createdFiles.Count - 1; i >= 0; i--)
+                if (beforeRollbackHook != null)
                 {
-                    try { if (File.Exists(createdFiles[i])) File.Delete(createdFiles[i]); } catch { }
+                    try { beforeRollbackHook(backupDir); } catch { }
                 }
-                for (int i = backups.Count - 1; i >= 0; i--)
+
+                List<string> rollbackErrors = new List<string>();
+                string canonicalInstallDirForRb = ResolveCanonicalPath(installDirNorm);
+                if (string.IsNullOrEmpty(canonicalInstallDirForRb)) canonicalInstallDirForRb = installDirNorm;
+
+                for (int i = createdFiles.Count - 1; i >= 0; i--)
                 {
                     try
                     {
-                        if (File.Exists(backups[i].BackupPath))
-                        {
-                            DeployFileAtomically(backups[i].BackupPath, backups[i].DestPath);
-                        }
+                        if (File.Exists(createdFiles[i])) File.Delete(createdFiles[i]);
                     }
-                    catch { }
+                    catch (Exception rbEx)
+                    {
+                        rollbackIncomplete = true;
+                        rollbackErrors.Add("删除新建文件失败 (" + createdFiles[i] + "): " + rbEx.Message);
+                    }
                 }
+
+                for (int i = backups.Count - 1; i >= 0; i--)
+                {
+                    DeployedFileBackup rec = backups[i];
+                    try
+                    {
+                        if (!File.Exists(rec.BackupPath))
+                        {
+                            rollbackIncomplete = true;
+                            rollbackErrors.Add("备份文件缺失 (" + rec.DestPath + ")");
+                            continue;
+                        }
+                        FileAttributes? restoreAttrs = rec.HasOriginalAttributes ? (FileAttributes?)rec.OriginalAttributes : null;
+                        DeployFileAtomically(rec.BackupPath, rec.DestPath, canonicalInstallDirForRb, restoreAttrs);
+                    }
+                    catch (Exception rbEx)
+                    {
+                        rollbackIncomplete = true;
+                        rollbackErrors.Add("恢复原文件失败 (" + rec.DestPath + "): " + rbEx.Message);
+                    }
+                }
+
                 for (int i = createdDirs.Count - 1; i >= 0; i--)
                 {
                     try
@@ -1323,17 +1665,40 @@ namespace AgyClaudeStudio.Installer
                             Directory.Delete(createdDirs[i], false);
                         }
                     }
-                    catch { }
+                    catch (Exception rbEx)
+                    {
+                        rollbackIncomplete = true;
+                        rollbackErrors.Add("清理新建目录失败 (" + createdDirs[i] + "): " + rbEx.Message);
+                    }
+                }
+
+                if (rollbackIncomplete)
+                {
+                    string backupNotice = !string.IsNullOrEmpty(backupDir)
+                        ? "已保留备份目录供手动恢复: " + backupDir + "；"
+                        : "";
+                    throw new IOException(
+                        "部署失败且回滚未完全完成 (" + deployEx.Message + ")。" + backupNotice +
+                        "回滚失败项: " + string.Join("；", rollbackErrors.ToArray()),
+                        deployEx);
                 }
                 throw;
             }
             finally
             {
-                SafeDeleteDirectory(backupDir);
+                if (!rollbackIncomplete && !string.IsNullOrEmpty(backupDir))
+                {
+                    SafeDeleteDirectory(backupDir);
+                }
             }
         }
 
         internal static void ExtractAndDeployArchiveStream(Stream zipStream, string installDir)
+        {
+            ExtractAndDeployArchiveStream(zipStream, installDir, null);
+        }
+
+        internal static void ExtractAndDeployArchiveStream(Stream zipStream, string installDir, Action<string> beforeRollbackHook)
         {
             string installDirNorm = NormalizePathForCompare(installDir);
             if (string.IsNullOrEmpty(installDirNorm))
@@ -1346,7 +1711,7 @@ namespace AgyClaudeStudio.Installer
             try
             {
                 ValidateStagedPayload(stageDir);
-                DeployStagedPayload(stageDir, stagedEntries, installDirNorm, out stageMoved);
+                DeployStagedPayload(stageDir, stagedEntries, installDirNorm, out stageMoved, beforeRollbackHook);
             }
             finally
             {
@@ -1361,6 +1726,7 @@ namespace AgyClaudeStudio.Installer
         {
             string canonicalInstallDir = ResolveCanonicalPath(installDirNorm);
             if (string.IsNullOrEmpty(canonicalInstallDir)) canonicalInstallDir = installDirNorm;
+            Dictionary<string, string> existingOpsManifest = ReadOpsManifest(installDirNorm);
             using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("AGY_PAYLOAD.zip"))
             {
                 if (resStream == null) throw new InvalidOperationException("安装包内嵌资源 AGY_PAYLOAD.zip 缺失");
@@ -1375,7 +1741,7 @@ namespace AgyClaudeStudio.Installer
                         if (string.IsNullOrEmpty(entry.Name)) continue;
                         string relPath = entry.FullName.Replace('/', '\\').TrimStart('\\');
                         string destPath = AssertSafeExtractionPath(installDirNorm, canonicalInstallDir, entry.FullName);
-                        if (!(IsProtectedUserScriptPath(relPath) && File.Exists(destPath)))
+                        if (!ShouldSkipProtectedUserScript(relPath, destPath, existingOpsManifest))
                         {
                             AssertNotHardlinkedFile(destPath);
                         }
@@ -1781,6 +2147,20 @@ namespace AgyClaudeStudio.Installer
                     return;
                 }
                 catch { }
+            }
+        }
+
+        public static void StopLegacyStandaloneProcesses(string targetInstallDir, Action<string> log)
+        {
+            string styleStandalone = GetLegacyStyleStandaloneDir();
+            if (Directory.Exists(styleStandalone) && !PathsEqual(styleStandalone, targetInstallDir))
+            {
+                StopProcessesInDirectory(styleStandalone, log);
+            }
+            string studioStandalone = GetLegacyStudioStandaloneDir();
+            if (Directory.Exists(studioStandalone) && !PathsEqual(studioStandalone, targetInstallDir))
+            {
+                StopProcessesInDirectory(studioStandalone, log);
             }
         }
 
@@ -2386,11 +2766,12 @@ namespace AgyClaudeStudio.Installer
                 report(22, "正在检查并保护 / 迁移用户配置 (plugin_data)...");
                 PreserveOrMigrateUserConfig(installDir, result, (m) => report(26, m));
 
-                // Safeguard 1B: Targeted uninstall & cleanup of legacy 2.1.0 / 2.2.0 / 2.2.1 standalone installs.
+                // Safeguard 1B (Phase 1): Stop legacy standalone processes before deployment, but defer
+                // destructive legacy directory deletion until AFTER DeployStagedPayload succeeds.
                 if (!opts.NoKillLegacy)
                 {
-                    report(32, "正在排查并清理旧版 2.1.0 / 2.2.0 / 2.2.1 独立守护安装...");
-                    CleanupLegacyInstallations(installDir, result, (m) => report(38, m));
+                    report(32, "正在停止旧版 2.1.0 / 2.2.0 / 2.2.1 独立守护进程...");
+                    StopLegacyStandaloneProcesses(installDir, (m) => report(35, m));
                 }
                 else
                 {
@@ -2399,7 +2780,7 @@ namespace AgyClaudeStudio.Installer
 
                 // Safeguard 2A: Atomically deploy validated staged payload into ~/.gemini/config/plugins/agy-claude-studio
                 report(48, "正在原子部署完整原生插件文件至: " + installDir);
-                DeployStagedPayload(stageDir, stagedEntries, installDir, out stageMoved);
+                DeployStagedPayload(stageDir, stagedEntries, installDir, out stageMoved, null);
             }
             finally
             {
@@ -2407,6 +2788,13 @@ namespace AgyClaudeStudio.Installer
                 {
                     SafeDeleteDirectory(stageDir);
                 }
+            }
+
+            // Safeguard 1B (Phase 2): Only remove legacy standalone directories/shortcuts AFTER new deploy succeeded.
+            if (!opts.NoKillLegacy)
+            {
+                report(58, "正在清理已替换的旧版 2.1.0 / 2.2.0 / 2.2.1 独立安装目录与快捷方式...");
+                CleanupLegacyInstallations(installDir, result, (m) => report(61, m));
             }
             CleanupLegacyFlatRootFiles(installDir);
             report(64, "原生插件核心、三栏控制面板、手机推送提醒与内置技能已部署完成");

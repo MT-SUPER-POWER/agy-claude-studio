@@ -1702,6 +1702,54 @@ function buildWindowsRelaunchEnv(payload, { ps1Path = '', configPath = '' } = {}
   return out;
 }
 
+const WIN_RELAUNCH_ARTIFACT_RE = /^agy-cs-relaunch-\d+-[0-9a-f-]{36}\.(?:ps1|json)$/i;
+const WIN_RELAUNCH_STALE_MAX_AGE_MS = 10 * 60 * 1000;
+
+function resolveWindowsRelaunchDir({ tempDir = '', env = process.env } = {}) {
+  const explicit = String(tempDir || '').trim();
+  if (explicit) return explicit;
+  const localAppData = String(env?.LOCALAPPDATA || '').trim();
+  if (localAppData) {
+    return path.join(localAppData, 'Temp', 'agy-claude-studio-relaunch');
+  }
+  const fallbackBase = String(env?.TEMP || env?.TMP || os.tmpdir()).trim();
+  return path.join(fallbackBase, 'agy-claude-studio-relaunch');
+}
+
+function cleanupStaleWindowsRelaunchFiles(
+  dir,
+  {
+    maxAgeMs = WIN_RELAUNCH_STALE_MAX_AGE_MS,
+    nowMs = Date.now(),
+    readdirFn = fs.readdirSync,
+    lstatFn = fs.lstatSync,
+    unlinkFn = fs.unlinkSync,
+  } = {}
+) {
+  const removed = [];
+  if (!dir || typeof dir !== 'string') return removed;
+  let names = [];
+  try {
+    names = readdirFn(dir);
+  } catch {
+    return removed;
+  }
+  const cutoff = nowMs - Math.max(0, Number(maxAgeMs) || 0);
+  for (const name of names) {
+    if (!WIN_RELAUNCH_ARTIFACT_RE.test(String(name || ''))) continue;
+    const fullPath = path.join(dir, name);
+    try {
+      const st = lstatFn(fullPath);
+      if (!st || !st.isFile() || (typeof st.isSymbolicLink === 'function' && st.isSymbolicLink())) continue;
+      if (Number(st.mtimeMs) < cutoff) {
+        unlinkFn(fullPath);
+        removed.push(fullPath);
+      }
+    } catch {}
+  }
+  return removed;
+}
+
 // Static Windows PowerShell 5.1+ relaunch script.
 // Never interpolate dynamic paths, arguments, or env values into PowerShell syntax:
 // PowerShell treats Unicode curly single quotes (U+2018..U+201B) as string delimiters.
@@ -1710,6 +1758,7 @@ function buildWindowsRelaunchEnv(payload, { ps1Path = '', configPath = '' } = {}
 const WIN_RELAUNCH_INNER_PS = `
 $ErrorActionPreference = 'SilentlyContinue'
 $cfgPath = $null
+$ownCfgPath = $null
 function Format-Win32Arg([string]$a) {
   if ($null -eq $a -or $a.Length -eq 0) { return '""' }
   if ($a -notmatch '[\\s"]') { return $a }
@@ -1752,12 +1801,20 @@ function ConvertFrom-JsonStringList($raw) {
 }
 try {
   $cfg = $null
-  if ($env:AGY_RELAUNCH_CONFIG -and (Test-Path -LiteralPath $env:AGY_RELAUNCH_CONFIG)) {
-    $cfgPath = $env:AGY_RELAUNCH_CONFIG
-  } elseif ($PSCommandPath) {
-    $candidateCfg = [System.IO.Path]::ChangeExtension($PSCommandPath, '.json')
-    if ($candidateCfg -and (Test-Path -LiteralPath $candidateCfg)) {
-      $cfgPath = $candidateCfg
+  if ($PSCommandPath) {
+    $expectedCfg = [System.IO.Path]::ChangeExtension($PSCommandPath, '.json')
+    if ($expectedCfg -and (Test-Path -LiteralPath $expectedCfg -PathType Leaf)) {
+      $cfgPath = $expectedCfg
+      $ownCfgPath = $expectedCfg
+    }
+  } elseif ($env:AGY_RELAUNCH_CONFIG -and (Test-Path -LiteralPath $env:AGY_RELAUNCH_CONFIG -PathType Leaf)) {
+    $leafName = [System.IO.Path]::GetFileName($env:AGY_RELAUNCH_CONFIG)
+    $itemAttrs = $null
+    try { $itemAttrs = [System.IO.File]::GetAttributes($env:AGY_RELAUNCH_CONFIG) } catch {}
+    $isReparse = ($null -ne $itemAttrs) -and (($itemAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    if (-not $isReparse -and $leafName -match '^agy-cs-relaunch-\\d+-[0-9a-f-]{36}\\.json$') {
+      $cfgPath = $env:AGY_RELAUNCH_CONFIG
+      $ownCfgPath = $env:AGY_RELAUNCH_CONFIG
     }
   }
   if ($cfgPath) {
@@ -1871,8 +1928,8 @@ try {
     }
   }
 } finally {
-  if ($cfgPath -and (Test-Path -LiteralPath $cfgPath)) {
-    Remove-Item -LiteralPath $cfgPath -Force -ErrorAction SilentlyContinue
+  if ($ownCfgPath -and (Test-Path -LiteralPath $ownCfgPath)) {
+    Remove-Item -LiteralPath $ownCfgPath -Force -ErrorAction SilentlyContinue
   }
   if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
     Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
@@ -1948,8 +2005,13 @@ async function triggerDesktopHostRelaunch({
       cleanEnv
     );
     const innerScript = buildWindowsRelaunchInnerScript();
-    const resolvedTempDir = String(tempDir || env?.TEMP || env?.TMP || os.tmpdir()).trim();
-    mkdirFn(resolvedTempDir, { recursive: true });
+    const resolvedTempDir = resolveWindowsRelaunchDir({ tempDir, env });
+    mkdirFn(resolvedTempDir, { recursive: true, mode: 0o700 });
+    if (writeFileFn === fs.writeFileSync) {
+      try {
+        cleanupStaleWindowsRelaunchFiles(resolvedTempDir, { unlinkFn });
+      } catch {}
+    }
     const relaunchId = randomUUID();
     const relaunchCfgPath = path.join(resolvedTempDir, `agy-cs-relaunch-${process.pid}-${relaunchId}.json`);
     const relaunchPs1Path = path.join(resolvedTempDir, `agy-cs-relaunch-${process.pid}-${relaunchId}.ps1`);
@@ -2308,6 +2370,8 @@ module.exports = {
   buildSanitizedDesktopRelaunchEnv,
   resolveDesktopHostExecutable,
   WIN_RELAUNCH_INNER_PS,
+  resolveWindowsRelaunchDir,
+  cleanupStaleWindowsRelaunchFiles,
   buildWindowsRelaunchPayload,
   buildWindowsRelaunchEnv,
   buildWindowsRelaunchInnerScript,
