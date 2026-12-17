@@ -160,6 +160,11 @@ test('release.yml enforces strict version parity across tag, package/plugin mani
   assert.match(workflow, /build_macos:\s*\$\{\{\s*needs\.prepare\.outputs\.include_installers == 'true'\s*\}\}/);
   assert.match(workflow, /if:\s*\$\{\{\s*needs\.prepare\.outputs\.include_installers == 'true'\s*\}\}/);
   assert.match(workflow, /sha256sum "\$PLUGIN_ZIP" > SHA256SUMS\.txt/);
+  assert.match(workflow, /include_installers:[\s\S]*?default:\s*true/);
+  assert.match(
+    workflow,
+    /if \[ "\$\{\{ github\.event_name \}\}" = "workflow_dispatch" \] && \[ "\$PRERELEASE" = "true" \] && \[ "\$INPUT_INCLUDE_INSTALLERS" = "false" \]; then/
+  );
 
   // Execute the embedded version gate script from release.yml against real repo files
   const match = workflow.match(/node --input-type=module - "\$VERSION" <<'EOF'\r?\n([\s\S]*?)\r?\n\s*EOF/);
