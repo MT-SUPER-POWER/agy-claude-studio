@@ -9,7 +9,8 @@
     formatCompactK, syncPassiveQuotaCache, resolveEffectiveRingMode, isQuotaRingMode,
     getRingTelemetryForCard, teardownCompactGuideHints, syncCompactGuideHint, ringDasharray,
     singleRingSvg, dualRingSvg, renderContextPopoverContent, positionPopoverAboveAnchor,
-    openContextPopover, fetchActiveConvo, syncCrab, syncWorkingDots, clearTurnBadges, syncTurnBadges,
+    openContextPopover, fetchActiveConvo, syncCrab, resolveDotsScope, resolveScopeLocalCascadeId,
+    syncWorkingDots, syncWorkingDotsForScope, getMountedWorkingDotsSlots, clearTurnBadges, syncTurnBadges,
     hasAnySurroundHudEnabled, syncSurroundHud, closeEffortPopover, getModelFiberProps,
     stripEffortBadgeSuffix, findModelEffortBadgeSpan, clearInlineEffortBadge, isModelButtonLocked, syncPeriodicTrigger,
     syncOrchestratorSwitch, syncEffortSwitch, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
@@ -380,7 +381,30 @@
     if (!card || !card.isConnected) return false;
     if (!expectedCascadeId) return true;
     if (isHostViewHidden(card) || isHomeComposer(card)) return false;
+    const scope = typeof resolveDotsScope === 'function' ? resolveDotsScope(card) : null;
     const liveInputBox = card.closest ? card.closest('[data-testid="agent-input-box"]') : null;
+    if (
+      !liveInputBox ||
+      (scope &&
+        (scope.matches?.('[data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"]') ||
+          (scope.hasAttribute?.('data-cascade-id') && !scope.matches?.('[data-testid="conversation-view"]')) ||
+          !card.classList?.contains?.('surface-composer-card')))
+    ) {
+      if (typeof resolveScopeLocalCascadeId === 'function' && scope) {
+        const scopedId = resolveScopeLocalCascadeId(scope, card, null, '');
+        if (scopedId) return sameCascadeId(scopedId, expectedCascadeId);
+        if (!liveInputBox) {
+          const slot = typeof getMountedWorkingDotsSlots === 'function'
+            ? getMountedWorkingDotsSlots().find((s) => s.scope === scope)
+            : null;
+          if (slot?.host && slot.host.isConnected !== false) {
+            const hostId = resolveScopeLocalCascadeId(scope, slot.host, null, '');
+            if (hostId) return sameCascadeId(hostId, expectedCascadeId);
+          }
+          return false;
+        }
+      }
+    }
     const currentCascadeId = resolveCascadeId(liveInputBox);
     if (!currentCascadeId) return false;
     return sameCascadeId(currentCascadeId, expectedCascadeId);
@@ -629,6 +653,15 @@
     currentPrimaryCard = primaryCard;
     let activeInfoForCrab = null;
     let cascadeIdForCrab = '';
+    const workingDotsContexts = new Map();
+    const fetchedCascadeIds = new Set();
+    const primaryInputBox = primaryCard ? primaryCard.closest('[data-testid="agent-input-box"]') : null;
+    const primaryIsHome = primaryCard ? isHomeComposer(primaryCard, home) : false;
+    const primaryCascadeId = primaryCard && !primaryIsHome ? resolveCascadeId(primaryInputBox) : '';
+    const primaryScope =
+      primaryCard && !primaryIsHome && typeof resolveDotsScope === 'function'
+        ? resolveDotsScope(primaryCard)
+        : null;
 
     for (const card of cards) {
       const inputBox = card.closest('[data-testid="agent-input-box"]');
@@ -761,12 +794,30 @@
       }
 
       // 3. Inline stats, remaining-usage ring, turn badges & surround HUD (both new conversations & active chats)
+      const isPrimary = card === primaryCard;
       const cascadeId = isHomeCard ? '' : resolveCascadeId(inputBox);
       const inConvo = Boolean(cascadeId || card.closest('[data-testid="conversation-view"]'));
-      if (card === primaryCard) {
+      if (isPrimary) {
         cascadeIdForCrab = cascadeId || '';
         const paneKey = inConvo ? cascadeId || (typeof location !== 'undefined' ? location.pathname : 'convo') : '';
         syncPinRightPane(paneKey);
+      }
+
+      const cardScope = typeof resolveDotsScope === 'function' ? resolveDotsScope(card) : null;
+      const dotsCascadeId = isHomeCard
+        ? ''
+        : isPrimary
+        ? cascadeId
+        : cardScope && typeof resolveScopeLocalCascadeId === 'function'
+        ? resolveScopeLocalCascadeId(cardScope, card, primaryScope, primaryCascadeId)
+        : resolveCascadeId(inputBox, { viewScopedOnly: true });
+      if (cardScope && !isHostViewHidden(card) && !isHomeCard) {
+        workingDotsContexts.set(cardScope, {
+          card,
+          cascadeId: dotsCascadeId || '',
+          activeInfo: dotsCascadeId ? activeTrajCache.get(dotsCascadeId)?.data || null : null,
+          isPrimary,
+        });
       }
 
       if (hudSuppressed || !footer) {
@@ -779,9 +830,9 @@
         const composerShell = card.closest?.('#antigravity\\.agentSidePanelInputBox') || card.parentElement;
         if (composerShell) removeAttrIfPresent(composerShell, 'data-ag-cs-rim');
         if (hudSuppressed) {
-          if (card === primaryCard) clearTurnBadges();
+          if (isPrimary) clearTurnBadges();
           if (runtime.openPopover) closeContextPopover();
-          if (card === primaryCard && inConvo && cascadeId) {
+          if (isPrimary && inConvo && cascadeId) {
             activeInfoForCrab = activeTrajCache.get(cascadeId)?.data || null;
           }
         }
@@ -789,7 +840,6 @@
         continue;
       }
 
-      const isPrimary = card === primaryCard;
       const cached = inConvo && cascadeId ? activeTrajCache.get(cascadeId)?.data || null : null;
       const baseData = cached || createEmptyConvoData(cascadeId, getKnownMaxContextForCard(card, null));
       if (isPrimary) activeInfoForCrab = cached;
@@ -806,6 +856,7 @@
       syncSeasonalOverlays(card);
 
       if (inConvo && cascadeId) {
+        fetchedCascadeIds.add(cascadeId);
         fetchActiveConvo(cascadeId, false, card).then((fresh) => {
           if (runtime.destroyed || !fresh || !isCardStillInCascade(card, cascadeId)) return;
           if (fresh !== cached) {
@@ -813,7 +864,9 @@
             syncSeasonalOverlays(card);
             if (isPrimary && card === currentPrimaryCard) {
               syncCrab(card, fresh, cascadeId);
-              syncWorkingDots(card, fresh, cascadeId);
+            }
+            if (dotsCascadeId && sameCascadeId(dotsCascadeId, cascadeId)) {
+              syncWorkingDotsForScope(cardScope || card, fresh, cascadeId);
             }
           }
           if (
@@ -833,16 +886,34 @@
 
     cleanupUsageMonitorFooterSplit();
     syncCrab(primaryCard, activeInfoForCrab, cascadeIdForCrab);
-    syncWorkingDots(primaryCard, activeInfoForCrab, cascadeIdForCrab);
+    syncWorkingDots(workingDotsContexts);
     // Without the HUD, only Clawd or an actually mounted status row needs fresh data.
-    if (hudSuppressed && primaryCard && cascadeIdForCrab && (runtime.cfg.mascot === 'crab' || runtime.workingDotsState?.host)) {
+    if (
+      hudSuppressed &&
+      primaryCard &&
+      cascadeIdForCrab &&
+      runtime.cfg.mascot === 'crab' &&
+      !fetchedCascadeIds.has(cascadeIdForCrab)
+    ) {
+      fetchedCascadeIds.add(cascadeIdForCrab);
       fetchActiveConvo(cascadeIdForCrab, false, primaryCard).then((fresh) => {
         if (!runtime.destroyed && primaryCard === currentPrimaryCard && fresh &&
             fresh !== activeInfoForCrab && isCardStillInCascade(primaryCard, cascadeIdForCrab)) {
           syncCrab(primaryCard, fresh, cascadeIdForCrab);
-          syncWorkingDots(primaryCard, fresh, cascadeIdForCrab);
+          syncWorkingDotsForScope(primaryScope || primaryCard, fresh, cascadeIdForCrab);
         }
       });
+    }
+    if (typeof getMountedWorkingDotsSlots === 'function') {
+      for (const slot of getMountedWorkingDotsSlots()) {
+        if (!slot.cascadeId || fetchedCascadeIds.has(slot.cascadeId)) continue;
+        fetchedCascadeIds.add(slot.cascadeId);
+        fetchActiveConvo(slot.cascadeId, false, slot.card || slot.scope).then((fresh) => {
+          if (runtime.destroyed || !fresh || fresh === slot.lastActiveInfo) return;
+          if (!isCardStillInCascade(slot.card || slot.scope, slot.cascadeId)) return;
+          syncWorkingDotsForScope(slot.scope, fresh, slot.cascadeId);
+        });
+      }
     }
     syncSmoothCaret(false);
   }

@@ -9,7 +9,7 @@
     getKnownMaxContextForCard, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
     formatCompactK, escapeHtml, getRingTelemetryForCard, fillCompactCommand, ringDasharray,
     singleRingSvg, dualRingSvg, quotaTag, quotaBucketLabelHtml, compactQuotaHtml, openContextPopover,
-    getDomConvoSignal, scheduleSync,
+    getDomConvoSignal, scheduleSync, normalizeCascadeId,
   } = runtime;
 
   // Icons adapted from Lucide (https://lucide.dev), ISC License
@@ -360,13 +360,21 @@
   // ── Claude Semantic Working Dots (Live Conversation Status Row) ────────
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const DOTS_HIDDEN_ANCESTOR_SEL = '[hidden], [inert], [aria-hidden="true"], [data-visible="false"], .hidden';
-  const DOTS_SECONDARY_VIEW_SEL = '[data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"]';
+  const DOTS_TAB_CONTENT_SEL =
+    '[data-testid="side-question-tab-content"], [data-testid="subagent-tab-content"]';
+  const DOTS_TAB_CONVO_SEL =
+    '[data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-conversation"]';
+  const DOTS_SECONDARY_SCOPE_SEL =
+    '[data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"]';
+  const DOTS_PRIMARY_SCOPE_SEL = '[data-testid="conversation-view"], ' + DOTS_SECONDARY_SCOPE_SEL;
+  const DOTS_EXPLICIT_HOST_SEL =
+    'button[data-testid="tool-group-collapsible"], button[data-testid="thinking-collapsible-trigger"], button[data-testid="worked-for-collapsible"], [data-testid="agent-loading"]';
   const DOTS_FORBIDDEN_HOST_SEL =
-    '[data-testid="conversation-view"], [data-step-rows="true"], [data-step-index], [data-testid="agent-response"], [data-testid="planner-response-text"], .planner-response-text, .select-text, .prose, .markdown-body, ol, ul, li, pre, code';
+    '[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"], [data-step-rows="true"], [data-step-index], [data-testid="agent-response"], [data-testid="planner-response-text"], .planner-response-text, .select-text, .prose, .markdown-body, ol, ul, li, pre, code';
   const DOTS_FORBIDDEN_ANCESTOR_SEL =
     '[data-testid="planner-response-text"], .planner-response-text, .prose, .markdown-body, pre, code';
 
-  let workingDotsState = {
+  const EMPTY_WORKING_DOTS_STATE = Object.freeze({
     root: null,
     svg: null,
     dotEls: [],
@@ -377,8 +385,12 @@
     lastTs: 0,
     cascadeId: '',
     lastActiveInfo: null,
-  };
-  let hasMountedWorkingDots = false;
+  });
+
+  const workingDotsSlots = new Map(); // scope -> slot
+  let workingDotsRafId = null;
+  let workingDotsLastTs = 0;
+  let anyWorkingDotsEverMounted = false;
 
   function dotsNowMs() {
     return typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -397,83 +409,89 @@
     return Boolean(el && typeof el.closest === 'function' && el.closest(DOTS_FORBIDDEN_ANCESTOR_SEL));
   }
 
-  function isForbiddenDotsHost(el, view) {
-    if (!el || el === view || el === document.body || el === document.documentElement) return true;
+  function isForbiddenDotsHost(el, scope) {
+    if (!el || el === scope || el === document.body || el === document.documentElement) return true;
     if (runtime.isOwnPluginNode(el)) return true;
     if (typeof el.matches === 'function' && el.matches(DOTS_FORBIDDEN_HOST_SEL)) return true;
     if (isInsideForbiddenDotsAncestor(el)) return true;
     return false;
   }
 
-  function resolveDotsConversationView(activeCard) {
-    const cardView =
-      activeCard && typeof activeCard.closest === 'function'
-        ? activeCard.closest('[data-testid="conversation-view"]')
-        : null;
-    if (cardView) return cardView;
-    if (typeof document.querySelectorAll !== 'function') return null;
-    const views = document.querySelectorAll('[data-testid="conversation-view"]');
-    for (let i = 0; i < views.length; i += 1) {
-      const v = views[i];
-      if (!v || isNodeHiddenForDots(v) || runtime.isHostViewHidden?.(v)) continue;
-      if (typeof v.closest === 'function' && v.closest(DOTS_SECONDARY_VIEW_SEL)) continue;
-      return v;
+  function resolveDotsScope(el) {
+    if (!el || typeof el.closest !== 'function') return null;
+    const hit = el.closest(DOTS_PRIMARY_SCOPE_SEL);
+    if (hit) {
+      if (typeof hit.matches === 'function' && hit.matches(DOTS_TAB_CONVO_SEL)) {
+        const contentWrap = typeof hit.closest === 'function' ? hit.closest(DOTS_TAB_CONTENT_SEL) : null;
+        if (
+          contentWrap &&
+          contentWrap.closest?.('[data-testid="conversation-view"]') === hit.closest?.('[data-testid="conversation-view"]')
+        ) {
+          return contentWrap;
+        }
+      }
+      return hit;
     }
-    return null;
+    let cascadeContainer = el.closest('[data-cascade-id]');
+    while (cascadeContainer && cascadeContainer.matches?.('[data-testid="agent-input-box"]')) {
+      cascadeContainer = cascadeContainer.parentElement?.closest?.('[data-cascade-id]') || null;
+    }
+    if (cascadeContainer) return cascadeContainer;
+    return el.closest('[data-step-rows="true"]') || null;
+  }
+
+  function isSidePanelOnlyScope(scope) {
+    return Boolean(
+      scope &&
+      typeof scope.matches === 'function' &&
+      scope.matches('[data-testid="side-panel-v2"]') &&
+      !scope.matches('[data-testid="conversation-view"], ' + DOTS_TAB_CONTENT_SEL + ', ' + DOTS_TAB_CONVO_SEL)
+    );
+  }
+
+  function findVisibleShimmerInHost(host) {
+    if (!host) return null;
+    if (typeof host.querySelectorAll === 'function') {
+      const shimmers = host.querySelectorAll('.animate-shimmer-text');
+      for (let i = shimmers.length - 1; i >= 0; i -= 1) {
+        if (!isNodeHiddenForDots(shimmers[i]) && !runtime.isOwnPluginNode(shimmers[i]) && !isInsideForbiddenDotsAncestor(shimmers[i])) {
+          return shimmers[i];
+        }
+      }
+      return null;
+    }
+    const first = host.querySelector?.('.animate-shimmer-text');
+    return first && !isNodeHiddenForDots(first) && !runtime.isOwnPluginNode(first) && !isInsideForbiddenDotsAncestor(first)
+      ? first
+      : null;
   }
 
   function hasVisibleShimmerInHost(host) {
-    if (!host) return false;
-    if (typeof host.querySelectorAll === 'function') {
-      const shimmers = host.querySelectorAll('.animate-shimmer-text');
-      for (let i = 0; i < shimmers.length; i += 1) {
-        if (!isNodeHiddenForDots(shimmers[i]) && !runtime.isOwnPluginNode(shimmers[i]) && !isInsideForbiddenDotsAncestor(shimmers[i])) {
-          return true;
-        }
-      }
-      return false;
-    }
-    const first = host.querySelector?.('.animate-shimmer-text');
-    return Boolean(first && !isNodeHiddenForDots(first) && !runtime.isOwnPluginNode(first) && !isInsideForbiddenDotsAncestor(first));
+    return Boolean(findVisibleShimmerInHost(host));
   }
 
-  function findWorkingDotsHost(activeCard) {
-    const view = resolveDotsConversationView(activeCard);
-    if (!view || isNodeHiddenForDots(view) || runtime.isHostViewHidden?.(view) || typeof view.querySelectorAll !== 'function') {
-      return null;
-    }
+  function findWorkingDotsTargets() {
+    const targets = new Map();
+    if (typeof document.querySelectorAll !== 'function') return targets;
 
-    const inSubagent = Boolean(
-      (activeCard && typeof activeCard.closest === 'function' && activeCard.closest('[data-testid="subagent-tab-conversation"]')) ||
-      (typeof view.closest === 'function' && view.closest('[data-testid="subagent-tab-conversation"]'))
-    );
-    const inSidePanel = Boolean(
-      (activeCard && typeof activeCard.closest === 'function' && activeCard.closest('[data-testid="side-panel-v2"]')) ||
-      (typeof view.closest === 'function' && view.closest('[data-testid="side-panel-v2"]'))
-    );
-    const inScope = (el) => {
+    const inScope = (el, scope) => {
       if (!el || isNodeHiddenForDots(el) || runtime.isOwnPluginNode(el)) return false;
-      if (typeof el.closest === 'function') {
-        if (el.closest('[data-testid="conversation-view"]') !== view) return false;
-        if (!inSubagent && el.closest('[data-testid="subagent-tab-conversation"]')) return false;
-        if (!inSidePanel && el.closest('[data-testid="side-panel-v2"]')) return false;
-      }
-      return true;
+      return resolveDotsScope(el) === scope;
     };
 
-    const resolveStepRowHost = (shimmer) => {
+    const resolveStepRowHost = (shimmer, scope) => {
       const stepEl = typeof shimmer.closest === 'function' ? shimmer.closest('[data-step-index]') : null;
-      if (!stepEl || !inScope(stepEl)) return null;
+      if (!stepEl || !inScope(stepEl, scope)) return null;
       const tagged = shimmer.closest('[data-ag-cs-step-icon]');
-      if (tagged && tagged !== stepEl && tagged.closest?.('[data-step-index]') === stepEl) {
+      if (tagged && tagged !== stepEl && tagged.closest?.('[data-step-index]') === stepEl && inScope(tagged, scope)) {
         return tagged;
       }
       const groupRow = shimmer.closest('.group.flex.items-center');
-      if (groupRow && groupRow !== stepEl && groupRow.closest?.('[data-step-index]') === stepEl) {
+      if (groupRow && groupRow !== stepEl && groupRow.closest?.('[data-step-index]') === stepEl && inScope(groupRow, scope)) {
         return groupRow;
       }
       const header = typeof runtime.findStepHeader === 'function' ? runtime.findStepHeader(stepEl) : null;
-      if (header && header !== stepEl) {
+      if (header && header !== stepEl && inScope(header, scope)) {
         const containsShimmer =
           typeof header.contains === 'function'
             ? header.contains(shimmer)
@@ -483,38 +501,187 @@
       return null;
     };
 
-    const shimmers = view.querySelectorAll('.animate-shimmer-text');
+    const shimmers = document.querySelectorAll('.animate-shimmer-text');
     for (let i = shimmers.length - 1; i >= 0; i -= 1) {
       const shimmer = shimmers[i];
-      if (!inScope(shimmer) || isInsideForbiddenDotsAncestor(shimmer)) continue;
-      const host =
-        (typeof shimmer.closest === 'function' &&
-          shimmer.closest(
-            'button[data-testid="tool-group-collapsible"], button[data-testid="thinking-collapsible-trigger"], [data-testid="agent-loading"]'
-          )) ||
-        resolveStepRowHost(shimmer) ||
-        shimmer.parentElement;
-      if (host && inScope(host) && !isForbiddenDotsHost(host, view)) {
-        return {
+      if (!shimmer || isNodeHiddenForDots(shimmer) || runtime.isOwnPluginNode(shimmer) || isInsideForbiddenDotsAncestor(shimmer)) {
+        continue;
+      }
+      const scope = resolveDotsScope(shimmer);
+      if (!scope || isNodeHiddenForDots(scope) || targets.has(scope)) continue;
+
+      const explicitHost =
+        typeof shimmer.closest === 'function' ? shimmer.closest(DOTS_EXPLICIT_HOST_SEL) : null;
+      const stepRowHost = explicitHost ? null : resolveStepRowHost(shimmer, scope);
+      let host = explicitHost || stepRowHost || null;
+
+      if (!host) {
+        if (isSidePanelOnlyScope(scope)) {
+          const stepRows = typeof shimmer.closest === 'function' ? shimmer.closest('[data-step-rows="true"]') : null;
+          if (!stepRows || resolveDotsScope(stepRows) !== scope) continue;
+        }
+        host = shimmer.parentElement;
+      }
+
+      if (host && inScope(host, scope) && !isForbiddenDotsHost(host, scope)) {
+        targets.set(scope, {
+          scope,
           host,
           shimmerText: String(shimmer.textContent || '').trim(),
           hostTestId: typeof host.getAttribute === 'function' ? host.getAttribute('data-testid') || '' : '',
-        };
+        });
       }
     }
 
-    const loadings = view.querySelectorAll('[data-testid="agent-loading"]');
+    const loadings = document.querySelectorAll('[data-testid="agent-loading"]');
     for (let i = loadings.length - 1; i >= 0; i -= 1) {
       const el = loadings[i];
-      if (!inScope(el) || isForbiddenDotsHost(el, view)) continue;
-      return {
+      if (!el || isNodeHiddenForDots(el) || runtime.isOwnPluginNode(el)) continue;
+      const scope = resolveDotsScope(el);
+      if (!scope || isNodeHiddenForDots(scope) || targets.has(scope) || isForbiddenDotsHost(el, scope)) continue;
+      targets.set(scope, {
+        scope,
         host: el,
         shimmerText: String(el.textContent || '').trim(),
         hostTestId: 'agent-loading',
-      };
+      });
     }
 
-    return null;
+    return targets;
+  }
+
+  function normDotsCascadeId(raw) {
+    if (typeof raw !== 'string') return '';
+    return typeof normalizeCascadeId === 'function' ? normalizeCascadeId(raw) : raw.trim();
+  }
+
+  function readCascadeIdFromObj(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    for (const raw of [
+      obj.cascadeId,
+      obj.conversationId,
+      obj.childConversationId,
+      obj.trajectory?.cascadeId,
+      obj.cascadeContext?.state?.agentStateProvider?.getState?.()?.conversationId,
+      obj.agentStateProvider?.getState?.()?.conversationId,
+    ]) {
+      const id = normDotsCascadeId(raw);
+      if (id) return id;
+    }
+    return '';
+  }
+
+  function resolveScopeLocalCascadeId(scope, targetHost, primaryScope, primaryCascadeId) {
+    if (!scope) return '';
+
+    let ownedInputBox = null;
+    if (typeof scope.querySelectorAll === 'function') {
+      const boxes = scope.querySelectorAll('[data-testid="agent-input-box"]');
+      for (let i = 0; i < boxes.length; i += 1) {
+        if (resolveDotsScope(boxes[i]) === scope) {
+          ownedInputBox = boxes[i];
+          const boxId = normDotsCascadeId(boxes[i].getAttribute?.('data-cascade-id'));
+          if (boxId) return boxId;
+        }
+      }
+    }
+
+    const scopeAttrId = normDotsCascadeId(scope.getAttribute?.('data-cascade-id'));
+    if (scopeAttrId) return scopeAttrId;
+
+    if (typeof scope.querySelectorAll === 'function') {
+      const tabConvs = scope.querySelectorAll(DOTS_TAB_CONVO_SEL);
+      for (let i = 0; i < tabConvs.length; i += 1) {
+        if (resolveDotsScope(tabConvs[i]) !== scope) continue;
+        const convId = normDotsCascadeId(tabConvs[i].getAttribute?.('data-cascade-id'));
+        if (convId) return convId;
+      }
+    }
+
+    if (typeof scope.matches === 'function' && scope.matches('[data-testid="conversation-view"]')) {
+      const secondaryWrap = typeof scope.closest === 'function'
+        ? scope.closest(DOTS_SECONDARY_SCOPE_SEL)
+        : null;
+      if (secondaryWrap) {
+        const wrapId = normDotsCascadeId(secondaryWrap.getAttribute?.('data-cascade-id'));
+        if (wrapId) return wrapId;
+      }
+    }
+
+    const isSameId = (a, b) => (typeof sameCascadeId === 'function' ? sameCascadeId(a, b) : a === b);
+    const isSecondaryScope = Boolean(
+      scope !== primaryScope &&
+      ((typeof scope.matches === 'function' && scope.matches(DOTS_SECONDARY_SCOPE_SEL)) ||
+        (typeof scope.closest === 'function' && scope.closest(DOTS_SECONDARY_SCOPE_SEL)) ||
+        (scope.hasAttribute?.('data-cascade-id') && !scope.matches?.('[data-testid="conversation-view"]')) ||
+        (primaryScope && typeof primaryScope.contains === 'function' && primaryScope.contains(scope)))
+    );
+
+    const acceptFiberId = (found) => {
+      if (!found) return '';
+      if (isSecondaryScope && primaryCascadeId && isSameId(found, primaryCascadeId)) {
+        return '';
+      }
+      return found;
+    };
+
+    const readFromFiber = (el) => {
+      if (!el || typeof el !== 'object') return '';
+      let key = '';
+      try {
+        key = Object.keys(el).find((k) => k.startsWith('__reactFiber$')) || '';
+      } catch {
+        return '';
+      }
+      for (let f = key ? el[key] : null, d = 0; f && d < 40; f = f.return, d += 1) {
+        const stateNode = f.stateNode;
+        if (stateNode && stateNode.nodeType === 1) {
+          if (stateNode === document.body || stateNode === document.documentElement) break;
+          if (stateNode !== scope && typeof stateNode.matches === 'function') {
+            if (stateNode.matches('[data-testid="conversation-view"]')) break;
+            if (
+              stateNode.matches(DOTS_SECONDARY_SCOPE_SEL) &&
+              scope.matches?.(DOTS_SECONDARY_SCOPE_SEL)
+            ) {
+              break;
+            }
+          }
+        }
+        const fromProps = readCascadeIdFromObj(f.memoizedProps) || readCascadeIdFromObj(f.pendingProps);
+        const acceptedProps = acceptFiberId(fromProps);
+        if (acceptedProps) return acceptedProps;
+        for (let ctx = f.dependencies && f.dependencies.firstContext; ctx; ctx = ctx.next) {
+          const fromCtx = readCascadeIdFromObj(ctx.memoizedValue);
+          const acceptedCtx = acceptFiberId(fromCtx);
+          if (acceptedCtx) return acceptedCtx;
+        }
+      }
+      return '';
+    };
+
+    const targetStep =
+      targetHost && typeof targetHost.closest === 'function' ? targetHost.closest('[data-step-index]') : null;
+    const validTargetStep = targetStep && resolveDotsScope(targetStep) === scope ? targetStep : null;
+
+    const seenSeeds = new Set();
+    for (const seed of [ownedInputBox, targetHost, validTargetStep, scope]) {
+      if (!seed || seenSeeds.has(seed)) continue;
+      seenSeeds.add(seed);
+      const id = readFromFiber(seed);
+      if (id) return id;
+    }
+
+    if (typeof scope.querySelectorAll === 'function' && typeof extractFiberTurnContainer === 'function') {
+      const resps = scope.querySelectorAll('[data-testid="agent-response"]');
+      for (let i = 0; i < resps.length; i += 1) {
+        if (resolveDotsScope(resps[i]) !== scope) continue;
+        const tf = extractFiberTurnContainer(resps[i]);
+        const accepted = acceptFiberId(normDotsCascadeId(tf?.cascadeId));
+        if (accepted) return accepted;
+      }
+    }
+
+    return '';
   }
 
   function createSvgEl(tag) {
@@ -546,13 +713,13 @@
     return { root, svg, dotEls };
   }
 
-  function renderWorkingDotsPose() {
-    if (!workingDotsState.engine || !workingDotsState.dotEls.length || !cornerDotsCore) return;
-    const pose = workingDotsState.engine.currentPose();
+  function renderWorkingDotsPose(slot) {
+    if (!slot?.engine || !slot.dotEls?.length || !cornerDotsCore) return;
+    const pose = slot.engine.currentPose();
     const hub = cornerDotsCore.HUB;
-    const unused = workingDotsState.dotEls.length - pose.length;
-    for (let i = 0; i < workingDotsState.dotEls.length; i += 1) {
-      const el = workingDotsState.dotEls[i];
+    const unused = slot.dotEls.length - pose.length;
+    for (let i = 0; i < slot.dotEls.length; i += 1) {
+      const el = slot.dotEls[i];
       const sample = i < unused ? { cx: hub.cx, cy: hub.cy, rx: 0, ry: 0, opacity: 0 } : pose[i - unused];
       el.setAttribute('cx', sample.cx.toFixed(2));
       el.setAttribute('cy', sample.cy.toFixed(2));
@@ -560,67 +727,48 @@
       el.setAttribute('ry', sample.ry.toFixed(2));
       el.setAttribute('opacity', sample.opacity.toFixed(3));
     }
-    workingDotsState.root?.setAttribute?.('data-dot-state', workingDotsState.engine.getState());
+    slot.root?.setAttribute?.('data-dot-state', slot.engine.getState());
   }
 
   function stopWorkingDotsLoop() {
-    if (workingDotsState.rafId !== null) {
+    if (workingDotsRafId !== null) {
       if (typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(workingDotsState.rafId);
+        cancelAnimationFrame(workingDotsRafId);
       }
-      workingDotsState.rafId = null;
+      workingDotsRafId = null;
     }
   }
 
   function startWorkingDotsLoop() {
-    if (runtime.destroyed || !workingDotsState.root || !workingDotsState.engine || document.hidden) return;
+    if (runtime.destroyed || workingDotsSlots.size === 0 || document.hidden) return;
     if (motionReduced()) {
       stopWorkingDotsLoop();
-      const targetState = workingDotsState.engine.getQueuedState() || workingDotsState.engine.getState();
-      workingDotsState.engine.showStatic(targetState);
-      renderWorkingDotsPose();
+      for (const slot of workingDotsSlots.values()) {
+        if (!slot?.root || !slot?.engine) continue;
+        const targetState = slot.engine.getQueuedState() || slot.engine.getState();
+        slot.engine.showStatic(targetState);
+        renderWorkingDotsPose(slot);
+      }
       return;
     }
-    if (workingDotsState.rafId !== null || typeof requestAnimationFrame !== 'function') return;
-    workingDotsState.lastTs = dotsNowMs();
+    if (workingDotsRafId !== null || typeof requestAnimationFrame !== 'function') return;
+    workingDotsLastTs = dotsNowMs();
     const tick = (ts) => {
-      if (runtime.destroyed || !workingDotsState.root || !workingDotsState.engine || document.hidden || motionReduced()) {
-        workingDotsState.rafId = null;
+      if (runtime.destroyed || workingDotsSlots.size === 0 || document.hidden || motionReduced()) {
+        workingDotsRafId = null;
         return;
       }
-      workingDotsState.rafId = requestAnimationFrame(tick);
+      workingDotsRafId = requestAnimationFrame(tick);
       const nowTs = Number.isFinite(ts) ? ts : dotsNowMs();
-      const dt = Math.min(0.1, Math.max(0, (nowTs - workingDotsState.lastTs) / 1000));
-      workingDotsState.lastTs = nowTs;
-      workingDotsState.engine.step(dt);
-      renderWorkingDotsPose();
+      const dt = Math.min(0.1, Math.max(0, (nowTs - workingDotsLastTs) / 1000));
+      workingDotsLastTs = nowTs;
+      for (const slot of workingDotsSlots.values()) {
+        if (!slot?.root || !slot?.engine) continue;
+        slot.engine.step(dt);
+        renderWorkingDotsPose(slot);
+      }
     };
-    workingDotsState.rafId = requestAnimationFrame(tick);
-  }
-
-  function syncWorkingDotsVisibility() {
-    if (document.hidden) {
-      stopWorkingDotsLoop();
-      return;
-    }
-    if (runtime.destroyed || runtime.cfg.workingDots === false) {
-      if (hasMountedWorkingDots || workingDotsState.root || workingDotsState.rafId !== null) unmountWorkingDots();
-      return;
-    }
-    if (!workingDotsState.root && !workingDotsState.host) return;
-    const host = workingDotsState.host;
-    const stillActive = Boolean(
-      host &&
-      host.isConnected !== false &&
-      !isNodeHiddenForDots(host) &&
-      (host.getAttribute?.('data-testid') === 'agent-loading' || hasVisibleShimmerInHost(host))
-    );
-    if (!stillActive) {
-      unmountWorkingDots();
-      return;
-    }
-    startWorkingDotsLoop();
-    runtime.scheduleSync?.();
+    workingDotsRafId = requestAnimationFrame(tick);
   }
 
   function findLeadingNativeIconForDotsHost(host) {
@@ -678,27 +826,27 @@
     return null;
   }
 
-  function clearHiddenNativeIconForDots() {
-    if (workingDotsState.hiddenNativeIcon) {
+  function clearHiddenNativeIconForDots(slot) {
+    if (slot?.hiddenNativeIcon) {
       try {
-        workingDotsState.hiddenNativeIcon.removeAttribute?.('data-ag-cs-working-dots-native-icon');
+        slot.hiddenNativeIcon.removeAttribute?.('data-ag-cs-working-dots-native-icon');
       } catch {}
-      workingDotsState.hiddenNativeIcon = null;
+      slot.hiddenNativeIcon = null;
     }
   }
 
-  function syncHiddenNativeIconForDots(host) {
+  function syncHiddenNativeIconForDots(slot, host) {
     const nextIcon = findLeadingNativeIconForDotsHost(host);
-    if (workingDotsState.hiddenNativeIcon === nextIcon) {
+    if (slot.hiddenNativeIcon === nextIcon) {
       if (nextIcon && nextIcon.getAttribute?.('data-ag-cs-working-dots-native-icon') !== '1') {
         nextIcon.setAttribute?.('data-ag-cs-working-dots-native-icon', '1');
       }
       return;
     }
-    clearHiddenNativeIconForDots();
+    clearHiddenNativeIconForDots(slot);
     if (nextIcon) {
       nextIcon.setAttribute?.('data-ag-cs-working-dots-native-icon', '1');
-      workingDotsState.hiddenNativeIcon = nextIcon;
+      slot.hiddenNativeIcon = nextIcon;
     }
   }
 
@@ -709,16 +857,25 @@
     } catch {}
   }
 
-  function unmountWorkingDots() {
-    stopWorkingDotsLoop();
-    if (workingDotsState.root && workingDotsState.root.parentElement) {
+  function unmountWorkingDotsSlot(scope) {
+    const slot = workingDotsSlots.get(scope);
+    if (!slot) return;
+    if (slot.root && slot.root.parentElement) {
       try {
-        workingDotsState.root.parentElement.removeChild(workingDotsState.root);
+        slot.root.parentElement.removeChild(slot.root);
       } catch {}
     }
-    clearHiddenNativeIconForDots();
-    clearWorkingDotsHostAttr(workingDotsState.host);
-    if (hasMountedWorkingDots && typeof document.querySelectorAll === 'function') {
+    clearHiddenNativeIconForDots(slot);
+    clearWorkingDotsHostAttr(slot.host);
+    workingDotsSlots.delete(scope);
+  }
+
+  function unmountWorkingDots() {
+    stopWorkingDotsLoop();
+    for (const scope of Array.from(workingDotsSlots.keys())) {
+      unmountWorkingDotsSlot(scope);
+    }
+    if (anyWorkingDotsEverMounted && typeof document.querySelectorAll === 'function') {
       try {
         document.querySelectorAll('[data-ag-cs-working-dots-host]').forEach((el) => clearWorkingDotsHostAttr(el));
         document.querySelectorAll('[data-ag-cs-working-dots-native-icon]').forEach((el) => {
@@ -728,68 +885,230 @@
         });
       } catch {}
     }
-    hasMountedWorkingDots = false;
-    workingDotsState.root = null;
-    workingDotsState.svg = null;
-    workingDotsState.dotEls = [];
-    workingDotsState.host = null;
-    workingDotsState.hiddenNativeIcon = null;
-    workingDotsState.engine = null;
-    workingDotsState.lastTs = 0;
-    workingDotsState.cascadeId = '';
-    workingDotsState.lastActiveInfo = null;
+    anyWorkingDotsEverMounted = false;
+    workingDotsLastTs = 0;
   }
 
-  function syncWorkingDots(activeCard, activeInfo, cascadeId = '') {
-    if (runtime.destroyed || runtime.cfg.workingDots === false || !cornerDotsCore) {
-      if (hasMountedWorkingDots || workingDotsState.root || workingDotsState.rafId !== null) unmountWorkingDots();
+  function syncWorkingDotsVisibility() {
+    if (document.hidden) {
+      stopWorkingDotsLoop();
       return;
     }
-    const target = findWorkingDotsHost(activeCard);
-    if (!target) {
-      if (hasMountedWorkingDots || workingDotsState.root || workingDotsState.rafId !== null) unmountWorkingDots();
+    if (runtime.destroyed || runtime.cfg.workingDots === false) {
+      if (anyWorkingDotsEverMounted || workingDotsSlots.size > 0 || workingDotsRafId !== null) unmountWorkingDots();
       return;
     }
-    if (cascadeId && workingDotsState.cascadeId && workingDotsState.cascadeId !== cascadeId) {
+    if (workingDotsSlots.size === 0) return;
+
+    for (const [scope, slot] of Array.from(workingDotsSlots.entries())) {
+      const host = slot.host;
+      const stillActive = Boolean(
+        scope &&
+        scope.isConnected !== false &&
+        !isNodeHiddenForDots(scope) &&
+        host &&
+        host.isConnected !== false &&
+        !isNodeHiddenForDots(host) &&
+        (host.getAttribute?.('data-testid') === 'agent-loading' || hasVisibleShimmerInHost(host))
+      );
+      if (!stillActive) {
+        unmountWorkingDotsSlot(scope);
+      }
+    }
+
+    if (workingDotsSlots.size === 0) {
       unmountWorkingDots();
+      return;
     }
-    if (activeInfo !== undefined) {
-      workingDotsState.lastActiveInfo = activeInfo;
-    }
-    if (cascadeId) {
-      workingDotsState.cascadeId = cascadeId;
-    }
-    const nextState = cornerDotsCore.resolveWorkingDotState({
-      activeInfo: workingDotsState.lastActiveInfo,
-      shimmerText: target.shimmerText,
-      hostTestId: target.hostTestId,
-    });
-    if (!workingDotsState.root || !workingDotsState.engine) {
-      const built = buildWorkingDotsNode();
-      workingDotsState.root = built.root;
-      workingDotsState.svg = built.svg;
-      workingDotsState.dotEls = built.dotEls;
-      workingDotsState.engine = cornerDotsCore.createCornerDotsEngine({ state: nextState });
-      renderWorkingDotsPose();
-    } else {
-      workingDotsState.engine.setState(nextState);
-      if (motionReduced()) {
-        workingDotsState.engine.showStatic(nextState);
-        renderWorkingDotsPose();
-      }
-    }
-    if (workingDotsState.host !== target.host || workingDotsState.root.parentElement !== target.host) {
-      if (workingDotsState.host && workingDotsState.host !== target.host) {
-        clearHiddenNativeIconForDots();
-        clearWorkingDotsHostAttr(workingDotsState.host);
-      }
-      target.host.setAttribute('data-ag-cs-working-dots-host', '1');
-      target.host.appendChild(workingDotsState.root);
-      workingDotsState.host = target.host;
-    }
-    syncHiddenNativeIconForDots(target.host);
-    hasMountedWorkingDots = true;
+    anyWorkingDotsEverMounted = true;
     startWorkingDotsLoop();
+    runtime.scheduleSync?.();
+  }
+
+  function normalizeScopeContexts(scopeContextsOrCard, legacyActiveInfo, legacyCascadeId) {
+    if (scopeContextsOrCard instanceof Map) return scopeContextsOrCard;
+    const map = new Map();
+    if (scopeContextsOrCard) {
+      const scope = resolveDotsScope(scopeContextsOrCard);
+      if (scope) {
+        map.set(scope, {
+          card: scopeContextsOrCard,
+          cascadeId: typeof legacyCascadeId === 'string' ? legacyCascadeId : '',
+          activeInfo: legacyActiveInfo,
+          isPrimary: true,
+        });
+      }
+    }
+    return map;
+  }
+
+  function syncWorkingDots(scopeContextsOrCard, legacyActiveInfo, legacyCascadeId = '') {
+    if (runtime.destroyed || runtime.cfg.workingDots === false || !cornerDotsCore) {
+      if (anyWorkingDotsEverMounted || workingDotsSlots.size > 0 || workingDotsRafId !== null) unmountWorkingDots();
+      return;
+    }
+    const targets = findWorkingDotsTargets();
+    if (targets.size === 0) {
+      if (anyWorkingDotsEverMounted || workingDotsSlots.size > 0 || workingDotsRafId !== null) unmountWorkingDots();
+      return;
+    }
+
+    const contexts = normalizeScopeContexts(scopeContextsOrCard, legacyActiveInfo, legacyCascadeId);
+    let primaryScope = null;
+    let primaryCascadeId = '';
+    for (const [sc, ctx] of contexts.entries()) {
+      if (ctx?.isPrimary) {
+        primaryScope = sc;
+        primaryCascadeId = ctx.cascadeId || '';
+        break;
+      }
+    }
+
+    for (const existingScope of Array.from(workingDotsSlots.keys())) {
+      if (!targets.has(existingScope)) {
+        unmountWorkingDotsSlot(existingScope);
+      }
+    }
+
+    const isSameId = (a, b) => (typeof sameCascadeId === 'function' ? sameCascadeId(a, b) : a === b);
+
+    for (const [scope, target] of targets.entries()) {
+      const ctx = contexts.get(scope) || null;
+      const scopedCascadeId =
+        (ctx && typeof ctx.cascadeId === 'string' && ctx.cascadeId) ||
+        resolveScopeLocalCascadeId(scope, target.host, primaryScope, primaryCascadeId);
+
+      let slot = workingDotsSlots.get(scope) || null;
+      if (slot && scopedCascadeId && slot.cascadeId && !isSameId(slot.cascadeId, scopedCascadeId)) {
+        unmountWorkingDotsSlot(scope);
+        slot = null;
+      }
+
+      let activeInfo = slot ? slot.lastActiveInfo : null;
+      if (ctx && ctx.activeInfo !== undefined) {
+        if (ctx.activeInfo !== null || !activeInfo || !scopedCascadeId || (ctx.cascadeId && isSameId(ctx.cascadeId, scopedCascadeId))) {
+          activeInfo = ctx.activeInfo;
+        }
+      } else if (scopedCascadeId && activeTrajCache?.get?.(scopedCascadeId)?.data) {
+        activeInfo = activeTrajCache.get(scopedCascadeId).data;
+      }
+
+      const nextState = cornerDotsCore.resolveWorkingDotState({
+        activeInfo,
+        shimmerText: target.shimmerText,
+        hostTestId: target.hostTestId,
+      });
+
+      if (!slot) {
+        const built = buildWorkingDotsNode();
+        slot = {
+          scope,
+          root: built.root,
+          svg: built.svg,
+          dotEls: built.dotEls,
+          host: null,
+          hiddenNativeIcon: null,
+          engine: cornerDotsCore.createCornerDotsEngine({ state: nextState }),
+          cascadeId: scopedCascadeId || '',
+          lastActiveInfo: activeInfo ?? null,
+          card: ctx?.card || null,
+        };
+        workingDotsSlots.set(scope, slot);
+        renderWorkingDotsPose(slot);
+      } else {
+        if (scopedCascadeId) slot.cascadeId = scopedCascadeId;
+        slot.lastActiveInfo = activeInfo ?? null;
+        slot.card = ctx?.card || null;
+        slot.engine.setState(nextState);
+        if (motionReduced()) {
+          slot.engine.showStatic(nextState);
+          renderWorkingDotsPose(slot);
+        }
+      }
+
+      if (slot.host !== target.host || slot.root.parentElement !== target.host) {
+        if (slot.host && slot.host !== target.host) {
+          clearHiddenNativeIconForDots(slot);
+          clearWorkingDotsHostAttr(slot.host);
+        }
+        target.host.setAttribute('data-ag-cs-working-dots-host', '1');
+        target.host.appendChild(slot.root);
+        slot.host = target.host;
+      }
+      syncHiddenNativeIconForDots(slot, target.host);
+    }
+
+    anyWorkingDotsEverMounted = workingDotsSlots.size > 0;
+    startWorkingDotsLoop();
+  }
+
+  function syncWorkingDotsForScope(scopeOrCard, activeInfo, cascadeId = '') {
+    if (runtime.destroyed || runtime.cfg.workingDots === false || !cornerDotsCore || workingDotsSlots.size === 0) {
+      return;
+    }
+    const scope = workingDotsSlots.has(scopeOrCard) ? scopeOrCard : resolveDotsScope(scopeOrCard);
+    if (!scope) return;
+    const slot = workingDotsSlots.get(scope);
+    if (!slot || !slot.root || !slot.engine) return;
+    const isSameId = (a, b) => (typeof sameCascadeId === 'function' ? sameCascadeId(a, b) : a === b);
+    if (cascadeId && slot.cascadeId && !isSameId(slot.cascadeId, cascadeId)) return;
+    if (cascadeId && !slot.cascadeId) slot.cascadeId = cascadeId;
+    if (activeInfo !== undefined) {
+      slot.lastActiveInfo = activeInfo;
+    }
+    const targetHost = slot.host;
+    if (!targetHost || targetHost.isConnected === false || isNodeHiddenForDots(targetHost)) {
+      unmountWorkingDotsSlot(scope);
+      if (workingDotsSlots.size === 0) unmountWorkingDots();
+      return;
+    }
+    const hostTestId = typeof targetHost.getAttribute === 'function' ? targetHost.getAttribute('data-testid') || '' : '';
+    const shimmerEl = findVisibleShimmerInHost(targetHost);
+    if (!shimmerEl && hostTestId !== 'agent-loading') {
+      unmountWorkingDotsSlot(scope);
+      if (workingDotsSlots.size === 0) unmountWorkingDots();
+      return;
+    }
+    const shimmerText = String((shimmerEl || targetHost).textContent || '').trim();
+    const nextState = cornerDotsCore.resolveWorkingDotState({
+      activeInfo: slot.lastActiveInfo,
+      shimmerText,
+      hostTestId,
+    });
+    slot.engine.setState(nextState);
+    if (motionReduced()) {
+      slot.engine.showStatic(nextState);
+      renderWorkingDotsPose(slot);
+    }
+  }
+
+  function hasMountedWorkingDots() {
+    for (const slot of workingDotsSlots.values()) {
+      if (slot?.root && slot.root.isConnected !== false) return true;
+    }
+    return false;
+  }
+
+  function getMountedWorkingDotsSlots() {
+    return Array.from(workingDotsSlots.values());
+  }
+
+  function isInsideWorkingDotsHost(el) {
+    if (!el || workingDotsSlots.size === 0) return false;
+    let missingContains = false;
+    for (const slot of workingDotsSlots.values()) {
+      const host = slot?.host;
+      if (!host) continue;
+      if (el === host) return true;
+      if (typeof host.contains === 'function') {
+        if (host.contains(el)) return true;
+      } else {
+        missingContains = true;
+      }
+    }
+    return missingContains
+      ? Boolean(typeof el.closest === 'function' && el.closest('[data-ag-cs-working-dots-host="1"]'))
+      : false;
   }
 
   // ── Per-Turn Token Badges (.ag-cs-turn-bar) & Surround HUD Bars ────────
@@ -1766,10 +2085,12 @@
 
   return {
     stepCrab, clearCrabPress, syncCrabVisibility, unmountCrab, syncCrab,
-    syncWorkingDotsVisibility, unmountWorkingDots, syncWorkingDots, clearTurnBadges,
+    resolveDotsScope, resolveScopeLocalCascadeId, syncWorkingDotsVisibility, unmountWorkingDots,
+    syncWorkingDots, syncWorkingDotsForScope, hasMountedWorkingDots, isInsideWorkingDotsHost,
+    getMountedWorkingDotsSlots, clearTurnBadges,
     extractFiberTurnContainer, syncTurnBadges, hasAnySurroundHudEnabled, hideQuotaTip,
     closeDetachedHudOverlays, syncSurroundHud,
     get crabState() { return crabState; },
-    get workingDotsState() { return workingDotsState; },
+    get workingDotsState() { return workingDotsSlots.values().next().value || EMPTY_WORKING_DOTS_STATE; },
   };
 });
