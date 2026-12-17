@@ -543,7 +543,7 @@
     closeDetachedHudOverlays, closeEffortPopover, refreshOpenEffortPopover,
     positionEffortPopover, openEffortPopover, closePeriodicSelector,
     refreshOpenPeriodicSelector, isModelButtonLocked, openPeriodicSelector,
-    syncOrchestratorMenuIcons, clearOrchMenuIcons,
+    syncOrchestratorMenuIcons, clearOrchMenuIcons, clearAllOrchTriggers,
     teardownSmoothCarets, queueSmoothCaret, cleanupUsageMonitorFooterSplit,
     openRightSidecarPane, openStudioPane, pinnedDock, detachAllThemeSyncIframes,
     detachAllConvoSyncIframes, teardownPinnedStudioDock, syncAllStudioIframesHostFocus,
@@ -1448,7 +1448,7 @@
     if (m.type === 'attributes' && m.target !== document.body && m.target !== document.documentElement) {
       if (m.attributeName === 'aria-expanded' && cfg.smartRenameMenu !== false &&
           targetEl?.getAttribute?.('data-testid') === 'conversation-kebab') return false;
-      if ((m.attributeName === 'aria-expanded' || m.attributeName === 'data-state') &&
+      if (m.attributeName === 'aria-expanded' &&
           cfg.composerRestyle !== false && cfg.orchestratorSwitch !== false && cfg.orchestratorCompactIcon === true &&
           targetEl?.getAttribute?.('data-testid') === 'model-selector-trigger') return false;
       if (m.attributeName === 'aria-expanded' && cfg.stepTimelineStyle !== 'off' &&
@@ -1670,6 +1670,7 @@
     runtime.syncSystemPaletteListener();
     runtime.teardownWindowUnreadBadge();
     clearOrchMenuIcons?.();
+    clearAllOrchTriggers?.();
     for (const finish of snapshotWaiters) finish();
     for (const clear of clockCleanups) clear();
     cancelScheduledSync();
