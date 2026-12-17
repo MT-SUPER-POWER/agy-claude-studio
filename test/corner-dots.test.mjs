@@ -2207,3 +2207,272 @@ test('workingDots excludes sidebar [data-cascade-id] rows, isolates nested Swarm
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
   }
 });
+
+test('parent/child trajectory dedup never deadlocks childReads when active children also aggregate grandchildren', async () => {
+  const dom = createWorkingDotsDom();
+  const mainCid = '55555555-0000-0000-0000-000000000001';
+  const childA = '55555555-0000-0000-0000-000000000002';
+  const childB = '55555555-0000-0000-0000-000000000003';
+  const grandA = '55555555-0000-0000-0000-000000000004';
+  const grandB = '55555555-0000-0000-0000-000000000005';
+  dom.convView.setAttribute('data-cascade-id', mainCid);
+
+  const mainBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  mainBtn.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' }));
+  dom.stepRows.appendChild(mainBtn);
+
+  for (const cid of [childA, childB]) {
+    const pane = dom.makeEl('div', { attrs: { 'data-cascade-id': cid } });
+    const btn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+    btn.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' }));
+    pane.appendChild(btn);
+    dom.doc.body.appendChild(pane);
+  }
+
+  const fetched = [];
+  const childBlockers = [];
+  const store = {
+    getState: () => ({
+      conversation: { convoState: { type: 'active', cascadeId: mainCid } },
+      trajectorySummaries: {
+        summaries: {
+          [mainCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700002000, nanos: 0 } },
+          [childA]: {
+            stepCount: 2,
+            status: 2,
+            lastModifiedTime: { seconds: 1700002001, nanos: 0 },
+            trajectoryMetadata: { parentConversationId: mainCid },
+          },
+          [childB]: {
+            stepCount: 2,
+            status: 2,
+            lastModifiedTime: { seconds: 1700002002, nanos: 0 },
+            trajectoryMetadata: { parentConversationId: mainCid },
+          },
+          [grandA]: {
+            stepCount: 1,
+            status: 2,
+            lastModifiedTime: { seconds: 1700002003, nanos: 0 },
+            trajectoryMetadata: { parentConversationId: childA },
+          },
+          [grandB]: {
+            stepCount: 1,
+            status: 2,
+            lastModifiedTime: { seconds: 1700002004, nanos: 0 },
+            trajectoryMetadata: { parentConversationId: childB },
+          },
+        },
+      },
+    }),
+    subscribe: () => () => {},
+  };
+  const svc = {
+    getCascadeTrajectory({ cascadeId }) {
+      fetched.push(cascadeId);
+      if (cascadeId === childA || cascadeId === childB) {
+        return new Promise((resolve) =>
+          childBlockers.push(() =>
+            resolve({ cascadeId, trajectory: { steps: [{ status: 1, step: { case: 'thinking', value: {} } }] } })
+          )
+        );
+      }
+      return Promise.resolve({
+        cascadeId,
+        trajectory: { steps: [{ status: 2, metadata: { toolCall: { name: 'run_command' } }, step: { case: 'runCommand', value: {} } }] },
+      });
+    },
+  };
+  dom.convView.__reactFiber$test = {
+    memoizedProps: { store },
+    dependencies: { firstContext: { memoizedValue: svc, next: null } },
+    return: null,
+  };
+
+  const cfg = { ...cdp.DEFAULT_CONFIG, usageStatsEnabled: false, mascot: 'off', workingDots: true, homeLayout: 'off' };
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    assert.equal(childBlockers.length, 2, 'both child RPCs should be in flight');
+    for (const release of childBlockers) release();
+    for (let i = 0; i < 6; i += 1) await new Promise(setImmediate);
+    assert.ok(fetched.includes(grandA), 'grandchild A must complete without childReads semaphore deadlock');
+    assert.ok(fetched.includes(grandB), 'grandchild B must complete without childReads semaphore deadlock');
+    assert.equal(fetched.filter((id) => id === childA).length, 1);
+    assert.equal(fetched.filter((id) => id === childB).length, 1);
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
+});
+
+test('hidden main view with disposed input provider, throwing trajectory getter, late cloud discovery, and queued descendant cancel', async () => {
+  // 1) Hidden main view + disposed input provider does not abort sync; throwing trajectory getter is never touched on early childConversationId match
+  {
+    const { dom, cfg, fetchedIds, mainCid, sideCid, sqInputBox, sqLoading, swarmPane } = createSideQuestionFixture();
+    swarmPane.remove();
+    dom.convView.setAttribute('hidden', '');
+    let trajectoryGetterCalls = 0;
+    const hostileProps = {
+      childConversationId: sideCid,
+      cascadeId: mainCid,
+      agentStateProvider: {
+        getState() {
+          throw new Error('disposed');
+        },
+      },
+    };
+    Object.defineProperty(hostileProps, 'trajectory', {
+      enumerable: true,
+      get() {
+        trajectoryGetterCalls += 1;
+        throw new Error('stale trajectory getter');
+      },
+    });
+    sqInputBox.__reactFiber$test = { memoizedProps: hostileProps, return: null };
+
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+      await new Promise(setImmediate);
+      assert.deepEqual(fetchedIds, [sideCid]);
+      for (let i = 0; i < 200; i += 1) dom.flushRaf(25);
+      assert.equal(sqLoading.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'think');
+      assert.equal(trajectoryGetterCalls, 0, 'lazy Fiber candidate evaluation must not invoke throwing trajectory getter');
+    } finally {
+      vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    }
+  }
+
+  // 2) Late unknown-cloud discovery rejection after workingDots turns off must not recreate a dot-only listener
+  {
+    const dom = createWorkingDotsDom();
+    const mainCid = '44444444-0000-0000-0000-000000000001';
+    const subCid = '44444444-0000-0000-0000-000000000002';
+    dom.convView.setAttribute('data-cascade-id', mainCid);
+
+    let listeners = 0;
+    let rejectRpc = null;
+    const subProvider = {
+      getState: () => ({ conversationId: subCid, status: 2, fullyIdle: false, trajectorySlice: { stepsInSlice: [] } }),
+      onDidChange() {
+        listeners += 1;
+        return {
+          dispose() {
+            listeners -= 1;
+          },
+        };
+      },
+    };
+    const subPane = dom.makeEl('div', { attrs: { 'data-testid': 'subagent-tab-content', 'data-cascade-id': subCid } });
+    const subBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+    subBtn.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' }));
+    subPane.appendChild(subBtn);
+    subPane.__reactFiber$test = {
+      dependencies: { firstContext: { memoizedValue: { agentStateProvider: subProvider }, next: null } },
+      return: null,
+    };
+    dom.doc.body.appendChild(subPane);
+
+    const store = {
+      getState: () => ({
+        conversation: { convoState: { type: 'active', cascadeId: mainCid } },
+        trajectorySummaries: {
+          summaries: {
+            [mainCid]: { stepCount: 1, status: 1, lastModifiedTime: { seconds: 1700003000, nanos: 0 } },
+            [subCid]: { stepCount: 1, status: 2, lastModifiedTime: { seconds: 1700003001, nanos: 0 } },
+          },
+        },
+      }),
+      subscribe: () => () => {},
+    };
+    const svc = {
+      getCascadeTrajectory() {
+        return new Promise((_, reject) => {
+          rejectRpc = () => reject(new Error('cloudproxy GetConversation unimplemented'));
+        });
+      },
+    };
+    dom.convView.__reactFiber$test = {
+      memoizedProps: { store },
+      dependencies: { firstContext: { memoizedValue: svc, next: null } },
+      return: null,
+    };
+
+    const cfg = { ...cdp.DEFAULT_CONFIG, usageStatsEnabled: false, mascot: 'off', workingDots: true, homeLayout: 'off' };
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+      await new Promise(setImmediate);
+      assert.ok(rejectRpc, 'unknown-cloud local RPC should be in flight');
+
+      dom.sandbox.__agClaudeStudio.refreshConfig({ ...cfg, workingDots: false });
+      rejectRpc();
+      await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      assert.equal(listeners, 0, 'late cloud-discovery rejection must not recreate disposed dot-only listener');
+    } finally {
+      vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    }
+  }
+
+  // 3) Queued dot-only descendant RPCs abort when workingDots turns off
+  {
+    const dom = createWorkingDotsDom();
+    const mainCid = '77777777-0000-0000-0000-000000000001';
+    const c1 = '77777777-0000-0000-0000-000000000002';
+    const c2 = '77777777-0000-0000-0000-000000000003';
+    const c3 = '77777777-0000-0000-0000-000000000004';
+    dom.convView.setAttribute('data-cascade-id', mainCid);
+
+    const mainBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+    mainBtn.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' }));
+    dom.stepRows.appendChild(mainBtn);
+
+    const fetched = [];
+    const childResolvers = [];
+    const store = {
+      getState: () => ({
+        conversation: { convoState: { type: 'active', cascadeId: mainCid } },
+        trajectorySummaries: {
+          summaries: {
+            [mainCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700004000, nanos: 0 } },
+            [c1]: { stepCount: 1, status: 2, lastModifiedTime: { seconds: 1700004001, nanos: 0 }, trajectoryMetadata: { parentConversationId: mainCid } },
+            [c2]: { stepCount: 1, status: 2, lastModifiedTime: { seconds: 1700004002, nanos: 0 }, trajectoryMetadata: { parentConversationId: mainCid } },
+            [c3]: { stepCount: 1, status: 2, lastModifiedTime: { seconds: 1700004003, nanos: 0 }, trajectoryMetadata: { parentConversationId: mainCid } },
+          },
+        },
+      }),
+      subscribe: () => () => {},
+    };
+    const svc = {
+      getCascadeTrajectory({ cascadeId }) {
+        fetched.push(cascadeId);
+        if (cascadeId === mainCid) {
+          return Promise.resolve({ cascadeId, trajectory: { steps: [{ status: 1, step: { case: 'thinking', value: {} } }] } });
+        }
+        return new Promise((resolve) =>
+          childResolvers.push(() => resolve({ cascadeId, trajectory: { steps: [] } }))
+        );
+      },
+    };
+    dom.convView.__reactFiber$test = {
+      memoizedProps: { store },
+      dependencies: { firstContext: { memoizedValue: svc, next: null } },
+      return: null,
+    };
+
+    const cfg = { ...cdp.DEFAULT_CONFIG, usageStatsEnabled: false, mascot: 'off', workingDots: true, homeLayout: 'off' };
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+      await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      assert.equal(childResolvers.length, 2, 'two child RPCs occupy full-read slots while third waits');
+
+      dom.sandbox.__agClaudeStudio.refreshConfig({ ...cfg, workingDots: false });
+      for (const r of childResolvers) r();
+      await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      assert.equal(fetched.includes(c3), false, 'queued dot-only descendant RPC must cancel after workingDots turns off');
+    } finally {
+      vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    }
+  }
+});

@@ -808,59 +808,112 @@
   let childReads = 0;
   const childWaiters = [];
   const inFlightChildReads = new Map();
-  async function readChild(cm, h, isCurrent) {
-    if (childReads >= 2) await new Promise((resolve) => childWaiters.push(resolve));
-    else childReads++;
-    let ownedPromise = null;
-    try {
-      if (!isCurrent()) return cm;
+  async function readChild(cm, h, isCurrent, childOpts = null) {
+    if (!isCurrent()) return cm;
+    const isDotOnlyFn = typeof childOpts?.isDotOnly === 'function' ? childOpts.isDotOnly : () => false;
+    const cloud = cm.summaryObj?.cloud === true || cloudOnlyCascadeIds.has(cm.id);
+
+    const checkCachedChild = () => {
       const now = Date.now();
       const cached = subagentTrajCache.get(cm.id);
-      const cloud = cm.summaryObj?.cloud === true || cloudOnlyCascadeIds.has(cm.id);
       if (
         !cloud &&
         cached?.version === cm.version &&
         cached.analysis &&
         ((cached.status === 1 && cm.status === 1) || now - (cached.at || 0) < CHILD_ANALYSIS_REUSE_MS)
       ) {
-        return { ...cm, analysis: cached.analysis };
+        return cached.analysis;
       }
-      // Reuse an in-flight or just-completed fetchActiveConvo for the same child version
-      // so parent aggregation and multi-pane workingDots don't double-fetch one child.
-      const activeEntry = activeTrajCache.get(cm.id);
-      if (activeEntry?.promise) {
-        try {
-          await activeEntry.promise;
-        } catch {}
-        if (!isCurrent()) return cm;
-      }
-      const postEntry = activeTrajCache.get(cm.id);
-      if (
-        !cloud &&
-        postEntry?.data &&
-        postEntry.sumVersion === cm.version &&
-        (cm.status === 1 || Date.now() - (postEntry.lastAt || 0) < CHILD_ANALYSIS_REUSE_MS)
-      ) {
-        subagentTrajCache.delete(cm.id);
-        subagentTrajCache.set(cm.id, {
-          version: cm.version,
-          stepCount: cm.stepCount,
-          status: cm.status,
-          analysis: postEntry.data,
-          at: Date.now(),
-        });
-        pruneMapCache(subagentTrajCache, MAX_SUBAGENT_TRAJ_CACHE, null);
-        return { ...cm, analysis: postEntry.data };
-      }
-      const existingChild = inFlightChildReads.get(cm.id);
-      if (existingChild && existingChild.version === cm.version) {
+      return null;
+    };
+
+    const fastCached = checkCachedChild();
+    if (fastCached) return { ...cm, analysis: fastCached };
+
+    // Share an in-flight or just-completed fetchActiveConvo BEFORE acquiring a childReads
+    // semaphore slot so recursive parent -> child -> grandchild aggregation can never deadlock.
+    const activeEntry = activeTrajCache.get(cm.id);
+    if (activeEntry?.promise) {
+      if (!isDotOnlyFn() && activeEntry.dotOnly) activeEntry.dotOnly = false;
+      try {
+        await activeEntry.promise;
+      } catch {}
+      if (!isCurrent()) return cm;
+    }
+    const postEntry = activeTrajCache.get(cm.id);
+    if (
+      !cloud &&
+      postEntry?.data &&
+      postEntry.sumVersion === cm.version &&
+      (cm.status === 1 || Date.now() - (postEntry.lastAt || 0) < CHILD_ANALYSIS_REUSE_MS)
+    ) {
+      subagentTrajCache.delete(cm.id);
+      subagentTrajCache.set(cm.id, {
+        version: cm.version,
+        stepCount: cm.stepCount,
+        status: cm.status,
+        analysis: postEntry.data,
+        at: Date.now(),
+      });
+      pruneMapCache(subagentTrajCache, MAX_SUBAGENT_TRAJ_CACHE, null);
+      return { ...cm, analysis: postEntry.data };
+    }
+
+    const existingChild = inFlightChildReads.get(cm.id);
+    if (existingChild && existingChild.version === cm.version) {
+      existingChild.isCurrentSet.add(isCurrent);
+      existingChild.isDotOnlySet.add(isDotOnlyFn);
+      try {
         const shared = await existingChild.promise;
         if (!isCurrent()) return cm;
         if (shared) return { ...cm, analysis: shared };
+      } catch {
+        if (!isCurrent()) return cm;
+      } finally {
+        existingChild.isCurrentSet.delete(isCurrent);
+        existingChild.isDotOnlySet.delete(isDotOnlyFn);
       }
-      ownedPromise = (async () => {
-        const res = await resolveTrajectoryPayload(cm.id, cm.summaryObj, h, { allowTempStream: true, timeoutMs: 2500 });
-        if (!res || !isCurrent()) return null;
+    }
+
+    const rechecked = checkCachedChild();
+    if (rechecked) return { ...cm, analysis: rechecked };
+
+    // Acquire semaphore slot only for the actual trajectory payload read.
+    if (childReads >= 2) await new Promise((resolve) => childWaiters.push(resolve));
+    else childReads++;
+    let ownedRecord = null;
+    try {
+      if (!isCurrent()) return cm;
+      const postWaitCached = checkCachedChild();
+      if (postWaitCached) return { ...cm, analysis: postWaitCached };
+
+      const record = {
+        version: cm.version,
+        isCurrentSet: new Set([isCurrent]),
+        isDotOnlySet: new Set([isDotOnlyFn]),
+        promise: null,
+      };
+      const anyConsumerAlive = () => {
+        if (runtime.destroyed) return false;
+        for (const fn of record.isCurrentSet) {
+          if (fn()) return true;
+        }
+        return false;
+      };
+      const allConsumersDotOnly = () => {
+        for (const fn of record.isDotOnlySet) {
+          if (!fn()) return false;
+        }
+        return true;
+      };
+      record.promise = (async () => {
+        const res = await resolveTrajectoryPayload(cm.id, cm.summaryObj, h, {
+          allowTempStream: true,
+          timeoutMs: 2500,
+          shouldContinue: anyConsumerAlive,
+          isDotOnly: allConsumersDotOnly,
+        });
+        if (!res || !anyConsumerAlive()) return null;
         const analysis = usageCore.analyzeActiveConversation(res, { cascadeId: cm.id });
         subagentTrajCache.delete(cm.id);
         subagentTrajCache.set(cm.id, {
@@ -873,14 +926,15 @@
         pruneMapCache(subagentTrajCache, MAX_SUBAGENT_TRAJ_CACHE, null);
         return analysis;
       })();
-      inFlightChildReads.set(cm.id, { version: cm.version, promise: ownedPromise });
-      const analysis = await ownedPromise;
+      ownedRecord = record;
+      inFlightChildReads.set(cm.id, record);
+      const analysis = await record.promise;
       if (!analysis || !isCurrent()) return cm;
       return { ...cm, analysis };
     } catch {
       return cm;
     } finally {
-      if (ownedPromise && inFlightChildReads.get(cm.id)?.promise === ownedPromise) {
+      if (ownedRecord && inFlightChildReads.get(cm.id) === ownedRecord) {
         inFlightChildReads.delete(cm.id);
       }
       const next = childWaiters.shift();
@@ -1075,6 +1129,7 @@
     const isCurrent = () => !runtime.destroyed && entry.inFlightSig === reqSig &&
       activeTrajCache.get(cascadeId) === entry && isDotConsumerAlive() &&
       (!scopeEl || runtime.isCardStillInCascade(scopeEl, cascadeId));
+    const isEntryDotOnly = () => Boolean(entry.dotOnly);
     const fetchStartedAt = Date.now();
     entry.promise = (async () => {
       try {
@@ -1082,9 +1137,14 @@
         if (!reusableParent && !force && !isCloud && !liveProv && (!entry.data || entry.sumVersion !== sumVersion)) {
           const pendingChild = inFlightChildReads.get(cascadeId);
           if (pendingChild && pendingChild.version === sumVersion) {
+            pendingChild.isCurrentSet.add(isCurrent);
+            pendingChild.isDotOnlySet.add(isEntryDotOnly);
             try {
               reusedChildAnalysis = await pendingChild.promise;
-            } catch {}
+            } catch {} finally {
+              pendingChild.isCurrentSet.delete(isCurrent);
+              pendingChild.isDotOnlySet.delete(isEntryDotOnly);
+            }
             if (!isCurrent()) return entry.data;
           }
           if (!reusedChildAnalysis) {
@@ -1103,7 +1163,7 @@
           allowTempStream: !liveProv,
           watchLive: true,
           timeoutMs: 3500,
-          dotOnly: entry.dotOnly,
+          isDotOnly: isEntryDotOnly,
           shouldContinue: entry.dotOnly ? isCurrent : undefined,
         }));
         if (!isCurrent() || (!res && !reusableParent && !reusedChildAnalysis)) return entry.data;
@@ -1154,7 +1214,9 @@
           }
         }
         if (childMetaList.length > 0 && typeof usageCore.attachSubagentSummaries === 'function') {
-          const subItems = await Promise.all(childMetaList.slice(0, 12).map((cm) => readChild(cm, h, isCurrent)));
+          const subItems = await Promise.all(
+            childMetaList.slice(0, 12).map((cm) => readChild(cm, h, isCurrent, { isDotOnly: isEntryDotOnly }))
+          );
           if (!isCurrent()) return entry.data;
           usageCore.attachSubagentSummaries(analyzed, subItems);
         }

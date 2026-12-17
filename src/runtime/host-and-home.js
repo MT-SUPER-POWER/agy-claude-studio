@@ -699,9 +699,12 @@
     const isCloud = Boolean(sum?.cloud === true || cloudOnlyCascadeIds.has(cascadeId));
     const liveProv = findCascadeAgentStateProvider(cascadeId, opts.scopeEl, opts.fastProviderOnly ? { fastOnly: true } : null);
     const liveState = readProviderState(liveProv);
-    const watchOpts = opts.dotOnly ? { dotOnly: true } : null;
-    if (liveProv && isCloud) {
-      watchAgentStateProvider(cascadeId, liveProv, watchOpts);
+    const resolveWatchOpts = () => {
+      const isDot = typeof opts.isDotOnly === 'function' ? opts.isDotOnly() : Boolean(opts.dotOnly);
+      return isDot ? { dotOnly: true } : null;
+    };
+    if (liveProv && isCloud && !isCancelled()) {
+      watchAgentStateProvider(cascadeId, liveProv, resolveWatchOpts());
     }
 
     if (isCloud) {
@@ -711,6 +714,7 @@
       if (!liveProv || opts.allowTempStream) {
         if (isCancelled()) return null;
         const snap = await fetchAgentStateSnapshot(cascadeId, h, opts.timeoutMs || 3500);
+        if (isCancelled()) return null;
         if (hasUsableAgentState(snap)) return normalizeAgentStatePayload(snap, cascadeId);
         if (snap) return normalizeAgentStatePayload(snap, cascadeId);
       }
@@ -719,13 +723,14 @@
 
     const complete = completeLocalPayload(liveState, freshLocalSteps(liveState, cascadeId, sum), cascadeId, true);
     if (complete) {
-      if (opts.watchLive) watchAgentStateProvider(cascadeId, liveProv, watchOpts);
+      if (opts.watchLive && !isCancelled()) watchAgentStateProvider(cascadeId, liveProv, resolveWatchOpts());
       return complete;
     }
 
     if (typeof h?.svc?.getCascadeTrajectory === 'function') {
       try {
         const res = await readFullTrajectory(h.svc, cascadeId, opts.shouldContinue, opts.fullTimeoutMs || 0);
+        if (isCancelled()) return null;
         const traj = res?.response?.trajectory || res?.trajectory || res;
         if (
           res &&
@@ -738,23 +743,25 @@
       } catch (err) {
         if (isCloudOnlyTrajectoryError(err)) {
           cloudOnlyCascadeIds.add(cascadeId);
-          if (liveProv) watchAgentStateProvider(cascadeId, liveProv, watchOpts);
+          if (liveProv && !isCancelled()) watchAgentStateProvider(cascadeId, liveProv, resolveWatchOpts());
         }
       }
     }
 
+    if (isCancelled()) return null;
     // Local slices are not authoritative on RPC failure either. Keep any previous HUD
     // data instead of publishing a truncated replacement. Unknown-cloud discovery above
     // retains its original provider/snapshot fallback.
     if (!cloudOnlyCascadeIds.has(cascadeId) && (typeof h?.svc?.getCascadeTrajectory === 'function' || sum?.cloud === false)) {
       if (!liveProv && opts.allowTempStream !== false && !isCancelled()) {
         const snap = await fetchAgentStateSnapshot(cascadeId, h, opts.timeoutMs || 3500);
+        if (isCancelled()) return null;
         return completeLocalPayload(snap, freshLocalSteps(snap, cascadeId, sum), cascadeId, true);
       }
       return null;
     }
     if (hasUsableAgentState(liveState)) {
-      if (liveProv) watchAgentStateProvider(cascadeId, liveProv, watchOpts);
+      if (liveProv && !isCancelled()) watchAgentStateProvider(cascadeId, liveProv, resolveWatchOpts());
       return normalizeAgentStatePayload(liveState, cascadeId);
     }
     if (opts.allowTempStream !== false && !isCancelled()) {
@@ -866,14 +873,20 @@
         const id = normalizeCascadeId(obj.trajectory.cascadeId);
         if (id) return id;
       }
-      const provCid =
-        obj.cascadeContext?.state?.agentStateProvider?.getState?.()?.conversationId ||
-        obj.agentStateProvider?.getState?.()?.conversationId ||
-        '';
-      if (typeof provCid === 'string') {
-        const id = normalizeCascadeId(provCid);
-        if (id) return id;
-      }
+      try {
+        const ctxProvCid = obj.cascadeContext?.state?.agentStateProvider?.getState?.()?.conversationId;
+        if (typeof ctxProvCid === 'string') {
+          const id = normalizeCascadeId(ctxProvCid);
+          if (id) return id;
+        }
+      } catch {}
+      try {
+        const directProvCid = obj.agentStateProvider?.getState?.()?.conversationId;
+        if (typeof directProvCid === 'string') {
+          const id = normalizeCascadeId(directProvCid);
+          if (id) return id;
+        }
+      } catch {}
       return '';
     };
     const readCascadeFromFiber = (el, maxDepth) => {

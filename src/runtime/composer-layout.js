@@ -829,16 +829,19 @@
       const needsHud = !hudSuppressed && Boolean(footer);
       const needsCrab = isPrimary && runtime.cfg.mascot === 'crab';
       // A secondary composer can become primary when the main view is hidden.
-      // Resolve its local ID only when a HUD/Clawd consumer needs it; when only workingDots
-      // is active, let syncWorkingDots resolve IDs lazily after finding visible running rows.
-      const fallbackId = isHomeCard || (!needsHud && !isPrimary) ? '' : resolveCascadeId(inputBox);
+      // Resolve its local ID first (only when a HUD/Clawd consumer needs it) and defer legacy
+      // resolveCascadeId fallback until genuinely required so disposed input Fibers never abort sync.
       const secondaryLocalId =
         !isHomeCard && secondary && (needsHud || needsCrab)
           ? cardScope && typeof resolveScopeLocalCascadeId === 'function'
             ? resolveScopeLocalCascadeId(cardScope, card, mainScope, mainCascadeId)
             : resolveCascadeId(inputBox, { viewScopedOnly: true })
           : '';
-      const cascadeId = (secondary && secondaryLocalId) || fallbackId;
+      const fallbackId =
+        isHomeCard || secondaryLocalId || (secondary && !needsHud && !needsCrab) || (!needsHud && !isPrimary)
+          ? ''
+          : resolveCascadeId(inputBox);
+      const cascadeId = secondaryLocalId || fallbackId;
       const dotsCascadeId = isHomeCard ? '' : secondary ? secondaryLocalId : cascadeId;
       const inConvo = Boolean(cascadeId || card.closest('[data-testid="conversation-view"]'));
       if (isPrimary) {

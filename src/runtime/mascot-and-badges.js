@@ -579,33 +579,37 @@
 
   function readAcceptedCascadeIdFromObj(obj, acceptFn, preferChild = false) {
     if (!obj || typeof obj !== 'object') return '';
-    const tryVal = (raw) => {
+    const tryProp = (getter) => {
+      let raw;
+      try {
+        raw = getter();
+      } catch {
+        return '';
+      }
       const id = normDotsCascadeId(raw);
       if (!id) return '';
       return typeof acceptFn === 'function' ? acceptFn(id) : id;
     };
-    const directOrder = preferChild
-      ? [obj.childConversationId, obj.cascadeId, obj.conversationId, obj.trajectory?.cascadeId]
-      : [obj.cascadeId, obj.conversationId, obj.childConversationId, obj.trajectory?.cascadeId];
-    for (let i = 0; i < directOrder.length; i += 1) {
-      const accepted = tryVal(directOrder[i]);
-      if (accepted) return accepted;
+    if (preferChild) {
+      return (
+        tryProp(() => obj.childConversationId) ||
+        tryProp(() => obj.cascadeId) ||
+        tryProp(() => obj.conversationId) ||
+        tryProp(() => obj.trajectory?.cascadeId) ||
+        tryProp(() => obj.cascadeContext?.state?.agentStateProvider?.getState?.()?.conversationId) ||
+        tryProp(() => obj.agentStateProvider?.getState?.()?.conversationId) ||
+        ''
+      );
     }
-    const ctxProvider = obj.cascadeContext?.state?.agentStateProvider;
-    if (ctxProvider && typeof ctxProvider.getState === 'function') {
-      try {
-        const accepted = tryVal(ctxProvider.getState()?.conversationId);
-        if (accepted) return accepted;
-      } catch {}
-    }
-    const directProvider = obj.agentStateProvider;
-    if (directProvider && typeof directProvider.getState === 'function') {
-      try {
-        const accepted = tryVal(directProvider.getState()?.conversationId);
-        if (accepted) return accepted;
-      } catch {}
-    }
-    return '';
+    return (
+      tryProp(() => obj.cascadeId) ||
+      tryProp(() => obj.conversationId) ||
+      tryProp(() => obj.childConversationId) ||
+      tryProp(() => obj.trajectory?.cascadeId) ||
+      tryProp(() => obj.cascadeContext?.state?.agentStateProvider?.getState?.()?.conversationId) ||
+      tryProp(() => obj.agentStateProvider?.getState?.()?.conversationId) ||
+      ''
+    );
   }
 
   function resolveScopeLocalCascadeId(scope, targetHost, primaryScope, primaryCascadeId) {
