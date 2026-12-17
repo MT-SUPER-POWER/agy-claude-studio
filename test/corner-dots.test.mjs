@@ -2476,3 +2476,107 @@ test('hidden main view with disposed input provider, throwing trajectory getter,
     }
   }
 });
+
+test('concurrent queued descendant reads coalesce shared grandchild and unhiding generic Swarm pane wakes observer', async () => {
+  // 1) Root M and child A both queue grandchild G while semaphore slots are occupied by X & Y -> G fetched once
+  {
+    const dom = createWorkingDotsDom();
+    const mainCid = '88888888-0000-0000-0000-000000000001';
+    const childX = '88888888-0000-0000-0000-000000000002';
+    const childY = '88888888-0000-0000-0000-000000000003';
+    const childA = '88888888-0000-0000-0000-000000000004';
+    const grandG = '88888888-0000-0000-0000-000000000005';
+    dom.convView.setAttribute('data-cascade-id', mainCid);
+
+    const mainBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+    mainBtn.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' }));
+    dom.stepRows.appendChild(mainBtn);
+
+    const paneA = dom.makeEl('div', { attrs: { 'data-cascade-id': childA } });
+    const btnA = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+    btnA.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' }));
+    paneA.appendChild(btnA);
+    dom.doc.body.appendChild(paneA);
+
+    const fetched = [];
+    const xyResolvers = [];
+    const store = {
+      getState: () => ({
+        conversation: { convoState: { type: 'active', cascadeId: mainCid } },
+        trajectorySummaries: {
+          summaries: {
+            [mainCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700005000, nanos: 0 } },
+            [childX]: { stepCount: 1, status: 2, lastModifiedTime: { seconds: 1700005001, nanos: 0 }, trajectoryMetadata: { parentConversationId: mainCid } },
+            [childY]: { stepCount: 1, status: 2, lastModifiedTime: { seconds: 1700005002, nanos: 0 }, trajectoryMetadata: { parentConversationId: mainCid } },
+            [childA]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700005003, nanos: 0 }, trajectoryMetadata: { parentConversationId: mainCid } },
+            [grandG]: {
+              stepCount: 1,
+              status: 2,
+              lastModifiedTime: { seconds: 1700005004, nanos: 0 },
+              trajectoryMetadata: { parentConversationId: childA, rootConversationId: mainCid },
+            },
+          },
+        },
+      }),
+      subscribe: () => () => {},
+    };
+    const svc = {
+      getCascadeTrajectory({ cascadeId }) {
+        fetched.push(cascadeId);
+        if (cascadeId === childX || cascadeId === childY) {
+          return new Promise((resolve) =>
+            xyResolvers.push(() => resolve({ cascadeId, trajectory: { steps: [] } }))
+          );
+        }
+        return Promise.resolve({
+          cascadeId,
+          trajectory: { steps: [{ status: 1, step: { case: 'thinking', value: {} } }] },
+        });
+      },
+    };
+    dom.convView.__reactFiber$test = {
+      memoizedProps: { store },
+      dependencies: { firstContext: { memoizedValue: svc, next: null } },
+      return: null,
+    };
+
+    const cfg = { ...cdp.DEFAULT_CONFIG, usageStatsEnabled: false, mascot: 'off', workingDots: true, homeLayout: 'off' };
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+      await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      assert.equal(xyResolvers.length, 2, 'X and Y should occupy both childReads slots');
+      for (const r of xyResolvers) r();
+      for (let i = 0; i < 6; i += 1) await new Promise(setImmediate);
+      assert.equal(fetched.filter((id) => id === grandG).length, 1, 'shared queued grandchild G must be fetched only once');
+    } finally {
+      vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    }
+  }
+
+  // 2) Unhiding an initially hidden generic [data-cascade-id] Swarm pane wakes observer and mounts dots
+  {
+    const { dom, cfg, fetchedIds, swarmCid, swarmPane, swarmBtn, sqContent } = createSideQuestionFixture();
+    sqContent.remove();
+    swarmPane.setAttribute('hidden', '');
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+      await new Promise(setImmediate);
+      assert.equal(Boolean(swarmBtn.querySelector('.ag-cs-working-dots')), false);
+      assert.equal(fetchedIds.length, 0);
+
+      swarmPane.removeAttribute('hidden');
+      dom.emitMutation([{ type: 'attributes', attributeName: 'hidden', target: swarmPane }]);
+      dom.flushTimers();
+      dom.flushRaf(0);
+      await new Promise(setImmediate);
+      for (let i = 0; i < 200; i += 1) dom.flushRaf(25);
+
+      assert.equal(Boolean(swarmBtn.querySelector('.ag-cs-working-dots')), true, 'unhiding generic Swarm pane must wake observer');
+      assert.equal(swarmBtn.querySelector('.ag-cs-working-dots').getAttribute('data-dot-state'), 'code');
+      assert.deepEqual(fetchedIds, [swarmCid]);
+    } finally {
+      vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    }
+  }
+});

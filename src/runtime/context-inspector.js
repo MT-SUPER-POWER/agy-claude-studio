@@ -878,35 +878,37 @@
     const rechecked = checkCachedChild();
     if (rechecked) return { ...cm, analysis: rechecked };
 
-    // Acquire semaphore slot only for the actual trajectory payload read.
-    if (childReads >= 2) await new Promise((resolve) => childWaiters.push(resolve));
-    else childReads++;
-    let ownedRecord = null;
-    try {
-      if (!isCurrent()) return cm;
-      const postWaitCached = checkCachedChild();
-      if (postWaitCached) return { ...cm, analysis: postWaitCached };
-
-      const record = {
-        version: cm.version,
-        isCurrentSet: new Set([isCurrent]),
-        isDotOnlySet: new Set([isDotOnlyFn]),
-        promise: null,
-      };
-      const anyConsumerAlive = () => {
-        if (runtime.destroyed) return false;
-        for (const fn of record.isCurrentSet) {
-          if (fn()) return true;
-        }
-        return false;
-      };
-      const allConsumersDotOnly = () => {
-        for (const fn of record.isDotOnlySet) {
-          if (!fn()) return false;
-        }
-        return true;
-      };
-      record.promise = (async () => {
+    // Publish the shared versioned record BEFORE waiting on the childReads semaphore so
+    // concurrent queued readers (e.g. root + parent aggregating the same grandchild) join
+    // one promise instead of launching duplicate RPCs when semaphore slots free up.
+    const record = {
+      version: cm.version,
+      isCurrentSet: new Set([isCurrent]),
+      isDotOnlySet: new Set([isDotOnlyFn]),
+      promise: null,
+    };
+    const anyConsumerAlive = () => {
+      if (runtime.destroyed) return false;
+      for (const fn of record.isCurrentSet) {
+        if (fn()) return true;
+      }
+      return false;
+    };
+    const allConsumersDotOnly = () => {
+      for (const fn of record.isDotOnlySet) {
+        if (!fn()) return false;
+      }
+      return true;
+    };
+    record.promise = (async () => {
+      let acquired = false;
+      try {
+        if (childReads >= 2) await new Promise((resolve) => childWaiters.push(resolve));
+        else childReads++;
+        acquired = true;
+        if (!anyConsumerAlive()) return null;
+        const postWaitCached = checkCachedChild();
+        if (postWaitCached) return postWaitCached;
         const res = await resolveTrajectoryPayload(cm.id, cm.summaryObj, h, {
           allowTempStream: true,
           timeoutMs: 2500,
@@ -925,21 +927,26 @@
         });
         pruneMapCache(subagentTrajCache, MAX_SUBAGENT_TRAJ_CACHE, null);
         return analysis;
-      })();
-      ownedRecord = record;
-      inFlightChildReads.set(cm.id, record);
+      } catch {
+        return null;
+      } finally {
+        if (inFlightChildReads.get(cm.id) === record) {
+          inFlightChildReads.delete(cm.id);
+        }
+        if (acquired) {
+          const next = childWaiters.shift();
+          if (next) next();
+          else childReads--;
+        }
+      }
+    })();
+    inFlightChildReads.set(cm.id, record);
+    try {
       const analysis = await record.promise;
       if (!analysis || !isCurrent()) return cm;
       return { ...cm, analysis };
     } catch {
       return cm;
-    } finally {
-      if (ownedRecord && inFlightChildReads.get(cm.id) === ownedRecord) {
-        inFlightChildReads.delete(cm.id);
-      }
-      const next = childWaiters.shift();
-      if (next) next();
-      else childReads--;
     }
   }
 

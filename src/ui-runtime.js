@@ -1331,6 +1331,13 @@
   const SIDEBAR_CASCADE_EXCLUDE_SEL =
     '[data-testid="conversation-row-sidebar"], [data-testid="conversations-sidebar"]';
 
+  function isEligibleGenericCascadeScope(el) {
+    if (!el || typeof el.hasAttribute !== 'function' || !el.hasAttribute('data-cascade-id')) return false;
+    if (el.matches?.('[data-testid="agent-input-box"], a, button, ' + SIDEBAR_CASCADE_EXCLUDE_SEL)) return false;
+    if (typeof el.closest === 'function' && el.closest(SIDEBAR_CASCADE_EXCLUDE_SEL)) return false;
+    return true;
+  }
+
   function isDockStateAttrMutation(m) {
     if (!m || m.type !== 'attributes') return false;
     const attr = m.attributeName;
@@ -1376,7 +1383,8 @@
         return Boolean(
           targetEl.matches?.(SECONDARY_DOTS_PANE_SEL) ||
             targetEl.closest(SECONDARY_DOTS_PANE_SEL) ||
-            isWorkingDotsScopeNode?.(targetEl)
+            isWorkingDotsScopeNode?.(targetEl) ||
+            isEligibleGenericCascadeScope(targetEl)
         );
       }
       return false;
@@ -1411,7 +1419,11 @@
     }
     if (m.target?.matches?.(VIEW_MARKERS)) return true;
     if (cfg.workingDots !== false) {
-      return Boolean(m.target?.matches?.(SECONDARY_DOTS_PANE_SEL) || isWorkingDotsScopeNode?.(m.target));
+      return Boolean(
+        m.target?.matches?.(SECONDARY_DOTS_PANE_SEL) ||
+          isWorkingDotsScopeNode?.(m.target) ||
+          isEligibleGenericCascadeScope(m.target)
+      );
     }
     return false;
   }
