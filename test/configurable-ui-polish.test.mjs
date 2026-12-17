@@ -2048,4 +2048,104 @@ test('context heat rejects cloud model mismatch, distinct window-spec variants, 
   } finally {
     hUnknownUsed.cleanup();
   }
+
+  // 4. Subagent Fiber: reject modelUsage/modelInfo mismatch AND output-only trailing call (same-model & cross-model), clearing prior heat
+  const hSub = createPolishHarness({
+    turns: [{ prompt: 'Parent', model: 'Gemini 4 Neon (High)', input: 109000, cache: 50000, output: 1000, ctxUsed: 160000, ctxMax: 1000000 }],
+  });
+  try {
+    const subWrap = hSub.makeEl('div', { attrs: { 'data-testid': 'subagent-tab-conversation' } });
+    const makeSubHost = (id, steps) => {
+      const host = hSub.makeEl('div', { attrs: { 'data-turn-content': id } });
+      const resp = hSub.makeEl('div', { attrs: { 'data-testid': 'agent-response' }, text: `${id} done` });
+      resp.__reactFiber$test = {
+        memoizedProps: { cascadeId: id, stepIndex: steps.length, container: { cascadeId: id, steps } },
+        return: null,
+      };
+      host.appendChild(resp);
+      subWrap.appendChild(host);
+      return { host, resp };
+    };
+    const subMismatch = makeSubHost('sub-mismatch', [
+      {
+        stepIndex: 1,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'mismatch' } },
+      },
+    ]);
+    const subSameModelTrailing = makeSubHost('sub-same-trail', [
+      {
+        stepIndex: 1,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'step 1' } },
+      },
+      {
+        stepIndex: 2,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '0', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'step 2' } },
+      },
+    ]);
+    const subCrossModelSteps = [
+      {
+        stepIndex: 1,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'step 1' } },
+      },
+    ];
+    const subCrossModel = makeSubHost('sub-cross-trail', subCrossModelSteps);
+    hSub.turnHosts[0].appendChild(subWrap);
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hSub.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const barMismatch = subMismatch.host.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    const barSameTrail = subSameModelTrailing.host.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    const barCross = subCrossModel.host.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    assert.ok(barMismatch && barSameTrail && barCross);
+    assert.equal(barMismatch.getAttribute('data-heat-level'), null, 'Fiber modelUsage/modelInfo mismatch hides heat bar');
+    assert.equal(barMismatch.getAttribute('title'), null);
+    assert.equal(barSameTrail.getAttribute('data-heat-level'), null, 'Fiber same-model output-only trailing call hides heat bar');
+    assert.equal(barSameTrail.getAttribute('title'), null);
+    assert.equal(barCross.getAttribute('data-heat-level'), 'low', 'Fiber initially shows known 16% low heat before trailing call');
+    assert.match(barCross.getAttribute('title') || '', /16% .*1\.00M/);
+
+    // Append output-only cross-model call -> must clear prior heat attributes, style, and title
+    subCrossModelSteps.push({
+      stepIndex: 2,
+      status: 3,
+      metadata: {
+        modelUsage: { modelDisplayName: 'Model B', inputTokens: '0', outputTokens: '1000' },
+        modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+      },
+      step: { case: 'plannerResponse', value: { response: 'step 2' } },
+    });
+    subCrossModel.resp.__reactFiber$test.memoizedProps.stepIndex = 2;
+    hSub.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadgeHeatMode: 'context' });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(barCross.getAttribute('data-heat-level'), null, 'Fiber cross-model output-only trailing call clears prior heat level');
+    assert.equal(barCross.style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(barCross.getAttribute('title'), null);
+  } finally {
+    hSub.cleanup();
+  }
 });

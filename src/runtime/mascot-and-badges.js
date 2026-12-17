@@ -903,8 +903,21 @@
     return null;
   }
 
+  const FIBER_EFFORT_PAREN_RE =
+    /\s*\(\s*(?:xhigh|extra\s*high|very\s*high|high|medium|med|low|minimal|none|thinking|default|fast)\s*\)\s*/gi;
+
+  function normFiberModelKey(label) {
+    const stripped = String(label || '')
+      .replace(FIBER_EFFORT_PAREN_RE, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    return stripped || String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
   function summarizeFiberSteps(steps, fallbackModel, prevCtxUsed) {
     let ctxUsed = 0;
+    let ctxUsedKnown = false;
     let ctxMax = 0;
     let outSum = 0;
     let thinkSum = 0;
@@ -925,19 +938,31 @@
         const think = Number(mu.thinkingOutputTokens || 0);
         const resp = Number(mu.responseOutputTokens || Math.max(0, out - think) || 0);
         const promptTokens = inp + cr + cw;
+        const hasAnyTokens = promptTokens > 0 || out > 0 || think > 0;
         if (promptTokens > 0) {
           ctxUsed = promptTokens + resp;
-          const stepMax = Number(
-            md?.contextWindowMetadata?.maxContextTokens ||
-            inner?.contextWindowMetadata?.maxContextTokens ||
-            md?.modelInfo?.maxTokens ||
-            inner?.modelInfo?.maxTokens ||
-            0
-          );
+          ctxUsedKnown = true;
+          const info = md?.modelInfo || inner?.modelInfo;
+          const expectedKey = normFiberModelKey(mu.modelDisplayName);
+          const infoKey = normFiberModelKey(info?.displayName);
+          const modelMismatch = Boolean(expectedKey && expectedKey !== 'unknown' && infoKey && expectedKey !== infoKey);
+          const stepMax = modelMismatch
+            ? 0
+            : Number(
+                md?.contextWindowMetadata?.maxContextTokens ||
+                inner?.contextWindowMetadata?.maxContextTokens ||
+                info?.maxTokens ||
+                0
+              );
           ctxMax = Number.isFinite(stepMax) && stepMax > 0 ? stepMax : 0;
           lastPrompt = promptTokens;
           lastCr = cr;
           llmCalls++;
+        } else if (hasAnyTokens) {
+          // Output-only trailing call: keep prior ctxUsed for legacy badge text,
+          // but mark context heat evidence unknown so stale heat is never shown.
+          ctxUsedKnown = false;
+          ctxMax = 0;
         }
         outSum += out;
       }
@@ -955,7 +980,7 @@
     return {
       model: fallbackModel || 'Model',
       ctxUsed,
-      ctxUsedKnown: ctxUsed > 0,
+      ctxUsedKnown,
       ctxMax,
       ctxDelta,
       output: outSum,
