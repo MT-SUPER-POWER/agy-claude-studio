@@ -1578,7 +1578,7 @@ test('workingDots multi-pane visibility pause/resume, workingDots toggle off, an
   }
 });
 
-test('workingDots mounts on live Antigravity Side Question DOM (side-question-tab-content/conversation/composer) and generic [data-cascade-id] Swarm worker pane', async () => {
+function createSideQuestionFixture() {
   const dom = createWorkingDotsDom();
   const mainCid = '66666666-6666-6666-6666-666666666666';
   const sideCid = '77777777-7777-7777-7777-777777777777';
@@ -1674,6 +1674,17 @@ test('workingDots mounts on live Antigravity Side Question DOM (side-question-ta
     homeLayout: 'off',
   };
 
+  return {
+    dom, cfg, fetchedIds, mainCid, sideCid, swarmCid,
+    auxPane, sqContent, sqConvo, sqInputBox, sqCard, sqLoading, sqResp,
+    swarmPane, swarmBtn, trajectories, store, svc,
+  };
+}
+
+test('workingDots mounts on live Antigravity Side Question DOM (side-question-tab-content/conversation/composer) and generic [data-cascade-id] Swarm worker pane', async () => {
+  const { dom, cfg, fetchedIds, mainCid, sideCid, swarmCid, sqLoading, swarmBtn, sqResp, trajectories, store } =
+    createSideQuestionFixture();
+
   try {
     vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
     dom.flushRaf(0);
@@ -1738,6 +1749,460 @@ test('workingDots mounts on live Antigravity Side Question DOM (side-question-ta
       dom.flushRaf(25);
     }
     assert.equal(sqDots.getAttribute('data-dot-state'), 'search');
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
+});
+
+test('workingDots keeps side-question local ID when main conversation-view hides (warm and cold start)', async () => {
+  // Cold start: main view hidden from the beginning
+  {
+    const { dom, cfg, fetchedIds, sideCid, sqLoading, swarmPane } = createSideQuestionFixture();
+    swarmPane.remove();
+    dom.convView.setAttribute('hidden', '');
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+      await new Promise(setImmediate);
+      assert.deepEqual(fetchedIds, [sideCid]);
+      for (let i = 0; i < 200; i += 1) dom.flushRaf(25);
+      assert.equal(sqLoading.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'think');
+    } finally {
+      vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    }
+  }
+
+  // Warm transition: both running (main=write, side=think), then main view hides -> side stays think
+  {
+    const { dom, cfg, sqLoading, swarmPane } = createSideQuestionFixture();
+    swarmPane.remove();
+    const mainBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+    mainBtn.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' }));
+    dom.stepRows.appendChild(mainBtn);
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+      await new Promise(setImmediate);
+      for (let i = 0; i < 200; i += 1) dom.flushRaf(25);
+      assert.equal(mainBtn.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'write');
+      assert.equal(sqLoading.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'think');
+
+      dom.convView.setAttribute('hidden', '');
+      dom.emitMutation([{ type: 'attributes', attributeName: 'hidden', target: dom.convView }]);
+      dom.flushTimers();
+      await new Promise(setImmediate);
+      for (let i = 0; i < 200; i += 1) dom.flushRaf(25);
+      assert.equal(mainBtn.querySelector('.ag-cs-working-dots'), null);
+      assert.equal(sqLoading.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'think');
+    } finally {
+      vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    }
+  }
+});
+
+test('a side-question HUD before the main card cannot invalidate the main request with workingDots off', async () => {
+  const { dom, cfg, fetchedIds, mainCid, sideCid, sqCard, swarmPane } = createSideQuestionFixture();
+  swarmPane.remove();
+  sqCard.appendChild(dom.makeEl('div', { className: 'agy-composer-footer' }));
+  dom.doc.body.appendChild(dom.convView); // Side composer is first in DOM order.
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({ ...cfg, usageStatsEnabled: true, workingDots: false }), dom.sandbox);
+    await new Promise(setImmediate);
+    assert.equal(dom.card._agCsLastData?.totalSteps, 1);
+    assert.equal(dom.card._agCsLastData?.cascadeId, mainCid);
+    assert.equal(sqCard._agCsLastData?.cascadeId, sideCid);
+    assert.deepEqual(fetchedIds.slice().sort(), [mainCid, sideCid].sort());
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
+});
+
+test('workingDots off skips secondary Fiber scans, tolerates throwing providers, and ignores side-pane characterData', async () => {
+  const { dom, cfg, mainCid, sqConvo, sqInputBox, sqLoading, sqResp, swarmPane } = createSideQuestionFixture();
+  swarmPane.remove();
+  sqConvo.removeAttribute('data-cascade-id');
+  sqLoading.remove();
+
+  let fiberReads = 0;
+  for (let i = 0; i < 12; i += 1) {
+    const r = dom.makeEl('div', { attrs: { 'data-testid': 'agent-response' }, text: `history ${i}` });
+    Object.defineProperty(r, '__reactFiber$test', {
+      enumerable: true,
+      get() {
+        fiberReads += 1;
+        return {
+          memoizedProps: {
+            cascadeId: mainCid,
+            agentStateProvider: {
+              getState() {
+                throw new Error('disposed');
+              },
+            },
+          },
+          return: null,
+        };
+      },
+    });
+    sqConvo.appendChild(r);
+  }
+  sqInputBox.__reactFiber$test = {
+    memoizedProps: {
+      cascadeId: mainCid,
+      agentStateProvider: {
+        getState() {
+          throw new Error('disposed');
+        },
+      },
+    },
+    return: null,
+  };
+
+  const offCfg = { ...cfg, usageStatsEnabled: false, mascot: 'off', workingDots: false };
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(offCfg), dom.sandbox);
+    await new Promise(setImmediate);
+    // Reset after one-time ensureHooks() anchor discovery; subsequent syncs with workingDots:false
+    // must perform zero secondary response Fiber scans.
+    fiberReads = 0;
+    for (let i = 0; i < 4; i += 1) {
+      dom.sandbox.__agClaudeStudio.refreshConfig(offCfg);
+    }
+    assert.equal(fiberReads, 0, 'workingDots:false must perform zero secondary response Fiber scans');
+
+    // Side-pane characterData must be ignored when workingDots is off
+    dom.flushTimers();
+    const prevTimers = [];
+    const origSetTimeout = dom.sandbox.setTimeout;
+    dom.sandbox.setTimeout = (fn, ms) => {
+      prevTimers.push(ms);
+      return origSetTimeout(fn, ms);
+    };
+    dom.emitMutation([{ type: 'characterData', target: sqResp }]);
+    dom.sandbox.setTimeout = origSetTimeout;
+    assert.equal(prevTimers.length, 0, 'ordinary side-pane characterData must not wake sync when workingDots is off');
+
+    // Even with workingDots enabled, throwing agentStateProvider.getState() must not break sync
+    const onCfg = { ...cfg, workingDots: true };
+    dom.sandbox.__agClaudeStudio.refreshConfig(onCfg);
+    assert.equal(fiberReads, 0, 'workingDots:true with zero visible running rows must still skip idle Fiber scans');
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
+});
+
+test('workingDots resolves childConversationId alongside mainCid on same or ancestor Fiber and keeps primary exclusion during async check', async () => {
+  for (const mode of ['same-props', 'ancestor-fiber']) {
+    const { dom, cfg, fetchedIds, mainCid, sideCid, sqConvo, sqInputBox, sqLoading, swarmPane, sqContent } =
+      createSideQuestionFixture();
+    swarmPane.remove();
+    sqConvo.removeAttribute('data-cascade-id');
+    sqInputBox.remove(); // Frameless read-only subagent/side pane
+
+    if (mode === 'same-props') {
+      sqLoading.__reactFiber$test = {
+        memoizedProps: {
+          cascadeId: mainCid,
+          childConversationId: sideCid,
+          agentStateProvider: {
+            getState() {
+              throw new Error('disposed');
+            },
+          },
+        },
+        return: null,
+      };
+    } else {
+      sqLoading.__reactFiber$test = {
+        memoizedProps: { cascadeId: mainCid },
+        return: {
+          memoizedProps: { childConversationId: sideCid },
+          return: null,
+        },
+      };
+    }
+
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+      await new Promise(setImmediate);
+      assert.deepEqual(fetchedIds, [sideCid], `${mode}: must resolve and fetch childConversationId`);
+      for (let i = 0; i < 200; i += 1) dom.flushRaf(25);
+      assert.equal(
+        sqLoading.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'),
+        'think',
+        `${mode}: async validation must keep primary-ID exclusion and render think`
+      );
+      assert.ok(sqContent.isConnected);
+    } finally {
+      vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    }
+  }
+});
+
+test('workingDots clears stale slot binding and degrades to live text when a reused frameless pane loses its local ID', async () => {
+  const { dom, cfg, fetchedIds, mainCid, sideCid, sqConvo, sqInputBox, sqLoading, sqResp, swarmPane, store } =
+    createSideQuestionFixture();
+  swarmPane.remove();
+  sqInputBox.remove(); // Frameless pane
+
+  let sideStepCount = 2;
+  store.getState = () => ({
+    conversation: { convoState: { type: 'active', cascadeId: mainCid } },
+    trajectorySummaries: {
+      summaries: {
+        [mainCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700001100, nanos: 0 } },
+        [sideCid]: { stepCount: sideStepCount, status: 2, lastModifiedTime: { seconds: 1700001200 + sideStepCount, nanos: 0 } },
+      },
+    },
+  });
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+    await new Promise(setImmediate);
+    for (let i = 0; i < 200; i += 1) dom.flushRaf(25);
+    assert.equal(sqLoading.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'think');
+    const fetchesBeforeLoss = fetchedIds.length;
+
+    // Host reuses the frameless pane without a local ID and switches status text to Reading package.json
+    sqConvo.removeAttribute('data-cascade-id');
+    sqLoading.remove();
+    const readBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+    readBtn.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Reading package.json' }));
+    sqResp.appendChild(readBtn);
+    sideStepCount = 3;
+
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    await new Promise(setImmediate);
+    for (let i = 0; i < 200; i += 1) dom.flushRaf(25);
+
+    assert.equal(fetchedIds.length, fetchesBeforeLoss, 'must not re-fetch stale cascadeId after local ID is lost');
+    assert.equal(readBtn.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'read');
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
+});
+
+test('workingDots deduplicates child trajectory fetches when parentConversationId links child to main conversation', async () => {
+  const { dom, cfg, fetchedIds, mainCid, sideCid, swarmCid, store } = createSideQuestionFixture();
+  const mainBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  mainBtn.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' }));
+  dom.stepRows.appendChild(mainBtn);
+
+  store.getState = () => ({
+    conversation: { convoState: { type: 'active', cascadeId: mainCid } },
+    trajectorySummaries: {
+      summaries: {
+        [mainCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700001100, nanos: 0 } },
+        [sideCid]: {
+          stepCount: 2,
+          status: 2,
+          lastModifiedTime: { seconds: 1700001200, nanos: 0 },
+          trajectoryMetadata: { parentConversationId: mainCid },
+        },
+        [swarmCid]: {
+          stepCount: 2,
+          status: 2,
+          lastModifiedTime: { seconds: 1700001300, nanos: 0 },
+          trajectoryMetadata: { parentConversationId: mainCid },
+        },
+      },
+    },
+  });
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
+    const countOf = (id) => fetchedIds.filter((x) => x === id).length;
+    assert.equal(countOf(mainCid), 1);
+    assert.equal(countOf(sideCid), 1, 'child sideCid must not be double-fetched by parent aggregation and dot backfill');
+    assert.equal(countOf(swarmCid), 1, 'child swarmCid must not be double-fetched by parent aggregation and dot backfill');
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
+});
+
+test('toggling workingDots off cancels queued dot-only local RPCs and disposes dot-only cloud listeners', async () => {
+  // 1) 4 frameless local panes: 2 in-flight, 2 queued -> toggle off -> 0 queued RPCs fire
+  {
+    const dom = createWorkingDotsDom();
+    const mainCid = '11111111-1111-1111-1111-111111111111';
+    dom.convView.setAttribute('data-cascade-id', mainCid);
+    const workerIds = [
+      '22222222-2222-2222-2222-222222222221',
+      '22222222-2222-2222-2222-222222222222',
+      '22222222-2222-2222-2222-222222222223',
+      '22222222-2222-2222-2222-222222222224',
+    ];
+    const summaries = { [mainCid]: { stepCount: 1, status: 1, lastModifiedTime: { seconds: 1700001000, nanos: 0 } } };
+    for (const id of workerIds) {
+      summaries[id] = { stepCount: 1, status: 2, lastModifiedTime: { seconds: 1700001000, nanos: 0 } };
+      const pane = dom.makeEl('div', { attrs: { 'data-cascade-id': id } });
+      const btn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+      btn.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' }));
+      pane.appendChild(btn);
+      dom.doc.body.appendChild(pane);
+    }
+    const fetchedIds = [];
+    const resolvers = [];
+    const store = {
+      getState: () => ({
+        conversation: { convoState: { type: 'active', cascadeId: mainCid } },
+        trajectorySummaries: { summaries },
+      }),
+      subscribe: () => () => {},
+    };
+    const svc = {
+      getCascadeTrajectory({ cascadeId }) {
+        fetchedIds.push(cascadeId);
+        return new Promise((resolve) => resolvers.push(() => resolve({ cascadeId, trajectory: { steps: [] } })));
+      },
+    };
+    dom.convView.__reactFiber$test = {
+      memoizedProps: { store },
+      dependencies: { firstContext: { memoizedValue: svc, next: null } },
+      return: null,
+    };
+    const cfg = { ...cdp.DEFAULT_CONFIG, usageStatsEnabled: false, mascot: 'off', workingDots: true, homeLayout: 'off' };
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+      await new Promise(setImmediate);
+      assert.equal(fetchedIds.length, 2, 'only 2 concurrent local reads should be in flight');
+
+      dom.sandbox.__agClaudeStudio.refreshConfig({ ...cfg, workingDots: false });
+      assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
+
+      for (const r of resolvers) r();
+      await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      assert.equal(fetchedIds.length, 2, 'queued dot-only RPCs must not fire after workingDots turns off');
+    } finally {
+      vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    }
+  }
+
+  // 2) Frameless cloud pane registers dot-only provider listener -> toggle off disposes it while keeping shared HUD listener
+  {
+    const dom = createWorkingDotsDom();
+    const mainCid = '33333333-3333-3333-3333-333333333331';
+    const cloudSubCid = '33333333-3333-3333-3333-333333333332';
+    dom.convView.setAttribute('data-cascade-id', mainCid);
+
+    let subListeners = 0;
+    const subProvider = {
+      getState: () => ({
+        conversationId: cloudSubCid,
+        status: 2,
+        fullyIdle: false,
+        trajectorySlice: { stepsInSlice: [{ status: 1, step: { case: 'thinking', value: {} } }] },
+      }),
+      onDidChange() {
+        subListeners += 1;
+        return {
+          dispose() {
+            subListeners -= 1;
+          },
+        };
+      },
+    };
+    const subPane = dom.makeEl('div', { attrs: { 'data-testid': 'subagent-tab-content', 'data-cascade-id': cloudSubCid } });
+    const subBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+    subBtn.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' }));
+    subPane.appendChild(subBtn);
+    subPane.__reactFiber$test = {
+      dependencies: { firstContext: { memoizedValue: { agentStateProvider: subProvider }, next: null } },
+      return: null,
+    };
+    dom.doc.body.appendChild(subPane);
+
+    const store = {
+      getState: () => ({
+        conversation: { convoState: { type: 'active', cascadeId: mainCid } },
+        trajectorySummaries: {
+          summaries: {
+            [mainCid]: { stepCount: 1, status: 1, lastModifiedTime: { seconds: 1700001000, nanos: 0 } },
+            [cloudSubCid]: { stepCount: 1, status: 2, cloud: true, lastModifiedTime: { seconds: 1700001000, nanos: 0 } },
+          },
+        },
+      }),
+      subscribe: () => () => {},
+    };
+    dom.convView.__reactFiber$test = {
+      memoizedProps: { store },
+      dependencies: { firstContext: { memoizedValue: {}, next: null } },
+      return: null,
+    };
+
+    const cfg = { ...cdp.DEFAULT_CONFIG, usageStatsEnabled: false, mascot: 'off', workingDots: true, homeLayout: 'off' };
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+      await new Promise(setImmediate);
+      assert.equal(subListeners, 1);
+
+      dom.sandbox.__agClaudeStudio.refreshConfig({ ...cfg, workingDots: false });
+      assert.equal(subListeners, 0, 'dot-only cloud provider listener must be disposed when workingDots turns off');
+    } finally {
+      vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    }
+  }
+});
+
+test('workingDots excludes sidebar [data-cascade-id] rows, isolates nested Swarm workers in side-panel-v2, and observes standalone pane attrs', async () => {
+  const { dom, cfg, fetchedIds, sideCid, swarmCid, sqConvo, sqContent, sqLoading, swarmPane } =
+    createSideQuestionFixture();
+  swarmPane.remove();
+
+  // Left sidebar row carrying [data-cascade-id] and a shimmer label must NEVER mount dots or fetch
+  const sidebarCid = '99999999-9999-9999-9999-999999999999';
+  const sidebarRow = dom.makeEl('div', {
+    attrs: { 'data-testid': 'conversation-row-sidebar', 'data-cascade-id': sidebarCid },
+  });
+  sidebarRow.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Generating title' }));
+  dom.doc.body.appendChild(sidebarRow);
+
+  // Two generic [data-cascade-id] Swarm workers nested inside one side-panel-v2
+  const sidePanel = dom.makeEl('div', { attrs: { 'data-testid': 'side-panel-v2' } });
+  const workerA = dom.makeEl('div', { attrs: { 'data-cascade-id': swarmCid } });
+  const btnA = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  btnA.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' }));
+  workerA.appendChild(btnA);
+
+  const workerBCid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const workerB = dom.makeEl('div', { attrs: { 'data-cascade-id': workerBCid } });
+  const btnB = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  btnB.appendChild(dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Thinking for 2s' }));
+  workerB.appendChild(btnB);
+
+  sidePanel.appendChild(workerA);
+  sidePanel.appendChild(workerB);
+  dom.doc.body.appendChild(sidePanel);
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+    await new Promise(setImmediate);
+    for (let i = 0; i < 200; i += 1) dom.flushRaf(25);
+
+    assert.equal(sidebarRow.querySelector('.ag-cs-working-dots'), null, 'sidebar row must never mount workingDots');
+    assert.equal(fetchedIds.includes(sidebarCid), false, 'sidebar row must never trigger trajectory fetch');
+    assert.ok(btnA.querySelector('.ag-cs-working-dots'), 'nested Swarm worker A inside side-panel-v2 must mount dots');
+    assert.ok(btnB.querySelector('.ag-cs-working-dots'), 'nested Swarm worker B inside side-panel-v2 must mount dots');
+    assert.equal(btnA.querySelector('.ag-cs-working-dots').getAttribute('data-dot-state'), 'code');
+    assert.equal(btnB.querySelector('.ag-cs-working-dots').getAttribute('data-dot-state'), 'think');
+
+    // Standalone side-question attribute mutations (data-cascade-id & aria-hidden) wake observer immediately
+    sqConvo.setAttribute('data-cascade-id', swarmCid);
+    dom.emitMutation([{ type: 'attributes', attributeName: 'data-cascade-id', target: sqConvo }]);
+    dom.flushTimers();
+    await new Promise(setImmediate);
+    for (let i = 0; i < 200; i += 1) dom.flushRaf(25);
+    assert.equal(sqLoading.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'code');
+
+    sqContent.setAttribute('aria-hidden', 'true');
+    dom.emitMutation([{ type: 'attributes', attributeName: 'aria-hidden', target: sqContent }]);
+    dom.flushTimers();
+    dom.flushRaf(0);
+    assert.equal(
+      Boolean(sqLoading.querySelector('.ag-cs-working-dots')),
+      false,
+      'aria-hidden on standalone side-question must unmount dots'
+    );
   } finally {
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
   }

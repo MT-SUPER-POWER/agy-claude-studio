@@ -369,10 +369,12 @@
   const DOTS_PRIMARY_SCOPE_SEL = '[data-testid="conversation-view"], ' + DOTS_SECONDARY_SCOPE_SEL;
   const DOTS_EXPLICIT_HOST_SEL =
     'button[data-testid="tool-group-collapsible"], button[data-testid="thinking-collapsible-trigger"], button[data-testid="worked-for-collapsible"], [data-testid="agent-loading"]';
+  const DOTS_SIDEBAR_EXCLUDE_SEL =
+    '[data-testid="conversation-row-sidebar"], [data-testid="conversations-sidebar"]';
   const DOTS_FORBIDDEN_HOST_SEL =
-    '[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"], [data-step-rows="true"], [data-step-index], [data-testid="agent-response"], [data-testid="planner-response-text"], .planner-response-text, .select-text, .prose, .markdown-body, ol, ul, li, pre, code';
+    '[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"], [data-testid="conversation-row-sidebar"], [data-testid="conversations-sidebar"], [data-step-rows="true"], [data-step-index], [data-testid="agent-response"], [data-testid="planner-response-text"], .planner-response-text, .select-text, .prose, .markdown-body, ol, ul, li, pre, code';
   const DOTS_FORBIDDEN_ANCESTOR_SEL =
-    '[data-testid="planner-response-text"], .planner-response-text, .prose, .markdown-body, pre, code';
+    '[data-testid="conversation-row-sidebar"], [data-testid="conversations-sidebar"], [data-testid="planner-response-text"], .planner-response-text, .prose, .markdown-body, pre, code';
 
   const EMPTY_WORKING_DOTS_STATE = Object.freeze({
     root: null,
@@ -417,8 +419,21 @@
     return false;
   }
 
+  function findNearestCascadeScopeContainer(el) {
+    let cascadeContainer = typeof el?.closest === 'function' ? el.closest('[data-cascade-id]') : null;
+    while (
+      cascadeContainer &&
+      (cascadeContainer.matches?.('[data-testid="agent-input-box"], ' + DOTS_SIDEBAR_EXCLUDE_SEL + ', a, button') ||
+        cascadeContainer.closest?.(DOTS_SIDEBAR_EXCLUDE_SEL))
+    ) {
+      cascadeContainer = cascadeContainer.parentElement?.closest?.('[data-cascade-id]') || null;
+    }
+    return cascadeContainer || null;
+  }
+
   function resolveDotsScope(el) {
     if (!el || typeof el.closest !== 'function') return null;
+    if (el.closest(DOTS_SIDEBAR_EXCLUDE_SEL)) return null;
     const hit = el.closest(DOTS_PRIMARY_SCOPE_SEL);
     if (hit) {
       if (typeof hit.matches === 'function' && hit.matches(DOTS_TAB_CONVO_SEL)) {
@@ -430,12 +445,19 @@
           return contentWrap;
         }
       }
+      if (isSidePanelOnlyScope(hit)) {
+        const innerCascade = findNearestCascadeScopeContainer(el);
+        const insideHit =
+          innerCascade &&
+          innerCascade !== hit &&
+          (typeof hit.contains === 'function'
+            ? hit.contains(innerCascade)
+            : Boolean(runtime.nodeContains?.(hit, innerCascade)));
+        if (insideHit) return innerCascade;
+      }
       return hit;
     }
-    let cascadeContainer = el.closest('[data-cascade-id]');
-    while (cascadeContainer && cascadeContainer.matches?.('[data-testid="agent-input-box"]')) {
-      cascadeContainer = cascadeContainer.parentElement?.closest?.('[data-cascade-id]') || null;
-    }
+    const cascadeContainer = findNearestCascadeScopeContainer(el);
     if (cascadeContainer) return cascadeContainer;
     return el.closest('[data-step-rows="true"]') || null;
   }
@@ -555,18 +577,33 @@
     return typeof normalizeCascadeId === 'function' ? normalizeCascadeId(raw) : raw.trim();
   }
 
-  function readCascadeIdFromObj(obj) {
+  function readAcceptedCascadeIdFromObj(obj, acceptFn, preferChild = false) {
     if (!obj || typeof obj !== 'object') return '';
-    for (const raw of [
-      obj.cascadeId,
-      obj.conversationId,
-      obj.childConversationId,
-      obj.trajectory?.cascadeId,
-      obj.cascadeContext?.state?.agentStateProvider?.getState?.()?.conversationId,
-      obj.agentStateProvider?.getState?.()?.conversationId,
-    ]) {
+    const tryVal = (raw) => {
       const id = normDotsCascadeId(raw);
-      if (id) return id;
+      if (!id) return '';
+      return typeof acceptFn === 'function' ? acceptFn(id) : id;
+    };
+    const directOrder = preferChild
+      ? [obj.childConversationId, obj.cascadeId, obj.conversationId, obj.trajectory?.cascadeId]
+      : [obj.cascadeId, obj.conversationId, obj.childConversationId, obj.trajectory?.cascadeId];
+    for (let i = 0; i < directOrder.length; i += 1) {
+      const accepted = tryVal(directOrder[i]);
+      if (accepted) return accepted;
+    }
+    const ctxProvider = obj.cascadeContext?.state?.agentStateProvider;
+    if (ctxProvider && typeof ctxProvider.getState === 'function') {
+      try {
+        const accepted = tryVal(ctxProvider.getState()?.conversationId);
+        if (accepted) return accepted;
+      } catch {}
+    }
+    const directProvider = obj.agentStateProvider;
+    if (directProvider && typeof directProvider.getState === 'function') {
+      try {
+        const accepted = tryVal(directProvider.getState()?.conversationId);
+        if (accepted) return accepted;
+      } catch {}
     }
     return '';
   }
@@ -609,12 +646,14 @@
     }
 
     const isSameId = (a, b) => (typeof sameCascadeId === 'function' ? sameCascadeId(a, b) : a === b);
+    const isExplicitSecondaryNode = Boolean(
+      (typeof scope.matches === 'function' && scope.matches(DOTS_SECONDARY_SCOPE_SEL)) ||
+      (typeof scope.closest === 'function' && scope.closest(DOTS_SECONDARY_SCOPE_SEL)) ||
+      (scope.hasAttribute?.('data-cascade-id') && !scope.matches?.('[data-testid="conversation-view"]'))
+    );
     const isSecondaryScope = Boolean(
-      scope !== primaryScope &&
-      ((typeof scope.matches === 'function' && scope.matches(DOTS_SECONDARY_SCOPE_SEL)) ||
-        (typeof scope.closest === 'function' && scope.closest(DOTS_SECONDARY_SCOPE_SEL)) ||
-        (scope.hasAttribute?.('data-cascade-id') && !scope.matches?.('[data-testid="conversation-view"]')) ||
-        (primaryScope && typeof primaryScope.contains === 'function' && primaryScope.contains(scope)))
+      isExplicitSecondaryNode ||
+      (scope !== primaryScope && primaryScope && typeof primaryScope.contains === 'function' && primaryScope.contains(scope))
     );
 
     const acceptFiberId = (found) => {
@@ -647,12 +686,12 @@
             }
           }
         }
-        const fromProps = readCascadeIdFromObj(f.memoizedProps) || readCascadeIdFromObj(f.pendingProps);
-        const acceptedProps = acceptFiberId(fromProps);
+        const acceptedProps =
+          readAcceptedCascadeIdFromObj(f.memoizedProps, acceptFiberId, isSecondaryScope) ||
+          readAcceptedCascadeIdFromObj(f.pendingProps, acceptFiberId, isSecondaryScope);
         if (acceptedProps) return acceptedProps;
         for (let ctx = f.dependencies && f.dependencies.firstContext; ctx; ctx = ctx.next) {
-          const fromCtx = readCascadeIdFromObj(ctx.memoizedValue);
-          const acceptedCtx = acceptFiberId(fromCtx);
+          const acceptedCtx = readAcceptedCascadeIdFromObj(ctx.memoizedValue, acceptFiberId, isSecondaryScope);
           if (acceptedCtx) return acceptedCtx;
         }
       }
@@ -857,7 +896,20 @@
     } catch {}
   }
 
-  function unmountWorkingDotsSlot(scope) {
+  function syncDotOnlyProviderWatchers() {
+    if (typeof runtime.unwatchDotOnlyAgentStateProviders !== 'function') return;
+    if (workingDotsSlots.size === 0) {
+      runtime.unwatchDotOnlyAgentStateProviders(null);
+      return;
+    }
+    const activeIds = new Set();
+    for (const slot of workingDotsSlots.values()) {
+      if (slot?.cascadeId) activeIds.add(slot.cascadeId);
+    }
+    runtime.unwatchDotOnlyAgentStateProviders(activeIds);
+  }
+
+  function unmountWorkingDotsSlot(scope, skipWatcherPrune = false) {
     const slot = workingDotsSlots.get(scope);
     if (!slot) return;
     if (slot.root && slot.root.parentElement) {
@@ -868,13 +920,15 @@
     clearHiddenNativeIconForDots(slot);
     clearWorkingDotsHostAttr(slot.host);
     workingDotsSlots.delete(scope);
+    if (!skipWatcherPrune) syncDotOnlyProviderWatchers();
   }
 
   function unmountWorkingDots() {
     stopWorkingDotsLoop();
     for (const scope of Array.from(workingDotsSlots.keys())) {
-      unmountWorkingDotsSlot(scope);
+      unmountWorkingDotsSlot(scope, true);
     }
+    syncDotOnlyProviderWatchers();
     if (anyWorkingDotsEverMounted && typeof document.querySelectorAll === 'function') {
       try {
         document.querySelectorAll('[data-ag-cs-working-dots-host]').forEach((el) => clearWorkingDotsHostAttr(el));
@@ -954,19 +1008,25 @@
     }
 
     const contexts = normalizeScopeContexts(scopeContextsOrCard, legacyActiveInfo, legacyCascadeId);
-    let primaryScope = null;
-    let primaryCascadeId = '';
-    for (const [sc, ctx] of contexts.entries()) {
-      if (ctx?.isPrimary) {
-        primaryScope = sc;
-        primaryCascadeId = ctx.cascadeId || '';
-        break;
+    const meta =
+      scopeContextsOrCard instanceof Map && legacyActiveInfo && typeof legacyActiveInfo === 'object'
+        ? legacyActiveInfo
+        : null;
+    let primaryScope = meta?.primaryScope || null;
+    let primaryCascadeId = typeof meta?.primaryCascadeId === 'string' ? meta.primaryCascadeId : '';
+    if (!primaryScope && !primaryCascadeId) {
+      for (const [sc, ctx] of contexts.entries()) {
+        if (ctx?.isPrimary) {
+          primaryScope = sc;
+          primaryCascadeId = ctx.cascadeId || '';
+          break;
+        }
       }
     }
 
     for (const existingScope of Array.from(workingDotsSlots.keys())) {
       if (!targets.has(existingScope)) {
-        unmountWorkingDotsSlot(existingScope);
+        unmountWorkingDotsSlot(existingScope, true);
       }
     }
 
@@ -980,17 +1040,31 @@
 
       let slot = workingDotsSlots.get(scope) || null;
       if (slot && scopedCascadeId && slot.cascadeId && !isSameId(slot.cascadeId, scopedCascadeId)) {
-        unmountWorkingDotsSlot(scope);
+        unmountWorkingDotsSlot(scope, true);
         slot = null;
+      } else if (slot && slot.cascadeId && !scopedCascadeId) {
+        // Reused frameless/read-only pane lost its local ID: clear stale binding/analysis
+        // and degrade cleanly to live status text until a reliable ID returns.
+        slot.cascadeId = '';
+        slot.lastActiveInfo = null;
       }
 
-      let activeInfo = slot ? slot.lastActiveInfo : null;
-      if (ctx && ctx.activeInfo !== undefined) {
-        if (ctx.activeInfo !== null || !activeInfo || !scopedCascadeId || (ctx.cascadeId && isSameId(ctx.cascadeId, scopedCascadeId))) {
-          activeInfo = ctx.activeInfo;
+      let activeInfo = null;
+      if (scopedCascadeId) {
+        activeInfo = slot ? slot.lastActiveInfo : null;
+        if (ctx && ctx.activeInfo !== undefined) {
+          if (
+            ctx.activeInfo !== null ||
+            !activeInfo ||
+            (ctx.cascadeId && isSameId(ctx.cascadeId, scopedCascadeId))
+          ) {
+            activeInfo = ctx.activeInfo;
+          }
+        } else if (activeTrajCache?.get?.(scopedCascadeId)?.data) {
+          activeInfo = activeTrajCache.get(scopedCascadeId).data;
         }
-      } else if (scopedCascadeId && activeTrajCache?.get?.(scopedCascadeId)?.data) {
-        activeInfo = activeTrajCache.get(scopedCascadeId).data;
+      } else if (ctx && ctx.activeInfo !== undefined) {
+        activeInfo = ctx.activeInfo;
       }
 
       const nextState = cornerDotsCore.resolveWorkingDotState({
@@ -1016,7 +1090,7 @@
         workingDotsSlots.set(scope, slot);
         renderWorkingDotsPose(slot);
       } else {
-        if (scopedCascadeId) slot.cascadeId = scopedCascadeId;
+        slot.cascadeId = scopedCascadeId || '';
         slot.lastActiveInfo = activeInfo ?? null;
         slot.card = ctx?.card || null;
         slot.engine.setState(nextState);
@@ -1038,6 +1112,7 @@
       syncHiddenNativeIconForDots(slot, target.host);
     }
 
+    syncDotOnlyProviderWatchers();
     anyWorkingDotsEverMounted = workingDotsSlots.size > 0;
     startWorkingDotsLoop();
   }
@@ -1051,8 +1126,7 @@
     const slot = workingDotsSlots.get(scope);
     if (!slot || !slot.root || !slot.engine) return;
     const isSameId = (a, b) => (typeof sameCascadeId === 'function' ? sameCascadeId(a, b) : a === b);
-    if (cascadeId && slot.cascadeId && !isSameId(slot.cascadeId, cascadeId)) return;
-    if (cascadeId && !slot.cascadeId) slot.cascadeId = cascadeId;
+    if (cascadeId && (!slot.cascadeId || !isSameId(slot.cascadeId, cascadeId))) return;
     if (activeInfo !== undefined) {
       slot.lastActiveInfo = activeInfo;
     }
@@ -1087,6 +1161,21 @@
       if (slot?.root && slot.root.isConnected !== false) return true;
     }
     return false;
+  }
+
+  function hasMountedWorkingDotsForCascade(cascadeId) {
+    if (!cascadeId || workingDotsSlots.size === 0) return false;
+    const isSameId = (a, b) => (typeof sameCascadeId === 'function' ? sameCascadeId(a, b) : a === b);
+    for (const slot of workingDotsSlots.values()) {
+      if (slot?.root && slot.root.isConnected !== false && slot.cascadeId && isSameId(slot.cascadeId, cascadeId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isWorkingDotsScopeNode(el) {
+    return Boolean(el && workingDotsSlots.has(el));
   }
 
   function getMountedWorkingDotsSlots() {
@@ -2158,7 +2247,8 @@
   return {
     stepCrab, clearCrabPress, syncCrabVisibility, unmountCrab, syncCrab,
     resolveDotsScope, resolveScopeLocalCascadeId, syncWorkingDotsVisibility, unmountWorkingDots,
-    syncWorkingDots, syncWorkingDotsForScope, hasMountedWorkingDots, isInsideWorkingDotsHost,
+    syncWorkingDots, syncWorkingDotsForScope, hasMountedWorkingDots, hasMountedWorkingDotsForCascade,
+    isWorkingDotsScopeNode, isInsideWorkingDotsHost,
     getMountedWorkingDotsSlots, clearTurnBadges,
     extractFiberTurnContainer, syncTurnBadges, hasAnySurroundHudEnabled, hideQuotaTip,
     closeDetachedHudOverlays, syncSurroundHud,

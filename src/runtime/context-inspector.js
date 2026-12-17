@@ -804,28 +804,85 @@
   // The same two slots cover every open inspector (including cloud snapshot streams).
   // Keep the original display order and 12-child presentation cap.
   const LARGE_PARENT_REUSE_MS = 120000;
+  const CHILD_ANALYSIS_REUSE_MS = 2500;
   let childReads = 0;
   const childWaiters = [];
+  const inFlightChildReads = new Map();
   async function readChild(cm, h, isCurrent) {
     if (childReads >= 2) await new Promise((resolve) => childWaiters.push(resolve));
     else childReads++;
+    let ownedPromise = null;
     try {
       if (!isCurrent()) return cm;
+      const now = Date.now();
       const cached = subagentTrajCache.get(cm.id);
       const cloud = cm.summaryObj?.cloud === true || cloudOnlyCascadeIds.has(cm.id);
-      if (!cloud && cached?.version === cm.version && cached.status === 1 && cm.status === 1) {
+      if (
+        !cloud &&
+        cached?.version === cm.version &&
+        cached.analysis &&
+        ((cached.status === 1 && cm.status === 1) || now - (cached.at || 0) < CHILD_ANALYSIS_REUSE_MS)
+      ) {
         return { ...cm, analysis: cached.analysis };
       }
-      const res = await resolveTrajectoryPayload(cm.id, cm.summaryObj, h, { allowTempStream: true, timeoutMs: 2500 });
-      if (!res || !isCurrent()) return cm;
-      const analysis = usageCore.analyzeActiveConversation(res, { cascadeId: cm.id });
-      subagentTrajCache.delete(cm.id);
-      subagentTrajCache.set(cm.id, { version: cm.version, stepCount: cm.stepCount, status: cm.status, analysis });
-      pruneMapCache(subagentTrajCache, MAX_SUBAGENT_TRAJ_CACHE, null);
+      // Reuse an in-flight or just-completed fetchActiveConvo for the same child version
+      // so parent aggregation and multi-pane workingDots don't double-fetch one child.
+      const activeEntry = activeTrajCache.get(cm.id);
+      if (activeEntry?.promise) {
+        try {
+          await activeEntry.promise;
+        } catch {}
+        if (!isCurrent()) return cm;
+      }
+      const postEntry = activeTrajCache.get(cm.id);
+      if (
+        !cloud &&
+        postEntry?.data &&
+        postEntry.sumVersion === cm.version &&
+        (cm.status === 1 || Date.now() - (postEntry.lastAt || 0) < CHILD_ANALYSIS_REUSE_MS)
+      ) {
+        subagentTrajCache.delete(cm.id);
+        subagentTrajCache.set(cm.id, {
+          version: cm.version,
+          stepCount: cm.stepCount,
+          status: cm.status,
+          analysis: postEntry.data,
+          at: Date.now(),
+        });
+        pruneMapCache(subagentTrajCache, MAX_SUBAGENT_TRAJ_CACHE, null);
+        return { ...cm, analysis: postEntry.data };
+      }
+      const existingChild = inFlightChildReads.get(cm.id);
+      if (existingChild && existingChild.version === cm.version) {
+        const shared = await existingChild.promise;
+        if (!isCurrent()) return cm;
+        if (shared) return { ...cm, analysis: shared };
+      }
+      ownedPromise = (async () => {
+        const res = await resolveTrajectoryPayload(cm.id, cm.summaryObj, h, { allowTempStream: true, timeoutMs: 2500 });
+        if (!res || !isCurrent()) return null;
+        const analysis = usageCore.analyzeActiveConversation(res, { cascadeId: cm.id });
+        subagentTrajCache.delete(cm.id);
+        subagentTrajCache.set(cm.id, {
+          version: cm.version,
+          stepCount: cm.stepCount,
+          status: cm.status,
+          analysis,
+          at: Date.now(),
+        });
+        pruneMapCache(subagentTrajCache, MAX_SUBAGENT_TRAJ_CACHE, null);
+        return analysis;
+      })();
+      inFlightChildReads.set(cm.id, { version: cm.version, promise: ownedPromise });
+      const analysis = await ownedPromise;
+      if (!analysis || !isCurrent()) return cm;
       return { ...cm, analysis };
     } catch {
       return cm;
     } finally {
+      if (ownedPromise && inFlightChildReads.get(cm.id)?.promise === ownedPromise) {
+        inFlightChildReads.delete(cm.id);
+      }
       const next = childWaiters.shift();
       if (next) next();
       else childReads--;
@@ -836,8 +893,9 @@
     return ts && typeof ts === 'object' && ts.seconds != null ? `${ts.seconds}:${ts.nanos || 0}` : String(ts || '');
   }
 
-  async function fetchActiveConvo(cascadeId, force = false, scopeEl = null) {
+  async function fetchActiveConvo(cascadeId, force = false, scopeEl = null, opts = null) {
     if (!cascadeId || runtime.destroyed) return null;
+    const dotOnly = Boolean(opts?.dotOnly);
     const h = ensureHooks(true);
     const liveProv = findCascadeAgentStateProvider(cascadeId, scopeEl);
     if (!h && !liveProv) return null;
@@ -851,7 +909,7 @@
     const isCloud = Boolean(sum?.cloud === true || cloudOnlyCascadeIds.has(cascadeId));
     const liveState = liveProv ? liveProv.getState?.() || null : null;
     if (liveProv && isCloud) {
-      watchAgentStateProvider(cascadeId, liveProv);
+      watchAgentStateProvider(cascadeId, liveProv, dotOnly ? { dotOnly: true } : null);
     }
     const liveSlice = liveState?.trajectorySlice || null;
     const liveSteps = Array.isArray(liveSlice?.stepsInSlice) ? liveSlice.stepsInSlice : [];
@@ -930,6 +988,7 @@
         runtime.openPopoverCascadeId ? new Set([runtime.openPopoverCascadeId]) : null
       );
     }
+    const sumVersion = `${Number(sum?.stepCount || 0)}:${modifiedKey(sum?.lastModifiedTime)}:${Number(sum?.status || 1)}`;
     const now = Date.now();
     const childSig = childMetaList.slice(0, 12).map((cm) => cm.id + ':' + cm.version).join(',');
     const parentSig = `${stepCount}|${modifiedKey(sum.lastModifiedTime)}|${parentRunning ? 1 : 0}|${parentDomSig}|${liveSig}`;
@@ -939,6 +998,8 @@
     const changed = !entry.data || sigChanged || Boolean(entry.dirty);
 
     if (entry.promise) {
+      // Promote an in-flight dot-only fetch if HUD/Clawd also needs it.
+      if (!dotOnly && entry.dotOnly) entry.dotOnly = false;
       // Only queue a follow-up refetch if inputs actually changed from the in-flight request (never just because entry.data is still null).
       if (entry.inFlightSig !== reqSig) {
         entry.inFlightSig = ''; // Superseded: skip queued children and discard late responses.
@@ -1004,24 +1065,57 @@
       now - parentAt < LARGE_PARENT_REUSE_MS ? entry.parentAnalysis.data : null;
     entry.dirty = false;
     entry.fetching = true;
+    entry.dotOnly = dotOnly;
     entry.inFlightSig = reqSig;
+    const isDotConsumerAlive = () =>
+      !entry.dotOnly ||
+      (runtime.cfg.workingDots !== false &&
+        (typeof runtime.hasMountedWorkingDotsForCascade !== 'function' ||
+          runtime.hasMountedWorkingDotsForCascade(cascadeId)));
     const isCurrent = () => !runtime.destroyed && entry.inFlightSig === reqSig &&
-      activeTrajCache.get(cascadeId) === entry && (!scopeEl || runtime.isCardStillInCascade(scopeEl, cascadeId));
+      activeTrajCache.get(cascadeId) === entry && isDotConsumerAlive() &&
+      (!scopeEl || runtime.isCardStillInCascade(scopeEl, cascadeId));
     const fetchStartedAt = Date.now();
     entry.promise = (async () => {
       try {
-        const res = await (reusableParent ? null : resolveTrajectoryPayload(cascadeId, sum, h, {
+        let reusedChildAnalysis = null;
+        if (!reusableParent && !force && !isCloud && !liveProv && (!entry.data || entry.sumVersion !== sumVersion)) {
+          const pendingChild = inFlightChildReads.get(cascadeId);
+          if (pendingChild && pendingChild.version === sumVersion) {
+            try {
+              reusedChildAnalysis = await pendingChild.promise;
+            } catch {}
+            if (!isCurrent()) return entry.data;
+          }
+          if (!reusedChildAnalysis) {
+            const subCached = subagentTrajCache.get(cascadeId);
+            if (
+              subCached?.version === sumVersion &&
+              subCached.analysis &&
+              Date.now() - (subCached.at || 0) < CHILD_ANALYSIS_REUSE_MS
+            ) {
+              reusedChildAnalysis = subCached.analysis;
+            }
+          }
+        }
+        const res = await (reusableParent || reusedChildAnalysis ? null : resolveTrajectoryPayload(cascadeId, sum, h, {
           scopeEl,
           allowTempStream: !liveProv,
           watchLive: true,
           timeoutMs: 3500,
+          dotOnly: entry.dotOnly,
+          shouldContinue: entry.dotOnly ? isCurrent : undefined,
         }));
-        if (!isCurrent() || (!res && !reusableParent)) return entry.data;
+        if (!isCurrent() || (!res && !reusableParent && !reusedChildAnalysis)) return entry.data;
         const knownMax = getKnownMaxContextForCard(null, entry.data);
-        const analyzed = reusableParent ? structuredClone(reusableParent) : usageCore.analyzeActiveConversation(res, {
-          cascadeId,
-          knownLimits: knownMax > 0 ? { maxContextTokens: knownMax } : undefined,
-        });
+        const analyzed = reusedChildAnalysis
+          ? reusedChildAnalysis
+          : reusableParent
+          ? structuredClone(reusableParent)
+          : usageCore.analyzeActiveConversation(res, {
+              cascadeId,
+              knownLimits: knownMax > 0 ? { maxContextTokens: knownMax } : undefined,
+            });
         if (entry.data && entry.data.totalSteps > 0 && analyzed && analyzed.totalSteps === 0 && analyzed.totalCalls === 0) {
           return entry.data;
         }
@@ -1066,6 +1160,7 @@
         }
 
         entry.data = analyzed;
+        entry.sumVersion = sumVersion;
         entry.lastStep = stepCount;
         entry.lastMod = lastMod;
         entry.lastSubCount = childMetaList.length;
@@ -1078,6 +1173,7 @@
         entry.lastFetchMs = Math.max(0, entry.lastFetchAt - fetchStartedAt);
       } catch {} finally {
         entry.fetching = false;
+        entry.dotOnly = false;
         entry.inFlightSig = '';
         entry.promise = null;
         if (entry.needsRefetch && !runtime.destroyed) {

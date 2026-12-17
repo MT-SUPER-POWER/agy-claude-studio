@@ -4,7 +4,7 @@
 })(function createComposerLayout(runtime) {
   const {
     usageCore, periodicCore, isUsageStatsEnabled, getLang, uiText, effortCutCache,
-    isEffortSliderEnabled, sameCascadeId, resolveCascadeId, activeTrajCache,
+    isEffortSliderEnabled, sameCascadeId, normalizeCascadeId, resolveCascadeId, activeTrajCache,
     getKnownMaxContextForCard, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
     formatCompactK, syncPassiveQuotaCache, resolveEffectiveRingMode, isQuotaRingMode,
     getRingTelemetryForCard, teardownCompactGuideHints, syncCompactGuideHint, ringDasharray,
@@ -377,28 +377,35 @@
     }
   }
 
+  let currentMainScope = null;
+  let currentMainCascadeId = '';
+  let lastKnownMainCascadeId = '';
+
+  function isSecondaryComposerScope(scope) {
+    return Boolean(
+      scope && (
+        scope.matches?.('[data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"]') ||
+        (scope.hasAttribute?.('data-cascade-id') && !scope.matches?.('[data-testid="conversation-view"]'))
+      )
+    );
+  }
+
   function isCardStillInCascade(card, expectedCascadeId) {
     if (!card || !card.isConnected) return false;
     if (!expectedCascadeId) return true;
     if (isHostViewHidden(card) || isHomeComposer(card)) return false;
     const scope = typeof resolveDotsScope === 'function' ? resolveDotsScope(card) : null;
     const liveInputBox = card.closest ? card.closest('[data-testid="agent-input-box"]') : null;
-    if (
-      !liveInputBox ||
-      (scope &&
-        (scope.matches?.('[data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"]') ||
-          (scope.hasAttribute?.('data-cascade-id') && !scope.matches?.('[data-testid="conversation-view"]')) ||
-          !card.classList?.contains?.('surface-composer-card')))
-    ) {
+    if (!liveInputBox || isSecondaryComposerScope(scope) || (scope && !card.classList?.contains?.('surface-composer-card'))) {
       if (typeof resolveScopeLocalCascadeId === 'function' && scope) {
-        const scopedId = resolveScopeLocalCascadeId(scope, card, null, '');
+        const scopedId = resolveScopeLocalCascadeId(scope, card, currentMainScope, currentMainCascadeId);
         if (scopedId) return sameCascadeId(scopedId, expectedCascadeId);
         if (!liveInputBox) {
           const slot = typeof getMountedWorkingDotsSlots === 'function'
             ? getMountedWorkingDotsSlots().find((s) => s.scope === scope)
             : null;
           if (slot?.host && slot.host.isConnected !== false) {
-            const hostId = resolveScopeLocalCascadeId(scope, slot.host, null, '');
+            const hostId = resolveScopeLocalCascadeId(scope, slot.host, currentMainScope, currentMainCascadeId);
             if (hostId) return sameCascadeId(hostId, expectedCascadeId);
           }
           return false;
@@ -654,15 +661,35 @@
     let activeInfoForCrab = null;
     let cascadeIdForCrab = '';
     const activeModelBtns = new Set();
+    const dotsEnabled = runtime.cfg.workingDots !== false;
     const workingDotsContexts = new Map();
     const fetchedCascadeIds = new Set();
     const primaryInputBox = primaryCard ? primaryCard.closest('[data-testid="agent-input-box"]') : null;
     const primaryIsHome = primaryCard ? isHomeComposer(primaryCard, home) : false;
-    const primaryCascadeId = primaryCard && !primaryIsHome ? resolveCascadeId(primaryInputBox) : '';
     const primaryScope =
       primaryCard && !primaryIsHome && typeof resolveDotsScope === 'function'
         ? resolveDotsScope(primaryCard)
         : null;
+    const primaryIsSecondary = isSecondaryComposerScope(primaryScope);
+    let mainScope = !primaryIsSecondary ? primaryScope : null;
+    let mainCascadeId =
+      primaryCard && !primaryIsHome && !primaryIsSecondary ? resolveCascadeId(primaryInputBox) : '';
+    if (!mainScope && typeof document.querySelector === 'function') {
+      const mainViewEl = document.querySelector('[data-testid="conversation-view"]');
+      if (mainViewEl) {
+        mainScope = mainViewEl;
+        const norm = (v) => (typeof normalizeCascadeId === 'function' ? normalizeCascadeId(v) : String(v || '').trim());
+        const mainViewBox = mainViewEl.querySelector?.('[data-testid="agent-input-box"]') || null;
+        mainCascadeId =
+          norm(mainViewEl.getAttribute?.('data-cascade-id')) ||
+          norm(mainViewBox?.getAttribute?.('data-cascade-id')) ||
+          lastKnownMainCascadeId ||
+          '';
+      }
+    }
+    if (!primaryIsSecondary && mainCascadeId) lastKnownMainCascadeId = mainCascadeId;
+    currentMainScope = mainScope;
+    currentMainCascadeId = mainCascadeId;
 
     for (const card of cards) {
       const inputBox = card.closest('[data-testid="agent-input-box"]');
@@ -797,7 +824,22 @@
 
       // 3. Inline stats, remaining-usage ring, turn badges & surround HUD (both new conversations & active chats)
       const isPrimary = card === primaryCard;
-      const cascadeId = isHomeCard ? '' : resolveCascadeId(inputBox);
+      const cardScope = typeof resolveDotsScope === 'function' ? resolveDotsScope(card) : null;
+      const secondary = isSecondaryComposerScope(cardScope);
+      const needsHud = !hudSuppressed && Boolean(footer);
+      const needsCrab = isPrimary && runtime.cfg.mascot === 'crab';
+      // A secondary composer can become primary when the main view is hidden.
+      // Resolve its local ID only when a HUD/Clawd consumer needs it; when only workingDots
+      // is active, let syncWorkingDots resolve IDs lazily after finding visible running rows.
+      const fallbackId = isHomeCard || (!needsHud && !isPrimary) ? '' : resolveCascadeId(inputBox);
+      const secondaryLocalId =
+        !isHomeCard && secondary && (needsHud || needsCrab)
+          ? cardScope && typeof resolveScopeLocalCascadeId === 'function'
+            ? resolveScopeLocalCascadeId(cardScope, card, mainScope, mainCascadeId)
+            : resolveCascadeId(inputBox, { viewScopedOnly: true })
+          : '';
+      const cascadeId = (secondary && secondaryLocalId) || fallbackId;
+      const dotsCascadeId = isHomeCard ? '' : secondary ? secondaryLocalId : cascadeId;
       const inConvo = Boolean(cascadeId || card.closest('[data-testid="conversation-view"]'));
       if (isPrimary) {
         cascadeIdForCrab = cascadeId || '';
@@ -805,20 +847,12 @@
         syncPinRightPane(paneKey);
       }
 
-      const cardScope = typeof resolveDotsScope === 'function' ? resolveDotsScope(card) : null;
-      const dotsCascadeId = isHomeCard
-        ? ''
-        : isPrimary
-        ? cascadeId
-        : cardScope && typeof resolveScopeLocalCascadeId === 'function'
-        ? resolveScopeLocalCascadeId(cardScope, card, primaryScope, primaryCascadeId)
-        : resolveCascadeId(inputBox, { viewScopedOnly: true });
-      if (cardScope && !isHostViewHidden(card) && !isHomeCard) {
+      if (dotsEnabled && cardScope && !isHostViewHidden(card) && !isHomeCard) {
         workingDotsContexts.set(cardScope, {
           card,
           cascadeId: dotsCascadeId || '',
-          activeInfo: dotsCascadeId ? activeTrajCache.get(dotsCascadeId)?.data || null : null,
-          isPrimary,
+          activeInfo: dotsCascadeId ? activeTrajCache.get(dotsCascadeId)?.data || null : undefined,
+          isPrimary: isPrimary && !secondary,
         });
       }
 
@@ -889,7 +923,7 @@
     pruneStaleOrchTriggers?.(activeModelBtns);
     cleanupUsageMonitorFooterSplit();
     syncCrab(primaryCard, activeInfoForCrab, cascadeIdForCrab);
-    syncWorkingDots(workingDotsContexts);
+    syncWorkingDots(workingDotsContexts, { primaryScope: mainScope, primaryCascadeId: mainCascadeId });
     // Without the HUD, only Clawd or an actually mounted status row needs fresh data.
     if (
       hudSuppressed &&
@@ -907,12 +941,12 @@
         }
       });
     }
-    if (typeof getMountedWorkingDotsSlots === 'function') {
+    if (dotsEnabled && typeof getMountedWorkingDotsSlots === 'function') {
       for (const slot of getMountedWorkingDotsSlots()) {
         if (!slot.cascadeId || fetchedCascadeIds.has(slot.cascadeId)) continue;
         fetchedCascadeIds.add(slot.cascadeId);
-        fetchActiveConvo(slot.cascadeId, false, slot.card || slot.scope).then((fresh) => {
-          if (runtime.destroyed || !fresh || fresh === slot.lastActiveInfo) return;
+        fetchActiveConvo(slot.cascadeId, false, slot.card || slot.scope, { dotOnly: true }).then((fresh) => {
+          if (runtime.destroyed || runtime.cfg.workingDots === false || !fresh || fresh === slot.lastActiveInfo) return;
           if (!isCardStillInCascade(slot.card || slot.scope, slot.cascadeId)) return;
           syncWorkingDotsForScope(slot.scope, fresh, slot.cascadeId);
         });
