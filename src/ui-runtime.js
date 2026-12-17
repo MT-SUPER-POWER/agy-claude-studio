@@ -539,7 +539,8 @@
     cancelSideQuestionRestore, openSideQuestion, fillCompactCommand,
     syncCompactPlanCards, teardownCompactPlanCards,
     renderContextPopoverContent, positionPopoverAboveAnchor, openContextPopover, stepCrab,
-    clearCrabPress, syncCrabVisibility, unmountCrab, syncWorkingDotsVisibility, unmountWorkingDots, clearTurnBadges, hideQuotaTip,
+    clearCrabPress, syncCrabVisibility, unmountCrab, syncWorkingDotsVisibility, unmountWorkingDots,
+    hasMountedWorkingDots, isWorkingDotsScopeNode, isInsideWorkingDotsHost, clearTurnBadges, hideQuotaTip,
     closeDetachedHudOverlays, closeEffortPopover, refreshOpenEffortPopover,
     positionEffortPopover, openEffortPopover, closePeriodicSelector,
     refreshOpenPeriodicSelector, isModelButtonLocked, openPeriodicSelector,
@@ -1323,6 +1324,20 @@
     }, 180);
   }
 
+  const SECONDARY_DOTS_PANE_SEL =
+    '[data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"]';
+  const SECONDARY_DOTS_TEXT_SEL =
+    '[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="agent-input-box"]';
+  const SIDEBAR_CASCADE_EXCLUDE_SEL =
+    '[data-testid="conversation-row-sidebar"], [data-testid="conversations-sidebar"]';
+
+  function isEligibleGenericCascadeScope(el) {
+    if (!el || typeof el.hasAttribute !== 'function' || !el.hasAttribute('data-cascade-id')) return false;
+    if (el.matches?.('[data-testid="agent-input-box"], a, button, ' + SIDEBAR_CASCADE_EXCLUDE_SEL)) return false;
+    if (typeof el.closest === 'function' && el.closest(SIDEBAR_CASCADE_EXCLUDE_SEL)) return false;
+    return true;
+  }
+
   function isDockStateAttrMutation(m) {
     if (!m || m.type !== 'attributes') return false;
     const attr = m.attributeName;
@@ -1358,10 +1373,21 @@
       );
     }
     if (attr === 'data-cascade-id') {
-      return Boolean(
+      if (
         targetEl.matches?.('[data-testid="conversation-view"], [data-testid="agent-input-box"]') ||
-          targetEl.closest('[data-testid="conversation-view"]')
-      );
+        targetEl.closest('[data-testid="conversation-view"]')
+      ) {
+        return true;
+      }
+      if (cfg.workingDots !== false && !targetEl.closest(SIDEBAR_CASCADE_EXCLUDE_SEL)) {
+        return Boolean(
+          targetEl.matches?.(SECONDARY_DOTS_PANE_SEL) ||
+            targetEl.closest(SECONDARY_DOTS_PANE_SEL) ||
+            isWorkingDotsScopeNode?.(targetEl) ||
+            isEligibleGenericCascadeScope(targetEl)
+        );
+      }
+      return false;
     }
     if (attr === 'data-visible') {
       return Boolean(
@@ -1388,8 +1414,18 @@
 
   const VIEW_MARKERS = '.agy-sheet, .agy-home, [data-testid="home-greeting"], [data-testid="conversation-view"], [data-testid="agent-input-box"]';
   function isViewVisibilityMutation(m) {
-    return (m.attributeName === 'hidden' || m.attributeName === 'aria-hidden' || m.attributeName === 'data-visible') &&
-      m.target?.matches?.(VIEW_MARKERS);
+    if (m.attributeName !== 'hidden' && m.attributeName !== 'aria-hidden' && m.attributeName !== 'data-visible') {
+      return false;
+    }
+    if (m.target?.matches?.(VIEW_MARKERS)) return true;
+    if (cfg.workingDots !== false) {
+      return Boolean(
+        m.target?.matches?.(SECONDARY_DOTS_PANE_SEL) ||
+          isWorkingDotsScopeNode?.(m.target) ||
+          isEligibleGenericCascadeScope(m.target)
+      );
+    }
+    return false;
   }
 
   function isTrackedHostClassMutation(m, targetEl) {
@@ -1405,14 +1441,9 @@
       }
     }
     if (cfg.workingDots !== false) {
-      const dotsHost = runtime.workingDotsState?.host;
       if (
         targetEl.classList?.contains?.('animate-shimmer-text') ||
-        (dotsHost &&
-          (targetEl === dotsHost ||
-            (typeof dotsHost.contains === 'function'
-              ? dotsHost.contains(targetEl)
-              : Boolean(targetEl.closest?.('[data-ag-cs-working-dots-host="1"]')))))
+        isInsideWorkingDotsHost(targetEl)
       ) {
         return true;
       }
@@ -1464,7 +1495,11 @@
       return !isTrackedHostClassMutation(m, targetEl);
     }
     if (m.type === 'characterData') {
+      if (cfg.workingDots !== false && isInsideWorkingDotsHost(targetEl)) return false;
       if (!targetEl || typeof targetEl.closest !== 'function') return true;
+      if (cfg.workingDots !== false) {
+        return !targetEl.closest(SECONDARY_DOTS_TEXT_SEL);
+      }
       return !targetEl.closest('[data-testid="conversation-view"], [data-testid="agent-input-box"]');
     }
     if (m.type === 'childList') {
@@ -1861,7 +1896,7 @@
       if (home && cfg.homeLayout === 'studio') {
         refreshUsageRollup(false);
       }
-      if (home || document.querySelector('[data-testid="conversation-view"], [data-testid="agent-input-box"]')) {
+      if (home || hasMountedWorkingDots() || document.querySelector('[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-conversation"], [data-testid="agent-input-box"]')) {
         scheduleSync();
       } else {
         if (cfg.sidebarPolish || cfg.sidebarEmptyCollapse || cfg.sidebarExtensionsSection) syncLeftSidebar();
@@ -2026,7 +2061,7 @@
         hasPanel: Boolean(runtime.panelEl && runtime.panelEl.isConnected),
         hasRipple: Boolean(runtime.rippleMount && runtime.rippleMount.canvas.isConnected),
         hasCrab: Boolean(runtime.crabState.root && runtime.crabState.root.isConnected),
-        hasWorkingDots: Boolean(runtime.workingDotsState?.root && runtime.workingDotsState.root.isConnected),
+        hasWorkingDots: hasMountedWorkingDots(),
         hasPinnedDock: Boolean(pinnedDock.el && pinnedDock.el.isConnected),
         pinnedDockCollapsed: Boolean(pinnedDock.collapsed),
         pinnedDockSolo: Boolean(pinnedDock.soloMode),
