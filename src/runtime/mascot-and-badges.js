@@ -955,6 +955,7 @@
     return {
       model: fallbackModel || 'Model',
       ctxUsed,
+      ctxUsedKnown: ctxUsed > 0,
       ctxMax,
       ctxDelta,
       output: outSum,
@@ -1148,7 +1149,8 @@
       const dCls = t.ctxDelta >= 15000 ? 'is-high' : t.ctxDelta >= 5000 ? 'is-mid' : 'is-low';
       const shortModel = String(t.model || data.lastModel || '').replace(/\s*\([^)]*\)\s*/g, '').trim() || 'Model';
       const ctxMax = Number(t.ctxMax);
-      if (heatBarOn && (heatMode !== 'context' || (Number.isFinite(ctxMax) && ctxMax > 0))) {
+      const hasContextHeatEvidence = t.ctxUsedKnown !== false && Number.isFinite(ctxMax) && ctxMax > 0;
+      if (heatBarOn && (heatMode !== 'context' || hasContextHeatEvidence)) {
         let realPct = 0;
         let heatLevel = 'low';
         let heatTip = '';

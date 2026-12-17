@@ -1441,9 +1441,11 @@
     const groupTotal = (groups) => groups.reduce((sum, g) => sum + Number(g?.numTokens || 0), 0);
     // Only call-local evidence belongs on historical turn badges. Keep the
     // conversation-wide fallbacks for the existing HUD and call.contextMax.
+    const EFFORT_PAREN_RE =
+      /\s*\(\s*(?:xhigh|extra\s*high|very\s*high|high|medium|med|low|minimal|none|thinking|default|fast)\s*\)\s*/gi;
     const normModelKey = (label) => {
       const stripped = String(label || '')
-        .replace(/\s*\([^)]*\)\s*/g, ' ')
+        .replace(EFFORT_PAREN_RE, ' ')
         .replace(/\s+/g, ' ')
         .trim()
         .toLowerCase();
@@ -1800,18 +1802,19 @@
             : createdSec > 0
             ? createdSec + stepDurationSec
             : 0;
+        const stepModelName = cleanModelName(mu, md, gmEntry);
         const callObj = {
           callNumber: callList.length + 1,
           stepIndices: [realIdx],
           createdAtSec: createdSec,
           finishedAtSec: callFinishedAtSec,
           stepRange: `#${realIdx}`,
-          modelDisplayName: cleanModelName(mu, md, gmEntry),
+          modelDisplayName: stepModelName,
           responseModel: md.modelInfo?.modelName || '',
           modelId: Number(mu.model || md.generatorModel || md.requestedModel?.choice?.value || 0),
           contextUsed: callCtxUsed,
           contextMax: Number(latestCwMaxTokens || md.modelInfo?.maxTokens || latestModelInfoMaxTokens || 0),
-          ownWindowMax: stepWindowMax(st),
+          ownWindowMax: stepWindowMax(st, stepModelName),
           inputTokens: inp,
           cacheReadTokens: cr,
           cacheWriteTokens: cw,
@@ -2419,6 +2422,7 @@
             calls: 1,
             toolCalls: 0,
             ctxUsed: ctxU,
+            ctxUsedKnown: Number(c.contextUsed || 0) > 0,
             ctxMax: Number(c.ownWindowMax || 0),
             ctxDelta,
             output: c.outputTokens || 0,
@@ -2487,11 +2491,14 @@
             turnInProgress = true;
           }
           const turnModelKey = normModelKey(lastC.modelDisplayName);
+          const turnModelId = Number(lastC.modelId || 0);
           let turnCtxMax = Number(lastC.ownWindowMax || 0);
           if (!(turnCtxMax > 0) && turnModelKey && turnModelKey !== 'unknown') {
             for (let k = b.calls.length - 2; k >= 0; k--) {
               const cand = b.calls[k];
               const candMax = Number(cand?.ownWindowMax || 0);
+              const candModelId = Number(cand?.modelId || 0);
+              if (turnModelId > 0 && candModelId > 0 && turnModelId !== candModelId) continue;
               if (candMax > 0 && normModelKey(cand?.modelDisplayName) === turnModelKey) {
                 turnCtxMax = candMax;
                 break;
@@ -2510,6 +2517,7 @@
             calls: b.calls.length,
             toolCalls: turnToolCalls,
             ctxUsed: ctxU,
+            ctxUsedKnown: Number(lastC.contextUsed || 0) > 0,
             ctxMax: turnCtxMax,
             ctxDelta,
             output: outSum,

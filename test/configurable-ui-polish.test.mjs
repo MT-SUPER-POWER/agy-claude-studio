@@ -1963,3 +1963,89 @@ test('subagent fiber badges align ctxUsed with main chain and never borrow paren
     h.cleanup();
   }
 });
+
+test('context heat rejects cloud model mismatch, distinct window-spec variants, and output-only turns with unknown ctxUsed', async () => {
+  // 1. Cloud step with modelUsage displayName !== modelInfo displayName must not adopt mismatched modelInfo.maxTokens
+  const hCloud = createPolishHarness({ turns: [{}, {}] });
+  try {
+    const { trajectory: t } = await hCloud.sandbox.electronNative.getCascadeTrajectory();
+    t.generatorMetadata = [];
+    // Turn 1: A (1M) with prompt tokens -> valid 16% low
+    // Turn 2: modelUsage says Model A, modelInfo says Model B (200K) -> mismatch, must hide heat bar
+    t.steps[1].metadata = {
+      modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+      modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+    };
+    t.steps[3].metadata = {
+      modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+      modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+    };
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hCloud.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = hCloud.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 2);
+    assert.equal(bars[0].getAttribute('data-heat-level'), 'low');
+    assert.equal(bars[1].getAttribute('data-heat-level'), null, 'cloud modelUsage/modelInfo mismatch hides heat bar');
+    assert.equal(bars[1].getAttribute('title'), null);
+  } finally {
+    hCloud.cleanup();
+  }
+
+  // 2. Same-turn multi-call with distinct parenthesized window specs (1M vs 200K) must NOT merge denominators
+  const hVariant = createPolishHarness({
+    turns: [{ model: 'Model X (200K)', ctxUsed: 160000, ctxMax: 200000, input: 109000, cache: 50000, output: 1000 }],
+  });
+  try {
+    const { trajectory: t } = await hVariant.sandbox.electronNative.getCascadeTrajectory();
+    const call1 = structuredClone(t.generatorMetadata[0]);
+    call1.metadata.value.modelDisplayName = 'Model X (1M)';
+    call1.metadata.value.chatStartMetadata.contextWindowMetadata.maxContextTokens = 1000000;
+    const call2 = structuredClone(t.generatorMetadata[0]);
+    call2.metadata.value.modelDisplayName = 'Model X (200K)';
+    delete call2.metadata.value.chatStartMetadata;
+    t.generatorMetadata = [call1, call2];
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hVariant.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = hVariant.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 1);
+    assert.equal(bars[0].getAttribute('data-heat-level'), null, 'distinct (1M) vs (200K) variants must not borrow denominator');
+    assert.equal(bars[0].getAttribute('title'), null);
+  } finally {
+    hVariant.cleanup();
+  }
+
+  // 3. Output-only cloud turn (no prompt tokens -> ctxUsed falls back to prevCtx for badge) must hide context heat bar
+  const hUnknownUsed = createPolishHarness({ turns: [{}, {}] });
+  try {
+    const { trajectory: t } = await hUnknownUsed.sandbox.electronNative.getCascadeTrajectory();
+    t.generatorMetadata = [];
+    t.steps[1].metadata = {
+      modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+      modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+    };
+    t.steps[3].metadata = {
+      modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+      modelUsage: { modelDisplayName: 'Model B', inputTokens: '0', outputTokens: '1000' },
+    };
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hUnknownUsed.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = hUnknownUsed.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 2);
+    assert.equal(bars[0].getAttribute('data-heat-level'), 'low');
+    assert.equal(bars[1].getAttribute('data-heat-level'), null, 'output-only turn with fallback prevCtx hides context heat bar');
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(bars[1].getAttribute('title'), null);
+  } finally {
+    hUnknownUsed.cleanup();
+  }
+});
