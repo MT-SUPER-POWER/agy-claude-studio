@@ -785,9 +785,8 @@ html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-test
   border-radius: 7px;
 }
 /* Icons adapted from Lucide (https://lucide.dev), ISC License */
-html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"]::after,
-html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-trigger-icon="1"]::after,
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-testid="model-selector-orchestrator"] span[data-icon]:empty,
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"]::after,
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-trigger-icon="1"]::after,
 html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-ag-cs-orch-menu-icon="1"],
 html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-ag-cs-orch-menu-item="inline"]::before,
 html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-ag-cs-orch-menu-item="inset"]::before {
@@ -795,8 +794,8 @@ html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [dat
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3Ccircle cx='19' cy='5' r='2'/%3E%3Ccircle cx='5' cy='19' r='2'/%3E%3Cpath d='M10.4 21.9a10 10 0 0 0 9.941-15.416'/%3E%3Cpath d='M13.5 2.1a10 10 0 0 0-9.841 15.416'/%3E%3C/svg%3E") center / contain no-repeat;
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3Ccircle cx='19' cy='5' r='2'/%3E%3Ccircle cx='5' cy='19' r='2'/%3E%3Cpath d='M10.4 21.9a10 10 0 0 0 9.941-15.416'/%3E%3Cpath d='M13.5 2.1a10 10 0 0 0-9.841 15.416'/%3E%3C/svg%3E") center / contain no-repeat;
 }
-html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"]::after,
-html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-trigger-icon="1"]::after {
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"]::after,
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-trigger-icon="1"]::after {
   content: "";
   order: -1;
   flex-shrink: 0;
@@ -863,12 +862,12 @@ html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-tr
 
 /* Hide the redundant "Orchestrator" text prefix while the Orch switch sits beside the model name.
    The host label text node stays untouched; only its font-size is collapsed. */
-html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"] > [data-testid="model-selector-trigger-label"] {
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"] > [data-testid="model-selector-trigger-label"] {
   font-size: 0 !important;
   display: inline-flex !important;
   align-items: center !important;
 }
-html[data-ag-cs-style][data-ag-cs-composer="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"] > [data-testid="model-selector-trigger-label"] > span {
+html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"] > [data-testid="model-selector-trigger-label"] > span {
   font-size: 12.5px !important;
   /* Use the full label line box so ellipsis clipping leaves room for descenders. */
   line-height: inherit !important;

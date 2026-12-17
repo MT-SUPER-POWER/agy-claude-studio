@@ -1072,7 +1072,7 @@ test('extractHostQuotaCache, getQuotaCooldownStatus, fmtCooldownWait, and BigInt
         },
       },
     },
-  });
+  }, { nowMs: 2500 });
   assert.equal(hostHit.source, 'modelQuotaApi');
   assert.equal(hostHit.raw, newerData);
   assert.equal(hostHit.updatedAt, 2000);
@@ -2319,4 +2319,959 @@ test('fork slice does not alias inherited step 0 to absolute step 100', () => {
   assert.equal(rec.ownCalls, 1);
   assert.deepEqual(Object.keys(rec.ownDays), ['2026-12-09']);
   assert.equal(rec.ownDays['2026-12-09'].total, 200);
+});
+
+test('analyzeActiveConversation keeps open tail turn inProgress during mid-turn plannerResponse gap (toolCalls or empty response)', () => {
+  const mkGm = (stepIndices, inp, out) => ({
+    stepIndices,
+    metadata: {
+      value: {
+        modelDisplayName: 'Gemini 4 Neon',
+        usage: { inputTokens: String(inp), outputTokens: String(out), cacheReadTokens: '0' },
+      },
+    },
+  });
+
+  // 1. Mid-turn gap: trajectory agentStatus:2 (running), all steps temporarily status:3,
+  //    tail step is plannerResponse WITH toolCalls (even with intermediate progress text).
+  const withToolCalls = usageCore.analyzeActiveConversation(
+    {
+      trajectory: {
+        agentStatus: 2,
+        steps: [
+          { status: 3, step: { case: 'userInput', value: { items: [{ text: 'Turn 1' }] } } },
+          { status: 3, step: { case: 'plannerResponse', value: { response: 'Done 1.' } } },
+          { status: 3, step: { case: 'userInput', value: { items: [{ text: 'Turn 2' }] } } },
+          {
+            status: 3,
+            step: {
+              case: 'plannerResponse',
+              value: {
+                thinking: 'Checking files...',
+                response: 'Let me run tests now.',
+                toolCalls: [{ name: 'run_command', argumentsJson: '{}' }],
+              },
+            },
+          },
+        ],
+        generatorMetadata: [mkGm([1], 1000, 100), mkGm([3], 2000, 150)],
+      },
+    },
+    { cascadeId: 'mid-turn-tc' }
+  );
+  assert.equal(withToolCalls.turnDetails.length, 2);
+  assert.equal(withToolCalls.turnDetails[0].inProgress, false, 'Completed Turn 1 stays not inProgress');
+  assert.equal(withToolCalls.turnDetails[1].inProgress, true, 'Open tail Turn 2 with toolCalls stays inProgress during gap');
+
+  // 2. Mid-turn gap: thinking-only plannerResponse with empty response text and no toolCalls yet.
+  const emptyResp = usageCore.analyzeActiveConversation(
+    {
+      trajectory: {
+        fullyIdle: false,
+        steps: [
+          { status: 3, step: { case: 'userInput', value: { items: [{ text: 'Turn 1' }] } } },
+          { status: 3, step: { case: 'plannerResponse', value: { thinking: 'Still reasoning...', response: '' } } },
+        ],
+        generatorMetadata: [mkGm([1], 1500, 80)],
+      },
+    },
+    { cascadeId: 'mid-turn-empty-resp' }
+  );
+  assert.equal(emptyResp.turnDetails.length, 1);
+  assert.equal(emptyResp.turnDetails[0].inProgress, true, 'Thinking-only plannerResponse stays inProgress while running');
+
+  // 3. Final plannerResponse with non-empty response and no toolCalls is NOT stuck inProgress even if conversation isRunning.
+  const finalResp = usageCore.analyzeActiveConversation(
+    {
+      trajectory: {
+        agentStatus: 2,
+        steps: [
+          { status: 3, step: { case: 'userInput', value: { items: [{ text: 'Turn 1' }] } } },
+          { status: 3, step: { case: 'plannerResponse', value: { response: 'All finished.', toolCalls: [] } } },
+        ],
+        generatorMetadata: [mkGm([1], 1500, 120)],
+      },
+    },
+    { cascadeId: 'mid-turn-final-resp' }
+  );
+  assert.equal(finalResp.turnDetails.length, 1);
+  assert.equal(finalResp.turnDetails[0].inProgress, false, 'Completed final plannerResponse is not stuck inProgress');
+
+  // 4. Stopped/cancelled conversation (agentStatus:1) never keeps an empty/toolCalls plannerResponse stuck inProgress.
+  const stopped = usageCore.analyzeActiveConversation(
+    {
+      trajectory: {
+        agentStatus: 1,
+        steps: [
+          { status: 3, step: { case: 'userInput', value: { items: [{ text: 'Turn 1' }] } } },
+          { status: 3, step: { case: 'plannerResponse', value: { response: '', toolCalls: [{ name: 'run_command' }] } } },
+        ],
+        generatorMetadata: [mkGm([1], 1500, 80)],
+      },
+    },
+    { cascadeId: 'mid-turn-stopped' }
+  );
+  assert.equal(stopped.turnDetails[0].inProgress, false);
+});
+
+test('Astra P2-03: aggregateUsageRollup recovers uncovered inherited delta when fork parent cache lags, without sibling double-counting', () => {
+  const ts = (day, hour = 10) => ({ seconds: String(Math.floor(new Date(2026, 11, day, hour, 0, 0).getTime() / 1000)), nanos: 0 });
+  const callGm = (stepIdx, tok, model = 'Gemini 4 Neon') => ({
+    stepIndices: [stepIdx],
+    chatModel: { modelDisplayName: model, usage: { inputTokens: String(tok), outputTokens: '0', cacheReadTokens: '0' } },
+  });
+  const now = new Date(2026, 11, 10, 18, 0, 0);
+
+  // Exact Astra P2-03 repro: Parent A cached 1 call (10); Child B inherited 10 + 100 (2 calls) + 50 own (1 call) = 160 (3 calls).
+  const parentA = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [{ metadata: { createdAt: ts(8, 10) } }],
+        generatorMetadata: [callGm(0, 10)],
+      },
+    },
+    { stepCount: 1, createdTime: ts(8, 10), lastModifiedTime: ts(8, 10) },
+    'parent-A'
+  );
+  const childB = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10), callGm(1, 100), callGm(2, 50)],
+      },
+    },
+    { stepCount: 3, forkParentConversationId: 'parent-A', createdTime: ts(9, 9), lastModifiedTime: ts(9, 10) },
+    'child-B'
+  );
+  assert.equal(childB.inheritedCalls, 2);
+  assert.equal(childB.inheritedTokens, 110);
+  assert.equal(childB.ownCalls, 1);
+
+  const onlyB = usageCore.aggregateUsageRollup([childB], 'all', 0.0, true, now);
+  const aPlusB = usageCore.aggregateUsageRollup([parentA, childB], 'all', 0.0, true, now);
+  const bPlusA = usageCore.aggregateUsageRollup([childB, parentA], 'all', 0.0, true, now);
+  assert.equal(onlyB.calls, 3);
+  assert.equal(onlyB.tokens, 160);
+  assert.equal(aPlusB.calls, 3, 'Adding stale parent A must not lose 100 uncovered inherited tokens');
+  assert.equal(aPlusB.tokens, 160);
+  assert.equal(aPlusB.sessions, 2);
+  assert.equal(aPlusB.models[0].tokens, 160);
+  assert.equal(aPlusB.models[0].calls, 3);
+  assert.equal(bPlusA.calls, 3);
+  assert.equal(bPlusA.tokens, 160);
+  assert.equal(usageCore.findLaggingForkParents([parentA, childB]).has('parent-A'), true);
+
+  // Legacy cache record stripped of inheritedCalls/inheritedTokens still recovers the exact delta from days - ownDays.
+  const legacyChildB = { ...childB };
+  delete legacyChildB.inheritedCalls;
+  delete legacyChildB.inheritedTokens;
+  const legacyAgg = usageCore.aggregateUsageRollup([parentA, legacyChildB], 'all', 0.0, true, now);
+  assert.equal(legacyAgg.calls, 3);
+  assert.equal(legacyAgg.tokens, 160);
+
+  // Multiple sibling forks B1 and B2 sharing stale parent A (B2 forked later with an extra inherited call 70) -> NO double counting!
+  const childB2 = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 8) } },
+          { metadata: { createdAt: ts(10, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10), callGm(1, 100), callGm(2, 70), callGm(3, 40)],
+      },
+    },
+    { stepCount: 4, forkParentConversationId: 'parent-A', createdTime: ts(10, 9), lastModifiedTime: ts(10, 10) },
+    'child-B2'
+  );
+  // True total: A history (10 + 100 + 70 = 180, 3 calls) + B1 own (50, 1 call) + B2 own (40, 1 call) = 270 tokens, 5 calls.
+  for (const perm of [
+    [parentA, childB, childB2],
+    [childB2, childB, parentA],
+    [childB, parentA, childB2],
+  ]) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, now);
+    assert.equal(agg.calls, 5);
+    assert.equal(agg.tokens, 270);
+    assert.equal(agg.sessions, 3);
+  }
+
+  // Once parent A catches up (10 + 100 + 70 + post-fork 200 = 380, 4 calls), deficit drops to 0 and lagging set clears.
+  const freshParentA = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 8) } },
+          { metadata: { createdAt: ts(10, 12) } },
+        ],
+        generatorMetadata: [callGm(0, 10), callGm(1, 100), callGm(2, 70), callGm(3, 200)],
+      },
+    },
+    { stepCount: 4, createdTime: ts(8, 10), lastModifiedTime: ts(10, 12) },
+    'parent-A'
+  );
+  assert.equal(usageCore.findLaggingForkParents([freshParentA, childB, childB2]).size, 0);
+  const freshAgg = usageCore.aggregateUsageRollup([freshParentA, childB, childB2], 'all', 0.0, true, now);
+  assert.equal(freshAgg.calls, 6);
+  assert.equal(freshAgg.tokens, 470); // 380 + 50 + 40
+
+  // Multi-level fork A -> B -> C with BOTH A and B stale: exact telescoping sum!
+  // A cached: d8=10; B cached: d8=110 (inherited), d9=20 (own) [missing B's 2nd own call d9=70];
+  // C cached: d8=110, d9=90 (inherited), d10=30 (own).
+  // True total: 110 (d8) + 90 (d9) + 30 (d10) = 230 tokens, 5 calls.
+  const midB = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10), callGm(1, 100), callGm(2, 20)],
+      },
+    },
+    { stepCount: 3, forkParentConversationId: 'parent-A', createdTime: ts(9, 9), lastModifiedTime: ts(9, 10) },
+    'mid-B'
+  );
+  const grandC = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 10) } },
+          { metadata: { createdAt: ts(9, 11) } },
+          { metadata: { createdAt: ts(10, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10), callGm(1, 100), callGm(2, 20), callGm(3, 70), callGm(4, 30)],
+      },
+    },
+    { stepCount: 5, forkParentConversationId: 'mid-B', createdTime: ts(10, 9), lastModifiedTime: ts(10, 10) },
+    'grand-C'
+  );
+  const multiAgg = usageCore.aggregateUsageRollup([parentA, midB, grandC], 'all', 0.0, true, now);
+  assert.equal(multiAgg.calls, 5);
+  assert.equal(multiAgg.tokens, 230);
+  const multiLag = usageCore.findLaggingForkParents([parentA, midB, grandC]);
+  assert.equal(multiLag.has('parent-A'), true);
+  assert.equal(multiLag.has('mid-B'), true);
+
+  // Model-name mismatch (Astra P2-03): lagging parent cached under 'oldModel', child inherited 'renamed' (10) + 'second' (100) + own 'second' (50).
+  // Replacing lagging parent with child.inheritedDays yields exact per-model calls & tokens (no 0-call models, no corrupting 'second').
+  const parentOldModel = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [{ metadata: { createdAt: ts(8, 10) } }],
+        generatorMetadata: [callGm(0, 10, 'oldModel')],
+      },
+    },
+    { stepCount: 1, createdTime: ts(8, 10), lastModifiedTime: ts(8, 10) },
+    'parent-A'
+  );
+  const childRenamed = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(8, 10) } },
+          { metadata: { createdAt: ts(8, 11) } },
+          { metadata: { createdAt: ts(9, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10, 'renamed'), callGm(1, 100, 'second'), callGm(2, 50, 'second')],
+      },
+    },
+    { stepCount: 3, forkParentConversationId: 'parent-A', createdTime: ts(9, 9), lastModifiedTime: ts(9, 10) },
+    'child-renamed'
+  );
+  const mismatchAgg = usageCore.aggregateUsageRollup([parentOldModel, childRenamed], 'all', 0.0, true, now);
+  assert.equal(mismatchAgg.tokens, 160);
+  assert.equal(mismatchAgg.calls, 3);
+  const byModel = Object.fromEntries(mismatchAgg.models.map((m) => [m.id, m]));
+  assert.equal(byModel.oldModel, undefined, 'Stale parent oldModel must be replaced by child inherited breakdown');
+  assert.equal(byModel.renamed?.calls, 1);
+  assert.equal(byModel.renamed?.tokens, 10);
+  assert.equal(byModel.second?.calls, 2);
+  assert.equal(byModel.second?.tokens, 150);
+  assert.equal(mismatchAgg.models.every((m) => m.calls > 0), true, 'No 0-call ghost models allowed');
+
+  // Astra P1-01 + P2-06: Mixed split + unsplit siblings, earlier-forked unsplit sibling,
+  // multi-level A->B->C(unsplit), and parent with post-fork calls — verified across ALL 6 permutations each!
+  const perms3 = ([x, y, z]) => [
+    [x, y, z], [x, z, y], [y, x, z], [y, z, x], [z, x, y], [z, y, x],
+  ];
+  const mkDayBucket = (calls, total, model = 'Gemini 4 Neon') => ({
+    calls,
+    input: total,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total,
+    hours: Array(24).fill(0),
+    models: { [model]: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total, calls } },
+  });
+
+  // Scenario 1: Original mixed — A(10), B(split 110+50), C(unsplit 110+40=150) -> 200 tokens / 4 calls / 3 sessions
+  const unsplitC = {
+    cascadeId: 'unsplit-C',
+    forkParentId: 'parent-A',
+    calls: 3,
+    days: {
+      '2026-12-08': mkDayBucket(2, 110),
+      '2026-12-10': mkDayBucket(1, 40),
+    },
+  };
+  for (const perm of perms3([parentA, childB, unsplitC])) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, now);
+    assert.equal(agg.calls, 4, 'Scenario 1: mixed split + unsplit must not double-count parent');
+    assert.equal(agg.tokens, 200);
+    assert.equal(agg.sessions, 3, 'P2-06: parent A keeps its session attribution');
+    assert.equal(agg.models[0].sessions, 3);
+  }
+
+  // Scenario 2: Earlier-forked unsplit sibling — A(Dec1:10), B(split Dec1:10+Dec2:100, own Dec9:50), C(unsplit Dec1:10+Dec15:40)
+  const dec16Now = new Date(2026, 11, 16, 18, 0, 0);
+  const s2Parent = { cascadeId: 's2-A', calls: 1, days: { '2026-12-01': mkDayBucket(1, 10, 'Neon') } };
+  const s2SplitB = {
+    cascadeId: 's2-B',
+    forkParentId: 's2-A',
+    calls: 3,
+    ownCalls: 1,
+    days: {
+      '2026-12-01': mkDayBucket(1, 10, 'Neon'),
+      '2026-12-02': mkDayBucket(1, 100, 'Neon'),
+      '2026-12-09': mkDayBucket(1, 50, 'Neon'),
+    },
+    ownDays: { '2026-12-09': mkDayBucket(1, 50, 'Neon') },
+  };
+  const s2UnsplitC = {
+    cascadeId: 's2-C',
+    forkParentId: 's2-A',
+    calls: 2,
+    days: {
+      '2026-12-01': mkDayBucket(1, 10, 'Neon'),
+      '2026-12-15': mkDayBucket(1, 40, 'Neon'),
+    },
+  };
+  for (const perm of perms3([s2Parent, s2SplitB, s2UnsplitC])) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, dec16Now);
+    assert.equal(agg.tokens, 200);
+    assert.equal(agg.calls, 4);
+    assert.equal(agg.sessions, 3);
+    assert.equal(agg.models[0].sessions, 3);
+    const heat = Object.fromEntries(agg.grid.cells.map((c) => [c.date, c.tokens]));
+    assert.equal(heat['2026-12-01'], 10, 'Scenario 2: Dec 1 must not double-count');
+    assert.equal(heat['2026-12-02'], 100);
+    assert.equal(heat['2026-12-09'], 50);
+    assert.equal(heat['2026-12-15'], 40);
+  }
+
+  // Scenario 3: Multi-level A(10) -> B(split 110+50) -> C(unsplit 160+40=200) -> 200 tokens / 4 calls / 3 sessions
+  const s3UnsplitC = {
+    cascadeId: 's3-C',
+    forkParentId: 'child-B',
+    calls: 4,
+    days: {
+      '2026-12-08': mkDayBucket(2, 110),
+      '2026-12-09': mkDayBucket(1, 50),
+      '2026-12-10': mkDayBucket(1, 40),
+    },
+  };
+  for (const perm of perms3([parentA, childB, s3UnsplitC])) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, now);
+    assert.equal(agg.tokens, 200);
+    assert.equal(agg.calls, 4);
+    assert.equal(agg.sessions, 3);
+    assert.equal(agg.models[0].sessions, 3);
+  }
+
+  // Scenario 4: Parent with post-fork calls — A(Dec1:10, Dec2:100, Dec10:200 = 310), B(split 110+Dec15:50), C(unsplit 110+Dec15:40)
+  const s4Parent = {
+    cascadeId: 's4-A',
+    calls: 3,
+    days: {
+      '2026-12-01': mkDayBucket(1, 10, 'Neon'),
+      '2026-12-02': mkDayBucket(1, 100, 'Neon'),
+      '2026-12-10': mkDayBucket(1, 200, 'Neon'),
+    },
+  };
+  const s4SplitB = {
+    cascadeId: 's4-B',
+    forkParentId: 's4-A',
+    calls: 3,
+    ownCalls: 1,
+    days: {
+      '2026-12-01': mkDayBucket(1, 10, 'Neon'),
+      '2026-12-02': mkDayBucket(1, 100, 'Neon'),
+      '2026-12-15': mkDayBucket(1, 50, 'Neon'),
+    },
+    ownDays: { '2026-12-15': mkDayBucket(1, 50, 'Neon') },
+  };
+  const s4UnsplitC = {
+    cascadeId: 's4-C',
+    forkParentId: 's4-A',
+    calls: 3,
+    days: {
+      '2026-12-01': mkDayBucket(1, 10, 'Neon'),
+      '2026-12-02': mkDayBucket(1, 100, 'Neon'),
+      '2026-12-15': mkDayBucket(1, 40, 'Neon'),
+    },
+  };
+  for (const perm of perms3([s4Parent, s4SplitB, s4UnsplitC])) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, dec16Now);
+    assert.equal(agg.tokens, 400);
+    assert.equal(agg.calls, 5);
+    assert.equal(agg.sessions, 3);
+    assert.equal(agg.models[0].sessions, 3);
+    const heat = Object.fromEntries(agg.grid.cells.map((c) => [c.date, c.tokens]));
+    assert.equal(heat['2026-12-01'], 10);
+    assert.equal(heat['2026-12-02'], 100);
+    assert.equal(heat['2026-12-10'], 200);
+    assert.equal(heat['2026-12-15'], 90);
+  }
+
+  // Scenario 5 (Astra P1-01b): Multi-level A(10) -> B(unsplit 60, lagging!) -> C(split inherited 130, own 40)
+  // Must upgrade B to C.inherited (130) FIRST and THEN subtract A (10) -> B contributes 120, total = 170 / 4 calls / 3 sessions in all 6 orders.
+  const s5ParentA = { cascadeId: 's5-A', calls: 1, days: { '2026-12-08': mkDayBucket(1, 10) } };
+  const s5UnsplitB = {
+    cascadeId: 's5-B',
+    forkParentId: 's5-A',
+    calls: 2,
+    days: {
+      '2026-12-08': mkDayBucket(1, 10),
+      '2026-12-09': mkDayBucket(1, 50),
+    },
+  };
+  const s5SplitC = {
+    cascadeId: 's5-C',
+    forkParentId: 's5-B',
+    calls: 4,
+    ownCalls: 1,
+    days: {
+      '2026-12-08': mkDayBucket(1, 10),
+      '2026-12-09': mkDayBucket(2, 120),
+      '2026-12-10': mkDayBucket(1, 40),
+    },
+    ownDays: { '2026-12-10': mkDayBucket(1, 40) },
+  };
+  for (const perm of perms3([s5ParentA, s5UnsplitB, s5SplitC])) {
+    const agg = usageCore.aggregateUsageRollup(perm, 'all', 0.0, true, now);
+    assert.equal(agg.tokens, 170, 'P1-01b: intermediate unsplit B must subtract A AFTER lagging-parent upgrade');
+    assert.equal(agg.calls, 4);
+    assert.equal(agg.sessions, 3);
+    assert.equal(agg.models[0].sessions, 3);
+  }
+
+  // Conservative non-double-counting bound for same-day legacy unsplit fork when parent also had same-day post-fork calls
+  // (prioritized for split refresh in host-and-home.js to obtain exact ownDays):
+  // Parent A: Dec15 = 10 (pre-fork) + 200 (post-fork) = 210 (2 calls); Legacy unsplit C: Dec15 = 10 (pre-fork) + 40 (own) = 50 (2 calls).
+  // Day-level subtraction conservatively clamps C's Dec15 contribution to 0 (never double-counts A's 10 or inflates above 210+50).
+  const sameDayParent = { cascadeId: 'sd-A', calls: 2, days: { '2026-12-15': mkDayBucket(2, 210, 'Neon') } };
+  const sameDayUnsplit = { cascadeId: 'sd-C', forkParentId: 'sd-A', calls: 2, days: { '2026-12-15': mkDayBucket(2, 50, 'Neon') } };
+  const sdAgg = usageCore.aggregateUsageRollup([sameDayParent, sameDayUnsplit], 'all', 0.0, true, dec16Now);
+  assert.equal(sdAgg.tokens, 210, 'Same-day legacy unsplit subtraction never double-counts parent');
+  assert.equal(sdAgg.calls, 2);
+
+  // Astra P1-02: Cross-day timestamp fallback mismatch on lagging parent A.
+  // Parent A cached 10 tokens on fallback Dec 16; Child B inherited accurate Dec 1 (10) + Dec 2 (100) and own Dec 15 (50).
+  const parentFallbackDec16 = {
+    cascadeId: 'parent-fallback',
+    calls: 1,
+    days: {
+      '2026-12-16': {
+        calls: 1,
+        input: 10,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: 10,
+        hours: Array(24).fill(0),
+        models: { Neon: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0, total: 10, calls: 1 } },
+      },
+    },
+  };
+  const childAccurateDates = usageCore.analyzeTrajectoryForUsage(
+    {
+      trajectory: {
+        steps: [
+          { metadata: { createdAt: ts(1, 10) } },
+          { metadata: { createdAt: ts(2, 10) } },
+          { metadata: { createdAt: ts(15, 10) } },
+        ],
+        generatorMetadata: [callGm(0, 10, 'Neon'), callGm(1, 100, 'Neon'), callGm(2, 50, 'Neon')],
+      },
+    },
+    { stepCount: 3, forkParentConversationId: 'parent-fallback', createdTime: ts(14, 10), lastModifiedTime: ts(15, 10) },
+    'child-accurate'
+  );
+  const aggAll = usageCore.aggregateUsageRollup([parentFallbackDec16, childAccurateDates], 'all', 0.0, true, dec16Now);
+  const agg7d = usageCore.aggregateUsageRollup([parentFallbackDec16, childAccurateDates], '7d', 0.0, true, dec16Now);
+  const agg30d = usageCore.aggregateUsageRollup([parentFallbackDec16, childAccurateDates], '30d', 0.0, true, dec16Now);
+  assert.equal(aggAll.tokens, 160);
+  assert.equal(aggAll.calls, 3);
+  assert.equal(agg30d.tokens, 160);
+  assert.equal(agg30d.calls, 3);
+  assert.equal(agg7d.tokens, 50, 'Stale Dec 16 fallback parent bucket must not inflate 7d total to 60');
+  assert.equal(agg7d.calls, 1);
+  const heatByDate = Object.fromEntries(aggAll.grid.cells.map((c) => [c.date, c.tokens]));
+  assert.equal(heatByDate['2026-12-01'], 10);
+  assert.equal(heatByDate['2026-12-02'], 100);
+  assert.equal(heatByDate['2026-12-15'], 50);
+  assert.equal(heatByDate['2026-12-16'], 0, 'Stale Dec 16 fallback bucket must not appear in heatmap');
+});
+
+test('Issue #45: quota snapshot hashing, unified expiry, delta calculation, and bounded storage hygiene', () => {
+  const now = 1_796_200_000_000;
+  const ttl = usageCore.QUOTA_SNAPSHOT_TTL_MS;
+  assert.equal(ttl, 30 * 60 * 1000);
+  assert.notEqual(ttl, usageCore.QUOTA_MANUAL_REFRESH_COOLDOWN_MS);
+
+  // 1. Account key hashing is deterministic, opaque, case-normalized for emails, and contains zero plaintext PII
+  const rawEmail = 'Alice.Secret@Example.COM';
+  const kEmail1 = usageCore.resolveQuotaAccountKey({ userStatus: { email: rawEmail } });
+  const kEmail2 = usageCore.resolveQuotaAccountKey({ email: '  alice.secret@example.com ' });
+  assert.equal(kEmail1, kEmail2);
+  assert.match(kEmail1, /^acct:[0-9a-f]{24}$/);
+  assert.equal(kEmail1.toLowerCase().includes('alice'), false);
+  assert.equal(kEmail1.toLowerCase().includes('example'), false);
+
+  const kUserId = usageCore.resolveQuotaAccountKey({ userId: 'user-42', email: rawEmail });
+  assert.match(kUserId, /^acct:[0-9a-f]{24}$/);
+  assert.notEqual(kUserId, kEmail1);
+  assert.equal(usageCore.resolveQuotaAccountKey({}), '');
+  assert.equal(usageCore.resolveQuotaAccountKey(null), '');
+
+  // 2. Unified expiry: TTL exceeded OR bucket resetTime passed invalidates identically for host queries & snapshots
+  const reset5hSec = Math.floor((now + 10 * 60 * 1000) / 1000);
+  const resetWeekSec = Math.floor((now + 3 * 86400 * 1000) / 1000);
+  const dualRaw = {
+    groups: [{
+      displayName: 'Gemini',
+      buckets: [
+        { bucketId: 'b5h', window: '5h', remainingPct: 60, resetTime: { seconds: reset5hSec } },
+        { bucketId: 'bw', window: 'weekly', remainingPct: 85, resetTime: { seconds: resetWeekSec } },
+      ],
+    }],
+  };
+
+  // Fresh at now + 5m: both windows survive
+  const hostFresh = usageCore.extractHostQuotaCache(
+    { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now, data: dualRaw } } } },
+    { nowMs: now + 5 * 60 * 1000 },
+  );
+  assert.equal(hostFresh.source, 'modelQuotaApi');
+  assert.deepEqual(hostFresh.dualPools, ['Gemini']);
+
+  // At now + 10m (5h resetTime reached): 5h window is pruned from host query; weekly remains
+  const hostAfter5hReset = usageCore.extractHostQuotaCache(
+    { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now, data: dualRaw } } } },
+    { nowMs: now + 10 * 60 * 1000 },
+  );
+  assert.equal(hostAfter5hReset.source, 'modelQuotaApi');
+  assert.equal(hostAfter5hReset.prunedWindows, 1);
+  assert.deepEqual(hostAfter5hReset.dualPools, []);
+  assert.equal(hostAfter5hReset.raw.groups[0].buckets.length, 1);
+  assert.equal(hostAfter5hReset.raw.groups[0].buckets[0].window, 'weekly');
+
+  // At now + 30m (TTL reached): host query expires completely and falls back to userStatus / none
+  const hostAfterTtl = usageCore.extractHostQuotaCache(
+    {
+      modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now, data: dualRaw } } },
+      userStatus: { cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini 4 Neon', quotaInfo: { remainingFraction: 0.7 } }] } },
+    },
+    { nowMs: now + ttl },
+  );
+  assert.equal(hostAfterTtl.source, 'userStatus');
+  assert.equal(hostAfterTtl.raw, null);
+
+  // 3. Delta computation on newer refresh of same account & pool/window
+  const snap1 = usageCore.sanitizeQuotaSnapshotFromRaw(dualRaw, {
+    fetchedAt: now,
+    origin: 'native',
+    accountKey: kEmail1,
+    nowMs: now,
+  });
+  assert.ok(snap1);
+  assert.equal(snap1.groups[0].buckets[0].deltaPct, undefined);
+
+  const dualRaw2 = {
+    groups: [{
+      displayName: 'Gemini',
+      buckets: [
+        { bucketId: 'b5h', window: '5h', remainingPct: 55, resetTime: { seconds: reset5hSec } },
+        { bucketId: 'bw', window: 'weekly', remainingPct: 100, resetTime: { seconds: resetWeekSec } },
+      ],
+    }],
+  };
+  const snap2 = usageCore.sanitizeQuotaSnapshotFromRaw(dualRaw2, {
+    fetchedAt: now + 60_000,
+    origin: 'manual',
+    accountKey: kEmail1,
+    prevSnapshot: snap1,
+    nowMs: now + 60_000,
+  });
+  assert.equal(snap2.groups[0].buckets[0].deltaPct, -5);
+  assert.equal(snap2.groups[0].buckets[1].deltaPct, 15);
+  assert.equal(usageCore.fmtQuotaDelta(-5), '-5%');
+  assert.equal(usageCore.fmtQuotaDelta(100), '+100%');
+  assert.equal(usageCore.fmtQuotaDelta(0.04), '');
+
+  // 4. Local persistence: zero PII stored, corrupted JSON ignored cleanly, bounded to MAX_ACCOUNTS, expired pruned
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+  assert.equal(usageCore.savePersistedQuotaSnapshot(storage, kEmail1, snap2, now + 60_000), true);
+  const rawStored = storage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY);
+  assert.ok(rawStored);
+  assert.equal(rawStored.toLowerCase().includes('alice'), false, 'must never persist plaintext email');
+  assert.equal(rawStored.toLowerCase().includes('example.com'), false, 'must never persist email domain');
+
+  // Unidentified account key cannot persist
+  assert.equal(usageCore.savePersistedQuotaSnapshot(storage, '', snap2, now + 60_000), false);
+  assert.equal(usageCore.savePersistedQuotaSnapshot(storage, rawEmail, snap2, now + 60_000), false);
+
+  // Restore valid snapshot before expiry
+  const restored = usageCore.loadPersistedQuotaSnapshot(storage, kEmail1, now + 120_000);
+  assert.ok(restored);
+  assert.equal(restored.groups[0].buckets[0].remainingPct, 55);
+  assert.equal(restored.groups[0].buckets[0].deltaPct, -5);
+  assert.equal(restored.groups[0].buckets[1].deltaPct, 15);
+
+  // Single-window expiry retains the still-valid weekly window uniformly across host, memory, and persisted paths
+  const afterResetLoad = usageCore.loadPersistedQuotaSnapshot(storage, kEmail1, now + 10 * 60 * 1000);
+  assert.ok(afterResetLoad);
+  assert.deepEqual(afterResetLoad.dualPools, []);
+  assert.equal(afterResetLoad.groups[0].buckets.length, 1);
+  assert.equal(afterResetLoad.groups[0].buckets[0].window, 'weekly');
+  assert.equal(afterResetLoad.groups[0].buckets[0].remainingPct, 100);
+  // Once TTL (30m) elapses, persisted snapshot expires completely
+  assert.equal(usageCore.loadPersistedQuotaSnapshot(storage, kEmail1, now + 60_000 + ttl), null);
+
+  // Bounded max accounts
+  for (let i = 0; i < 12; i += 1) {
+    const ak = usageCore.hashQuotaPrincipal(`id:user-${i}`);
+    const s = usageCore.sanitizeQuotaSnapshotFromRaw(dualRaw, {
+      fetchedAt: now + i * 1000,
+      origin: 'native',
+      accountKey: ak,
+      nowMs: now + i * 1000,
+    });
+    usageCore.savePersistedQuotaSnapshot(storage, ak, s, now + i * 1000);
+  }
+  const parsedMulti = JSON.parse(storage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY));
+  assert.equal(Object.keys(parsedMulti.accounts).length, usageCore.QUOTA_SNAPSHOT_MAX_ACCOUNTS);
+  assert.ok(parsedMulti.accounts[usageCore.hashQuotaPrincipal('id:user-11')]);
+  assert.equal(parsedMulti.accounts[usageCore.hashQuotaPrincipal('id:user-0')], undefined);
+
+  // Corrupted storage JSON falls back gracefully without throwing
+  storage.setItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY, '{corrupted-json');
+  assert.equal(usageCore.loadPersistedQuotaSnapshot(storage, kEmail1, now), null);
+  assert.equal(storage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY), null);
+
+  // Age formatter across all 5 languages
+  for (const lang of ['zh-CN', 'zh-TW', 'yue', 'en', 'ja']) {
+    assert.ok(usageCore.fmtQuotaAge(now, now + 10_000, lang));
+    assert.ok(usageCore.fmtQuotaAge(now, now + 180_000, lang));
+  }
+  assert.equal(usageCore.fmtQuotaAge(now, now + 10_000, 'en'), 'just now');
+  assert.equal(usageCore.fmtQuotaAge(now, now + 120_000, 'en'), '2m ago');
+  assert.equal(usageCore.fmtQuotaAge(now, now + 10_000, 'zh-CN'), '刚刚');
+  assert.equal(usageCore.fmtQuotaAge(now, now + 120_000, 'zh-CN'), '2分钟前');
+});
+
+test('Issue #45 regression: timestamp boundaries, already-past resetTime, single-window symmetry, PII stripping, hostile JSON isolation, duplicate pools, and cross-reset delta omission', () => {
+  const now = 1_900_000_000_000;
+  const ttl = usageCore.QUOTA_SNAPSHOT_TTL_MS;
+  const skew = usageCore.QUOTA_SNAPSHOT_MAX_FUTURE_SKEW_MS;
+  const acctA = usageCore.hashQuotaPrincipal('id:acct-a');
+  const acctB = usageCore.hashQuotaPrincipal('id:acct-b');
+
+  // 1. Unified timestamp validation edge cases (missing, 0, stale >=30m, +60s valid, +61s/+24h rejected)
+  assert.equal(usageCore.isValidQuotaTimestamp(undefined, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(null, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(0, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(-100, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp('1900000000000', now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp({ toString: 0 }, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(now - ttl, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(now - ttl + 1, now, ttl), true);
+  assert.equal(usageCore.isValidQuotaTimestamp(now + skew, now, ttl), true);
+  assert.equal(usageCore.isValidQuotaTimestamp(now + skew + 1, now, ttl), false);
+  assert.equal(usageCore.isValidQuotaTimestamp(now + 24 * 3600 * 1000, now, ttl), false);
+
+  const simpleRaw = { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 70 }] }] };
+  for (const badTs of [undefined, 0, now - ttl, now + skew + 1, now + 24 * 3600 * 1000]) {
+    const hit = usageCore.extractHostQuotaCache(
+      { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: badTs, data: simpleRaw } } } },
+      { nowMs: now },
+    );
+    assert.equal(hit.source, 'none', `host cache must reject timestamp ${String(badTs)}`);
+    assert.equal(usageCore.sanitizeQuotaSnapshotFromRaw(simpleRaw, { fetchedAt: badTs, accountKey: acctA, nowMs: now }), null);
+  }
+  // Exact +60s future skew boundary is accepted uniformly
+  const atSkewHost = usageCore.extractHostQuotaCache(
+    { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now + skew, data: simpleRaw } } } },
+    { nowMs: now },
+  );
+  assert.equal(atSkewHost.source, 'modelQuotaApi');
+  const atSkewSnap = usageCore.sanitizeQuotaSnapshotFromRaw(simpleRaw, { fetchedAt: now + skew, accountKey: acctA, nowMs: now });
+  assert.ok(atSkewSnap);
+
+  // 2. Already-past resetTime (resetTime < fetchedAt < now) is treated as expired uniformly across all paths
+  const pastResetSec = Math.floor((now - 120_000) / 1000);
+  const futureResetSec = Math.floor((now + 3600_000) / 1000);
+  const pastResetRaw = {
+    groups: [{
+      displayName: 'Gemini',
+      buckets: [
+        { window: '5h', remainingPct: 10, resetTime: { seconds: pastResetSec } },
+        { window: 'weekly', remainingPct: 80, resetTime: { seconds: futureResetSec } },
+      ],
+    }],
+  };
+  assert.equal(usageCore.isQuotaBucketExpired(pastResetRaw.groups[0].buckets[0], now - 10_000, now, ttl), true);
+  const hostPastReset = usageCore.extractHostQuotaCache(
+    { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now - 10_000, data: pastResetRaw } } } },
+    { nowMs: now },
+  );
+  assert.equal(hostPastReset.source, 'modelQuotaApi');
+  assert.equal(hostPastReset.prunedWindows, 1);
+  assert.equal(hostPastReset.raw.groups[0].buckets.length, 1);
+  assert.equal(hostPastReset.raw.groups[0].buckets[0].window, 'weekly');
+
+  // 3. Single-window expiry symmetry (both 5h-expired/weekly-valid AND weekly-expired/5h-valid)
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+  for (const [expWin, keepWin, keepPct] of [['5h', 'weekly', 82], ['weekly', '5h', 44]]) {
+    const rawSym = {
+      groups: [{
+        displayName: 'Gemini',
+        buckets: [
+          { window: '5h', remainingPct: 44, resetTime: { seconds: Math.floor((now + (expWin === '5h' ? 60_000 : 3600_000)) / 1000) } },
+          { window: 'weekly', remainingPct: 82, resetTime: { seconds: Math.floor((now + (expWin === 'weekly' ? 60_000 : 3600_000)) / 1000) } },
+        ],
+      }],
+    };
+    const snapSym = usageCore.sanitizeQuotaSnapshotFromRaw(rawSym, { fetchedAt: now, accountKey: acctA, nowMs: now });
+    usageCore.savePersistedQuotaSnapshot(storage, acctA, snapSym, now);
+    const tCheck = now + 60_000;
+    const hRes = usageCore.extractHostQuotaCache(
+      { modelQuotaApi: { queries: { all: { status: 'fulfilled', endpointName: 'getModelQuota', fulfilledTimeStamp: now, data: rawSym } } } },
+      { nowMs: tCheck },
+    );
+    const mRes = usageCore.pruneExpiredQuotaData(snapSym.raw, snapSym.fetchedAt, tCheck, ttl);
+    const pRes = usageCore.loadPersistedQuotaSnapshot(storage, acctA, tCheck, ttl);
+    assert.equal(hRes.raw.groups[0].buckets.length, 1);
+    assert.equal(mRes.groups[0].buckets.length, 1);
+    assert.equal(pRes.groups[0].buckets.length, 1);
+    assert.equal(hRes.raw.groups[0].buckets[0].window, keepWin);
+    assert.equal(mRes.groups[0].buckets[0].window, keepWin);
+    assert.equal(pRes.groups[0].buckets[0].window, keepWin);
+    assert.equal(pRes.groups[0].buckets[0].remainingPct, keepPct);
+  }
+
+  // 4. Privacy regression: zero plaintext PII persisted from group.displayName/name or bucket.bucketId/displayName/window
+  const piiRaw = {
+    groups: [{
+      displayName: 'Team a@example.com user_secret_123',
+      name: 'org-a@example.com-user_secret_123',
+      buckets: [{
+        bucketId: 'bucket-a@example.com-user_secret_123',
+        displayName: 'Quota for a@example.com (user_secret_123)',
+        window: 'a@example.com:user_secret_123',
+        remainingPct: 63,
+        resetTime: { seconds: futureResetSec },
+      }],
+    }],
+  };
+  const piiSnap = usageCore.sanitizeQuotaSnapshotFromRaw(piiRaw, { fetchedAt: now, accountKey: acctA, nowMs: now });
+  assert.ok(piiSnap);
+  assert.equal(piiSnap.groups[0].buckets[0].window, 'other');
+  assert.equal(piiSnap.groups[0].buckets[0].bucketId, undefined);
+  assert.equal(piiSnap.groups[0].buckets[0].displayName, undefined);
+  usageCore.savePersistedQuotaSnapshot(storage, acctA, piiSnap, now);
+  const serialized = storage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY);
+  assert.ok(serialized);
+  assert.equal(serialized.includes('a@example.com'), false);
+  assert.equal(serialized.includes('user_secret_123'), false);
+  assert.equal(serialized.includes('displayName'), false);
+  assert.equal(serialized.includes('bucketId'), false);
+  const restoredPii = usageCore.loadPersistedQuotaSnapshot(storage, acctA, now + 1000);
+  assert.ok(restoredPii);
+  assert.equal(restoredPii.groups[0].displayName, 'Pool #1');
+  assert.equal(restoredPii.groups[0].buckets[0].window, 'other');
+  assert.equal(restoredPii.groups[0].buckets[0].remainingPct, 63);
+
+  // 5. Hostile JSON schema validation & per-account error isolation (never throws TypeError)
+  const validSnapB = usageCore.sanitizeQuotaSnapshotFromRaw(simpleRaw, { fetchedAt: now, accountKey: acctB, nowMs: now });
+  usageCore.savePersistedQuotaSnapshot(storage, acctB, validSnapB, now);
+  const validStoredB = JSON.parse(storage.getItem(usageCore.QUOTA_SNAPSHOT_STORAGE_KEY)).accounts[acctB];
+  const hostileEnvelope = JSON.stringify({
+    version: 1,
+    accounts: {
+      [acctA]: {
+        fetchedAt: { toString: 0 },
+        origin: 'native',
+        groups: [{ poolKey: 'pool:gemini:0123456789abcdef', buckets: [{ window: '5h', remainingFraction: 0.5, resetTime: { toString: 0 } }] }],
+      },
+      [usageCore.hashQuotaPrincipal('id:bad-range')]: {
+        fetchedAt: now,
+        origin: 'native',
+        groups: [{ poolKey: 'pool:gemini:0123456789abcdef', buckets: [{ window: '5h', remainingFraction: 1.5, deltaPct: 250 }] }],
+      },
+      [usageCore.hashQuotaPrincipal('id:bad-reset')]: {
+        fetchedAt: now,
+        origin: 'native',
+        groups: [{ poolKey: 'pool:gemini:0123456789abcdef', buckets: [{ window: '5h', remainingFraction: 0.5, resetTime: { toString: 0 } }] }],
+      },
+      [acctB]: validStoredB,
+    },
+  });
+  const parsedHostile = usageCore.parseQuotaSnapshotEnvelope(hostileEnvelope, now + 1000, ttl);
+  assert.equal(parsedHostile.hadInvalidOrExpired, true);
+  assert.equal(parsedHostile.accounts[acctA], undefined);
+  assert.ok(parsedHostile.accounts[acctB], 'valid account B must survive corrupt account A');
+  assert.equal(parsedHostile.accounts[acctB].groups[0].buckets[0].remainingPct, 70);
+
+  // 6. Duplicate pool names omit ambiguous deltaPct, and cross-reset-cycle refresh omits deltaPct
+  const dupRaw1 = {
+    groups: [
+      { displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 80, resetTime: { seconds: futureResetSec } }] },
+      { displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 40, resetTime: { seconds: futureResetSec } }] },
+    ],
+  };
+  const dupRaw2 = {
+    groups: [
+      { displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 70, resetTime: { seconds: futureResetSec } }] },
+      { displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 30, resetTime: { seconds: futureResetSec } }] },
+    ],
+  };
+  const dupSnap1 = usageCore.sanitizeQuotaSnapshotFromRaw(dupRaw1, { fetchedAt: now, accountKey: acctA, nowMs: now });
+  const dupSnap2 = usageCore.sanitizeQuotaSnapshotFromRaw(dupRaw2, { fetchedAt: now + 30_000, accountKey: acctA, prevSnapshot: dupSnap1, nowMs: now + 30_000 });
+  assert.equal(dupSnap2.groups[0].buckets[0].deltaPct, undefined);
+  assert.equal(dupSnap2.groups[1].buckets[0].deltaPct, undefined);
+
+  const cycle1 = usageCore.sanitizeQuotaSnapshotFromRaw(
+    { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 20, resetTime: { seconds: futureResetSec } }] }] },
+    { fetchedAt: now, accountKey: acctA, nowMs: now },
+  );
+  const cycle2 = usageCore.sanitizeQuotaSnapshotFromRaw(
+    { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 100, resetTime: { seconds: futureResetSec + 5 * 3600 } }] }] },
+    { fetchedAt: now + 60_000, accountKey: acctA, prevSnapshot: cycle1, nowMs: now + 60_000 },
+  );
+  assert.equal(cycle2.groups[0].buckets[0].deltaPct, undefined, 'cross-reset-cycle refresh must omit deltaPct');
+
+  // 7. P1-2 & P1-3 mergeQuotaSnapshots regressions:
+  //    (a) Same top-level fetchedAt preserves surviving merged sibling windows & deltaPct (restart + host holds T1 partial)
+  const t0 = now;
+  const t1 = now + 60_000;
+  const snapT0 = usageCore.sanitizeQuotaSnapshotFromRaw(
+    {
+      groups: [{
+        displayName: 'Gemini',
+        buckets: [
+          { window: '5h', remainingPct: 20, resetTime: { seconds: futureResetSec } },
+          { window: 'weekly', remainingPct: 80, resetTime: { seconds: futureResetSec + 86400 } },
+        ],
+      }],
+    },
+    { fetchedAt: t0, origin: 'native', accountKey: acctA, nowMs: t0 },
+  );
+  const partialT1 = usageCore.sanitizeQuotaSnapshotFromRaw(
+    { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 50, resetTime: { seconds: futureResetSec } }] }] },
+    { fetchedAt: t1, origin: 'native', accountKey: acctA, prevSnapshot: snapT0, nowMs: t1 },
+  );
+  const mergedT1 = usageCore.mergeQuotaSnapshots(snapT0, partialT1, t1);
+  assert.equal(mergedT1.groups[0].buckets.length, 2);
+  assert.equal(mergedT1.groups[0].buckets.find((b) => b.window === '5h').remainingPct, 50);
+  assert.equal(mergedT1.groups[0].buckets.find((b) => b.window === '5h').deltaPct, 30);
+  assert.equal(mergedT1.groups[0].buckets.find((b) => b.window === 'weekly').remainingPct, 80);
+
+  // Re-merging same T1 partial host payload into restored mergedT1 MUST keep both 5h 50% (+30) AND weekly 80%
+  const hostSameT1 = usageCore.sanitizeQuotaSnapshotFromRaw(
+    { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 50, resetTime: { seconds: futureResetSec } }] }] },
+    { fetchedAt: t1, origin: 'native', accountKey: acctA, prevSnapshot: mergedT1, nowMs: t1 + 5000 },
+  );
+  const afterRestartMerge = usageCore.mergeQuotaSnapshots(mergedT1, hostSameT1, t1 + 5000);
+  assert.equal(afterRestartMerge.groups[0].buckets.length, 2);
+  assert.equal(afterRestartMerge.groups[0].buckets.find((b) => b.window === '5h').remainingPct, 50);
+  assert.equal(afterRestartMerge.groups[0].buckets.find((b) => b.window === '5h').deltaPct, 30);
+  assert.equal(afterRestartMerge.groups[0].buckets.find((b) => b.window === 'weekly').remainingPct, 80);
+
+  //    (b) When all incoming buckets of a pool are pruned as expired, mergeQuotaSnapshots must NOT resurrect them
+  const expiredGeminiWithClaudeRaw = {
+    groups: [
+      {
+        displayName: 'Gemini',
+        buckets: [{ window: '5h', remainingPct: 15, resetTime: { seconds: pastResetSec } }],
+      },
+      {
+        displayName: 'Claude',
+        buckets: [
+          { window: '5h', remainingPct: 25, resetTime: { seconds: futureResetSec } },
+          { window: 'weekly', remainingPct: 35, resetTime: { seconds: futureResetSec + 86400 } },
+        ],
+      },
+    ],
+  };
+  const incomingExp = usageCore.sanitizeQuotaSnapshotFromRaw(expiredGeminiWithClaudeRaw, {
+    fetchedAt: t1,
+    origin: 'native',
+    accountKey: acctA,
+    prevSnapshot: snapT0,
+    nowMs: t1,
+  });
+  const mergedExp = usageCore.mergeQuotaSnapshots(snapT0, incomingExp, t1);
+  const gemGroup = mergedExp.groups.find((g) => g.displayName === 'Gemini');
+  const claudeGroup = mergedExp.groups.find((g) => g.displayName === 'Claude');
+  assert.ok(gemGroup, 'Gemini pool keeps its surviving weekly window');
+  assert.deepEqual(gemGroup.buckets.map((b) => [b.window, b.remainingPct]), [['weekly', 80]]);
+  assert.ok(claudeGroup);
+  assert.deepEqual(claudeGroup.buckets.map((b) => [b.window, b.remainingPct]), [['5h', 25], ['weekly', 35]]);
+
+  //    (c) extractHostQuotaCache applies fresher all-expired query against an older still-valid concurrent query
+  const multiQueryHit = usageCore.extractHostQuotaCache(
+    {
+      modelQuotaApi: {
+        queries: {
+          all: {
+            status: 'fulfilled',
+            endpointName: 'getModelQuota',
+            fulfilledTimeStamp: t1,
+            data: { groups: [{ displayName: 'Gemini', buckets: [{ window: '5h', remainingPct: 15, resetTime: { seconds: pastResetSec } }] }] },
+          },
+          'getModelQuota({})': {
+            status: 'fulfilled',
+            endpointName: 'getModelQuota',
+            fulfilledTimeStamp: t0,
+            data: {
+              groups: [{
+                displayName: 'Gemini',
+                buckets: [
+                  { window: '5h', remainingPct: 20, resetTime: { seconds: futureResetSec } },
+                  { window: 'weekly', remainingPct: 80, resetTime: { seconds: futureResetSec + 86400 } },
+                ],
+              }],
+            },
+          },
+        },
+      },
+    },
+    { nowMs: t1 },
+  );
+  assert.equal(multiQueryHit.source, 'modelQuotaApi');
+  assert.deepEqual(multiQueryHit.raw.groups[0].buckets.map((b) => b.window), ['weekly']);
+  assert.equal(multiQueryHit.raw.groups[0].buckets[0].remainingPct, 80);
 });

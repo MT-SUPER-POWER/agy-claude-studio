@@ -29,7 +29,6 @@
       'ringMode',
       'quotaCycleMode',
       'quotaRingStyle',
-      'quotaAutoWarmup',
       'nativeContextRing',
       'ringOrder',
       'turnBadgeHeatBar',
@@ -60,11 +59,6 @@
         return cfg?.inlineStats === false
           || (effRing !== 'quota' && effRing !== 'quota-used')
           || (cfg?.quotaCycleMode && cfg.quotaCycleMode !== 'auto');
-      }
-      if (key === 'quotaAutoWarmup') {
-        const effRing = cfg?.ringMode || 'quota';
-        return cfg?.inlineStats === false
-          || (effRing !== 'quota' && effRing !== 'quota-used');
       }
       if (key === 'nativeContextRing') {
         return cfg?.inlineStats === false
@@ -106,11 +100,6 @@
         (cfg.inlineStats === false ||
           ((cfg.ringMode || 'quota') !== 'quota' && (cfg.ringMode || 'quota') !== 'quota-used') ||
           (cfg.quotaCycleMode && cfg.quotaCycleMode !== 'auto'))
-      ) return true;
-      if (
-        key === 'quotaAutoWarmup' &&
-        (cfg.inlineStats === false ||
-          ((cfg.ringMode || 'quota') !== 'quota' && (cfg.ringMode || 'quota') !== 'quota-used'))
       ) return true;
       if (
         key === 'nativeContextRing' &&

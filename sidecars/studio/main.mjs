@@ -48,54 +48,228 @@ import {
   createManualRunHandler,
   recoverSmartRenameTemps,
 } from './server/smart-rename.mjs';
-import { readStudioHtml } from './server/html-bundle.mjs';
+import { readStudioHtml, createStudioHtmlSnapshot } from './server/html-bundle.mjs';
+import { createUpgradeState } from './server/upgrade-state.mjs';
 
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, no-cache, must-revalidate', 'Referrer-Policy': 'no-referrer' };
 
-function registerStudioApis(app, ResponseClass = globalThis.Response) {
-  let updating = false;
+function registerStudioPage(
+  app,
+  ResponseClass = globalThis.Response,
+  {
+    upgradeState = createUpgradeState({ runningVersion: cdp.PLUGIN_VERSION }),
+    htmlSnapshot = createStudioHtmlSnapshot(),
+    readConfigFn = () => cdp.readConfig(),
+  } = {}
+) {
+  let lastKnownPalette = 'host';
+  let lastKnownFollowSystem = false;
+  try {
+    const initialCfg = readConfigFn();
+    if (initialCfg && typeof initialCfg === 'object') {
+      lastKnownPalette = initialCfg.palette || 'host';
+      lastKnownFollowSystem = initialCfg.paletteFollowSystem === true;
+    }
+  } catch {}
+
+  app.page('/', () => {
+    if (upgradeState.isRestartRequired()) {
+      return new ResponseClass(htmlSnapshot.getTransitionHtml(), {
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        headers: NO_STORE_HEADERS,
+      });
+    }
+    if (upgradeState.isUpdating()) {
+      return new ResponseClass(htmlSnapshot.render(lastKnownPalette, lastKnownFollowSystem), {
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        headers: NO_STORE_HEADERS,
+      });
+    }
+    const { palette, paletteFollowSystem } = readConfigFn();
+    lastKnownPalette = palette || 'host';
+    lastKnownFollowSystem = paletteFollowSystem === true;
+    return new ResponseClass(htmlSnapshot.render(lastKnownPalette, lastKnownFollowSystem), {
+      status: 200,
+      contentType: 'text/html; charset=utf-8',
+      headers: NO_STORE_HEADERS,
+    });
+  });
+}
+
+function registerStudioApis(app, ResponseClass = globalThis.Response, options = {}) {
+  const upgradeState = options.upgradeState || createUpgradeState({ runningVersion: cdp.PLUGIN_VERSION });
+  const htmlSnapshot = options.htmlSnapshot || null;
+  const performSelfUpdateFn = options.performSelfUpdateFn || performStudioSelfUpdate;
+  const reinjectOnceFn = options.reinjectOnceFn || (({ canCommit: allow } = {}) => injectOnce({ log: () => {}, canCommit: allow }));
+  const relaunchFn = options.relaunchFn || relaunchDesktopHost;
+  const configPath = options.configPath || cdp.CONFIG_FILE;
+
+  const canCommit = () => upgradeState.isReady();
+  const guardWrite = (handler) => async (data) => {
+    const blocked = upgradeState.getGuardError();
+    if (blocked) return blocked;
+    return handler(data);
+  };
+
   // The host SDK passes only data to callbacks and skips its UI-token check on GET.
   const api = (route, handler) => app.api(route, handler, 'POST');
-  api('/api/status', async () => getStudioStatus());
-  api('/api/config', async (data) => applyConfigUpdate(data));
-  api('/api/reset', async () => resetStudioConfig());
-  api('/api/reinject', async () => {
-    const res = await injectOnce({ log: () => {} });
+  api('/api/status', async () => getStudioStatus({ upgradeState: upgradeState.getState() }));
+  api('/api/config', guardWrite(async (data) => applyConfigUpdate(data, {
+    canCommit,
+    getGuardError: () => upgradeState.getGuardError(),
+    configPath,
+  })));
+  api('/api/reset', guardWrite(async () => resetStudioConfig({
+    canCommit,
+    getGuardError: () => upgradeState.getGuardError(),
+    configPath,
+  })));
+  api('/api/reinject', guardWrite(async () => {
+    const blocked = upgradeState.getGuardError();
+    if (blocked) return blocked;
+    const res = await reinjectOnceFn({ canCommit });
+    if (res?.aborted || res?.ok === false) {
+      return upgradeState.getGuardError() || {
+        ok: false,
+        error: res?.reason || 'restart_required',
+        reason: res?.reason || 'restart_required',
+        upgradeState: upgradeState.getState(),
+      };
+    }
     return { ok: true, ...res };
-  });
+  }));
   api('/api/remove', async () => {
+    const blocked = upgradeState.getGuardError({ allowInRestartRequired: true });
+    if (blocked) return blocked;
     const removed = await removeFromAllWindows({ log: () => {}, warn: () => {} });
     return { ok: true, removed };
   });
   api('/api/open-usage-monitor', async () => openUsageMonitorPaneInHost());
-  api('/api/check-update', (data) => checkStudioUpdate({ forceRefresh: data?.force === true }));
+  api('/api/check-update', async (data) => {
+    if (upgradeState.isUpdating()) {
+      return upgradeState.getGuardError();
+    }
+    if (upgradeState.isRestartRequired()) {
+      const st = upgradeState.getState();
+      return {
+        ok: true,
+        hasUpdate: false,
+        currentVersion: st.runningVersion,
+        installedVersion: st.installedVersion,
+        latestVersion: st.installedVersion || st.runningVersion,
+        restartRequired: true,
+        canAutoUpdate: false,
+        upgradeState: st,
+      };
+    }
+    return checkStudioUpdate({ forceRefresh: data?.force === true });
+  });
   api('/api/release-notes', (data) => fetchReleaseNotes({
     tag: String(data?.tag || '').trim(),
     forceRefresh: data?.force === true,
   }));
   api('/api/self-update', async (data) => {
-    if (updating) return { ok: false, reason: 'update_in_progress' };
-    updating = true;
+    const begin = upgradeState.beginUpdate();
+    if (!begin.ok) return begin;
     try {
-      return await performStudioSelfUpdate({ targetTag: data?.targetTag || '' });
-    } finally {
-      updating = false;
+      const res = await performSelfUpdateFn({
+        targetTag: data?.targetTag || '',
+        onDiskCommit: ({ filesUpdated, backendChanged, installedVersion }) => {
+          if (filesUpdated && backendChanged) {
+            upgradeState.markRestartRequired({
+              installedVersion,
+              backendChanged: true,
+              reinjectOk: null,
+              reason: 'backend_updated',
+            });
+          }
+        },
+      });
+      if (res?.incompleteRollback) {
+        const st = upgradeState.markRestartRequired({
+          installedVersion: res.version,
+          backendChanged: true,
+          reinjectOk: false,
+          reason: 'incomplete_rollback',
+          incompleteRollback: true,
+        });
+        return { ...res, needsRestart: true, upgradeState: st };
+      }
+      if (!res?.ok || !res?.filesUpdated) {
+        const st = upgradeState.finishUpdate({
+          ok: Boolean(res?.ok),
+          filesUpdated: false,
+          reason: res?.reason || '',
+        });
+        return { ...res, upgradeState: st };
+      }
+      if (res.needsRestart || res.backendChanged || res.reinjectOk === false) {
+        const st = upgradeState.markRestartRequired({
+          installedVersion: res.version,
+          backendChanged: Boolean(res.backendChanged),
+          reinjectOk: res.reinjectOk ?? false,
+          reason: res.reinjectOk === false ? 'reinject_failed' : 'backend_updated',
+        });
+        return { ...res, needsRestart: true, upgradeState: st };
+      }
+      if (htmlSnapshot && typeof htmlSnapshot.refreshCandidate === 'function') {
+        const swap = htmlSnapshot.refreshCandidate();
+        if (!swap.ok) {
+          const st = upgradeState.markRestartRequired({
+            installedVersion: res.version,
+            backendChanged: false,
+            reinjectOk: res.reinjectOk,
+            reason: 'snapshot_refresh_failed',
+          });
+          return {
+            ...res,
+            needsRestart: true,
+            reinjectError: swap.error || 'Failed to refresh Studio UI snapshot; please restart Antigravity.',
+            upgradeState: st,
+          };
+        }
+      }
+      const st = upgradeState.finishUpdate({
+        ok: true,
+        filesUpdated: true,
+        installedVersion: res.version,
+        backendChanged: false,
+        reinjectOk: res.reinjectOk,
+      });
+      return { ...res, upgradeState: st };
+    } catch (err) {
+      const st = upgradeState.isRestartRequired()
+        ? upgradeState.getState()
+        : upgradeState.finishUpdate({ ok: false, filesUpdated: false, reason: 'update_error' });
+      return {
+        ok: false,
+        filesUpdated: false,
+        reinjectOk: null,
+        reinjectError: '',
+        needsRestart: st.restartRequired,
+        reason: 'update_error',
+        error: err?.message || String(err),
+        upgradeState: st,
+      };
     }
   });
-  api('/api/sync-i18n-compat', async () => syncI18nCompatWhitelist());
-  api('/api/i18n-pack/sync', async (data) => syncI18nPackApi({ lang: data?.lang }));
-  api('/api/i18n-pack/reset', async (data) => resetI18nPackApi({ lang: data?.lang }));
-  api('/api/periodic-sync', async () => syncPeriodicElementsApi());
+  api('/api/sync-i18n-compat', guardWrite(async () => syncI18nCompatWhitelist({ canCommit })));
+  api('/api/i18n-pack/sync', guardWrite(async (data) => syncI18nPackApi({ lang: data?.lang, canCommit })));
+  api('/api/i18n-pack/reset', guardWrite(async (data) => resetI18nPackApi({ lang: data?.lang, canCommit })));
+  api('/api/periodic-sync', guardWrite(async () => syncPeriodicElementsApi({ canCommit })));
   api('/api/notify/read', () => getNotifyConfigApi());
-  api('/api/notify', async (data) => saveNotifyConfigApi(data));
+  api('/api/notify', guardWrite(async (data) => saveNotifyConfigApi(data)));
   api('/api/notify/test', async (data) => testNotifyApi(data));
   api('/api/ai-translate/read', () => getAiTranslateConfigApi());
-  api('/api/ai-translate/save', async (data) => saveAiTranslateConfigApi(data));
+  api('/api/ai-translate/save', guardWrite(async (data) => saveAiTranslateConfigApi(data)));
   api('/api/ai-translate/test', async (data) => testAiTranslateApi(data));
   api('/api/ai-translate/models', async (data) => listOpenAiModelsApi(data));
   api('/api/smart-rename/read', () => getSmartRenameConfigApi());
-  api('/api/smart-rename/save', async (data) => saveSmartRenameConfigApi(data));
-  api('/api/smart-rename/run', createManualRunHandler());
+  api('/api/smart-rename/save', guardWrite(async (data) => saveSmartRenameConfigApi(data)));
+  const manualSmartRenameHandler = createManualRunHandler();
+  api('/api/smart-rename/run', guardWrite(async (data) => manualSmartRenameHandler(data)));
   api('/api/live-tasks', async (data) =>
     getLiveTasksApi({
       conversationId: String(data?.conversationId || '').trim(),
@@ -110,13 +284,18 @@ function registerStudioApis(app, ResponseClass = globalThis.Response) {
   api('/api/file-menu/action', (data) => performFileMenuAction(data));
   api('/api/open-file', async (data) => openInspectorFileApi(data));
   api('/api/env/action', async (data) => performEnvironmentActionApi(data));
-  api('/api/scripts/list', () => getScriptsApi());
-  api('/api/scripts', async (data) => upsertScriptApi(data));
-  api('/api/scripts/delete', async (data) => deleteScriptApi(data));
+  api('/api/scripts/list', () => getScriptsApi({ seedDefaults: upgradeState.isReady() }));
+  api('/api/scripts', guardWrite(async (data) => upsertScriptApi(data)));
+  api('/api/scripts/delete', guardWrite(async (data) => deleteScriptApi(data)));
   api('/api/scripts/run', async (data) => runScriptApi(data));
   api('/api/scripts/show-in-chat', async (data) => showScriptOutputInHostChat(data));
   api('/api/relaunch', async () => {
-    const res = await relaunchDesktopHost();
+    const blocked = upgradeState.getGuardError({ allowInRestartRequired: true });
+    if (blocked) return blocked;
+    const res = await relaunchFn({ canLaunch: () => !upgradeState.isUpdating() });
+    if (res?.reason === 'update_in_progress') {
+      return upgradeState.getGuardError({ allowInRestartRequired: true }) || res;
+    }
     if (!res?.ok) {
       return new ResponseClass(JSON.stringify(res), {
         status: res?.status || 500,
@@ -125,6 +304,7 @@ function registerStudioApis(app, ResponseClass = globalThis.Response) {
     }
     return res;
   });
+  return { upgradeState };
 }
 
 async function startStudioSidecar() {
@@ -137,17 +317,13 @@ async function startStudioSidecar() {
   try {
     lifecycle.cleanupLegacyFlatRootFiles(PLUGIN_ROOT_DIR);
   } catch {}
+  // Build startup HTML snapshot and upgrade state machine eagerly before accepting any HTTP request.
+  const upgradeState = createUpgradeState({ runningVersion: cdp.PLUGIN_VERSION });
+  const htmlSnapshot = createStudioHtmlSnapshot();
   const { Response, SidecarApp } = await import('sidecar_sdk');
   const app = new SidecarApp();
-  app.page('/', () => {
-    const { palette, paletteFollowSystem } = cdp.readConfig();
-    return new Response(readStudioHtml(palette, paletteFollowSystem), {
-      status: 200,
-      contentType: 'text/html; charset=utf-8',
-      headers: NO_STORE_HEADERS,
-    });
-  });
-  registerStudioApis(app, Response);
+  registerStudioPage(app, Response, { upgradeState, htmlSnapshot });
+  registerStudioApis(app, Response, { upgradeState, htmlSnapshot });
   void recoverSmartRenameTemps().catch(() => {});
 
   let shuttingDown = false;
@@ -225,7 +401,17 @@ if (isSameEntryPath(invokedPath, currentPath)) {
   });
 }
 
-export { readStudioHtml, STUDIO_STYLE_PARTS, STUDIO_SCRIPT_PARTS } from './server/html-bundle.mjs';
+export {
+  readStudioHtml,
+  buildBaseStudioHtml,
+  renderStudioHtmlPalette,
+  readTransitionHtml,
+  createStudioHtmlSnapshot,
+  isStudioDevReloadEnabled,
+  STUDIO_STYLE_PARTS,
+  STUDIO_SCRIPT_PARTS,
+} from './server/html-bundle.mjs';
+export { createUpgradeState, UPGRADE_PHASES } from './server/upgrade-state.mjs';
 export { resolveNotifyDir, resolveAiTranslateDir, resolveScriptsDir } from './server/shared.mjs';
 export {
   detectUsageMonitorInstalled,
@@ -245,6 +431,7 @@ export { queryHostSideQuestions, openSideQuestionInHost } from './server/cdp-bri
 export {
   buildSafeChildEnv,
   requiresBackendRestart,
+  classifyChangeRequiresRestart,
   compareSemver,
   stripReleaseInstallTail,
   extractChangelogSection,
@@ -277,4 +464,4 @@ export {
   openInspectorFileApi,
   performEnvironmentActionApi,
 } from './server/workspace-inspector.mjs';
-export { registerStudioApis, startStudioSidecar };
+export { registerStudioPage, registerStudioApis, startStudioSidecar };

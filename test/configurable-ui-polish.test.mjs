@@ -41,7 +41,9 @@ function createPolishHarness({
       nodeType: 1,
       parentElement: null,
       children,
-      childNodes: children,
+      get childNodes() {
+        return el._text ? [{ nodeType: 3, nodeValue: el._text, textContent: el._text }, ...children] : children;
+      },
       get childElementCount() { return children.length; },
       _text: opts.text || '',
       get textContent() {
@@ -1587,6 +1589,7 @@ test('orchestratorCompactIcon accepts all official Orchestrator locale prefixes 
     return { lang, prefix: translated };
   });
   localePrefixes.push({ lang: 'en', prefix: 'Orchestrator' });
+  localePrefixes.push({ lang: 'ko', prefix: '오케스트레이터' });
 
   for (const { lang, prefix } of localePrefixes) {
     const h = createPolishHarness({
@@ -1763,10 +1766,413 @@ test('turnBadgeHeatBar toggles independently of hudPolish, supports default and 
   }
 });
 
+test('context heat uses only call-local window evidence across model switches, normalized step modelInfo, and live snapshots', async () => {
+  const a = 'Gemini 4 Neon (High)', b = 'Claude Sonnet';
+  const h = createPolishHarness({
+    turns: [a, b, a, b, a].map((model) => ({
+      model, ctxUsed: 160000, ctxMax: model === a ? 1000000 : 200000,
+      input: 109000, cache: 50000, output: 1000,
+    })),
+  });
+  try {
+    const { trajectory: t } = await h.sandbox.electronNative.getCascadeTrajectory();
+    for (const i of [2, 3, 4]) delete t.generatorMetadata[i].metadata.value.chatStartMetadata;
+    // Turn 3 step uses unparenthesized displayName 'Gemini 4 Neon' — normalized match against 'Gemini 4 Neon (High)'
+    t.steps[5].metadata = { modelInfo: { displayName: 'Gemini 4 Neon', maxTokens: 1000000 } };
+    t.steps[7].metadata = { modelInfo: { displayName: b, maxTokens: 200000 } };
+    // Turn 5 carries mismatched model B metadata on its step — must NOT be borrowed by model A
+    t.steps[9].metadata = { modelInfo: { displayName: b, maxTokens: 200000 } };
+    // Active conversation live window override (734K) must remain for HUD, not rewrite historical turns
+    t.contextWindowUsage = { maxContextTokens: 734000, estimatedTokensUsed: 160000 };
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true, turnBadgeHeatBar: true,
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = h.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 5);
+    assert.ok(bars[4].getAttribute('title'), 'relative default mode initially renders heat tooltip on turn 5');
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadgeHeatMode: 'context' });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(bars.map((bar) => bar.getAttribute('data-heat-level')), ['low', 'high', 'low', 'high', null]);
+    assert.deepEqual(bars.map((bar) => bar.style.getPropertyValue('--ag-cs-turn-heat')), ['16%', '80%', '16%', '80%', '']);
+    assert.match(bars[2].getAttribute('title') || '', /16% .*1\.00M/);
+    assert.match(bars[3].getAttribute('title') || '', /80% .*200\.0K/);
+    assert.equal(bars[4].getAttribute('title'), null, 'missing/mismatched evidence hides heat bar and clears old relative title');
+    assert.ok(bars[4].textContent.includes('#T5'), 'turn badge text stays intact when heat bar is hidden');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('multi-call turn preserves same-model call-local window max and refuses cross-model borrowing', async () => {
+  const h = createPolishHarness({
+    turns: [
+      { prompt: 'Turn 1 multi-call same model', model: 'Gemini 4 Neon (High)', input: 109000, cache: 50000, output: 1000, toolCalls: 1, ctxUsed: 160000, ctxMax: 1000000 },
+      { prompt: 'Turn 2 multi-call cross model', model: 'Gemini 4 Neon (High)', input: 109000, cache: 50000, output: 1000, toolCalls: 1, ctxUsed: 160000, ctxMax: 1000000 },
+    ],
+  });
+  try {
+    const { trajectory: t } = await h.sandbox.electronNative.getCascadeTrajectory();
+    // Turn 1: step indices [0, 1, 2]; split into call 1 (has chatStartMetadata 1M) + call 2 (tool continuation, no chatStartMetadata, same model w/o effort suffix)
+    t.generatorMetadata[0].stepIndices = [0, 1];
+    // Turn 2: step indices [3, 4, 5]; split into call 1 (Gemini 4 Neon 1M) + call 2 (switched to Claude Sonnet, no chatStartMetadata)
+    t.generatorMetadata[1].stepIndices = [3, 4];
+    t.generatorMetadata.splice(1, 0, {
+      stepIndices: [2],
+      metadata: {
+        value: {
+          modelDisplayName: 'Gemini 4 Neon',
+          usage: { inputTokens: '109000', cacheReadTokens: '50000', outputTokens: '1000' },
+        },
+      },
+    });
+    t.generatorMetadata.push({
+      stepIndices: [5],
+      metadata: {
+        value: {
+          modelDisplayName: 'Claude Sonnet',
+          usage: { inputTokens: '109000', cacheReadTokens: '50000', outputTokens: '1000' },
+        },
+      },
+    });
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const bars = h.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 2);
+    // Turn 1 recovers 1M from earlier same-model call in the same turn
+    assert.equal(bars[0].getAttribute('data-heat-level'), 'low');
+    assert.equal(bars[0].style.getPropertyValue('--ag-cs-turn-heat'), '16%');
+    assert.match(bars[0].getAttribute('title') || '', /16% .*1\.00M/);
+    // Turn 2 final call is Claude Sonnet without window max; must NOT borrow Gemini 4 Neon's 1M
+    assert.equal(bars[1].getAttribute('data-heat-level'), null);
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(bars[1].getAttribute('title'), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('cloud window stays live for the HUD but does not relabel historical turn heat', async () => {
+  const h = createPolishHarness({ turns: [{}, {}] });
+  try {
+    const { trajectory: t } = await h.sandbox.electronNative.getCascadeTrajectory();
+    t.generatorMetadata = [];
+    t.contextWindowUsage = { maxContextTokens: 1048576, estimatedTokensUsed: 170300 };
+    t.steps[1].metadata = { modelInfo: { displayName: 'Claude Sonnet', maxTokens: 200000 }, modelUsage: { inputTokens: '159000', outputTokens: '1000' } };
+    t.steps[3].metadata = { modelInfo: { displayName: 'Gemini 4 Neon', maxTokens: 1048576 }, modelUsage: { inputTokens: '169300', outputTokens: '1000' } };
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = h.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.deepEqual(bars.map((bar) => bar.getAttribute('data-heat-level')), ['high', 'low']);
+    assert.equal(bars[0].style.getPropertyValue('--ag-cs-turn-heat'), '80%');
+    assert.match(bars[0].getAttribute('title') || '', /80% .*200\.0K/);
+    assert.match(bars[1].getAttribute('title') || '', /16% .*1\.05M/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('subagent fiber badges align ctxUsed with main chain and never borrow parent window max', async () => {
+  const h = createPolishHarness({
+    turns: [
+      { prompt: 'Parent turn', model: 'Gemini 4 Neon (High)', input: 109000, cache: 50000, output: 1000, ctxUsed: 160000, ctxMax: 1000000 },
+    ],
+  });
+  try {
+    const subWrap = h.makeEl('div', { attrs: { 'data-testid': 'subagent-tab-conversation' } });
+    // Subagent turn 1: has modelUsage only (no window metadata) -> must hide heat bar, never borrow parent 1M
+    const subHostNoMax = h.makeEl('div', { attrs: { 'data-turn-content': 'sub-1' } });
+    const subRespNoMax = h.makeEl('div', { attrs: { 'data-testid': 'agent-response' }, text: 'Subagent 1 done' });
+    subRespNoMax.__reactFiber$test = {
+      memoizedProps: {
+        cascadeId: 'sub-cascade-1',
+        stepIndex: 1,
+        container: {
+          cascadeId: 'sub-cascade-1',
+          steps: [
+            {
+              stepIndex: 1,
+              status: 3,
+              metadata: {
+                modelUsage: { inputTokens: '100000', cacheReadTokens: '20000', cacheWriteTokens: '32000', outputTokens: '10000', thinkingOutputTokens: '2000' },
+              },
+              step: { case: 'plannerResponse', value: { response: 'Subagent 1 done' } },
+            },
+          ],
+        },
+      },
+      return: null,
+    };
+    subHostNoMax.appendChild(subRespNoMax);
+
+    // Subagent turn 2: has modelInfo.maxTokens=200K + cacheWrite + visible response (100K+20K+32K+8K = 160K -> 80% high)
+    const subHostWithMax = h.makeEl('div', { attrs: { 'data-turn-content': 'sub-2' } });
+    const subRespWithMax = h.makeEl('div', { attrs: { 'data-testid': 'agent-response' }, text: 'Subagent 2 done' });
+    subRespWithMax.__reactFiber$test = {
+      memoizedProps: {
+        cascadeId: 'sub-cascade-2',
+        stepIndex: 1,
+        container: {
+          cascadeId: 'sub-cascade-2',
+          steps: [
+            {
+              stepIndex: 1,
+              status: 3,
+              metadata: {
+                modelInfo: { displayName: 'Claude Sonnet', maxTokens: 200000 },
+                modelUsage: { inputTokens: '100000', cacheReadTokens: '20000', cacheWriteTokens: '32000', outputTokens: '10000', thinkingOutputTokens: '2000' },
+              },
+              step: { case: 'plannerResponse', value: { response: 'Subagent 2 done' } },
+            },
+          ],
+        },
+      },
+      return: null,
+    };
+    subHostWithMax.appendChild(subRespWithMax);
+
+    subWrap.appendChild(subHostNoMax);
+    subWrap.appendChild(subHostWithMax);
+    h.turnHosts[0].appendChild(subWrap);
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const parentBar = h.turnHosts[0].children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    const subBarNoMax = subHostNoMax.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    const subBarWithMax = subHostWithMax.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    assert.ok(parentBar && subBarNoMax && subBarWithMax, 'all parent and subagent badges mount');
+
+    assert.equal(parentBar.getAttribute('data-heat-level'), 'low');
+    assert.match(parentBar.getAttribute('title') || '', /16% .*1\.00M/);
+
+    assert.equal(subBarNoMax.getAttribute('data-heat-level'), null, 'subagent without step max hides context heat bar');
+    assert.equal(subBarNoMax.style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(subBarNoMax.getAttribute('title'), null);
+    assert.ok(subBarNoMax.textContent.includes('160.0K'), 'subagent badge ctxUsed aligns with main chain (inp+cr+cw+resp)');
+
+    assert.equal(subBarWithMax.getAttribute('data-heat-level'), 'high');
+    assert.equal(subBarWithMax.style.getPropertyValue('--ag-cs-turn-heat'), '80%');
+    assert.match(subBarWithMax.getAttribute('title') || '', /80% .*160\.0K \/ 200\.0K/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('context heat rejects cloud model mismatch, distinct window-spec variants, and output-only turns with unknown ctxUsed', async () => {
+  // 1. Cloud step with modelUsage displayName !== modelInfo displayName must not adopt mismatched modelInfo.maxTokens
+  const hCloud = createPolishHarness({ turns: [{}, {}] });
+  try {
+    const { trajectory: t } = await hCloud.sandbox.electronNative.getCascadeTrajectory();
+    t.generatorMetadata = [];
+    // Turn 1: A (1M) with prompt tokens -> valid 16% low
+    // Turn 2: modelUsage says Model A, modelInfo says Model B (200K) -> mismatch, must hide heat bar
+    t.steps[1].metadata = {
+      modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+      modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+    };
+    t.steps[3].metadata = {
+      modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+      modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+    };
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hCloud.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = hCloud.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 2);
+    assert.equal(bars[0].getAttribute('data-heat-level'), 'low');
+    assert.equal(bars[1].getAttribute('data-heat-level'), null, 'cloud modelUsage/modelInfo mismatch hides heat bar');
+    assert.equal(bars[1].getAttribute('title'), null);
+  } finally {
+    hCloud.cleanup();
+  }
+
+  // 2. Same-turn multi-call with distinct parenthesized window specs (1M vs 200K) must NOT merge denominators
+  const hVariant = createPolishHarness({
+    turns: [{ model: 'Model X (200K)', ctxUsed: 160000, ctxMax: 200000, input: 109000, cache: 50000, output: 1000 }],
+  });
+  try {
+    const { trajectory: t } = await hVariant.sandbox.electronNative.getCascadeTrajectory();
+    const call1 = structuredClone(t.generatorMetadata[0]);
+    call1.metadata.value.modelDisplayName = 'Model X (1M)';
+    call1.metadata.value.chatStartMetadata.contextWindowMetadata.maxContextTokens = 1000000;
+    const call2 = structuredClone(t.generatorMetadata[0]);
+    call2.metadata.value.modelDisplayName = 'Model X (200K)';
+    delete call2.metadata.value.chatStartMetadata;
+    t.generatorMetadata = [call1, call2];
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hVariant.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = hVariant.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 1);
+    assert.equal(bars[0].getAttribute('data-heat-level'), null, 'distinct (1M) vs (200K) variants must not borrow denominator');
+    assert.equal(bars[0].getAttribute('title'), null);
+  } finally {
+    hVariant.cleanup();
+  }
+
+  // 3. Output-only cloud turn (no prompt tokens -> ctxUsed falls back to prevCtx for badge) must hide context heat bar
+  const hUnknownUsed = createPolishHarness({ turns: [{}, {}] });
+  try {
+    const { trajectory: t } = await hUnknownUsed.sandbox.electronNative.getCascadeTrajectory();
+    t.generatorMetadata = [];
+    t.steps[1].metadata = {
+      modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+      modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+    };
+    t.steps[3].metadata = {
+      modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+      modelUsage: { modelDisplayName: 'Model B', inputTokens: '0', outputTokens: '1000' },
+    };
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hUnknownUsed.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = hUnknownUsed.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 2);
+    assert.equal(bars[0].getAttribute('data-heat-level'), 'low');
+    assert.equal(bars[1].getAttribute('data-heat-level'), null, 'output-only turn with fallback prevCtx hides context heat bar');
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(bars[1].getAttribute('title'), null);
+  } finally {
+    hUnknownUsed.cleanup();
+  }
+
+  // 4. Subagent Fiber: reject modelUsage/modelInfo mismatch AND output-only trailing call (same-model & cross-model), clearing prior heat
+  const hSub = createPolishHarness({
+    turns: [{ prompt: 'Parent', model: 'Gemini 4 Neon (High)', input: 109000, cache: 50000, output: 1000, ctxUsed: 160000, ctxMax: 1000000 }],
+  });
+  try {
+    const subWrap = hSub.makeEl('div', { attrs: { 'data-testid': 'subagent-tab-conversation' } });
+    const makeSubHost = (id, steps) => {
+      const host = hSub.makeEl('div', { attrs: { 'data-turn-content': id } });
+      const resp = hSub.makeEl('div', { attrs: { 'data-testid': 'agent-response' }, text: `${id} done` });
+      resp.__reactFiber$test = {
+        memoizedProps: { cascadeId: id, stepIndex: steps.length, container: { cascadeId: id, steps } },
+        return: null,
+      };
+      host.appendChild(resp);
+      subWrap.appendChild(host);
+      return { host, resp };
+    };
+    const subMismatch = makeSubHost('sub-mismatch', [
+      {
+        stepIndex: 1,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'mismatch' } },
+      },
+    ]);
+    const subSameModelTrailing = makeSubHost('sub-same-trail', [
+      {
+        stepIndex: 1,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'step 1' } },
+      },
+      {
+        stepIndex: 2,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '0', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'step 2' } },
+      },
+    ]);
+    const subCrossModelSteps = [
+      {
+        stepIndex: 1,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'step 1' } },
+      },
+    ];
+    const subCrossModel = makeSubHost('sub-cross-trail', subCrossModelSteps);
+    hSub.turnHosts[0].appendChild(subWrap);
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hSub.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const barMismatch = subMismatch.host.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    const barSameTrail = subSameModelTrailing.host.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    const barCross = subCrossModel.host.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    assert.ok(barMismatch && barSameTrail && barCross);
+    assert.equal(barMismatch.getAttribute('data-heat-level'), null, 'Fiber modelUsage/modelInfo mismatch hides heat bar');
+    assert.equal(barMismatch.getAttribute('title'), null);
+    assert.equal(barSameTrail.getAttribute('data-heat-level'), null, 'Fiber same-model output-only trailing call hides heat bar');
+    assert.equal(barSameTrail.getAttribute('title'), null);
+    assert.equal(barCross.getAttribute('data-heat-level'), 'low', 'Fiber initially shows known 16% low heat before trailing call');
+    assert.match(barCross.getAttribute('title') || '', /16% .*1\.00M/);
+
+    // Append output-only cross-model call -> must clear prior heat attributes, style, and title
+    subCrossModelSteps.push({
+      stepIndex: 2,
+      status: 3,
+      metadata: {
+        modelUsage: { modelDisplayName: 'Model B', inputTokens: '0', outputTokens: '1000' },
+        modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+      },
+      step: { case: 'plannerResponse', value: { response: 'step 2' } },
+    });
+    subCrossModel.resp.__reactFiber$test.memoizedProps.stepIndex = 2;
+    hSub.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadgeHeatMode: 'context' });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(barCross.getAttribute('data-heat-level'), null, 'Fiber cross-model output-only trailing call clears prior heat level');
+    assert.equal(barCross.style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(barCross.getAttribute('title'), null);
+  } finally {
+    hSub.cleanup();
+  }
+});
 
 test('orchestratorCompactIcon shows orbit icon on Remote flat Orchestrator trigger without hiding text, avoids duplicate native icons, and sweeps cleanly', () => {
   const composerCss = fs.readFileSync(path.join(ROOT, 'src', 'styles', 'composer.css'), 'utf8');
-  assert.match(composerCss, /\[data-testid="model-selector-trigger"\]\[data-ag-cs-orch-trigger-icon="1"\]::after/);
+  assert.match(
+    composerCss,
+    /\[data-ag-cs-orch-icon="on"\] \[data-testid="model-selector-trigger"\]\[data-ag-cs-orch-compact="1"\]::after/
+  );
+  assert.match(
+    composerCss,
+    /\[data-ag-cs-orch-icon="on"\] \[data-testid="model-selector-trigger"\]\[data-ag-cs-orch-trigger-icon="1"\]::after/
+  );
+  assert.doesNotMatch(
+    composerCss,
+    /\[data-testid="model-selector-orchestrator"\][^,]*span\[data-icon\]:empty/,
+    'legacy empty data-icon fallback removed so JS data-ag-cs-orch-menu-icon is the sole slot drawer (no nested double icons)'
+  );
   assert.match(composerCss, /\[data-ag-cs-orch-icon="on"\] \[data-ag-cs-orch-menu-icon="1"\]/);
   assert.match(composerCss, /\[data-ag-cs-orch-icon="on"\] \[data-ag-cs-orch-menu-item="inline"\]::before/);
   assert.match(composerCss, /\[data-ag-cs-orch-icon="on"\] \[data-ag-cs-orch-menu-item="inset"\]::before/);
@@ -1986,6 +2392,294 @@ test('orchestratorCompactIcon tags Remote Model dropdown menu Orchestrator rows 
     assert.equal(carbonLead.getAttribute('data-ag-cs-orch-menu-icon'), null);
     assert.equal(rowArgon.getAttribute('data-ag-cs-orch-menu-item'), null);
     assert.equal(rowArgon.style.getPropertyValue('--ag-cs-orch-ico-left'), '');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('orchestratorCompactIcon hardens menu discovery, excludes settings rows and non-model menus, avoids tail-slot double icons, cleans stray triggers, and caches menu padding lookup', () => {
+  const remoteOpts = [
+    { label: 'Gemini 4 Neon Medium', model: 'MODEL_NEON_MED', value: 'm1' },
+    { label: 'Orchestrator (Neon)', model: 'MODEL_ORCH_NEON', value: 'orch_ne' },
+    { label: 'Orchestrator (Carbon)', model: 'MODEL_ORCH_CARBON', value: 'orch_c' },
+    { label: 'Orchestrator (Argon)', model: 'MODEL_ORCH_ARGON', value: 'orch_ar' },
+    { label: 'Claude Opus 5.5 Medium', model: 'MODEL_CLAUDE_OPUS', value: 'claude_opus' },
+  ];
+  const h = createPolishHarness({
+    orchestratorSelected: true,
+    realV240Dom: true,
+    noEffortSpan: true,
+    labelPrefix: 'Orchestrator (Neon)',
+    modelOptions: remoteOpts,
+    selectedModelIndex: 1,
+  });
+
+  // Model trigger explicitly closed initially -> generic menus / @ mention list must be ignored
+  h.modelBtn.setAttribute('aria-expanded', 'false');
+
+  // 1. @ mention listbox with filenames matching "Gemini 4 ..." and "Orchestrator (Neon) ..."
+  const mentionMenu = h.makeEl('div', { attrs: { role: 'listbox', 'data-mention-menu': '' } });
+  const mentionGem = h.makeEl('div', { attrs: { role: 'option' } });
+  mentionGem.appendChild(h.makeEl('span', { text: 'Gemini 4 Neon notes.md' }));
+  const mentionOrch = h.makeEl('div', { attrs: { role: 'option' } });
+  mentionOrch.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon) Guide.md' }));
+  mentionMenu.appendChild(mentionGem);
+  mentionMenu.appendChild(mentionOrch);
+  h.body.appendChild(mentionMenu);
+
+  // 2. Unrelated listbox with only View Usage + non-model Orchestrator text
+  const usageOnlyList = h.makeEl('div', { attrs: { role: 'listbox' } });
+  const usageOnlyRow = h.makeEl('div', { attrs: { role: 'option' } });
+  usageOnlyRow.appendChild(h.makeEl('span', { text: 'View Usage' }));
+  const nonModelOrchRow = h.makeEl('div', { attrs: { role: 'option' } });
+  nonModelOrchRow.appendChild(h.makeEl('span', { text: 'Orchestrator (example) not a model' }));
+  const bareOrchNoStdRow = h.makeEl('div', { attrs: { role: 'option' } });
+  bareOrchNoStdRow.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  usageOnlyList.appendChild(usageOnlyRow);
+  usageOnlyList.appendChild(nonModelOrchRow);
+  usageOnlyList.appendChild(bareOrchNoStdRow);
+  h.body.appendChild(usageOnlyList);
+
+  // 3. Closed / hidden model menus (hidden, aria-hidden="true", data-state="closed")
+  const hiddenMenu = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-menu', hidden: '' } });
+  const hiddenOrch = h.makeEl('div', { attrs: { role: 'menuitem', 'data-testid': 'model-selector-orchestrator' } });
+  const hiddenSlot = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  hiddenOrch.appendChild(hiddenSlot);
+  hiddenOrch.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  hiddenMenu.appendChild(hiddenOrch);
+  h.body.appendChild(hiddenMenu);
+
+  const ariaHiddenMenu = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-popover', 'aria-hidden': 'true' } });
+  const ariaHiddenOrch = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  ariaHiddenOrch.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  ariaHiddenMenu.appendChild(ariaHiddenOrch);
+  h.body.appendChild(ariaHiddenMenu);
+
+  const closedStateMenu = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-content', 'data-state': 'closed' } });
+  const closedStateOrch = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  closedStateOrch.appendChild(h.makeEl('span', { text: 'Orchestrator (Carbon)' }));
+  closedStateMenu.appendChild(closedStateOrch);
+  h.body.appendChild(closedStateMenu);
+
+  // 4. Real open model menu linked via aria-controls, containing:
+  //    - multiple native-icon rows
+  //    - settings rows WITH orchestrator-like testids
+  //    - a [data-testid="model-selector-orchestrator"] row with ONLY text + trailing empty check slot
+  //    - two slotless fallback rows to verify menu-level getComputedStyle reference caching
+  const openMenu = h.makeEl('div', { attrs: { id: 'real-model-menu', role: 'menu' } });
+  const nativeRows = [];
+  for (let i = 0; i < 4; i++) {
+    const r = h.makeEl('div', { attrs: { role: 'menuitem' } });
+    const ic = h.makeEl('span', { attrs: { 'data-icon': '' } });
+    ic.appendChild(h.makeEl('svg'));
+    r.appendChild(ic);
+    r.appendChild(h.makeEl('span', { text: i === 0 ? 'Gemini 4 Neon Medium' : `Claude Opus 5.${i} Medium` }));
+    openMenu.appendChild(r);
+    nativeRows.push(r);
+  }
+
+  const rowOrchSettings = h.makeEl('div', {
+    attrs: { role: 'menuitem', 'data-testid': 'model-selector-orchestrator-settings' },
+  });
+  const settingsSlot = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  rowOrchSettings.appendChild(settingsSlot);
+  rowOrchSettings.appendChild(h.makeEl('span', { text: 'Orchestrator Settings' }));
+  openMenu.appendChild(rowOrchSettings);
+
+  const rowOrchSelection = h.makeEl('div', {
+    attrs: { role: 'menuitem', 'data-testid': 'model-selector-orchestrator-selection' },
+  });
+  rowOrchSelection.appendChild(h.makeEl('span', { text: 'Orchestrator model selection' }));
+  openMenu.appendChild(rowOrchSelection);
+
+  const rowTailOnly = h.makeEl('div', {
+    attrs: { role: 'menuitem', 'data-testid': 'model-selector-orchestrator' },
+  });
+  const tailEmptyCheckSlot = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  rowTailOnly.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  rowTailOnly.appendChild(tailEmptyCheckSlot);
+  openMenu.appendChild(rowTailOnly);
+
+  const rowFallback2 = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  rowFallback2.appendChild(h.makeEl('span', { text: 'Orchestrator (Carbon)' }));
+  openMenu.appendChild(rowFallback2);
+
+  const rowFallback3 = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  rowFallback3.appendChild(h.makeEl('span', { text: 'Orchestrator (Argon)' }));
+  openMenu.appendChild(rowFallback3);
+
+  let styleCallsOnNative = 0;
+  let styleCallsOnFallback = 0;
+  h.sandbox.getComputedStyle = (el) => {
+    if (nativeRows.includes(el)) {
+      styleCallsOnNative += 1;
+      return { paddingLeft: '8px', display: 'flex', visibility: 'visible', opacity: '1' };
+    }
+    if (el === rowTailOnly || el === rowFallback2 || el === rowFallback3) {
+      styleCallsOnFallback += 1;
+      return { paddingLeft: '28px', display: 'flex', visibility: 'visible', opacity: '1' };
+    }
+    return { paddingLeft: '8px', display: 'flex', visibility: 'visible', opacity: '1', backgroundColor: 'rgb(255,255,255)' };
+  };
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), h.sandbox);
+
+    // While trigger is closed: mention list, usage-only list, and hidden/closed menus all stay untagged
+    assert.equal(mentionOrch.getAttribute('data-ag-cs-orch-menu-item'), null, '@ mention list must stay untagged');
+    assert.equal(nonModelOrchRow.getAttribute('data-ag-cs-orch-menu-item'), null, 'non-model listbox must stay untagged');
+    assert.equal(bareOrchNoStdRow.getAttribute('data-ag-cs-orch-menu-item'), null, 'View Usage + bare Orch without standard models must stay untagged');
+    assert.equal(hiddenSlot.getAttribute('data-ag-cs-orch-menu-icon'), null, 'hidden model menu must stay untagged');
+    assert.equal(ariaHiddenOrch.getAttribute('data-ag-cs-orch-menu-item'), null, 'aria-hidden model menu must stay untagged');
+    assert.equal(closedStateOrch.getAttribute('data-ag-cs-orch-menu-item'), null, 'data-state=closed model menu must stay untagged');
+
+    // Open the real model menu via aria-expanded="true" + aria-controls
+    h.body.appendChild(openMenu);
+    h.modelBtn.setAttribute('aria-expanded', 'true');
+    h.modelBtn.setAttribute('aria-controls', 'real-model-menu');
+    styleCallsOnNative = 0;
+    styleCallsOnFallback = 0;
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+
+    // Settings rows inside the SAME real model menu must NOT be tagged
+    assert.equal(settingsSlot.getAttribute('data-ag-cs-orch-menu-icon'), null, 'model-selector-orchestrator-settings slot must NOT be tagged');
+    assert.equal(rowOrchSettings.getAttribute('data-ag-cs-orch-menu-item'), null, 'model-selector-orchestrator-settings row must NOT be tagged');
+    assert.equal(rowOrchSelection.getAttribute('data-ag-cs-orch-menu-item'), null, 'model-selector-orchestrator-selection row must NOT be tagged');
+
+    // Trailing empty check slot on [data-testid="model-selector-orchestrator"] is NOT tagged as leading slot;
+    // row gets inset fallback (and CSS excludes :not([data-ag-cs-orch-menu-item]) and requires :first-child)
+    assert.equal(tailEmptyCheckSlot.getAttribute('data-ag-cs-orch-menu-icon'), null, 'trailing empty check slot must stay untagged');
+    assert.equal(rowTailOnly.getAttribute('data-ag-cs-orch-menu-item'), 'inset');
+    assert.equal(rowTailOnly.style.getPropertyValue('--ag-cs-orch-ico-left'), '8px');
+    assert.equal(rowFallback2.getAttribute('data-ag-cs-orch-menu-item'), 'inset');
+    assert.equal(rowFallback3.getAttribute('data-ag-cs-orch-menu-item'), 'inset');
+
+    // Reference icon-row getComputedStyle is cached once per menu (1 native read + 3 fallback reads, NOT 3 * 4)
+    assert.equal(styleCallsOnNative, 1, 'reference icon row paddingLeft must be read at most once per menu');
+    assert.equal(styleCallsOnFallback, 3, 'each slotless fallback row reads its own paddingLeft once');
+
+    // Unrelated menus stay untagged even while model trigger is open
+    assert.equal(mentionOrch.getAttribute('data-ag-cs-orch-menu-item'), null);
+    assert.equal(nonModelOrchRow.getAttribute('data-ag-cs-orch-menu-item'), null);
+
+    // Move already-tagged flat trigger button outside the composer card (still connected to document.body),
+    // then turn off orchestratorCompactIcon -> stray trigger must be cleaned cleanly
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), '1');
+    h.body.appendChild(h.modelBtn);
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: false });
+    assert.equal(h.html.getAttribute('data-ag-cs-orch-icon'), 'off');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), null, 'stray trigger moved outside card must be cleaned on toggle off');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-compact'), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('orchestratorCompactIcon handles hidden ancestors, closed submenus, short settings testids, and nested menu dedup', () => {
+  const h = createPolishHarness({
+    modelText: 'Orchestrator (Neon)',
+    modelOptions: [
+      { label: 'Gemini 4 Neon (High)', model: 'MODEL_PLACEHOLDER_M26' },
+      { label: 'Orchestrator (Neon)', model: 'MODEL_ORCH_NEON', isOrchestrator: true },
+    ],
+    selectedModel: { label: 'Orchestrator (Neon)', model: 'MODEL_ORCH_NEON', isOrchestrator: true },
+  });
+  // Trigger without aria-expanded -> enters unknown compatibility path
+  h.modelBtn.removeAttribute('aria-expanded');
+
+  // 1. Ancestor display:none wrapping a dedicated model-selector-menu must NOT preempt visible generic listbox
+  const hiddenParent = h.makeEl('div');
+  hiddenParent.style.display = 'none';
+  const hiddenDedicated = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-menu' } });
+  const hiddenDedicatedOrch = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  hiddenDedicatedOrch.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  hiddenDedicated.appendChild(hiddenDedicatedOrch);
+  hiddenParent.appendChild(hiddenDedicated);
+  h.body.appendChild(hiddenParent);
+
+  const visibleListbox = h.makeEl('div', { attrs: { role: 'listbox' } });
+  const visGem = h.makeEl('div', { attrs: { role: 'option' }, text: 'Gemini 4 Neon (High)' });
+  const visOrch = h.makeEl('div', { attrs: { role: 'option' }, text: 'Orchestrator (Neon)' });
+  visibleListbox.appendChild(visGem);
+  visibleListbox.appendChild(visOrch);
+  h.body.appendChild(visibleListbox);
+
+  // 2. Nested dedicated menu (model-selector-menu -> model-selector-content) + CSS-hidden submenu + closed submenu + short settings testid
+  const outerMenu = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-menu' } });
+  const innerContent = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-content' } });
+
+  // Place a CSS-class-only display:none submenu BEFORE the visible native ref row to verify it neither gets tagged nor steals ref padding
+  const cssHiddenSubmenu = h.makeEl('div', { attrs: { role: 'menu', class: 'hidden-submenu' } });
+  const cssHiddenRefRow = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  cssHiddenRefRow.appendChild(h.makeEl('svg'));
+  const cssHiddenOrchRow = h.makeEl('div', { attrs: { role: 'menuitem' }, text: 'Orchestrator (Neon)' });
+  cssHiddenSubmenu.appendChild(cssHiddenRefRow);
+  cssHiddenSubmenu.appendChild(cssHiddenOrchRow);
+  innerContent.appendChild(cssHiddenSubmenu);
+
+  const refNativeRow = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  const refSvg = h.makeEl('svg', { attrs: { 'data-testid': 'model-selector-icon' } });
+  refNativeRow.appendChild(refSvg);
+  refNativeRow.appendChild(h.makeEl('span', { text: 'Gemini 4 Neon (High)' }));
+  innerContent.appendChild(refNativeRow);
+
+  const nestedOrchRow = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  nestedOrchRow.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  innerContent.appendChild(nestedOrchRow);
+
+  const shortSettingsRow = h.makeEl('div', {
+    attrs: { role: 'menuitem', 'data-testid': 'model-selector-orchestrator-settings' },
+    text: 'Orchestrator',
+  });
+  innerContent.appendChild(shortSettingsRow);
+
+  const closedSubmenu = h.makeEl('div', { attrs: { 'data-state': 'closed' } });
+  const closedSubOrch = h.makeEl('div', { attrs: { role: 'menuitem' }, text: 'Orchestrator (Neon)' });
+  closedSubmenu.appendChild(closedSubOrch);
+  innerContent.appendChild(closedSubmenu);
+
+  outerMenu.appendChild(innerContent);
+
+  let refPadReads = 0;
+  h.sandbox.getComputedStyle = (el) => {
+    if (el === cssHiddenSubmenu || el === hiddenParent) return { paddingLeft: '8px', display: 'none' };
+    if (el === cssHiddenRefRow) return { paddingLeft: '28px', display: 'flex' };
+    if (el === refNativeRow) {
+      refPadReads += 1;
+      return { paddingLeft: '8px', display: 'flex' };
+    }
+    if (el === nestedOrchRow) return { paddingLeft: '28px', display: 'flex' };
+    return { paddingLeft: '8px', display: 'flex' };
+  };
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), h.sandbox);
+
+    // Ancestor display:none dedicated menu must stay untagged AND must not block visible listbox
+    assert.equal(hiddenDedicatedOrch.getAttribute('data-ag-cs-orch-menu-item'), null, 'ancestor display:none dedicated menu stays untagged');
+    assert.equal(visOrch.getAttribute('data-ag-cs-orch-menu-item'), 'inline', 'visible listbox is not preempted by hidden dedicated menu');
+
+    // Now mount nested dedicated menu (outer + inner) and resync
+    h.body.appendChild(outerMenu);
+    refPadReads = 0;
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+
+    assert.equal(cssHiddenOrchRow.getAttribute('data-ag-cs-orch-menu-item'), null, 'CSS-computed display:none submenu row stays untagged');
+    assert.equal(nestedOrchRow.getAttribute('data-ag-cs-orch-menu-item'), 'inset', 'visible row keeps inset mode without hidden ref stealing padding');
+    assert.equal(nestedOrchRow.style.getPropertyValue('--ag-cs-orch-ico-left'), '8px');
+    assert.equal(refPadReads, 1, 'nested model-selector-menu/content deduplicated so ref row getComputedStyle read only once');
+    assert.equal(shortSettingsRow.getAttribute('data-ag-cs-orch-menu-item'), null, 'short-label settings testid must NOT fall through to text match');
+    assert.equal(closedSubOrch.getAttribute('data-ag-cs-orch-menu-item'), null, 'closed submenu inside visible menu must stay untagged');
   } finally {
     h.cleanup();
   }

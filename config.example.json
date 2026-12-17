@@ -23,7 +23,6 @@
   "ringMode": "quota",
   "quotaCycleMode": "auto",
   "quotaRingStyle": "claude",
-  "quotaAutoWarmup": true,
   "nativeContextRing": "auto",
   "ringOrder": "native-left",
   "turnBadges": true,

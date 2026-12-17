@@ -73,7 +73,7 @@ function listCsFiles(dir) {
   return out;
 }
 
-import { createManifest, getArtifactNames, normalizeVersion } from '../scripts/build-common.mjs';
+import { buildZip, createManifest, getArtifactNames, normalizeVersion } from '../scripts/build-common.mjs';
 import {
   VALIDATORS,
   collectPluginPayloadFiles,
@@ -412,6 +412,26 @@ test('Windows C# sources define native plugin installer contract and stay strict
   const atomic = csSetup.slice(csSetup.indexOf('private static void WriteHostConfigAtomic'), csSetup.indexOf('private static HostPluginStateSnapshot CaptureHostPluginState'));
   assert.match(atomic, /try\s*\{\s*File\.WriteAllText[\s\S]*File\.Move[\s\S]*finally\s*\{\s*try \{ File\.Delete\(tmpPath\)/);
   assert.ok(csSetup.includes('GetFinalPathNameByHandleW'));
+  assert.ok(csSetup.includes('GetFileInformationByHandle'), 'Program.cs must inspect NTFS link counts via GetFileInformationByHandle');
+  assert.ok(csSetup.includes('BY_HANDLE_FILE_INFORMATION'));
+  assert.ok(csSetup.includes('nNumberOfLinks'));
+  assert.ok(csSetup.includes('MoveFileExW'), 'Program.cs must swap directory entries via MoveFileExW');
+  assert.ok(csSetup.includes('MOVEFILE_REPLACE_EXISTING'));
+  assert.ok(csSetup.includes('OpenPinnedDirectoryHandle'), 'Program.cs must pin parent directory handles without FILE_SHARE_DELETE');
+  assert.ok(csSetup.includes('EnsureSubdirectoryTreeSafe'), 'Program.cs must verify ancestor directories before creating subdirs');
+  assert.ok(csSetup.includes('StopLegacyStandaloneProcesses'), 'Program.cs must separate legacy process stop from post-deploy deletion');
+  assert.ok(csSetup.includes('StageArchiveStream'));
+  assert.ok(csSetup.includes('ValidateStagedPayload'));
+  assert.ok(csSetup.includes('DeployStagedPayload'));
+  assert.ok(csSetup.includes('DeployFileAtomically'));
+  assert.ok(csSetup.includes('OpsManifestFileName'), 'Program.cs must track bundled scripts/ops hashes in .ops-manifest.json');
+  assert.ok(csSetup.includes('rollbackIncomplete'), 'Program.cs must preserve backupDir if rollback is incomplete');
+  assert.ok(csSetup.includes('FileMode.CreateNew'), 'Atomic deployment must write unique temp files with FileMode.CreateNew');
+  assert.equal(
+    csSetup.includes('new FileStream(destPath, FileMode.Create'),
+    false,
+    'Installer must never truncate target install files in-place via FileMode.Create'
+  );
 
   const csFiles = listCsFiles(path.join(ROOT_DIR, 'installer'));
   csFiles.push(path.join(ROOT_DIR, 'scripts', 'WindowsFileAction.cs'));
@@ -421,6 +441,8 @@ test('Windows C# sources define native plugin installer contract and stay strict
     assert.equal(src.includes('$"'), false, `${rel} must not use C# 6 interpolated strings ($")`);
     assert.equal(src.includes('?.'), false, `${rel} must not use C# 6 null-conditional (?.)`);
     assert.equal(src.includes('?['), false, `${rel} must not use C# 6 null-conditional (?[)`);
+    assert.equal(src.includes('??='), false, `${rel} must not use C# 8 null-coalescing assignment (??=)`);
+    assert.equal(/\bout\s+var\b/.test(src), false, `${rel} must not use C# 7 out var`);
     assert.equal(/\bnameof\s*\(/.test(src), false, `${rel} must not use C# 6 nameof(...)`);
     assert.equal(/\busing\s+var\b/.test(src), false, `${rel} must not use C# 8 using var`);
   }
@@ -1153,6 +1175,597 @@ test(
       }
       for (const j of cleanupJunctions) {
         try { fs.unlinkSync(j); } catch {}
+      }
+      try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+);
+
+test(
+  'Windows installer blocks NTFS hardlink overwrites, pre-stages upgrades with rollback on failure, and preserves scripts/ops/*',
+  { skip: process.platform !== 'win32' ? 'Windows-only NTFS hardlink & staging regression test' : false },
+  async () => {
+    const workDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-hardlink-stage-')));
+    const testSysRoot = path.join(workDir, 'sysroot');
+    const installerV1 = path.join(workDir, 'installer-v1.exe');
+    const installerV2 = path.join(workDir, 'installer-v2.exe');
+
+    const userProfile = path.join(testSysRoot, 'UserProfile');
+    const hostConfigPath = path.join(userProfile, '.gemini', 'config', 'config.json');
+    const installParent = path.join(workDir, 'plugins-root');
+    const installDir = path.join(installParent, 'agy-claude-studio');
+
+    const testEnv = {
+      AGY_CS_TEST_SYSTEM_ROOT: testSysRoot,
+      AGY_CLAUDE_STUDIO_ANTIGRAVITY_CONFIG: hostConfigPath,
+    };
+
+    const assertNoTempArtifacts = () => {
+      for (const dir of [installParent, installDir, path.join(installDir, 'src')]) {
+        if (!fs.existsSync(dir)) continue;
+        for (const name of fs.readdirSync(dir)) {
+          assert.equal(
+            name.startsWith('.agy-cs-stage-') || name.startsWith('.agy-cs-backup-') || name.startsWith('.agy-cs-tmp-'),
+            false,
+            `Unexpected leftover installer temp artifact in ${dir}: ${name}`
+          );
+        }
+      }
+    };
+
+    let fileLockProc = null;
+
+    try {
+      fs.mkdirSync(path.dirname(hostConfigPath), { recursive: true });
+      fs.mkdirSync(installParent, { recursive: true });
+      fs.writeFileSync(hostConfigPath, JSON.stringify({ plugins: {} }, null, 2), 'utf8');
+
+      buildInstaller({ outputPath: installerV1, version: '8.7.6-v1.0' });
+      buildInstaller({ outputPath: installerV2, version: '8.7.6-v2.0' });
+
+      // 1) Initial clean install (v1)
+      const outV1 = path.join(workDir, 'out-v1.json');
+      await runExe(
+        installerV1,
+        ['--silent', '--no-autostart', '--install-dir', installDir, '--cdp-port', '1', '--out', outV1],
+        20000,
+        testEnv
+      );
+      assert.equal(JSON.parse(fs.readFileSync(outV1, 'utf8')).ok, true);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(installDir, 'manifest.json'), 'utf8')).version, '8.7.6-v1.0');
+      assertNoTempArtifacts();
+
+      // Seed user custom ops script & user-edited bundled ops script
+      const customOpsPath = path.join(installDir, 'scripts', 'ops', 'my-custom-ops.mjs');
+      const editedBundledOpsPath = path.join(installDir, 'scripts', 'ops', 'check-repo-metrics.mjs');
+      fs.mkdirSync(path.dirname(customOpsPath), { recursive: true });
+      fs.writeFileSync(customOpsPath, '// user-only custom ops script\nexport const custom = 42;\n', 'utf8');
+      fs.writeFileSync(editedBundledOpsPath, '// user-edited bundled ops script\n', 'utf8');
+
+      // 2) Astra P2-08: Real NTFS hardlink inside installDir pointing to outside canary file MUST be refused!
+      const outsideCanary = path.join(workDir, 'outside-canary.txt');
+      const canaryText = 'OUTSIDE_CANARY_MUST_STAY_100PCT_UNTOUCHED';
+      fs.writeFileSync(outsideCanary, canaryText, 'utf8');
+
+      const targetCdpPath = path.join(installDir, 'src', 'cdp.js');
+      const originalCdpContent = fs.readFileSync(targetCdpPath, 'utf8');
+      fs.unlinkSync(targetCdpPath);
+      fs.linkSync(outsideCanary, targetCdpPath);
+      assert.equal(fs.statSync(outsideCanary).nlink, 2, 'Canary file must have NTFS hardlink count = 2');
+
+      const outHardlinkReject = path.join(workDir, 'out-hardlink-reject.json');
+      await assert.rejects(
+        () => runExe(
+          installerV2,
+          ['--silent', '--no-autostart', '--install-dir', installDir, '--cdp-port', '1', '--out', outHardlinkReject],
+          20000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      const resHardlink = JSON.parse(fs.readFileSync(outHardlinkReject, 'utf8'));
+      assert.equal(resHardlink.ok, false);
+      assert.ok(
+        resHardlink.error && resHardlink.error.includes('硬链接') && resHardlink.error.includes('2'),
+        `Expected NTFS hardlink error message, got: ${resHardlink.error}`
+      );
+      assert.equal(fs.readFileSync(outsideCanary, 'utf8'), canaryText, 'Outside canary file MUST remain untouched');
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(installDir, 'manifest.json'), 'utf8')).version,
+        '8.7.6-v1.0',
+        'Existing install manifest must remain untouched when hardlink check fails'
+      );
+      assert.equal(fs.readFileSync(customOpsPath, 'utf8'), '// user-only custom ops script\nexport const custom = 42;\n');
+      assert.equal(fs.readFileSync(editedBundledOpsPath, 'utf8'), '// user-edited bundled ops script\n');
+      assertNoTempArtifacts();
+
+      // Restore normal single-link file for subsequent staging tests
+      fs.unlinkSync(targetCdpPath);
+      fs.writeFileSync(targetCdpPath, originalCdpContent, 'utf8');
+      assert.equal(fs.statSync(outsideCanary).nlink, 1);
+
+      // 3) Staging validation failure (incomplete archive missing sidecars/studio/main.mjs) & path traversal rejection
+      //    Both must fail in staging BEFORE modifying installDir and leave zero temp staging directories.
+      const incompleteZipPath = path.join(workDir, 'incomplete-payload.zip');
+      fs.writeFileSync(
+        incompleteZipPath,
+        buildZip([
+          { name: 'manifest.json', data: Buffer.from(JSON.stringify({ version: '9.9.9-bad' }), 'utf8') },
+          { name: 'plugin.json', data: Buffer.from(JSON.stringify({ name: 'agy-claude-studio', version: '9.9.9-bad' }), 'utf8') },
+          { name: 'src/cdp.js', data: Buffer.from('// SHOULD NOT BE DEPLOYED\n', 'utf8') },
+          { name: 'src/ui-runtime.js', data: Buffer.from('// SHOULD NOT BE DEPLOYED\n', 'utf8') },
+          { name: 'src/style.css', data: Buffer.from('/* SHOULD NOT BE DEPLOYED */\n', 'utf8') },
+          // Deliberately missing sidecars/studio/main.mjs!
+        ])
+      );
+
+      const traversalZipPath = path.join(workDir, 'traversal-payload.zip');
+      fs.writeFileSync(
+        traversalZipPath,
+        buildZip([
+          { name: '../outside-escape.txt', data: Buffer.from('ESCAPED', 'utf8') },
+          { name: 'manifest.json', data: Buffer.from(JSON.stringify({ version: '9.9.9-trav' }), 'utf8') },
+        ])
+      );
+
+      const powershell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const stagingProbe = `
+        $ErrorActionPreference = 'Stop'
+        $setup = [Reflection.Assembly]::LoadFrom($env:AGY_TEST_SETUP)
+        $core = $setup.GetType('AgyClaudeStudio.Installer.InstallerCore', $true)
+        $deploy = $core.GetMethod('ExtractAndDeployArchiveStream', [Reflection.BindingFlags]'Static, NonPublic', $null, @([IO.Stream], [string]), $null)
+
+        function Invoke-ZipExpectFail([string]$zipPath, [string]$expectedSubstr) {
+          $fs = [IO.File]::OpenRead($zipPath)
+          try {
+            $caught = $false
+            try {
+              [void]$deploy.Invoke($null, @($fs, $env:AGY_TEST_INSTALL_DIR))
+            } catch {
+              $caught = $true
+              $ex = $_.Exception
+              while ($null -ne $ex.InnerException) { $ex = $ex.InnerException }
+              $msg = [string]$ex.Message
+              if ($msg -notlike "*$expectedSubstr*") {
+                throw ("Unexpected error for " + $zipPath + ": " + $msg)
+              }
+            }
+            if (-not $caught) {
+              throw ("Expected ExtractAndDeployArchiveStream to fail for " + $zipPath)
+            }
+          } finally {
+            $fs.Dispose()
+          }
+        }
+
+        Invoke-ZipExpectFail $env:AGY_INCOMPLETE_ZIP 'sidecars\\studio\\main.mjs'
+        Invoke-ZipExpectFail $env:AGY_TRAVERSAL_ZIP '非法压缩包路径'
+      `;
+      execFileSync(
+        powershell,
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(stagingProbe, 'utf16le').toString('base64')],
+        {
+          windowsHide: true,
+          timeout: 15000,
+          env: {
+            ...process.env,
+            AGY_TEST_SETUP: installerV2,
+            AGY_TEST_INSTALL_DIR: installDir,
+            AGY_INCOMPLETE_ZIP: incompleteZipPath,
+            AGY_TRAVERSAL_ZIP: traversalZipPath,
+          },
+        }
+      );
+
+      assert.equal(fs.existsSync(path.join(installParent, 'outside-escape.txt')), false, 'Traversal entry must never escape');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(installDir, 'manifest.json'), 'utf8')).version, '8.7.6-v1.0');
+      assert.equal(fs.readFileSync(targetCdpPath, 'utf8'), originalCdpContent);
+      assert.equal(fs.readFileSync(customOpsPath, 'utf8'), '// user-only custom ops script\nexport const custom = 42;\n');
+      assert.equal(fs.readFileSync(editedBundledOpsPath, 'utf8'), '// user-edited bundled ops script\n');
+      assertNoTempArtifacts();
+
+      // 4) Mid-deploy rollback test + P1-2 legacy preservation on deploy failure:
+      //    Seed legacy standalone dirs, mark plugin.json (first archive entry) with a v1 sentinel,
+      //    and exclusively lock src/ui-runtime.js (later entry) while upgrading v1 -> v2.
+      //    plugin.json gets replaced mid-deploy and MUST roll back to its exact v1 sentinel,
+      //    AND legacy standalone dirs MUST remain intact until deploy succeeds!
+      const localAppData = path.join(testSysRoot, 'LocalAppData');
+      const legacyStudioDir = path.join(localAppData, 'agy-claude-studio');
+      const legacyStyleDir = path.join(localAppData, 'agy-claude-style');
+      const legacyStudioMarker = path.join(legacyStudioDir, 'legacy-keep.txt');
+      const legacyStyleMarker = path.join(legacyStyleDir, 'legacy-style-keep.txt');
+      fs.mkdirSync(legacyStudioDir, { recursive: true });
+      fs.mkdirSync(legacyStyleDir, { recursive: true });
+      fs.writeFileSync(legacyStudioMarker, 'must-survive-failed-deploy', 'utf8');
+      fs.writeFileSync(legacyStyleMarker, 'must-survive-failed-deploy-style', 'utf8');
+
+      const pluginJsonPath = path.join(installDir, 'plugin.json');
+      const v1PluginJson = JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8'));
+      v1PluginJson.version = '8.7.6-v1.0-sentinel';
+      fs.writeFileSync(pluginJsonPath, JSON.stringify(v1PluginJson, null, 2), 'utf8');
+
+      const lockReadyFile = path.join(workDir, 'lock-ready.txt');
+      const lockedTargetFile = path.join(installDir, 'src', 'ui-runtime.js');
+      const lockScript = `
+        $fs = [IO.File]::Open($env:AGY_LOCK_FILE, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+          [IO.File]::WriteAllText($env:AGY_LOCK_READY, 'locked')
+          Start-Sleep -Seconds 30
+        } finally {
+          $fs.Dispose()
+        }
+      `;
+      fileLockProc = spawn(
+        powershell,
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(lockScript, 'utf16le').toString('base64')],
+        {
+          stdio: 'ignore',
+          windowsHide: true,
+          env: {
+            ...process.env,
+            AGY_LOCK_FILE: lockedTargetFile,
+            AGY_LOCK_READY: lockReadyFile,
+          },
+        }
+      );
+      await waitFor(() => (fs.existsSync(lockReadyFile) ? true : null), 8000, 80);
+
+      const outMidFail = path.join(workDir, 'out-mid-fail.json');
+      await assert.rejects(
+        () => runExe(
+          installerV2,
+          ['--silent', '--no-autostart', '--install-dir', installDir, '--cdp-port', '1', '--out', outMidFail],
+          20000,
+          testEnv
+        ),
+        /exited with code 1/
+      );
+      const resMidFail = JSON.parse(fs.readFileSync(outMidFail, 'utf8'));
+      assert.equal(resMidFail.ok, false);
+      // Verify rollback restored already-deployed plugin.json, preserved manifest.json & scripts/ops/*,
+      // AND kept legacy standalone directories intact (P1-2)!
+      assert.equal(
+        JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8')).version,
+        '8.7.6-v1.0-sentinel',
+        'Mid-deploy failure must roll back already-overwritten plugin.json to its exact pre-upgrade sentinel'
+      );
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(installDir, 'manifest.json'), 'utf8')).version,
+        '8.7.6-v1.0',
+        'Mid-deploy failure must leave manifest.json at v1'
+      );
+      assert.equal(fs.readFileSync(legacyStudioMarker, 'utf8'), 'must-survive-failed-deploy', 'Legacy studio dir must stay intact when deploy fails');
+      assert.equal(fs.readFileSync(legacyStyleMarker, 'utf8'), 'must-survive-failed-deploy-style', 'Legacy style dir must stay intact when deploy fails');
+      assert.equal(fs.readFileSync(customOpsPath, 'utf8'), '// user-only custom ops script\nexport const custom = 42;\n');
+      assert.equal(fs.readFileSync(editedBundledOpsPath, 'utf8'), '// user-edited bundled ops script\n');
+      assertNoTempArtifacts();
+
+      // Release file lock
+      try { fileLockProc.kill(); } catch {}
+      await new Promise((resolve) => {
+        fileLockProc.once('exit', resolve);
+        setTimeout(resolve, 2000);
+      });
+      fileLockProc = null;
+
+      // 5) Clean staged upgrade v1 -> v2 succeeds, cleans legacy dirs AFTER deploy, and preserves scripts/ops/*
+      const outV2 = path.join(workDir, 'out-v2.json');
+      await runExe(
+        installerV2,
+        ['--silent', '--no-autostart', '--install-dir', installDir, '--cdp-port', '1', '--out', outV2],
+        20000,
+        testEnv
+      );
+      assert.equal(JSON.parse(fs.readFileSync(outV2, 'utf8')).ok, true);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(installDir, 'manifest.json'), 'utf8')).version, '8.7.6-v2.0');
+      assert.equal(fs.existsSync(legacyStudioDir), false, 'Legacy studio dir should be cleaned after deploy succeeds');
+      assert.equal(fs.existsSync(legacyStyleDir), false, 'Legacy style dir should be cleaned after deploy succeeds');
+      assert.equal(fs.readFileSync(customOpsPath, 'utf8'), '// user-only custom ops script\nexport const custom = 42;\n');
+      assert.equal(fs.readFileSync(editedBundledOpsPath, 'utf8'), '// user-edited bundled ops script\n');
+      assertNoTempArtifacts();
+
+      // 6) P2-4 + P1-1 + P2-7 compiled-assembly regression probes:
+      //    (a) Untouched bundled scripts/ops/* upgrades v1 -> v2 while user-edited & user-created scripts stay preserved.
+      //    (b) Secondary rollback failure preserves backupDir and reports its exact path in thrown error.
+      //    (c) Failed fresh install removes newly created empty root and nested parent directories.
+      const opsInstallDir = path.join(workDir, 'ops-upgrade-test');
+      const v1OpsZip = path.join(workDir, 'ops-v1.zip');
+      const v2OpsZip = path.join(workDir, 'ops-v2.zip');
+      const makeCoreEntries = (ver, untouchedOpsBody, editedOpsBody) => [
+        { name: 'plugin.json', data: Buffer.from(JSON.stringify({ name: 'agy-claude-studio', version: ver }), 'utf8') },
+        { name: 'src/cdp.js', data: Buffer.from(`// cdp ${ver}\n`, 'utf8') },
+        { name: 'src/ui-runtime.js', data: Buffer.from(`// ui-runtime ${ver}\n`, 'utf8') },
+        { name: 'src/style.css', data: Buffer.from(`/* style ${ver} */\n`, 'utf8') },
+        { name: 'sidecars/studio/main.mjs', data: Buffer.from(`// sidecar ${ver}\n`, 'utf8') },
+        { name: 'scripts/ops/bundled-untouched.mjs', data: Buffer.from(untouchedOpsBody, 'utf8') },
+        { name: 'scripts/ops/bundled-edited.mjs', data: Buffer.from(editedOpsBody, 'utf8') },
+        { name: 'manifest.json', data: Buffer.from(JSON.stringify({ version: ver }), 'utf8') },
+      ];
+      fs.writeFileSync(v1OpsZip, buildZip(makeCoreEntries('1.0.0', '// v1-untouched-bundled\n', '// v1-editable-bundled\n')));
+      fs.writeFileSync(v2OpsZip, buildZip(makeCoreEntries('2.0.0', '// v2-upgraded-bundled\n', '// v2-must-not-overwrite-edited\n')));
+
+      const freshFailRoot = path.join(workDir, 'fresh-rollback-root');
+      const freshFailTarget = path.join(freshFailRoot, 'nested', 'agy-claude-studio');
+      const rollbackPreserveReport = path.join(workDir, 'rollback-preserve-report.json');
+
+      const hardeningProbe = `
+        $ErrorActionPreference = 'Stop'
+        $setup = [Reflection.Assembly]::LoadFrom($env:AGY_TEST_SETUP)
+        $core = $setup.GetType('AgyClaudeStudio.Installer.InstallerCore', $true)
+        $bf = [Reflection.BindingFlags]'Static, NonPublic'
+        $deploy2 = $core.GetMethod('ExtractAndDeployArchiveStream', $bf, $null, @([IO.Stream], [string]), $null)
+        $deploy3 = $core.GetMethod('ExtractAndDeployArchiveStream', $bf, $null, @([IO.Stream], [string], [Action[string]]), $null)
+
+        # (a) P2-4: v1 install -> user edits bundled-edited.mjs & adds user-custom.mjs -> v2 upgrade
+        $s1 = [IO.File]::OpenRead($env:AGY_V1_OPS_ZIP)
+        try { [void]$deploy2.Invoke($null, @($s1, $env:AGY_OPS_DIR)) } finally { $s1.Dispose() }
+
+        $editedPath = Join-Path $env:AGY_OPS_DIR 'scripts\\ops\\bundled-edited.mjs'
+        $customPath = Join-Path $env:AGY_OPS_DIR 'scripts\\ops\\user-custom.mjs'
+        [IO.File]::WriteAllText($editedPath, "// user-modified-content\`n")
+        [IO.File]::WriteAllText($customPath, "// user-created-script\`n")
+
+        $s2 = [IO.File]::OpenRead($env:AGY_V2_OPS_ZIP)
+        try { [void]$deploy2.Invoke($null, @($s2, $env:AGY_OPS_DIR)) } finally { $s2.Dispose() }
+
+        # (b) P1-1: Deploy failure + secondary rollback failure preserves backupDir and reports its path
+        $uiPath = Join-Path $env:AGY_OPS_DIR 'src\\ui-runtime.js'
+        $pluginPath = Join-Path $env:AGY_OPS_DIR 'plugin.json'
+        $lockUi = [IO.File]::Open($uiPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $script:lockPlugin = $null
+        $script:capturedBackupDir = ''
+        $rbErrorMsg = ''
+        try {
+          $hook = [Action[string]]{
+            param([string]$bakDir)
+            $script:capturedBackupDir = $bakDir
+            $script:lockPlugin = [IO.File]::Open($pluginPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+          }
+          $s3 = [IO.File]::OpenRead($env:AGY_V1_OPS_ZIP)
+          try {
+            $caught = $false
+            try {
+              [void]$deploy3.Invoke($null, @($s3, $env:AGY_OPS_DIR, $hook))
+            } catch {
+              $caught = $true
+              $ex = $_.Exception
+              while ($null -ne $ex.InnerException -and $ex -is [Reflection.TargetInvocationException]) { $ex = $ex.InnerException }
+              $rbErrorMsg = [string]$ex.Message
+            }
+            if (-not $caught) { throw 'Expected deploy + rollback failure to throw' }
+          } finally {
+            $s3.Dispose()
+          }
+        } finally {
+          if ($null -ne $script:lockPlugin) { $script:lockPlugin.Dispose() }
+          $lockUi.Dispose()
+        }
+
+        # (c) P2-7: Failed fresh install cleans newly created empty root & parent directories
+        $stageDir = Join-Path ([IO.Path]::GetTempPath()) ('agy-cs-fresh-fail-stage-' + [Guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($stageDir)
+        try {
+          $entryType = $core.GetNestedType('StagedPayloadEntry', [Reflection.BindingFlags]'NonPublic')
+          $listType = [System.Collections.Generic.List\`1].MakeGenericType(@($entryType))
+          $entries = [Activator]::CreateInstance($listType)
+
+          $goodStageFile = Join-Path $stageDir 'plugin.json'
+          [IO.File]::WriteAllText($goodStageFile, '{"name":"agy-claude-studio","version":"1.0.0"}')
+          $e1 = [Activator]::CreateInstance($entryType)
+          $entryType.GetField('RelPath').SetValue($e1, 'plugin.json')
+          $entryType.GetField('StagedPath').SetValue($e1, $goodStageFile)
+          [void]$entries.Add($e1)
+
+          $e2 = [Activator]::CreateInstance($entryType)
+          $entryType.GetField('RelPath').SetValue($e2, 'src\\missing.js')
+          $entryType.GetField('StagedPath').SetValue($e2, (Join-Path $stageDir 'does-not-exist.js'))
+          [void]$entries.Add($e2)
+
+          $deployStaged = $core.GetMethod('DeployStagedPayload', $bf)
+          $invokeArgs = [object[]]@($stageDir, $entries, $env:AGY_FRESH_FAIL_TARGET, $false, $null)
+          $freshCaught = $false
+          try {
+            [void]$deployStaged.Invoke($null, $invokeArgs)
+          } catch {
+            $freshCaught = $true
+          }
+          if (-not $freshCaught) { throw 'Expected fresh install deploy failure' }
+        } finally {
+          if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+
+        [pscustomobject]@{
+          backupDir = $script:capturedBackupDir
+          backupExists = [bool]($script:capturedBackupDir -and (Test-Path -LiteralPath $script:capturedBackupDir))
+          backupFileCount = if ($script:capturedBackupDir -and (Test-Path -LiteralPath $script:capturedBackupDir)) { @(Get-ChildItem -LiteralPath $script:capturedBackupDir -File).Count } else { 0 }
+          errorMessage = $rbErrorMsg
+        } | ConvertTo-Json -Compress | Set-Content -LiteralPath $env:AGY_RB_REPORT -Encoding UTF8
+      `;
+
+      execFileSync(
+        powershell,
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(hardeningProbe, 'utf16le').toString('base64')],
+        {
+          windowsHide: true,
+          timeout: 20000,
+          env: {
+            ...process.env,
+            AGY_TEST_SETUP: installerV2,
+            AGY_V1_OPS_ZIP: v1OpsZip,
+            AGY_V2_OPS_ZIP: v2OpsZip,
+            AGY_OPS_DIR: opsInstallDir,
+            AGY_FRESH_FAIL_TARGET: freshFailTarget,
+            AGY_RB_REPORT: rollbackPreserveReport,
+          },
+        }
+      );
+
+      // Verify (a) P2-4
+      assert.equal(
+        fs.readFileSync(path.join(opsInstallDir, 'scripts', 'ops', 'bundled-untouched.mjs'), 'utf8'),
+        '// v2-upgraded-bundled\n',
+        'Untouched bundled ops script must upgrade cleanly from v1 -> v2'
+      );
+      assert.equal(
+        fs.readFileSync(path.join(opsInstallDir, 'scripts', 'ops', 'bundled-edited.mjs'), 'utf8'),
+        '// user-modified-content\n',
+        'User-modified bundled ops script must be preserved'
+      );
+      assert.equal(
+        fs.readFileSync(path.join(opsInstallDir, 'scripts', 'ops', 'user-custom.mjs'), 'utf8'),
+        '// user-created-script\n',
+        'User-created ops script must be preserved'
+      );
+
+      // Verify (b) P1-1
+      const rbReport = JSON.parse(fs.readFileSync(rollbackPreserveReport, 'utf8').replace(/^\uFEFF/, ''));
+      assert.ok(rbReport.backupDir, 'backupDir should be captured');
+      assert.equal(rbReport.backupExists, true, 'Incomplete rollback MUST preserve backupDir on disk');
+      assert.ok(rbReport.backupFileCount >= 1, 'Preserved backupDir must still contain original backup file(s)');
+      assert.ok(
+        rbReport.errorMessage.includes(rbReport.backupDir),
+        `Rollback failure error must report preserved backupDir path: ${rbReport.errorMessage}`
+      );
+      assert.ok(
+        rbReport.errorMessage.toLowerCase().includes('plugin.json'),
+        `Rollback failure error must list failed file: ${rbReport.errorMessage}`
+      );
+
+      // Verify (c) P2-7
+      assert.equal(fs.existsSync(freshFailTarget), false, 'Failed fresh install must remove newly created empty installDir');
+      assert.equal(fs.existsSync(freshFailRoot), false, 'Failed fresh install must remove newly created empty parent dirs');
+
+      // 7) P1-3 regression: if a directory inside installDir becomes a junction before rollback,
+      //    rollback MUST abort without deleting/overwriting outside targets and MUST preserve backupDir!
+      const driftInstallDir = path.join(workDir, 'drift-rollback-install');
+      const outsideVictimDir = path.join(workDir, 'outside-victim-dir');
+      fs.mkdirSync(outsideVictimDir, { recursive: true });
+      const outsideCreatedTarget = path.join(outsideVictimDir, 'new-created.txt');
+      const outsideBackupTarget = path.join(outsideVictimDir, 'backed-up.txt');
+      fs.writeFileSync(outsideCreatedTarget, 'OUTSIDE_CREATED_UNTOUCHED', 'utf8');
+      fs.writeFileSync(outsideBackupTarget, 'OUTSIDE_BACKUP_UNTOUCHED', 'utf8');
+
+      const v1DriftZip = path.join(workDir, 'drift-v1.zip');
+      const v2DriftZip = path.join(workDir, 'drift-v2.zip');
+      fs.writeFileSync(
+        v1DriftZip,
+        buildZip([
+          { name: 'plugin.json', data: Buffer.from(JSON.stringify({ name: 'agy-claude-studio', version: '1.0.0' }), 'utf8') },
+          { name: 'sub/backed-up.txt', data: Buffer.from('v1-backed-up', 'utf8') },
+          { name: 'src/cdp.js', data: Buffer.from('// cdp v1\n', 'utf8') },
+          { name: 'src/ui-runtime.js', data: Buffer.from('// ui v1\n', 'utf8') },
+          { name: 'src/style.css', data: Buffer.from('/* css v1 */\n', 'utf8') },
+          { name: 'sidecars/studio/main.mjs', data: Buffer.from('// sidecar v1\n', 'utf8') },
+          { name: 'manifest.json', data: Buffer.from(JSON.stringify({ version: '1.0.0' }), 'utf8') },
+        ])
+      );
+      fs.writeFileSync(
+        v2DriftZip,
+        buildZip([
+          { name: 'plugin.json', data: Buffer.from(JSON.stringify({ name: 'agy-claude-studio', version: '2.0.0' }), 'utf8') },
+          { name: 'sub/backed-up.txt', data: Buffer.from('v2-backed-up', 'utf8') },
+          { name: 'extra/new-created.txt', data: Buffer.from('v2-created', 'utf8') },
+          { name: 'src/cdp.js', data: Buffer.from('// cdp v2\n', 'utf8') },
+          { name: 'src/ui-runtime.js', data: Buffer.from('// ui v2\n', 'utf8') },
+          { name: 'src/style.css', data: Buffer.from('/* css v2 */\n', 'utf8') },
+          { name: 'sidecars/studio/main.mjs', data: Buffer.from('// sidecar v2\n', 'utf8') },
+          { name: 'manifest.json', data: Buffer.from(JSON.stringify({ version: '2.0.0' }), 'utf8') },
+        ])
+      );
+
+      const driftReportPath = path.join(workDir, 'drift-rollback-report.json');
+      const driftProbe = `
+        $ErrorActionPreference = 'Stop'
+        $setup = [Reflection.Assembly]::LoadFrom($env:AGY_TEST_SETUP)
+        $core = $setup.GetType('AgyClaudeStudio.Installer.InstallerCore', $true)
+        $bf = [Reflection.BindingFlags]'Static, NonPublic'
+        $deploy2 = $core.GetMethod('ExtractAndDeployArchiveStream', $bf, $null, @([IO.Stream], [string]), $null)
+        $deploy3 = $core.GetMethod('ExtractAndDeployArchiveStream', $bf, $null, @([IO.Stream], [string], [Action[string]]), $null)
+
+        $s1 = [IO.File]::OpenRead($env:AGY_DRIFT_V1)
+        try { [void]$deploy2.Invoke($null, @($s1, $env:AGY_DRIFT_DIR)) } finally { $s1.Dispose() }
+
+        $uiPath = Join-Path $env:AGY_DRIFT_DIR 'src\\ui-runtime.js'
+        $extraDir = Join-Path $env:AGY_DRIFT_DIR 'extra'
+        $subDir = Join-Path $env:AGY_DRIFT_DIR 'sub'
+        $lockUi = [IO.File]::Open($uiPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $script:capturedDriftBak = ''
+        $driftErr = ''
+        try {
+          $hook = [Action[string]]{
+            param([string]$bakDir)
+            $script:capturedDriftBak = $bakDir
+            if (Test-Path -LiteralPath $extraDir) { Remove-Item -LiteralPath $extraDir -Recurse -Force }
+            if (Test-Path -LiteralPath $subDir) { Remove-Item -LiteralPath $subDir -Recurse -Force }
+            & cmd.exe /c ('mklink /J "' + $extraDir + '" "' + $env:AGY_OUTSIDE_VICTIM + '"') | Out-Null
+            & cmd.exe /c ('mklink /J "' + $subDir + '" "' + $env:AGY_OUTSIDE_VICTIM + '"') | Out-Null
+          }
+          $s2 = [IO.File]::OpenRead($env:AGY_DRIFT_V2)
+          try {
+            $caught = $false
+            try {
+              [void]$deploy3.Invoke($null, @($s2, $env:AGY_DRIFT_DIR, $hook))
+            } catch {
+              $caught = $true
+              $ex = $_.Exception
+              while ($null -ne $ex.InnerException -and $ex -is [Reflection.TargetInvocationException]) { $ex = $ex.InnerException }
+              $driftErr = [string]$ex.Message
+            }
+            if (-not $caught) { throw 'Expected junction-drift rollback failure to throw' }
+          } finally {
+            $s2.Dispose()
+          }
+        } finally {
+          $lockUi.Dispose()
+          if (Test-Path -LiteralPath $extraDir) { & cmd.exe /c ('rmdir "' + $extraDir + '"') | Out-Null }
+          if (Test-Path -LiteralPath $subDir) { & cmd.exe /c ('rmdir "' + $subDir + '"') | Out-Null }
+        }
+
+        [pscustomobject]@{
+          backupDir = $script:capturedDriftBak
+          backupExists = [bool]($script:capturedDriftBak -and (Test-Path -LiteralPath $script:capturedDriftBak))
+          errorMessage = $driftErr
+        } | ConvertTo-Json -Compress | Set-Content -LiteralPath $env:AGY_DRIFT_REPORT -Encoding UTF8
+      `;
+
+      execFileSync(
+        powershell,
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(driftProbe, 'utf16le').toString('base64')],
+        {
+          windowsHide: true,
+          timeout: 20000,
+          env: {
+            ...process.env,
+            AGY_TEST_SETUP: installerV2,
+            AGY_DRIFT_V1: v1DriftZip,
+            AGY_DRIFT_V2: v2DriftZip,
+            AGY_DRIFT_DIR: driftInstallDir,
+            AGY_OUTSIDE_VICTIM: outsideVictimDir,
+            AGY_DRIFT_REPORT: driftReportPath,
+          },
+        }
+      );
+
+      const driftReport = JSON.parse(fs.readFileSync(driftReportPath, 'utf8').replace(/^\uFEFF/, ''));
+      assert.ok(driftReport.backupDir, 'Drift rollback must capture backupDir');
+      assert.equal(driftReport.backupExists, true, 'Junction-drifted rollback MUST preserve backupDir');
+      assert.ok(
+        driftReport.errorMessage.includes(driftReport.backupDir),
+        `Drift rollback error must report preserved backupDir: ${driftReport.errorMessage}`
+      );
+      assert.equal(
+        fs.readFileSync(outsideCreatedTarget, 'utf8'),
+        'OUTSIDE_CREATED_UNTOUCHED',
+        'Rollback createdFiles delete must NEVER follow a junction outside trusted root'
+      );
+      assert.equal(
+        fs.readFileSync(outsideBackupTarget, 'utf8'),
+        'OUTSIDE_BACKUP_UNTOUCHED',
+        'Rollback backup restore must NEVER follow a junction outside trusted root'
+      );
+    } finally {
+      if (fileLockProc) {
+        try { fileLockProc.kill(); } catch {}
       }
       try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
     }

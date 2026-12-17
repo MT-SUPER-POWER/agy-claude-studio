@@ -10,6 +10,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import smart from '../src/smart-rename-core.js';
+import { callConversationService, callLanguageServer } from '../sidecars/studio/server/host-services.mjs';
 import { isInternalStop, renameConversation, pruneRenameFiles } from '../sidecars/studio/server/smart-rename.mjs';
 
 const require = createRequire(import.meta.url);
@@ -83,27 +84,218 @@ async function runDeliverWorker() {
   }
 }
 
-function startNotification(payload, dataDir, nowMs) {
+const HOST_SESSION_LOOKUP_TIMEOUT_MS = 2500;
+
+function sameId(a, b) {
+  return typeof a === 'string' && typeof b === 'string' && a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+function findSummaryById(summaries, cid) {
+  if (!summaries || typeof summaries !== 'object') return null;
+  if (Object.hasOwn(summaries, cid)) return summaries[cid];
+  for (const [k, v] of Object.entries(summaries)) {
+    if (sameId(k, cid)) return v;
+  }
+  return null;
+}
+
+function isIndexedSideQuestionInSummaries(summaries, cid) {
+  if (!summaries || typeof summaries !== 'object' || !cid) return false;
+  for (const summary of Object.values(summaries)) {
+    if (!summary || typeof summary !== 'object') continue;
+    const ids = summary.annotations?.sideQuestionCascadeIds;
+    if (Array.isArray(ids) && ids.some((entry) => sameId(entry, cid))) return true;
+    const titles = summary.annotations?.sideQuestionTitles;
+    if (titles && typeof titles === 'object') {
+      for (const key of Object.keys(titles)) {
+        if (sameId(key, cid)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function extractConversationFromRpcData(data, cid) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const candidate = Object.hasOwn(data, 'conversation') ? data.conversation : data;
+  if (!notifyCore.isValidHostConversationRecord(candidate, cid)) return null;
+  return candidate;
+}
+
+export async function resolveHostSessionMetadata(conversationId, {
+  env = process.env,
+  callConv = callConversationService,
+  callLs = callLanguageServer,
+  timeoutMs = HOST_SESSION_LOOKUP_TIMEOUT_MS,
+  refineChildKind = false,
+} = {}) {
+  const cid = typeof conversationId === 'string' ? conversationId.trim() : '';
+  const empty = { available: false, complete: false, reason: '', conversation: null, trajectorySummary: null, isIndexedSideQuestion: false };
+  if (!cid) return { ...empty, reason: 'no_conversation_id' };
+  if (!String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim() || !String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim()) {
+    return { ...empty, reason: 'no_ls_env' };
+  }
+
+  const budgetMs = Math.max(200, Math.min(Number(timeoutMs) || HOST_SESSION_LOOKUP_TIMEOUT_MS, 5000));
+  const deadline = Date.now() + budgetMs;
+  const remaining = () => Math.max(0, deadline - Date.now());
+
+  let conv = null;
+  let convOk = false;
+  let convReason = '';
+  try {
+    const got = await callConv('GetConversation', { conversationId: cid }, { env, fresh: true, timeoutMs: remaining() });
+    if (got?.ok) {
+      const candidate = extractConversationFromRpcData(got.data, cid);
+      if (candidate) {
+        conv = candidate;
+        convOk = true;
+      } else {
+        convReason = 'invalid_response';
+      }
+    } else {
+      convReason = String(got?.reason || 'rpc_failed');
+    }
+  } catch (err) {
+    convReason = err?.name === 'AbortError' ? 'timeout' : 'rpc_error';
+  }
+
+  const convKind = conv ? notifyCore.sessionKindFromMetadata(conv, cid) : null;
+  const convProvedChild =
+    convKind === 'side_question' ||
+    convKind === 'swarm' ||
+    convKind === 'browser' ||
+    (convKind === 'subagent' && !refineChildKind);
+  if (convProvedChild) {
+    return {
+      available: true,
+      complete: true,
+      reason: '',
+      conversation: conv,
+      trajectorySummary: null,
+      isIndexedSideQuestion: convKind === 'side_question',
+    };
+  }
+
+  const fatalTransportFailure =
+    !convOk &&
+    convReason !== 'invalid_response' &&
+    (convReason === 'no_ls_env' ||
+      convReason === 'invalid_ls_address' ||
+      convReason === 'timeout' ||
+      (convReason && !convReason.startsWith('http_')));
+  if (fatalTransportFailure || remaining() < 50) {
+    const earlyComplete = convKind !== null;
+    return {
+      available: earlyComplete,
+      complete: earlyComplete,
+      reason: earlyComplete ? '' : (convReason || 'timeout'),
+      conversation: conv,
+      trajectorySummary: null,
+      isIndexedSideQuestion: false,
+    };
+  }
+
+  let trajectorySummary = null;
+  let isIndexedSideQuestion = false;
+  let lsOk = false;
+  let lsReason = '';
+  try {
+    const index = await callLs('GetAllCascadeTrajectories', {}, { env, fresh: true, timeoutMs: remaining() });
+    if (
+      index?.ok &&
+      index.data?.trajectorySummaries &&
+      typeof index.data.trajectorySummaries === 'object' &&
+      !Array.isArray(index.data.trajectorySummaries)
+    ) {
+      const summaries = index.data.trajectorySummaries;
+      lsOk = true;
+      const found = findSummaryById(summaries, cid);
+      trajectorySummary = notifyCore.isValidHostTrajectorySummary(found) ? found : null;
+      isIndexedSideQuestion = isIndexedSideQuestionInSummaries(summaries, cid);
+    } else {
+      lsReason = String(index?.reason || 'rpc_failed');
+    }
+  } catch (err) {
+    lsReason = err?.name === 'AbortError' ? 'timeout' : 'rpc_error';
+  }
+
+  const hostKind = notifyCore.sessionKindFromHostMetadata(
+    { conversation: conv, trajectorySummary, isIndexedSideQuestion },
+    cid
+  );
+  const complete = hostKind !== null || (convOk && lsOk && Boolean(trajectorySummary));
+  return {
+    available: complete,
+    complete,
+    reason: complete ? '' : (lsReason || convReason || 'incomplete_hierarchy'),
+    conversation: conv,
+    trajectorySummary,
+    isIndexedSideQuestion,
+  };
+}
+
+export async function startNotification(payload, dataDir, nowMs, {
+  env = process.env,
+  callConv = callConversationService,
+  callLs = callLanguageServer,
+  timeoutMs = HOST_SESSION_LOOKUP_TIMEOUT_MS,
+  deliver = null,
+} = {}) {
   const cfg = notifyCore.readNotifyConfig(dataDir);
   if (!cfg.enabled || !notifyCore.isChannelConfigured(cfg)) return;
 
-  const conversationId = payload.conversationId ?? payload.conversation_id;
+  const conversationId = String(payload.conversationId ?? payload.conversation_id ?? '').trim();
   const summaryInfo = notifyCore.readTranscriptTailSummary(payload.transcriptPath ?? payload.transcript_path, {
     nowMs, conversationId,
   });
   const state = notifyCore.readNotifyState(dataDir);
-  const decision = notifyCore.shouldSendNotification(
+
+  // Skip Host RPC when non-hierarchy filters already suppress this stop event.
+  const preCheck = notifyCore.shouldSendNotification(
     payload,
-    cfg,
+    { ...cfg, suppressChildNotifications: false },
     state,
     nowMs,
     summaryInfo.durationSec,
-    summaryInfo.sessionKind
+    summaryInfo
   );
+  if (!preCheck.send) return;
+
+  const payloadKind = notifyCore.sessionKindFromMetadata(payload, conversationId);
+  const transcriptKind = summaryInfo.sessionKind;
+  const needsChildRefinement = cfg.suppressChildNotifications === false;
+  const payloadResolved = payloadKind !== null && (!needsChildRefinement || payloadKind !== 'subagent');
+  const transcriptResolved = transcriptKind !== 'main' && (!needsChildRefinement || transcriptKind !== 'subagent');
+  const alreadyClassified = payloadResolved || transcriptResolved;
+
+  let hostMetadata = null;
+  if (!alreadyClassified && conversationId) {
+    hostMetadata = await resolveHostSessionMetadata(conversationId, {
+      env,
+      callConv,
+      callLs,
+      timeoutMs,
+      refineChildKind: needsChildRefinement,
+    });
+  }
+
+  // Re-read cooldown state after async Host RPC to close overlapping Stop races.
+  const latestState = hostMetadata ? notifyCore.readNotifyState(dataDir) : state;
+  const decision = notifyCore.evaluateStopNotification(payload, cfg, latestState, {
+    nowMs,
+    summaryInfo,
+    hostMetadata,
+  });
   if (!decision.send) return;
 
-  const msg = notifyCore.buildNotificationMessage(payload, summaryInfo, cfg);
+  const msg = notifyCore.buildNotificationMessage(payload, summaryInfo, cfg, hostMetadata);
   notifyCore.recordNotifySent(dataDir, conversationId, nowMs);
+
+  if (typeof deliver === 'function') {
+    await deliver({ dataDir, msg, decision, hostMetadata });
+    return;
+  }
 
   fs.mkdirSync(dataDir, { recursive: true });
   const payloadFile = join(dataDir, `.notify-deliver-${process.pid}-${nowMs}-${Math.random().toString(36).slice(2, 8)}.json`);

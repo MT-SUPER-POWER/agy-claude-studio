@@ -6,14 +6,14 @@
     usageCore, periodicCore, isUsageStatsEnabled, getLang, uiText, effortCutCache,
     isEffortSliderEnabled, sameCascadeId, resolveCascadeId, activeTrajCache,
     getKnownMaxContextForCard, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
-    formatCompactK, syncPassiveQuotaCache, maybeAutoWarmupDualQuota, resolveEffectiveRingMode, isQuotaRingMode,
+    formatCompactK, syncPassiveQuotaCache, resolveEffectiveRingMode, isQuotaRingMode,
     getRingTelemetryForCard, teardownCompactGuideHints, syncCompactGuideHint, ringDasharray,
     singleRingSvg, dualRingSvg, renderContextPopoverContent, positionPopoverAboveAnchor,
     openContextPopover, fetchActiveConvo, syncCrab, resolveDotsScope, resolveScopeLocalCascadeId,
     syncWorkingDots, syncWorkingDotsForScope, getMountedWorkingDotsSlots, clearTurnBadges, syncTurnBadges,
     hasAnySurroundHudEnabled, syncSurroundHud, closeEffortPopover, getModelFiberProps,
     stripEffortBadgeSuffix, findModelEffortBadgeSpan, clearInlineEffortBadge, isModelButtonLocked, syncPeriodicTrigger,
-    syncOrchestratorSwitch, syncEffortSwitch, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
+    syncOrchestratorSwitch, syncEffortSwitch, pruneStaleOrchTriggers, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
     syncPinRightPane, setAttrIfChanged, removeAttrIfPresent,
     findHomeRoot, isHomeComposer, isHostViewHidden, pickPrimaryComposer,
     requestAnimationFrame, cancelAnimationFrame,
@@ -655,6 +655,7 @@
     let cascadeIdForCrab = '';
     const workingDotsContexts = new Map();
     const fetchedCascadeIds = new Set();
+    const activeModelBtns = new Set();
     const primaryInputBox = primaryCard ? primaryCard.closest('[data-testid="agent-input-box"]') : null;
     const primaryIsHome = primaryCard ? isHomeComposer(primaryCard, home) : false;
     const primaryCascadeId = primaryCard && !primaryIsHome ? resolveCascadeId(primaryInputBox) : '';
@@ -689,6 +690,7 @@
 
       // 2. Sync model controls & Effort trigger/badge inside [data-testid="model-selector-trigger"]
       const modelBtn = card.querySelector('[data-testid="model-selector-trigger"]');
+      if (modelBtn) activeModelBtns.add(modelBtn);
       const isHomeCard = isHomeComposer(card, home);
       const footer = card.querySelector('.agy-composer-footer') ||
         (isHomeCard ? card.querySelector('[data-testid="input-box-bottom-toolbar"]') : null);
@@ -844,10 +846,14 @@
       const baseData = cached || createEmptyConvoData(cascadeId, getKnownMaxContextForCard(card, null));
       if (isPrimary) activeInfoForCrab = cached;
 
-      syncPassiveQuotaCache();
+      const { changed: quotaChanged } = syncPassiveQuotaCache();
       commitComposerHud(card, footer, baseData, { isPrimary, turnBadgeData: cached });
-      if (isPrimary && typeof maybeAutoWarmupDualQuota === 'function') {
-        maybeAutoWarmupDualQuota(card, cascadeId);
+      if (quotaChanged && isPrimary && runtime.openPopover && runtime.openPopover.isConnected && runtime.activeHudTab === 'quotas') {
+        const latestPopData = runtime.openPopover._agCsRenderedData || baseData;
+        renderContextPopoverContent(runtime.openPopover, latestPopData, runtime.openPopoverCascadeId);
+        if (runtime.openPopoverAnchor && runtime.openPopoverAnchor.isConnected) {
+          positionPopoverAboveAnchor(runtime.openPopover, runtime.openPopoverAnchor);
+        }
       }
       syncSeasonalOverlays(card);
 
@@ -880,6 +886,7 @@
       }
     }
 
+    pruneStaleOrchTriggers?.(activeModelBtns);
     cleanupUsageMonitorFooterSplit();
     syncCrab(primaryCard, activeInfoForCrab, cascadeIdForCrab);
     syncWorkingDots(workingDotsContexts);

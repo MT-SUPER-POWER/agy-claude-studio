@@ -63,7 +63,7 @@ function fixture(t) {
     };
   };
   const cfg = { ...cdp.DEFAULT_CONFIG, language: 'en', mascot: 'crab', ringMode: 'quota',
-    usageStatsEnabled: true, inlineStats: true, compactEnhance: true, compactPreset: 'empty', nativeContextRing: 'auto', quotaAutoWarmup: false };
+    usageStatsEnabled: true, inlineStats: true, compactEnhance: true, compactPreset: 'empty', nativeContextRing: 'auto' };
   const install = extra => assert.equal(vm.runInNewContext(cdp.buildInjectExpression({ ...cfg, ...extra }), env.sandbox).status, 'ok');
   const sync = (extra = {}) => env.sandbox.__agClaudeStudio.refreshConfig(extra);
   const studioRing = () => env.footer.querySelector('.ag-cs-context-ring');

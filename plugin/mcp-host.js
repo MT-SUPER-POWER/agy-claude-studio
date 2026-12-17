@@ -11,6 +11,7 @@ const {
   isAntigravityCliHost,
   createWatcherEnabledReader,
   resolveHostPluginConfigPath,
+  createBackendGenerationGuard,
   readConfig,
   isAllFeaturesDisabled,
   readActivePorts,
@@ -199,8 +200,13 @@ async function shouldRemoveUiOnShutdown({
 }
 
 function startDesktopLifecycle() {
-  const { updateConfigSetting } = require('../src/inject');
+  const { updateConfigSetting: rawUpdateConfigSetting } = require('../src/inject');
   const { startWatchController, removeInjectedUiFromReachablePages } = require('../src/watcher-core');
+  const generationGuard = createBackendGenerationGuard({ rootDir: PLUGIN_ROOT });
+  const updateConfigSetting = (key, value, configPath) => {
+    if (!generationGuard.canWriteConfig(configPath)) return false;
+    return rawUpdateConfigSetting(key, value, configPath);
+  };
   const pluginName = readPluginName();
   const healthzUrl = normalizeLsHealthzUrl(process.env.ANTIGRAVITY_LS_ADDRESS);
   const customStateDir = process.env.AGY_CLAUDE_STUDIO_STATE_DIR || process.env.AGY_CLAUDE_STYLE_STATE_DIR;
@@ -295,7 +301,7 @@ function startDesktopLifecycle() {
           if (launcherProvisionPromise) {
             await launcherProvisionPromise;
           }
-          if (shuttingDown || !watcherEnabled()) return;
+          if (shuttingDown || !watcherEnabled() || generationGuard.isDrifted()) return;
           const res = await maybeAutoRelaunchDesktopWithCdp({
             stateDir,
             config: readConfig(),
@@ -346,6 +352,8 @@ function startDesktopLifecycle() {
         lockFile,
         logFile,
         updateConfigSetting,
+        generationGuard,
+        rootDir: PLUGIN_ROOT,
       });
 
       if (shuttingDown) {

@@ -708,8 +708,17 @@ function applyArchiveCopyPlan(files, backupDir) {
         rollbackFailed = true;
       }
     }
-    if (rollbackFailed) throw new Error('Archive update failed and could not restore every file', { cause: error });
-    throw error;
+    if (rollbackFailed) {
+      const wrapped = new Error('Archive update failed and could not restore every file', { cause: error });
+      wrapped.incompleteRollback = true;
+      wrapped.rollbackComplete = false;
+      wrapped.code = 'INCOMPLETE_ROLLBACK';
+      throw wrapped;
+    }
+    const wrapped = error instanceof Error ? error : new Error(String(error));
+    wrapped.incompleteRollback = false;
+    wrapped.rollbackComplete = true;
+    throw wrapped;
   }
 }
 
@@ -1261,7 +1270,6 @@ function extractZipArchive(zipBuf, extractDir) {
 }
 
 const NON_BACKEND_EXEMPT_EXACT = new Set([
-  'src/ui-runtime.js',
   'src/style.css',
   'src/effort-core.js',
   'src/i18n-core.js',
@@ -1271,8 +1279,25 @@ const NON_BACKEND_EXEMPT_EXACT = new Set([
   'sidecars/studio/index.html',
 ]);
 
+function normalizeUpdateRelPath(file) {
+  return String(file || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function isManifestListedPartPath(relPath) {
+  const lower = normalizeUpdateRelPath(relPath).toLowerCase();
+  return (
+    /^src\/(?:runtime\/[^/]+\.js|styles\/[^/]+\.css)$/.test(lower) ||
+    lower.startsWith('sidecars/studio/ui/')
+  );
+}
+
+function isStudioUiAssetPath(relPath) {
+  const lower = normalizeUpdateRelPath(relPath).toLowerCase();
+  return lower.startsWith('sidecars/studio/ui/') || lower === 'sidecars/studio/index.html';
+}
+
 function requiresBackendRestart(file) {
-  const norm = String(file || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  const norm = normalizeUpdateRelPath(file);
   if (!norm) return false;
   const lower = norm.toLowerCase();
   if (/^src\/(?:runtime\/[^/]+\.js|styles\/[^/]+\.css)$/.test(lower)) return false;
@@ -1285,12 +1310,15 @@ function requiresBackendRestart(file) {
   return true;
 }
 
-function isManifestRuntimeChanged(relPath, srcPath, dstPath) {
-  const norm = String(relPath || '').trim().replace(/\\/g, '/').toLowerCase();
+function isManifestRuntimeChangedContent(relPath, nextRaw, prevRaw) {
+  const norm = normalizeUpdateRelPath(relPath).toLowerCase();
   if (norm !== 'plugin.json' && norm !== 'package.json') return true;
+  if (nextRaw === null || nextRaw === undefined || prevRaw === null || prevRaw === undefined) return true;
   try {
-    const nextJson = cdp.parseJsonText(readFileSync(srcPath, 'utf8'));
-    const prevJson = cdp.parseJsonText(readFileSync(dstPath, 'utf8'));
+    const nextText = Buffer.isBuffer(nextRaw) ? nextRaw.toString('utf8') : String(nextRaw);
+    const prevText = Buffer.isBuffer(prevRaw) ? prevRaw.toString('utf8') : String(prevRaw);
+    const nextJson = cdp.parseJsonText(nextText);
+    const prevJson = cdp.parseJsonText(prevText);
     if (!nextJson || typeof nextJson !== 'object' || !prevJson || typeof prevJson !== 'object') return true;
     if (norm === 'plugin.json') {
       const stripVersion = (obj) => {
@@ -1312,6 +1340,30 @@ function isManifestRuntimeChanged(relPath, srcPath, dstPath) {
   }
 }
 
+function isManifestRuntimeChanged(relPath, srcPath, dstPath) {
+  const norm = normalizeUpdateRelPath(relPath).toLowerCase();
+  if (norm !== 'plugin.json' && norm !== 'package.json') return true;
+  try {
+    return isManifestRuntimeChangedContent(relPath, readFileSync(srcPath, 'utf8'), readFileSync(dstPath, 'utf8'));
+  } catch {
+    return true;
+  }
+}
+
+function classifyChangeRequiresRestart({ relPath, existedBefore = true, existsAfter = true, prevBuf = null, nextBuf = null }) {
+  const norm = normalizeUpdateRelPath(relPath);
+  if (!norm) return false;
+  if (prevBuf && nextBuf && prevBuf.equals(nextBuf)) return false;
+  // Adding or deleting a file under manifest-listed UI/runtime/style parts cannot be discovered
+  // by an already-running process's frozen ESM/CJS manifest list.
+  if (isManifestListedPartPath(norm) && (!existedBefore || !existsAfter)) {
+    return true;
+  }
+  if (!requiresBackendRestart(norm)) return false;
+  if (!existedBefore || !existsAfter) return true;
+  return isManifestRuntimeChangedContent(norm, nextBuf, prevBuf);
+}
+
 async function activateUpdate(reinjectFn, filesUpdated, backendChanged) {
   try {
     const result = await reinjectFn();
@@ -1320,12 +1372,19 @@ async function activateUpdate(reinjectFn, filesUpdated, backendChanged) {
     }
     return {
       filesUpdated,
+      backendChanged: Boolean(backendChanged),
       reinjectOk: true,
       reinjectError: backendChanged ? 'Restart Antigravity to load the updated plugin backend.' : '',
-      needsRestart: backendChanged,
+      needsRestart: Boolean(backendChanged),
     };
   } catch (err) {
-    return { filesUpdated, reinjectOk: false, reinjectError: err?.message || String(err), needsRestart: true };
+    return {
+      filesUpdated,
+      backendChanged: Boolean(backendChanged),
+      reinjectOk: false,
+      reinjectError: err?.message || String(err),
+      needsRestart: true,
+    };
   }
 }
 
@@ -1336,6 +1395,8 @@ async function performArchiveSelfUpdate({
   fetchFn = typeof fetch === 'function' ? fetch : null,
   execFn = execFileSync,
   reinjectFn = () => runSubprocessReinject(pluginDir),
+  onDiskCommit = null,
+  copyPlanApplier = applyArchiveCopyPlan,
   timeoutMs = DEFAULT_ARCHIVE_TOTAL_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_ARCHIVE_IDLE_TIMEOUT_MS,
 } = {}) {
@@ -1488,14 +1549,19 @@ async function performArchiveSelfUpdate({
 
     const { installRoot, isProtected } = getUpdatePathGuard(pluginDir, pluginDataDir);
     const files = getArchiveCopyPlan(sourceRoot, installRoot, isProtected);
-    const backendChanged = files.some(({ src, dst, exists }) => {
+    let backendChanged = false;
+    let uiFilesChanged = false;
+    for (const { src, dst, exists } of files) {
       const rel = relative(installRoot, dst);
-      if (!requiresBackendRestart(rel)) return false;
-      if (!exists) return true;
-      if (readFileSync(src).equals(readFileSync(dst))) return false;
-      return isManifestRuntimeChanged(rel, src, dst);
-    });
-    applyArchiveCopyPlan(files, join(tmpRoot, 'backup'));
+      const nextBuf = readFileSync(src);
+      const prevBuf = exists ? readFileSync(dst) : null;
+      if (prevBuf && prevBuf.equals(nextBuf)) continue;
+      if (isStudioUiAssetPath(rel)) uiFilesChanged = true;
+      if (classifyChangeRequiresRestart({ relPath: rel, existedBefore: exists, existsAfter: true, prevBuf, nextBuf })) {
+        backendChanged = true;
+      }
+    }
+    copyPlanApplier(files, join(tmpRoot, 'backup'));
 
     try {
       lifecycle.cleanupLegacyFlatRootFiles(installRoot);
@@ -1508,10 +1574,20 @@ async function performArchiveSelfUpdate({
     } catch {}
 
     updateCheckCache = { at: 0, value: null };
+    if (typeof onDiskCommit === 'function') {
+      onDiskCommit({
+        filesUpdated: true,
+        backendChanged,
+        uiFilesChanged,
+        installedVersion: nextVersion,
+        mode: 'archive',
+      });
+    }
 
     return {
       ok: true,
       ...(await activateUpdate(reinjectFn, true, backendChanged)),
+      uiFilesChanged,
       mode: 'archive',
       packageFormat: extractedFormat,
       updated: true,
@@ -1519,6 +1595,21 @@ async function performArchiveSelfUpdate({
       tag: normalizedTag,
     };
   } catch (err) {
+    if (err?.incompleteRollback === true) {
+      return {
+        ok: false,
+        filesUpdated: true,
+        backendChanged: true,
+        reinjectOk: false,
+        reinjectError: err.message,
+        needsRestart: true,
+        incompleteRollback: true,
+        rollbackComplete: false,
+        reason: 'archive_rollback_incomplete',
+        error: err?.message || String(err),
+        releaseUrl: LATEST_RELEASE_WEB_URL,
+      };
+    }
     if (isAbortOrTimeoutError(err)) {
       return {
         ...UPDATE_NOT_APPLIED,
@@ -1529,6 +1620,8 @@ async function performArchiveSelfUpdate({
     }
     return {
       ...UPDATE_NOT_APPLIED,
+      rollbackComplete: Boolean(err?.rollbackComplete),
+      incompleteRollback: false,
       reason: 'archive_update_failed',
       error: err?.message || String(err),
       releaseUrl: LATEST_RELEASE_WEB_URL,
@@ -1548,6 +1641,8 @@ async function performStudioSelfUpdate({
   targetTag = '',
   allowArchive = true,
   reinjectFn = () => runSubprocessReinject(pluginDir),
+  onDiskCommit = null,
+  copyPlanApplier = applyArchiveCopyPlan,
   timeoutMs = DEFAULT_ARCHIVE_TOTAL_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_ARCHIVE_IDLE_TIMEOUT_MS,
 } = {}) {
@@ -1561,6 +1656,8 @@ async function performStudioSelfUpdate({
         fetchFn,
         execFn,
         reinjectFn,
+        onDiskCommit,
+        copyPlanApplier,
         timeoutMs,
         idleTimeoutMs,
       });
@@ -1605,17 +1702,117 @@ async function performStudioSelfUpdate({
     if (changes.some((file) => isProtected(resolve(installRoot, file), true))) {
       return { ...UPDATE_NOT_APPLIED, reason: 'protected_data_path', releaseUrl: LATEST_RELEASE_WEB_URL };
     }
-    const pullOut = String(execFn('git', ['merge', '--ff-only', '--no-overwrite-ignore', target], options)).trim();
+    const beforeHead = String(execFn('git', ['rev-parse', 'HEAD'], options)).trim();
+    const beforeSnapshot = new Map();
+    for (const file of changes) {
+      const abs = resolve(installRoot, file);
+      const existedBefore = existsSync(abs);
+      let prevBuf = null;
+      if (existedBefore) {
+        try {
+          prevBuf = readFileSync(abs);
+        } catch {}
+      }
+      beforeSnapshot.set(file, { existedBefore, prevBuf });
+    }
+    let pullOut = '';
+    try {
+      pullOut = String(execFn('git', ['merge', '--ff-only', '--no-overwrite-ignore', target], options)).trim();
+    } catch (mergeErr) {
+      let diskVerifiedClean = true;
+      try {
+        const afterHead = String(execFn('git', ['rev-parse', 'HEAD'], options)).trim();
+        const statusOut = String(execFn('git', ['status', '--porcelain'], options)).trim();
+        if (afterHead !== beforeHead || statusOut.length > 0) {
+          diskVerifiedClean = false;
+        } else {
+          for (const [file, snap] of beforeSnapshot.entries()) {
+            const abs = resolve(installRoot, file);
+            const existsNow = existsSync(abs);
+            if (existsNow !== snap.existedBefore) {
+              diskVerifiedClean = false;
+              break;
+            }
+            if (existsNow && snap.prevBuf && !readFileSync(abs).equals(snap.prevBuf)) {
+              diskVerifiedClean = false;
+              break;
+            }
+          }
+        }
+      } catch {
+        diskVerifiedClean = false;
+      }
+      if (!diskVerifiedClean) {
+        return {
+          ok: false,
+          filesUpdated: true,
+          backendChanged: true,
+          reinjectOk: false,
+          reinjectError: mergeErr?.message || String(mergeErr),
+          needsRestart: true,
+          incompleteRollback: true,
+          rollbackComplete: false,
+          reason: 'git_merge_incomplete',
+          error: mergeErr?.message || String(mergeErr),
+          releaseUrl: LATEST_RELEASE_WEB_URL,
+        };
+      }
+      return {
+        ...UPDATE_NOT_APPLIED,
+        rollbackComplete: true,
+        incompleteRollback: false,
+        reason: 'git_pull_failed',
+        error: mergeErr?.message || String(mergeErr),
+        releaseUrl: LATEST_RELEASE_WEB_URL,
+      };
+    }
     const updated = !/already up[ -]to[ -]date/i.test(pullOut);
+    let backendChanged = false;
+    let uiFilesChanged = false;
+    if (updated) {
+      for (const file of changes) {
+        const abs = resolve(installRoot, file);
+        const before = beforeSnapshot.get(file) || { existedBefore: false, prevBuf: null };
+        const existsAfter = existsSync(abs);
+        let nextBuf = null;
+        if (existsAfter) {
+          try {
+            nextBuf = readFileSync(abs);
+          } catch {}
+        }
+        if (isStudioUiAssetPath(file)) uiFilesChanged = true;
+        if (
+          classifyChangeRequiresRestart({
+            relPath: file,
+            existedBefore: before.existedBefore,
+            existsAfter,
+            prevBuf: before.prevBuf,
+            nextBuf,
+          })
+        ) {
+          backendChanged = true;
+        }
+      }
+    }
     let nextVersion = cdp.PLUGIN_VERSION;
     try {
       const pkg = cdp.parseJsonText(readFileSync(join(pluginDir, 'package.json'), 'utf8'));
       if (pkg?.version) nextVersion = String(pkg.version);
     } catch {}
     updateCheckCache = { at: 0, value: null };
+    if (updated && typeof onDiskCommit === 'function') {
+      onDiskCommit({
+        filesUpdated: true,
+        backendChanged,
+        uiFilesChanged,
+        installedVersion: nextVersion,
+        mode: 'git',
+      });
+    }
     return {
       ok: true,
-      ...(await activateUpdate(reinjectFn, updated, updated && changes.some(requiresBackendRestart))),
+      ...(await activateUpdate(reinjectFn, updated, backendChanged)),
+      uiFilesChanged,
       mode: 'git',
       tag,
       updated,
@@ -1648,6 +1845,10 @@ export {
   buildSafeChildEnv,
   runSubprocessReinject,
   requiresBackendRestart,
+  isManifestRuntimeChanged,
+  isManifestRuntimeChangedContent,
+  classifyChangeRequiresRestart,
+  applyArchiveCopyPlan,
   parseSha256Sums,
   extractZipArchive,
   performArchiveSelfUpdate,

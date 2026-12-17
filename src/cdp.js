@@ -4,7 +4,6 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { isDeepStrictEqual } = require('node:util');
-const { createHash } = require('node:crypto');
 const { execFileSync, spawn } = require('child_process');
 const usageCore = require('./usage-core.js');
 
@@ -123,8 +122,6 @@ const CONFIG_FILE =
   CONFIG_FILE_ENV ||
   (PLUGIN_DATA_DIR ? path.join(PLUGIN_DATA_DIR, 'config.json') : LEGACY_CONFIG_FILE);
 const USAGE_CACHE_FILE = path.join(STATE_DIR, 'usage-cache.json');
-// One-shot source checkouts should never collect account data in the repository.
-const QUOTA_CACHE_FILE = PLUGIN_DATA_DIR || STATE_DIR_ENV ? path.join(STATE_DIR, 'quota-cache.json') : null;
 
 function atomicWriteFileSync(filePath, content) {
   const dir = path.dirname(filePath);
@@ -167,7 +164,6 @@ const DEFAULT_CONFIG = {
   ringMode: 'quota',
   quotaCycleMode: 'auto',
   quotaRingStyle: 'claude',
-  quotaAutoWarmup: true,
   nativeContextRing: 'auto',
   ringOrder: 'native-left',
   turnBadges: true,
@@ -242,7 +238,6 @@ const CONFIG_VALIDATORS = {
   ringMode: ['quota', 'quota-used', 'context', 'context-used', 'off'],
   quotaCycleMode: ['auto', '5h', 'weekly'],
   quotaRingStyle: ['claude', 'apple', 'single'],
-  quotaAutoWarmup: 'boolean',
   nativeContextRing: ['hide', 'auto'],
   ringOrder: ['native-left', 'studio-left'],
   turnBadges: 'boolean',
@@ -489,7 +484,48 @@ function isThoughtTranslateAllowed(cfg) {
   return cfg?.thoughtTranslate !== false;
 }
 
+function isFutureConfigSchema(raw) {
+  return Boolean(
+    raw &&
+    typeof raw === 'object' &&
+    !Array.isArray(raw) &&
+    Number.isInteger(raw.configSchemaVersion) &&
+    raw.configSchemaVersion > CURRENT_CONFIG_SCHEMA_VERSION
+  );
+}
+
+function readRawConfigObject(configPath = CONFIG_FILE) {
+  try {
+    const parsed = parseJsonText(fs.readFileSync(configPath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+const LEGACY_MIGRATED_CONFIG_KEYS = new Set([
+  'sidebarGlass',
+  'pinUsageMonitorPane',
+  'usageMonitorCompat',
+  'paletteEnabled',
+]);
+
+function extractUnknownConfigKeys(raw, { excludeLegacy = false } = {}) {
+  const extras = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return extras;
+  for (const [k, v] of Object.entries(raw)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (Object.prototype.hasOwnProperty.call(DEFAULT_CONFIG, k)) continue;
+    if (excludeLegacy && LEGACY_MIGRATED_CONFIG_KEYS.has(k)) continue;
+    extras[k] = v;
+  }
+  return extras;
+}
+
 function upgradePersistedConfig(raw) {
+  if (isFutureConfigSchema(raw)) {
+    return { config: sanitizeConfig(raw), migrated: false, futureSchema: true };
+  }
   const prevSchema =
     raw && typeof raw === 'object' && Number.isInteger(raw.configSchemaVersion)
       ? raw.configSchemaVersion
@@ -530,7 +566,7 @@ function upgradePersistedConfig(raw) {
     config.configSchemaVersion = CURRENT_CONFIG_SCHEMA_VERSION;
     migrated = true;
   }
-  return { config, migrated };
+  return { config, migrated, futureSchema: false };
 }
 
 function parseI18nCompatJson(raw) {
@@ -618,9 +654,19 @@ function resolveExtraI18nOptOutSelectors(config = {}, pluginDataDir = PLUGIN_DAT
   );
 }
 
+let pinnedPeriodicSync = null;
+try {
+  pinnedPeriodicSync = require('./periodic-sync.js');
+} catch {}
+
+let pinnedI18nSync = null;
+try {
+  pinnedI18nSync = require('./i18n-sync.js');
+} catch {}
+
 function readPeriodicOverride(pluginDataDir = PLUGIN_DATA_DIR || STATE_DIR) {
   try {
-    const periodicSync = require('./periodic-sync.js');
+    const periodicSync = pinnedPeriodicSync || require('./periodic-sync.js');
     return periodicSync.readPeriodicOverride(pluginDataDir);
   } catch {
     return null;
@@ -629,7 +675,7 @@ function readPeriodicOverride(pluginDataDir = PLUGIN_DATA_DIR || STATE_DIR) {
 
 function readCloudLocalePackOverride(lang, pluginDataDir = PLUGIN_DATA_DIR || STATE_DIR) {
   try {
-    const i18nSync = require('./i18n-sync.js');
+    const i18nSync = pinnedI18nSync || require('./i18n-sync.js');
     return i18nSync.readCloudLocalePackOverride(lang, pluginDataDir);
   } catch {
     return null;
@@ -641,7 +687,13 @@ async function syncRemoteI18nCompat({
   pluginDataDir = PLUGIN_DATA_DIR,
   fetchFn = typeof fetch === 'function' ? fetch : null,
   timeoutMs = 8000,
+  canCommit = null,
 } = {}) {
+  if (typeof canCommit === 'function' && !canCommit()) {
+    const err = new Error('restart_required');
+    err.code = 'RESTART_REQUIRED';
+    throw err;
+  }
   if (!fetchFn) throw new Error('fetch is unavailable');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -657,6 +709,11 @@ async function syncRemoteI18nCompat({
     }
     const parsed = parseI18nCompatJson(await res.json());
     if (!parsed) throw new Error('Invalid i18n-compat.json payload');
+    if (typeof canCommit === 'function' && !canCommit()) {
+      const err = new Error('restart_required');
+      err.code = 'RESTART_REQUIRED';
+      throw err;
+    }
     if (pluginDataDir) {
       const target = path.join(pluginDataDir, 'i18n-compat-remote.json');
       atomicWriteFileSync(target, JSON.stringify(parsed, null, 2) + '\n');
@@ -691,8 +748,14 @@ function ensureMigratedPluginConfig({
     try {
       if (!fs.existsSync(cand)) continue;
       const raw = fs.readFileSync(cand, 'utf8');
-      const { config: upgraded } = upgradePersistedConfig(parseJsonText(raw));
-      atomicWriteFileSync(configFile, JSON.stringify(upgraded, null, 2) + '\n');
+      const parsed = parseJsonText(raw);
+      if (isFutureConfigSchema(parsed)) return false;
+      const { config: upgraded } = upgradePersistedConfig(parsed);
+      const persisted = {
+        ...extractUnknownConfigKeys(parsed, { excludeLegacy: true }),
+        ...upgraded,
+      };
+      atomicWriteFileSync(configFile, JSON.stringify(persisted, null, 2) + '\n');
       return true;
     } catch {
       // try next candidate
@@ -707,10 +770,14 @@ function readConfig(configPath = CONFIG_FILE) {
   }
   try {
     const raw = parseJsonText(fs.readFileSync(configPath, 'utf8'));
-    const { config, migrated } = upgradePersistedConfig(raw);
-    if (migrated) {
+    const { config, migrated, futureSchema } = upgradePersistedConfig(raw);
+    if (migrated && !futureSchema) {
       try {
-        atomicWriteFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
+        const persisted = {
+          ...extractUnknownConfigKeys(raw, { excludeLegacy: true }),
+          ...config,
+        };
+        atomicWriteFileSync(configPath, JSON.stringify(persisted, null, 2) + '\n');
       } catch {
         // Best-effort persistence when configPath is read-only
       }
@@ -742,10 +809,247 @@ function updateConfigSetting(key, value, configPath = CONFIG_FILE) {
   if (path.resolve(configPath) === path.resolve(CONFIG_FILE)) {
     ensureMigratedPluginConfig();
   }
+  const raw = readRawConfigObject(configPath);
+  if (isFutureConfigSchema(raw)) return false;
   backupCorruptConfig(configPath);
-  const next = { ...readConfig(configPath), [key]: value };
+  const unknownExtras = extractUnknownConfigKeys(raw, { excludeLegacy: true });
+  const next = { ...unknownExtras, ...readConfig(configPath), [key]: value };
   writeFileAtomic(configPath, JSON.stringify(next, null, 2) + '\n');
   return true;
+}
+
+function resetConfigFile(configPath = CONFIG_FILE) {
+  const raw = readRawConfigObject(configPath);
+  if (isFutureConfigSchema(raw)) {
+    return { ok: false, reason: 'future_config_schema' };
+  }
+  const unknownExtras = extractUnknownConfigKeys(raw, { excludeLegacy: true });
+  const next = { ...unknownExtras, ...DEFAULT_CONFIG };
+  atomicWriteFileSync(configPath, JSON.stringify(next, null, 2) + '\n');
+  return { ok: true, config: readConfig(configPath) };
+}
+
+const BACKEND_GENERATION_FILES = Object.freeze([
+  'src/cdp.js',
+  'src/inject.js',
+  'src/watcher-core.js',
+  'src/lifecycle.js',
+  'src/usage-core.js',
+  'src/ui-runtime.js',
+  'src/remove.js',
+  'src/ai-translate-core.js',
+  'src/periodic-sync.js',
+  'src/periodic-core.js',
+  'src/i18n-sync.js',
+  'src/i18n-locales.js',
+  'src/sidecar-core.js',
+  'plugin/mcp-host.js',
+]);
+
+const PACKAGE_RUNTIME_MANIFEST_KEYS = Object.freeze([
+  'main',
+  'bin',
+  'type',
+  'exports',
+  'imports',
+  'scripts',
+  'dependencies',
+  'optionalDependencies',
+  'peerDependencies',
+  'engines',
+]);
+
+function readManifestRuntimeFingerprint(filePath, kind) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = parseJsonText(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '__invalid__';
+    if (kind === 'plugin') {
+      const copy = { ...parsed };
+      delete copy.version;
+      return JSON.stringify(copy);
+    }
+    const picked = {};
+    for (const k of PACKAGE_RUNTIME_MANIFEST_KEYS) {
+      picked[k] = parsed[k] ?? null;
+    }
+    return JSON.stringify(picked);
+  } catch {
+    return '__invalid__';
+  }
+}
+
+function listFilesSortedSafe(dirPath, predicate) {
+  if (!fs.existsSync(dirPath)) return null;
+  const out = [];
+  const visit = (cur, prefix) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        visit(full, rel);
+      } else if (ent.isFile() && (!predicate || predicate(rel))) {
+        out.push(rel.toLowerCase());
+      }
+    }
+  };
+  visit(dirPath, '');
+  out.sort();
+  return out.join('\n');
+}
+
+const crypto = require('crypto');
+
+function hashFileContentSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function createBackendGenerationGuard({
+  rootDir = ROOT_DIR,
+  startupVersion = PLUGIN_VERSION,
+  configPath = CONFIG_FILE,
+} = {}) {
+  const resolvedRoot = path.resolve(rootDir);
+  const pkgPath = path.join(resolvedRoot, 'package.json');
+  const pluginPath = path.join(resolvedRoot, 'plugin.json');
+  const startupPkgFingerprint = readManifestRuntimeFingerprint(pkgPath, 'package');
+  const startupPluginFingerprint = readManifestRuntimeFingerprint(pluginPath, 'plugin');
+  const startupFileHashes = new Map();
+  for (const rel of BACKEND_GENERATION_FILES) {
+    const abs = path.join(resolvedRoot, rel);
+    const hash = hashFileContentSafe(abs);
+    if (hash !== null) startupFileHashes.set(rel, hash);
+  }
+  const runtimeDir = path.join(resolvedRoot, 'src', 'runtime');
+  const stylesDir = path.join(resolvedRoot, 'src', 'styles');
+  const studioUiDir = path.join(resolvedRoot, 'sidecars', 'studio', 'ui');
+  const startupRuntimeMembers = listFilesSortedSafe(runtimeDir, (r) => r.toLowerCase().endsWith('.js'));
+  const startupStyleMembers = listFilesSortedSafe(stylesDir, (r) => r.toLowerCase().endsWith('.css'));
+  const startupStudioUiMembers = listFilesSortedSafe(studioUiDir);
+  const knownSrcParts = new Set([
+    ...RUNTIME_PARTS.map((p) => String(p).replace(/\\/g, '/').toLowerCase()),
+    ...STYLE_PARTS.map((p) => String(p).replace(/\\/g, '/').toLowerCase()),
+  ]);
+
+  let drifted = false;
+  let driftReason = '';
+  let detectedVersion = startupVersion;
+
+  function readAnyDiskVersion() {
+    for (const p of [pkgPath, pluginPath]) {
+      try {
+        if (!fs.existsSync(p)) continue;
+        const parsed = parseJsonText(fs.readFileSync(p, 'utf8'));
+        if (typeof parsed?.version === 'string' && parsed.version.trim()) return parsed.version.trim();
+      } catch {}
+    }
+    return startupVersion;
+  }
+
+  function markDrifted(reason) {
+    if (!drifted) {
+      drifted = true;
+      driftReason = reason;
+    }
+    detectedVersion = readAnyDiskVersion();
+    return true;
+  }
+
+  function checkDrift({ changedFilename = '' } = {}) {
+    if (drifted) return true;
+
+    const curPkgFp = readManifestRuntimeFingerprint(pkgPath, 'package');
+    if (curPkgFp !== startupPkgFingerprint) {
+      return markDrifted('manifest_runtime_changed');
+    }
+    const curPluginFp = readManifestRuntimeFingerprint(pluginPath, 'plugin');
+    if (curPluginFp !== startupPluginFingerprint) {
+      return markDrifted('manifest_runtime_changed');
+    }
+
+    const normChanged = String(changedFilename || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (normChanged) {
+      const lower = normChanged.toLowerCase();
+      const srcRel = lower.startsWith('src/') ? lower.slice(4) : lower;
+      if (/^(?:runtime\/[^/]+\.js|styles\/[^/]+\.css)$/.test(srcRel)) {
+        const absPart = path.join(resolvedRoot, 'src', srcRel);
+        if (!knownSrcParts.has(srcRel) || !fs.existsSync(absPart)) {
+          return markDrifted('runtime_manifest_changed');
+        }
+      }
+      const matchedBackend = BACKEND_GENERATION_FILES.find((rel) => {
+        const relLower = rel.toLowerCase();
+        return relLower === lower || relLower === `src/${lower}`;
+      });
+      if (matchedBackend) {
+        const prevHash = startupFileHashes.get(matchedBackend) ?? null;
+        const curHash = hashFileContentSafe(path.join(resolvedRoot, matchedBackend));
+        if (curHash !== prevHash) {
+          return markDrifted('backend_file_changed');
+        }
+      }
+    }
+
+    for (const [rel, prevHash] of startupFileHashes.entries()) {
+      const curHash = hashFileContentSafe(path.join(resolvedRoot, rel));
+      if (curHash !== prevHash) {
+        return markDrifted('backend_file_changed');
+      }
+    }
+
+    // Check newly added backend files that did not exist at startup.
+    for (const rel of BACKEND_GENERATION_FILES) {
+      if (startupFileHashes.has(rel)) continue;
+      if (fs.existsSync(path.join(resolvedRoot, rel))) {
+        return markDrifted('backend_file_changed');
+      }
+    }
+
+    // Check manifest-listed part directory membership (added/removed files in runtime/styles/studio ui).
+    if (startupRuntimeMembers !== null && listFilesSortedSafe(runtimeDir, (r) => r.toLowerCase().endsWith('.js')) !== startupRuntimeMembers) {
+      return markDrifted('runtime_manifest_changed');
+    }
+    if (startupStyleMembers !== null && listFilesSortedSafe(stylesDir, (r) => r.toLowerCase().endsWith('.css')) !== startupStyleMembers) {
+      return markDrifted('runtime_manifest_changed');
+    }
+    if (startupStudioUiMembers !== null && listFilesSortedSafe(studioUiDir) !== startupStudioUiMembers) {
+      return markDrifted('runtime_manifest_changed');
+    }
+
+    return false;
+  }
+
+  function canWriteConfig(targetConfigPath = configPath) {
+    if (checkDrift()) return false;
+    const raw = readRawConfigObject(targetConfigPath);
+    if (isFutureConfigSchema(raw)) {
+      return false;
+    }
+    return true;
+  }
+
+  return {
+    checkDrift,
+    canWriteConfig,
+    isDrifted: () => drifted,
+    getStatus: () => ({
+      drifted,
+      reason: driftReason,
+      startupVersion,
+      detectedVersion,
+    }),
+  };
 }
 
 const LOOPBACK_NO_PROXY_ENTRIES = ['localhost', '127.0.0.1', '::1', '[::1]'];
@@ -1233,12 +1537,12 @@ function readUsageCache(filePath = USAGE_CACHE_FILE) {
   }
 }
 
-function writeFileStrictAtomicSync(filePath, content, options = 'utf8') {
+function writeFileStrictAtomicSync(filePath, content) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
-    fs.writeFileSync(tmpPath, content, options);
+    fs.writeFileSync(tmpPath, content, 'utf8');
     let lastErr = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
@@ -1499,73 +1803,6 @@ async function handleUsageCacheBinding({
   }
   if (!origin.sameWorld() || !homeEnabled()) return;
   await origin.evaluate('window.__agClaudeStudio?.onUsageCacheResult?.(' + JSON.stringify(reply) + ')').catch(() => {});
-}
-
-// Synchronous read/merge/atomic rename serializes the desktop watcher's windows.
-// Never accept a filename, account key or snapshot from the binding payload.
-function accessQuotaCache(filePath, request) {
-  const { principal, mode } = request;
-  if (!filePath || typeof principal !== 'string' || !principal.trim() || principal.length > 512) {
-    return { ok: false };
-  }
-  const key = createHash('sha256').update(principal).digest('hex');
-  const now = Date.now();
-  const entries = new Map();
-  try {
-    const stat = fs.lstatSync(filePath);
-    if (!stat.isFile() || stat.size > 1024 * 1024) return { ok: false };
-    const parsed = parseJsonText(fs.readFileSync(filePath, 'utf8'));
-    if (parsed?.v !== 1) return { ok: false };
-    for (const [id, value] of Object.entries(parsed.snapshots || {})) {
-      if (!/^[a-f0-9]{64}$/.test(id) || value?.v !== 1) continue;
-      const snapshot = usageCore.sanitizeQuotaSnapshot(value, now);
-      if (snapshot && Buffer.byteLength(JSON.stringify(snapshot)) <= 65536) entries.set(id, snapshot);
-    }
-  } catch (err) {
-    if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
-  }
-  const old = entries.get(key);
-  if (mode === 'load') return { ok: true, snapshot: old || null };
-  if (mode === 'clear') {
-    if (!entries.delete(key)) return { ok: true };
-  } else if (mode === 'save') {
-    const next = usageCore.sanitizeQuotaSnapshot(request.snapshot, now);
-    if (!next || Buffer.byteLength(JSON.stringify(next)) > 65536) return { ok: false };
-    // Reject older results and strict subsets. A genuinely new provider
-    // may be the only one in the response for the selected model.
-    if (old && (old.fetchedAt > next.fetchedAt ||
-        (old.dualPools.length > next.dualPools.length && next.dualPools.every(pool => old.dualPools.includes(pool))))) {
-      return { ok: true };
-    }
-    entries.set(key, next);
-  } else return { ok: false };
-  const recent = [...entries].sort((a, b) => b[1].fetchedAt - a[1].fetchedAt).slice(0, 8);
-  writeFileStrictAtomicSync(filePath, JSON.stringify({ v: 1, snapshots: Object.fromEntries(recent) }),
-    { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-  return { ok: true };
-}
-
-async function handleQuotaCacheBinding({
-  msg, session, executionContextId, trustedSource, enabled,
-  config = () => readConfig(), quotaCacheFile = QUOTA_CACHE_FILE,
-}) {
-  const requestId = msg?.requestId;
-  if (msg?.action !== 'quotaCache' || typeof requestId !== 'string' ||
-      !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId) || !enabled()) return;
-  const origin = await captureBindingDocument(session, trustedSource, executionContextId, 'usage');
-  if (!origin?.sameWorld() || !enabled()) return;
-  const res = await origin.evaluate('window.__agClaudeStudio?.getQuotaCacheRequest?.(' + JSON.stringify(requestId) + ')');
-  const request = res?.result?.value;
-  if (!request || !await origin.current() || !enabled()) return;
-  const cfg = config();
-  const allowed = request.mode === 'clear' ? cfg?.quotaAutoWarmup === false
-    : cfg?.usageStatsEnabled === true && cfg.quotaAutoWarmup === true;
-  let reply = { ok: false };
-  if (allowed) {
-    try { reply = accessQuotaCache(quotaCacheFile, request); } catch {}
-  }
-  if (!origin.sameWorld() || !enabled()) return;
-  await origin.evaluate('window.__agClaudeStudio?.onQuotaCacheResult?.(' + JSON.stringify({ requestId, ...reply }) + ')');
 }
 
 class CdpSession {
@@ -3437,10 +3674,14 @@ module.exports = {
   isAllFeaturesDisabled,
   sanitizeConfig,
   isThoughtTranslateAllowed,
+  isFutureConfigSchema,
+  readRawConfigObject,
   upgradePersistedConfig,
   ensureMigratedPluginConfig,
   readConfig,
   updateConfigSetting,
+  resetConfigFile,
+  createBackendGenerationGuard,
   resolvePortCandidates,
   readActivePorts,
   readPort,
@@ -3455,7 +3696,6 @@ module.exports = {
   resolveHostConversationsDir,
   listLocalConversationFiles,
   handleUsageCacheBinding,
-  handleQuotaCacheBinding,
   isInjectableTarget,
   listPages,
   detectAntigravityProcess,

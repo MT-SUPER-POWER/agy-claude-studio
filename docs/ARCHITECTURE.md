@@ -10,9 +10,9 @@
 
 Claude Studio 采用**零构建、零外部 npm 运行时依赖**架构（Node.js `>= 22`），核心分为四条协作链路：
 
-1. **宿主守护与 CDP 注入链路**：Antigravity 原生 MCP 宿主（`plugin/mcp-host.js`）维持单实例守护，由 `src/cdp.js` 按清单实时拼接渲染层 JS / CSS 并通过本地 CDP 注入 Antigravity 渲染进程。
-2. **Sidecar 三栏控制室链路**：`sidecars/studio/main.mjs` 注册 HTTP API 并通过 `sidecars/studio/server/html-bundle.mjs` 将 `ui/` 碎片动态拼接为单次响应 HTML 提供给 `sidecar_sdk`。首帧只注入经过白名单验证的配色名和系统明暗跟随标志，原生主题由窗口桥接同步；对话检查器绑定可确认的前台会话，不以后台运行状态代替选择。配置变更写入 `plugin_data` 后经 `cdp-bridge.mjs` 触发渲染进程热刷新。
-3. **升级兼容过渡链路**：已运行中的旧版 `main.mjs` 在插件热更新后、宿主重启前仍直接读取 `sidecars/studio/index.html`，该文件作为零 JS 静态双语重启过渡页兜底，重启后由新版 `main.mjs` 恢复完整控制室。
+1. **宿主守护与 CDP 注入链路**：Antigravity 原生 MCP 宿主（`plugin/mcp-host.js`）维持单实例守护，由 `src/cdp.js` 按清单实时拼接渲染层 JS / CSS 并通过本地 CDP 注入 Antigravity 渲染进程。守护进程按进程生命周期固定后端模块并经代际漂移守卫检测磁盘版本或后端文件变更，检测到跨代升级后冻结旧守护的配置写入与自动重注入，避免覆盖新版子进程注入结果；同时在 `src/cdp.js` 保留未知配置键并拒绝写入高于当前 `configSchemaVersion` 的配置。
+2. **Sidecar 三栏控制室链路**：`sidecars/studio/main.mjs` 注册 HTTP API，在进程启动时通过 `sidecars/studio/server/html-bundle.mjs` 预构建基础 HTML 快照（保留 `data-initial-palette="host"` 占位，每次请求仅替换白名单配色；开发模式可通过 `AGY_STUDIO_DEV_RELOAD=1` 启用已有分片实时刷新），并通过 `sidecars/studio/server/shared.mjs` 固定单代后端模块引用。首帧只注入经过白名单验证的配色名和系统明暗跟随标志，原生主题由窗口桥接同步；对话检查器绑定可确认的前台会话，不以后台运行状态代替选择。配置变更写入 `plugin_data` 后经 `cdp-bridge.mjs` 触发渲染进程热刷新。
+3. **升级状态机与过渡链路**：`sidecars/studio/server/upgrade-state.mjs` 维护进程级升级状态机（`ready` → `updating` → `restart_required`），在后端文件落盘后、等待子进程重注入前即进入 `restart_required` 并对写盘、重置、重注入、同步及重复升级接口统一返回机器可读错误码；待重启状态下 `GET /` 直接返回启动时快照的零 JS 静态双语过渡页 `sidecars/studio/index.html`（不触碰新版磁盘分片或配置迁移），已打开页面展示持续待重启横幅与一键重启入口；兼容的纯 UI 更新仅在候选快照完整校验通过后原子切换内存快照。
 4. **外围扩展链路**：Stop Hook 手机推送与自动整理（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与桌面图形安装器（`installer/`：Windows C# 5 与 macOS Swift + AppKit）。
 
 ```mermaid
@@ -25,7 +25,6 @@ flowchart TD
 
     subgraph Data["本地私有数据 (plugin_data, 不入库)"]
         Config["config.json / notify.json / scripts.json / smart-rename.json"]
-        QuotaCache["quota-cache.json · 按账号隔离的双窗快照"]
     end
 
     subgraph Daemon["守护与零构建装配层"]
@@ -61,13 +60,11 @@ flowchart TD
 
     MCP --> Watcher --> CDP
     Config <--> CDP
-    QuotaCache <--> CDP
     Config <--> Server
     Cores --> CDP
     RT --> CDP
     CSS --> CDP
     CDP -- "CDP 注入 JS/CSS & 热刷新" --> Renderer
-    Renderer -- "配额快照请求 ID，校验主文档后取数" --> CDP
 
     Main --> Server
     Server --> Bundle
@@ -101,9 +98,7 @@ flowchart TD
 
 ### 配额 HUD 与主题
 
-输入区先读宿主 `modelQuotaApi` 和 `userStatus`。开启 `quotaAutoWarmup` 后，主输入区按当前模型检查五小时和周额度。缺少有效双窗或账号额度发生变化时，先复用原生指示器，再尝试输入区 React Context 中的 `core.cloudCodeService` 和兼容的选择器客户端。服务尚未挂载时等下一次输入区同步，只有实际查询失败才累计退避。切换账号、关闭功能或卸载会取消等待并丢弃迟到的结果。
-
-两个 Node watcher 都通过 `quotaCache` 接收请求 ID，校验主文档、执行上下文与配置后才读写私有数据目录。快照按账号标识摘要分组，最多保留 8 个账号，最长有效期为 6 小时，遇到更早的额度重置点即失效。只保存额度和判断变化所需的字段。没有可写的私有目录或 watcher 时，降级到当前来源的 `localStorage`。这个流程独立于首页用量统计。
+输入区与首页共享 `src/usage-core.js` 的统一配额快照引擎：被动读取宿主 `modelQuotaApi` 与 `userStatus`，按 SHA-256 脱敏账号与配额池标识在同源 `localStorage` 中隔离保存最近 8 个账号快照（无 PII，30 分钟快照 TTL 且按各窗口 `resetTime` 统一过期），并在显式手动刷新时复用原生 View Usage 查询，零自动配额 RPC。
 
 主题选择保留原有 `palette` 值。控制室把「外观」的跟随系统、浅色、深色三项映射到 `palette` 和 `paletteFollowSystem`，一次提交变更的字段。开启 `paletteFollowSystem` 时，主窗口优先读取 Antigravity 当前明暗（无宿主信号时回退系统 `prefers-color-scheme`）并将宿主明暗提示桥接至控制室，不回写固定配色；控制室首帧只接收允许的配色名和跟随标记。选择浅色或深色则独立覆盖。原生模式继续由 Antigravity 提供配色。
 
@@ -150,7 +145,7 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 | 思考链 AI 翻译 | `runtime/thought-translation.js`, `ai-translate-core.js` | `styles/thought-translation.css` | `integrations.mjs` | `ui/styles/translation.css`, `ui/scripts/translation.js` |
 | 额度感知与自动重试 / 流式步骤 / 对话分叉 | `runtime/quota-retry.js`, `quota-retry-core.js`, `runtime/stream-steps.js`, `stream-steps-core.js`, `fork-core.js` | `styles/quota.css`, `styles/stream-steps-and-fork.css` | `live-tasks.mjs` | `ui/styles/activity.css`, `ui/scripts/live-tasks.js` |
 | 文件、图片、插件及文件树右键菜单 / 本地脚本输出 / 手机推送 | `runtime/chat-actions.js`, `runtime/script-output.js`, `scripts-core.js`, `notify-core.js` | `styles/chat-tools.css` | `file-menu.mjs`, `integrations.mjs`, `cdp-bridge.mjs` | `ui/styles/tasks-and-scripts.css`, `ui/scripts/scripts.js`, `ui/scripts/notifications.js` |
-| Studio 设置表单 / 在线自更新 / 宿主重拉 | `cdp.js`, `watcher-core.js`, `lifecycle.js` | — | `updater.mjs`, `host-services.mjs`, `html-bundle.mjs`, `shared.mjs` | `ui/styles/settings-controls.css`, `ui/styles/settings-layout.css`, `ui/styles/responsive.css`, `ui/scripts/settings-state.js`, `ui/scripts/settings-form.js`, `ui/scripts/actions.js`, `ui/scripts/update-and-chrome.js` |
+| Studio 设置表单 / 在线自更新 / 宿主重拉 | `cdp.js`, `watcher-core.js`, `lifecycle.js` | — | `updater.mjs`, `upgrade-state.mjs`, `host-services.mjs`, `html-bundle.mjs`, `shared.mjs` | `ui/styles/settings-controls.css`, `ui/styles/settings-layout.css`, `ui/styles/responsive.css`, `ui/scripts/settings-state.js`, `ui/scripts/settings-form.js`, `ui/scripts/actions.js`, `ui/scripts/update-and-chrome.js` |
 
 ---
 
@@ -172,7 +167,7 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 - `src/i18n-sync.js` — 远端语言包与 `i18n-compat.json` 保护名单同步。
 - `src/ai-translate-core.js` — 思考链 AI 翻译请求构造、服务商配置与敏感凭据脱敏。
 - `src/sidecar-core.js` — Sidecar 面板协作、三栏 Dock 状态辅助计算。
-- `src/usage-core.js` — 首页用量、上下文 Token 与配额解析，双窗覆盖、过期与快照字段校验。
+- `src/usage-core.js` — 首页用量看板、上下文 Token 数据解析与统一配额快照引擎（SHA-256 账号/配额池脱敏隔离、30 分钟快照 TTL 与窗口 `resetTime` 统一过期、按池与窗口时间戳合并、跨周期增量过滤及无 PII `localStorage` 持久化）。
 - `src/ripple-core.js` — 首页字符波纹海网格与动画计算。
 - `src/mascot-core.js` — 像素小螃蟹 Clawd 情绪与交互状态机。
 - `src/crab-assets.js` — Clawd 像素帧与内嵌 SVG 资源。
@@ -193,9 +188,9 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 
 - `src/runtime/theme.js` — 主题调色板、可选系统明暗监听、宿主亮暗态同步与主题变量绑定。
 - `src/runtime/host-and-home.js` — 宿主顶栏/壳层适配、首页用量看板与字符波纹海挂载。
-- `src/runtime/composer-hud.js` — 输入区用量双环 HUD 与快捷操作胶囊，按模型和账号管理配额预热、主动刷新与快照恢复。关闭自动预热后仅被动读取或由用户显式触发原生查询。
+- `src/runtime/composer-hud.js` — 输入区上下文用量双环 HUD 与快捷操作胶囊。仅显式刷新时点击当前输入框的宿主指示器；统一承接原生 View Usage 被动读取、手动刷新与跨重启脱敏快照恢复（与 180 秒手动冷却解耦），切换账号或匿名会话时隔离并暂禁旧 `modelQuotaApi` 缓存、中止在途手动刷新，零自动配额 RPC。
 - `src/runtime/context-inspector.js` — 对话上下文检查器浮层与 `/compact` / `/btw` 交互协同。
-- `src/runtime/mascot-and-badges.js` — 像素小螃蟹 Clawd 渲染、协作模式徽章与对话装饰。
+- `src/runtime/mascot-and-badges.js` — 像素小螃蟹 Clawd 渲染、协作模式徽章与对话装饰。轮次上下文热力条只使用 `usage-core.js` 从本轮同模型调用或关联步骤提取的 `turnDetails[].ctxMax`，子会话使用对应 Fiber 步骤的窗口与对齐的上下文口径；缺失时隐藏热力线并清除旧提示，不套用当前会话或父会话上限。
 - `src/runtime/effort.js` — 思考强度滑块与宿主原生选项同步；通过 `resolveModelEffortContext()` 导出真实多档位/可提交判定与稳定 `contextKey`，供行内徽章与停靠胶囊共享并维护弹窗生命周期。
 - `src/runtime/periodic-selector.js` — 元素周期表模型选择器弹窗、编排模式快捷开关/紧凑轨道图标（`syncOrchCompact`），以及停靠推理胶囊（`syncEffortSwitch`，按 `hasRealVariants && canCommitSelection` 守卫并同步隐藏原生档位后缀）。
 - `src/runtime/caret-and-footer.js` — 丝滑打字光标、输入框底部信息栏与快捷预设。
@@ -232,14 +227,15 @@ Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`�
 
 ### 3.5 Sidecar 控制室后端 (`sidecars/studio/main.mjs` + `sidecars/studio/server/*.mjs`)
 
-- `sidecars/studio/main.mjs` — `SidecarApp` 启动入口、POST API 路由注册与公共导出汇总。
-- `sidecars/studio/server/shared.mjs` — 公共路径常量、配置/注入辅助与跨模块共享封装。
-- `sidecars/studio/server/html-bundle.mjs` — `STUDIO_TEMPLATE_PATH` / `STUDIO_STYLE_PARTS` / `STUDIO_SCRIPT_PARTS` 清单与单次偏移替换拼装器 `readStudioHtml()`。
-- `sidecars/studio/server/studio-status.mjs` — 控制室状态汇总、配置热保存/重置与宿主重启接口。
+- `sidecars/studio/main.mjs` — `SidecarApp` 启动入口、启动快照与升级状态机编排、POST API 路由守卫注册与公共导出汇总。
+- `sidecars/studio/server/shared.mjs` — 公共路径常量与进程级固定后端模块引用封装。
+- `sidecars/studio/server/html-bundle.mjs` — `STUDIO_TEMPLATE_PATH` / `STUDIO_STYLE_PARTS` / `STUDIO_SCRIPT_PARTS` 清单、启动基础快照、白名单配色渲染、原子候选切换与 `readStudioHtml()`。
+- `sidecars/studio/server/upgrade-state.mjs` — 进程级升级生命周期状态机（`ready` / `updating` / `restart_required`）与写操作路由守卫。
+- `sidecars/studio/server/studio-status.mjs` — 控制室状态汇总（待重启精简态）、配置热保存/重置守卫与宿主重启接口。
 - `sidecars/studio/server/cdp-bridge.mjs` — 控制室经 CDP 调用宿主窗口（打开用量面板、发送脚本输出、侧边提问）。
 - 「收集未翻译 UI」只在用户点击后发起同源鉴权请求。检查器仅从可确认的宿主界面区域提取合规内容，先排除正文、工作区和第三方保护区，再返回去重后的本地结果；复制和导出不自动上传。
 - `sidecars/studio/server/host-services.mjs` — 宿主服务、调试端口与代理环境状态探测。
-- `sidecars/studio/server/updater.mjs` — 检查 GitHub Release、执行在线自更新与 `requiresBackendRestart` 判定。
+- `sidecars/studio/server/updater.mjs` — 检查 GitHub Release、执行 Git/ZIP 统一分类在线自更新、回滚完整性判定与 `requiresBackendRestart`。
 - `sidecars/studio/server/sync-apis.mjs` — 词库包同步/重置、翻译保护名单同步与元素周期表更新 API。
 - `sidecars/studio/server/integrations.mjs` — 脚本工具箱 CRUD/执行、手机推送与思考链 AI 翻译配置及测试 API。
 - `sidecars/studio/server/live-tasks.mjs` — 当前会话与后台活跃任务聚合 API。会话列表与 Language Server 轨迹摘要合并，列表不可用时由摘要继续提供任务和子代理，两路 RPC 均不可用时回退到 CDP。各来源统一过滤可确认的内部重命名会话。

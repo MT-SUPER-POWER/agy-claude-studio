@@ -545,7 +545,7 @@
     closeDetachedHudOverlays, closeEffortPopover, refreshOpenEffortPopover,
     positionEffortPopover, openEffortPopover, closePeriodicSelector,
     refreshOpenPeriodicSelector, isModelButtonLocked, openPeriodicSelector,
-    syncOrchestratorMenuIcons, clearOrchMenuIcons,
+    syncOrchestratorMenuIcons, clearOrchMenuIcons, clearAllOrchTriggers,
     teardownSmoothCarets, queueSmoothCaret, cleanupUsageMonitorFooterSplit,
     openRightSidecarPane, openStudioPane, pinnedDock, detachAllThemeSyncIframes,
     detachAllConvoSyncIframes, teardownPinnedStudioDock, syncAllStudioIframesHostFocus,
@@ -1445,7 +1445,7 @@
     if (m.type === 'attributes' && m.target !== document.body && m.target !== document.documentElement) {
       if (m.attributeName === 'aria-expanded' && cfg.smartRenameMenu !== false &&
           targetEl?.getAttribute?.('data-testid') === 'conversation-kebab') return false;
-      if ((m.attributeName === 'aria-expanded' || m.attributeName === 'data-state') &&
+      if (m.attributeName === 'aria-expanded' &&
           cfg.composerRestyle !== false && cfg.orchestratorSwitch !== false && cfg.orchestratorCompactIcon === true &&
           targetEl?.getAttribute?.('data-testid') === 'model-selector-trigger') return false;
       if (m.attributeName === 'aria-expanded' && cfg.stepTimelineStyle !== 'off' &&
@@ -1668,6 +1668,7 @@
     runtime.syncSystemPaletteListener();
     runtime.teardownWindowUnreadBadge();
     clearOrchMenuIcons?.();
+    clearAllOrchTriggers?.();
     for (const finish of snapshotWaiters) finish();
     for (const clear of clockCleanups) clear();
     cancelScheduledSync();
@@ -1707,10 +1708,11 @@
     cancelSideQuestionRestore();
     teardownQuotaAutoRetry();
     clearQuotaFeedback();
-    runtime.resetQuotaWarmupState?.();
+    runtime.cancelNativeQuotaRefresh?.();
     runtime.cachedQuotaData = null;
     runtime.quotaFetchPromise = null;
     runtime.lastManualQuotaRefreshAt = 0;
+    runtime.resetQuotaSnapshotState?.();
     runtime.manualQuotaSnapshot = null;
     runtime.quotaCacheSource = 'none';
     runtime.quotaCacheUpdatedAt = 0;
@@ -1924,12 +1926,6 @@
     onUsageCacheResult(result) {
       runtime.onUsageCacheResult?.(result);
     },
-    getQuotaCacheRequest(requestId) {
-      return runtime.getQuotaCacheRequest(requestId);
-    },
-    onQuotaCacheResult(result) {
-      runtime.onQuotaCacheResult(result);
-    },
     onAiTranslateResult(res) {
       if (runtime.destroyed) return;
       const requestId = String(res?.requestId || '');
@@ -2040,7 +2036,7 @@
         hasContextPopover: Boolean(runtime.openPopover && runtime.openPopover.isConnected),
         hasPeriodicSelector: Boolean(runtime.openPsDrawer && runtime.openPsDrawer.isConnected),
         quotaSource: runtime.quotaCacheSource,
-        quotaSnapshotOrigin: runtime.manualQuotaSnapshot?.origin || null,
+        quotaUpdatedAt: runtime.quotaCacheUpdatedAt,
         quotaManualCooldownMs: getQuotaManualCooldown().remainingMs,
       };
     },
@@ -2050,10 +2046,7 @@
     const previous = cfg;
     cfg = next;
     if (cfg.homeLayout !== 'studio') runtime.cancelHomeUsageWork?.();
-    if (cfg.usageStatsEnabled === false && previous.usageStatsEnabled !== false) runtime.resetQuotaWarmupState();
-    if (cfg.quotaAutoWarmup === false && previous.quotaAutoWarmup !== false) {
-      runtime.resetQuotaWarmupState?.({ clearPersisted: true });
-    }
+    if (cfg.usageStatsEnabled === false) runtime.cancelNativeQuotaRefresh();
     refreshFileMenus(previous);
     reconcileToolbarPluginIcons(cfg.pinnedPluginIcons);
     if (!lifecycleStarted) return;

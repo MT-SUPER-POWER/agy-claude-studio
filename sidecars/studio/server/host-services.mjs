@@ -26,7 +26,7 @@ function createHostReadCache(limit) {
     }
     const key = JSON.stringify([addr, csrf, request]);
     const old = cache.get(key);
-    if (old?.version === version && (old.pending || (!fresh && Date.now() < old.expiresAt))) {
+    if (!fresh && old?.version === version && (old.pending || Date.now() < old.expiresAt)) {
       cache.delete(key);
       cache.set(key, old);
       return old.pending || old.value;
@@ -105,7 +105,10 @@ async function callHost(service, method, body, {
         body: payload,
         signal: ctrl?.signal,
       });
-      if (!res.ok) return { ok: false, reason: `http_${res.status}` };
+      if (!res.ok) {
+        res.body?.cancel?.().catch(() => {});
+        return { ok: false, reason: `http_${res.status}` };
+      }
       return { ok: true, data: await res.json() };
     } catch (err) {
       return { ok: false, reason: err?.name === 'AbortError' ? 'timeout' : err?.message || 'fetch_failed' };
@@ -139,9 +142,10 @@ async function callHost(service, method, body, {
     }
     return result;
   } : request;
-  if (fresh || (!summaries && !list)) return load();
+  if (!summaries && !list) return load();
   return readIndex({ env, fetchFn }, [service, method, payload], {
     ttlMs: INDEX_TTL_MS,
+    fresh,
     usable: ({ ok, data }) => {
       if (list) return ok && Array.isArray(data?.conversations) && data.conversations.length > 0;
       const index = data?.trajectorySummaries;

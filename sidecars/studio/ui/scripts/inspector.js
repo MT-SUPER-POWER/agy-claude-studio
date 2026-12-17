@@ -85,7 +85,7 @@
         sideQuestions: [],
       };
       renderLiveTasksCard();
-      refreshChatData();
+      refreshChatData({ fresh: true });
     });
 
     let inspectorState = null;
@@ -1062,6 +1062,23 @@
       });
     }
 
+    function hasActiveSideQuestions(state) {
+      return Array.isArray(state?.sideQuestions) && state.sideQuestions.length > 0;
+    }
+
+    function hasDisplayedSubagents(state) {
+      const recent = Array.isArray(state?.recent) ? state.recent : [];
+      if (!recent.length) return false;
+      const preferred =
+        !isConversationUnbound && activeConversationId
+          ? recent.find((item) => item && item.id === activeConversationId) || recent[0]
+          : recent[0];
+      return Boolean(
+        preferred &&
+        (Number(preferred.subagentCount || 0) > 0 || (Array.isArray(preferred.subagents) && preferred.subagents.length > 0))
+      );
+    }
+
     function scheduleInspectorPoll() {
       clearTimeout(inspectorPollTimer);
       inspectorPollTimer = null;
@@ -1097,6 +1114,9 @@
       const runningList = Array.isArray(liveTasksState.running) ? liveTasksState.running : [];
       const running = runningList.length > 0;
       const waitingTtft = isWaitingFirstToken(runningList);
+      const watchingSideQuestions = hasActiveSideQuestions(liveTasksState);
+      const watchingSubagents = !running && hasDisplayedSubagents(liveTasksState);
+      const watchingDeletionsFocused = chatFrameFocused && (watchingSideQuestions || watchingSubagents);
       const overrideDelay = Number(opts?.liveDelayMs || 0);
       const isUrgentOverride = overrideDelay > 0;
       const delay = isUrgentOverride
@@ -1104,9 +1124,11 @@
         : waitingTtft
         ? (chatFrameFocused ? 1500 : 4000)
         : running
-        ? (chatFrameFocused ? 2500 : 8000)
+        ? (chatFrameFocused ? (watchingSideQuestions ? 2000 : 2500) : 8000)
+        : watchingDeletionsFocused
+        ? 2000
         : (chatFrameFocused ? 20000 : 60000);
-      const nextFresh = Boolean(opts?.liveFresh || waitingTtft);
+      const nextFresh = Boolean(opts?.liveFresh || waitingTtft || watchingDeletionsFocused);
       const now = Date.now();
       const nextTargetAt = now + delay;
       const preserveUrgentPending = Boolean(
@@ -1179,9 +1201,24 @@
         scheduleChatPoll({ rescheduleInspector: true });
       });
     }
+    let lastSameFocusLiveRefreshAt = 0;
     window.addEventListener('focus', () => {
       if (activeTab === 'settings') refreshRenameSettings();
-      if (chatFrameFocused) return;
+      if (chatFrameFocused) {
+        // When clicking back into the embedded sidecar from the host window, OS-level
+        // focus stayed true so ag-cs:host-focus did not fire, yet host side questions
+        // or sub-conversations may have been deleted while interacting with the main pane.
+        const now = Date.now();
+        if (
+          isChatVisible() &&
+          (hasActiveSideQuestions(liveTasksState) || hasDisplayedSubagents(liveTasksState)) &&
+          now - lastSameFocusLiveRefreshAt >= 500
+        ) {
+          lastSameFocusLiveRefreshAt = now;
+          void loadLiveTasks({ fresh: true });
+        }
+        return;
+      }
       chatFrameFocused = true;
       refreshChatData({ fresh: true });
     });

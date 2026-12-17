@@ -6,7 +6,6 @@ import {
   lifecycle,
   notifyCore,
   i18nSync,
-  refreshConfigModulesIfChanged,
   PLUGIN_ROOT_DIR,
   resolveNotifyDir,
   updateConfigSetting,
@@ -91,9 +90,42 @@ function resolveHostPortFilter(lifecycleApi = lifecycle) {
   }
 }
 
-async function getStudioStatus({ cdpClient = cdp, lifecycleApi = lifecycle } = {}) {
-  if (cdpClient === cdp) {
-    refreshConfigModulesIfChanged();
+function getLightweightUpgradeStatus(upgradeState) {
+  const hostInfo = lifecycle.resolveDesktopHostExecutable();
+  const canRelaunch = Boolean(hostInfo.found || process.platform === 'win32' || process.platform === 'darwin');
+  const runningVersion = upgradeState?.runningVersion || cdp.PLUGIN_VERSION;
+  const installedVersion = upgradeState?.installedVersion || runningVersion;
+  return {
+    ok: true,
+    version: runningVersion,
+    installedVersion,
+    upgradeState,
+    watcher: {
+      alive: false,
+      pid: null,
+    },
+    update: {
+      isGitRepo: false,
+      gitClean: false,
+      updateMode: upgradeState?.phase === 'restart_required' ? 'restart_required' : 'updating',
+      canAutoUpdate: false,
+      releaseUrl: LATEST_RELEASE_WEB_URL,
+    },
+    cdp: {
+      port: null,
+      candidatePorts: [],
+      pageCount: 0,
+      windowCount: 0,
+      needsCdpRestart: false,
+      canRelaunch,
+      pages: [],
+    },
+  };
+}
+
+async function getStudioStatus({ upgradeState = null, cdpClient = cdp, lifecycleApi = lifecycle } = {}) {
+  if (upgradeState && (upgradeState.phase === 'restart_required' || upgradeState.phase === 'updating')) {
+    return getLightweightUpgradeStatus(upgradeState);
   }
   const config = cdpClient.readConfig();
   const portFilter = resolveHostPortFilter(lifecycleApi);
@@ -140,6 +172,8 @@ async function getStudioStatus({ cdpClient = cdp, lifecycleApi = lifecycle } = {
   return {
     ok: true,
     version: cdpClient.PLUGIN_VERSION,
+    installedVersion: upgradeState?.installedVersion || cdpClient.PLUGIN_VERSION,
+    ...(upgradeState ? { upgradeState } : {}),
     config,
     defaults: cdpClient.DEFAULT_CONFIG,
     watcher: {
@@ -183,8 +217,14 @@ async function getStudioStatus({ cdpClient = cdp, lifecycleApi = lifecycle } = {
   };
 }
 
-async function relaunchDesktopHost() {
+async function relaunchDesktopHost({ canLaunch = null } = {}) {
+  if (typeof canLaunch === 'function' && !canLaunch()) {
+    return { ok: false, error: 'update_in_progress', reason: 'update_in_progress', status: 409 };
+  }
   await lifecycle.ensureDesktopRemoteDebuggingLaunchers({ enabled: true }).catch(() => null);
+  if (typeof canLaunch === 'function' && !canLaunch()) {
+    return { ok: false, error: 'update_in_progress', reason: 'update_in_progress', status: 409 };
+  }
   launcherDiagCache = { at: 0, value: null };
   const hostCtx = typeof lifecycle.detectCurrentHostContext === 'function'
     ? lifecycle.detectCurrentHostContext()
@@ -198,18 +238,36 @@ async function relaunchDesktopHost() {
   });
 }
 
-async function applyConfigUpdate(data) {
-  refreshConfigModulesIfChanged();
+async function applyConfigUpdate(data, { canCommit = null, getGuardError = null, configPath = cdp.CONFIG_FILE } = {}) {
+  const preGuard = typeof getGuardError === 'function' ? getGuardError() : null;
+  if (preGuard) return preGuard;
+  if (typeof canCommit === 'function' && !canCommit()) {
+    return { ok: false, error: 'restart_required', reason: 'restart_required', applied: [], rejected: [] };
+  }
   const updates = data && typeof data.updates === 'object' && data.updates !== null
     ? data.updates
     : data && typeof data.key === 'string'
     ? { [data.key]: data.value }
     : {};
 
+  const rawExisting = cdp.readRawConfigObject(configPath);
+  if (cdp.isFutureConfigSchema(rawExisting)) {
+    return {
+      ok: false,
+      error: 'future_config_schema',
+      reason: 'future_config_schema',
+      applied: [],
+      rejected: Object.keys(updates),
+    };
+  }
+
   const applied = [];
   const rejected = [];
   for (const [k, v] of Object.entries(updates)) {
-    if (updateConfigSetting(k, v)) {
+    if (typeof canCommit === 'function' && !canCommit()) {
+      return { ok: false, error: 'restart_required', reason: 'restart_required', applied, rejected };
+    }
+    if (updateConfigSetting(k, v, configPath)) {
       applied.push(k);
     } else {
       rejected.push(k);
@@ -218,13 +276,12 @@ async function applyConfigUpdate(data) {
 
   const watcherLock = lifecycle.readWatcherLockInfo(cdp.PID_FILE, cdp.LOCK_FILE);
   const watcherAlive = Boolean(watcherLock && watcherLock.alive);
-  const watcherPid = watcherAlive ? watcherLock.pid : null;
   if (applied.includes('receivePrerelease')) {
     clearUpdateCheckCache();
   }
-  if (applied.length > 0 && !watcherAlive) {
+  if (applied.length > 0 && !watcherAlive && (typeof canCommit !== 'function' || canCommit())) {
     try {
-      await injectOnce({ log: () => {} });
+      await injectOnce({ log: () => {}, canCommit });
     } catch {}
   }
 
@@ -232,22 +289,29 @@ async function applyConfigUpdate(data) {
     ok: rejected.length === 0,
     applied,
     rejected,
-    config: cdp.readConfig(),
+    config: cdp.readConfig(configPath),
   };
 }
 
-async function resetStudioConfig() {
-  refreshConfigModulesIfChanged();
+async function resetStudioConfig({ canCommit = null, getGuardError = null, configPath = cdp.CONFIG_FILE } = {}) {
+  const preGuard = typeof getGuardError === 'function' ? getGuardError() : null;
+  if (preGuard) return preGuard;
+  if (typeof canCommit === 'function' && !canCommit()) {
+    return { ok: false, error: 'restart_required', reason: 'restart_required' };
+  }
   // Reset only the settings document. Scripts, credentials and operation state share this directory.
-  cdp.atomicWriteFileSync(cdp.CONFIG_FILE, JSON.stringify(cdp.DEFAULT_CONFIG, null, 2) + '\n');
+  const resetRes = cdp.resetConfigFile(configPath);
+  if (!resetRes.ok) {
+    return { ok: false, error: resetRes.reason || 'future_config_schema', reason: resetRes.reason || 'future_config_schema' };
+  }
   clearUpdateCheckCache();
   const watcherLock = lifecycle.readWatcherLockInfo(cdp.PID_FILE, cdp.LOCK_FILE);
-  if (!watcherLock || !watcherLock.alive) {
+  if ((!watcherLock || !watcherLock.alive) && (typeof canCommit !== 'function' || canCommit())) {
     try {
-      await injectOnce({ log: () => {} });
+      await injectOnce({ log: () => {}, canCommit });
     } catch {}
   }
-  return { ok: true, config: cdp.readConfig() };
+  return { ok: true, config: resetRes.config };
 }
 
 export {

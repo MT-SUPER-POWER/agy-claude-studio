@@ -272,6 +272,7 @@
           : null;
         row.appendChild(buildSwitchControl(key, isSwitchChecked(key, cfg, statsOn), dimmed, {
           small: smallSwitch,
+          ariaLabel: labelText,
           onChange: customOnChange,
         }));
       } else {
@@ -1248,7 +1249,6 @@
             consumedKeys.add('ringMode');
             consumedKeys.add('quotaCycleMode');
             consumedKeys.add('quotaRingStyle');
-            consumedKeys.add('quotaAutoWarmup');
             consumedKeys.add('nativeContextRing');
             consumedKeys.add('ringOrder');
             const mainRow = buildStandardRow('inlineStats', cfg, t, statsOn);
@@ -1288,10 +1288,6 @@
                 if (!isRowCollapsedByParent('quotaRingStyle', cfg)) {
                   const styleRow = buildStandardRow('quotaRingStyle', cfg, t, statsOn, { attached: true, segmented: true });
                   if (styleRow) drawer.appendChild(styleRow);
-                }
-                if (!isRowCollapsedByParent('quotaAutoWarmup', cfg)) {
-                  const warmupRow = buildStandardRow('quotaAutoWarmup', cfg, t, statsOn, { attached: true, smallSwitch: true });
-                  if (warmupRow) drawer.appendChild(warmupRow);
                 }
                 if (!isRowCollapsedByParent('nativeContextRing', cfg)) {
                   const nativeRow = buildStandardRow('nativeContextRing', cfg, t, statsOn, { attached: true, smallSwitch: true });

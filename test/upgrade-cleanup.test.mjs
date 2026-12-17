@@ -38,8 +38,8 @@ node inject.js
 `;
 
 function writeLayout(root) {
-  fs.mkdirSync(path.join(root, 'src'), { recursive: true });
-  for (const file of ['cdp.js', 'inject.js', 'ui-runtime.js', 'style.css', 'lifecycle.js']) {
+  fs.mkdirSync(path.join(root, 'src', 'runtime'), { recursive: true });
+  for (const file of ['cdp.js', 'inject.js', 'ui-runtime.js', 'style.css', 'lifecycle.js', 'runtime/theme.js']) {
     fs.writeFileSync(path.join(root, 'src', file), '/* new layout */\n');
   }
 }
@@ -273,7 +273,7 @@ test('v2.2.3 overlay, restart cleanup and next archive update use the installed 
     assert.deepEqual(JSON.parse(restart).removed, ['inject.sh']);
     assert.equal(fs.existsSync(markerPath), false);
     fs.writeFileSync(path.join(releaseSrc, 'package.json'), JSON.stringify({ version: '2.2.5' }));
-    fs.writeFileSync(path.join(releaseSrc, 'src', 'ui-runtime.js'), '// ui-only update v2.2.5\n', 'utf8');
+    fs.writeFileSync(path.join(releaseSrc, 'src', 'runtime', 'theme.js'), '// ui-only update v2.2.5\n', 'utf8');
     const tarFile = path.join(tmpDir, 'v2.2.5.tar.gz');
     execFileSync('tar', ['-czf', tarFile, '-C', tmpDir, 'agy-claude-studio-2.2.4']);
     const tarBuf = fs.readFileSync(tarFile);
@@ -381,11 +381,11 @@ function makeStreamingResponse(buf, { chunkSize = 256, delayMs = 0, stallAfterCh
 function makePluginFixture(tmpDir, version = '2.6.0') {
   const pluginDir = path.join(tmpDir, 'installed-plugin');
   const pluginDataDir = path.join(pluginDir, 'plugin_data');
-  fs.mkdirSync(path.join(pluginDir, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(pluginDir, 'src', 'runtime'), { recursive: true });
   fs.mkdirSync(pluginDataDir, { recursive: true });
   fs.writeFileSync(path.join(pluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-claude-studio', version }), 'utf8');
   fs.writeFileSync(path.join(pluginDir, 'package.json'), JSON.stringify({ name: 'agy-claude-studio', version }), 'utf8');
-  fs.writeFileSync(path.join(pluginDir, 'src', 'ui-runtime.js'), `// ui v${version}\n`, 'utf8');
+  fs.writeFileSync(path.join(pluginDir, 'src', 'runtime', 'theme.js'), `// ui v${version}\n`, 'utf8');
   fs.writeFileSync(path.join(pluginDataDir, 'config.json'), JSON.stringify({ palette: 'obsidian' }), 'utf8');
   return { pluginDir, pluginDataDir };
 }
@@ -394,7 +394,7 @@ function makePluginZipBuffer(version = '2.7.0') {
   return buildZip([
     { name: 'agy-claude-studio/plugin.json', data: JSON.stringify({ name: 'agy-claude-studio', version }) },
     { name: 'agy-claude-studio/package.json', data: JSON.stringify({ name: 'agy-claude-studio', version }) },
-    { name: 'agy-claude-studio/src/ui-runtime.js', data: `// ui v${version}\n` },
+    { name: 'agy-claude-studio/src/runtime/theme.js', data: `// ui v${version}\n` },
     { name: 'agy-claude-studio/plugin_data/config.json', data: JSON.stringify({ palette: 'clobbered' }) },
   ]);
 }
@@ -447,7 +447,7 @@ test('Issue #49: archive self-update prefers slim Release plugin ZIP with SHA256
       'https://github.com/eosglyph/agy-claude-studio/releases/download/v2.7.0/Claude-Studio-v2.7.0-plugin.zip',
       'https://github.com/eosglyph/agy-claude-studio/releases/download/v2.7.0/SHA256SUMS.txt',
     ]);
-    assert.equal(fs.readFileSync(path.join(pluginDir, 'src', 'ui-runtime.js'), 'utf8'), '// ui v2.7.0\n');
+    assert.equal(fs.readFileSync(path.join(pluginDir, 'src', 'runtime', 'theme.js'), 'utf8'), '// ui v2.7.0\n');
     assert.equal(JSON.parse(fs.readFileSync(path.join(pluginDataDir, 'config.json'), 'utf8')).palette, 'obsidian');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -486,7 +486,7 @@ test('Issue #49: SHA256SUMS mismatch fails closed without falling back to tarbal
     assert.equal(res.reason, 'archive_checksum_mismatch');
     assert.equal(res.filesUpdated, false);
     assert.equal(fetchedUrls.some((u) => u.includes('/archive/refs/tags/')), false);
-    assert.equal(fs.readFileSync(path.join(pluginDir, 'src', 'ui-runtime.js'), 'utf8'), '// ui v2.6.0\n');
+    assert.equal(fs.readFileSync(path.join(pluginDir, 'src', 'runtime', 'theme.js'), 'utf8'), '// ui v2.6.0\n');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

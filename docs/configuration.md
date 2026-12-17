@@ -116,7 +116,6 @@ Each run sends a short conversation digest and title instructions to Hydrogen (`
 | `ringMode` | `'quota'` \| `'quota-used'` \| `'context'` \| `'context-used'` \| `'off'` | `'quota'` | *(需开启总开关)* 右下角圆环指标（支持 5h/7d 双窗口配额或上下文） / Studio ring metric |
 | `quotaCycleMode` | `'auto'` \| `'5h'` \| `'weekly'` | `'auto'` | *(配额圆环模式)* 底栏配额圆环显示周期：`auto`（自动双环/单环）、`5h`（仅 5 小时）或 `weekly`（仅周额度）；仅作用于底栏圆环，单窗或兜底模型保持中性展示 / Footer quota ring cycle (`auto`, `5h`, or `weekly`; footer-only, neutral on single-window/fallback pools) |
 | `quotaRingStyle` | `'claude'` \| `'apple'` \| `'single'` | `'claude'` | 配额圆环样式：`claude`（18px 暖调双环）、`apple`（22px 经典青蓝双环）或 `single`（14px 极简单圆环，悬停仍显示 5h/周详情） / Quota ring style (`claude` 18px dual, `apple` 22px dual, or `single` 14px ring) |
-| `quotaAutoWarmup` | `boolean` | `true` | 当前模型缺少有效的 5h/7d 配额时按需查询。Node 守护按账号保存双窗快照，最长 6 小时，重置即过期。关闭时清除当前账号快照并停止自动查询。 / Fetch missing or stale quota on demand. The Node watcher retains per-account snapshots until reset or six hours, whichever comes first. Turn off to clear this account’s snapshot and stop automatic queries. |
 | `nativeContextRing` | `'auto'` \| `'hide'` | `'auto'` | Studio 圆环启用时是否并排显示宿主原生圆环 / Show the native context ring alongside the Studio quota or context ring |
 | `ringOrder` | `'native-left'` \| `'studio-left'` | `'native-left'` | *(需开启 Claude 风格输入框且双环并排显示时)* 右下角两枚圆环位置：`native-left`（原生上下文左、配额右）或 `studio-left`（配额左、原生上下文右） / Dual-ring order (requires Claude Composer Style & both rings visible) |
 | `turnBadges` | `boolean` | `true` | *(需开启总开关)* 对话轮次 `#T` 徽章 / Conversation turn badges |

@@ -1222,33 +1222,66 @@
     return null;
   }
 
+  const FIBER_EFFORT_PAREN_RE =
+    /\s*\(\s*(?:xhigh|extra\s*high|very\s*high|high|medium|med|low|minimal|none|thinking|default|fast)\s*\)\s*/gi;
+
+  function normFiberModelKey(label) {
+    const stripped = String(label || '')
+      .replace(FIBER_EFFORT_PAREN_RE, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    return stripped || String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
   function summarizeFiberSteps(steps, fallbackModel, prevCtxUsed) {
     let ctxUsed = 0;
+    let ctxUsedKnown = false;
     let ctxMax = 0;
     let outSum = 0;
     let thinkSum = 0;
-    let lastIn = 0;
+    let lastPrompt = 0;
     let lastCr = 0;
     let toolCalls = 0;
     let llmCalls = 0;
     for (const s of steps) {
       const sc = s?.step?.case;
-      const stepCtxMax = Number(
-        s?.metadata?.contextWindowMetadata?.maxContextTokens ||
-        s?.step?.value?.metadata?.contextWindowMetadata?.maxContextTokens ||
-        0
-      );
-      if (stepCtxMax > 0) ctxMax = stepCtxMax;
-      const mu = s?.metadata?.modelUsage || s?.step?.value?.metadata?.modelUsage;
+      const md = s?.metadata;
+      const inner = s?.step?.value?.metadata;
+      const mu = md?.modelUsage || inner?.modelUsage;
       if (mu) {
         const inp = Number(mu.inputTokens || 0);
         const cr = Number(mu.cacheReadTokens || 0);
+        const cw = Number(mu.cacheWriteTokens || 0);
         const out = Number(mu.outputTokens || 0);
-        if (inp + cr > 0) {
-          ctxUsed = inp + cr;
-          lastIn = inp;
+        const think = Number(mu.thinkingOutputTokens || 0);
+        const resp = Number(mu.responseOutputTokens || Math.max(0, out - think) || 0);
+        const promptTokens = inp + cr + cw;
+        const hasAnyTokens = promptTokens > 0 || out > 0 || think > 0;
+        if (promptTokens > 0) {
+          ctxUsed = promptTokens + resp;
+          ctxUsedKnown = true;
+          const info = md?.modelInfo || inner?.modelInfo;
+          const expectedKey = normFiberModelKey(mu.modelDisplayName);
+          const infoKey = normFiberModelKey(info?.displayName);
+          const modelMismatch = Boolean(expectedKey && expectedKey !== 'unknown' && infoKey && expectedKey !== infoKey);
+          const stepMax = modelMismatch
+            ? 0
+            : Number(
+                md?.contextWindowMetadata?.maxContextTokens ||
+                inner?.contextWindowMetadata?.maxContextTokens ||
+                info?.maxTokens ||
+                0
+              );
+          ctxMax = Number.isFinite(stepMax) && stepMax > 0 ? stepMax : 0;
+          lastPrompt = promptTokens;
           lastCr = cr;
           llmCalls++;
+        } else if (hasAnyTokens) {
+          // Output-only trailing call: keep prior ctxUsed for legacy badge text,
+          // but mark context heat evidence unknown so stale heat is never shown.
+          ctxUsedKnown = false;
+          ctxMax = 0;
         }
         outSum += out;
       }
@@ -1261,12 +1294,12 @@
         toolCalls++;
       }
     }
-    const promptTot = lastIn + lastCr;
-    const cacheHitPct = promptTot > 0 ? Math.round((lastCr / promptTot) * 100) : 0;
+    const cacheHitPct = lastPrompt > 0 ? Math.round((lastCr / lastPrompt) * 100) : 0;
     const ctxDelta = prevCtxUsed > 0 && ctxUsed > 0 ? ctxUsed - prevCtxUsed : ctxUsed;
     return {
       model: fallbackModel || 'Model',
       ctxUsed,
+      ctxUsedKnown,
       ctxMax,
       ctxDelta,
       output: outSum,
@@ -1350,6 +1383,7 @@
       const item = {
         host,
         resp,
+        resps: [resp],
         fiberInfo,
         domTurnGroup: hasDomUserSteps && domTurnGroupByResp.has(resp) ? domTurnGroupByResp.get(resp) : -1,
       };
@@ -1360,6 +1394,7 @@
           const existing = mainByContainer.get(containerRef);
           existing.host = host;
           existing.resp = resp;
+          existing.resps.push(resp);
           existing.fiberInfo = mergeFiberInfo(existing.fiberInfo, fiberInfo);
           continue;
         }
@@ -1367,6 +1402,7 @@
           const existing = mainByDomGroup.get(item.domTurnGroup);
           existing.host = host;
           existing.resp = resp;
+          existing.resps.push(resp);
           existing.fiberInfo = mergeFiberInfo(existing.fiberInfo, fiberInfo);
           if (containerRef) mainByContainer.set(containerRef, existing);
           continue;
@@ -1380,6 +1416,7 @@
           const existing = otherByContainer.get(containerRef);
           existing.host = host;
           existing.resp = resp;
+          existing.resps.push(resp);
           existing.fiberInfo = mergeFiberInfo(existing.fiberInfo, fiberInfo);
           continue;
         }
@@ -1409,27 +1446,6 @@
     const maxTurnWeight = heatBarOn && heatMode === 'default'
       ? turns.reduce((m, x) => Math.max(m, turnWeight(x)), 0)
       : 0;
-    const normCtxModel = typeof normalizeModelCtxKey === 'function'
-      ? normalizeModelCtxKey
-      : (label) => String(label || '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-    const lastModelKey = normCtxModel(data.lastModel || '');
-    const resolveTurnMaxContext = (t) => {
-      const explicit = Number(t?.ctxMax || 0);
-      if (explicit > 0) return explicit;
-      const turnModelKey = normCtxModel(t?.model || '');
-      if (turnModelKey && turnModelKey !== lastModelKey) {
-        const modelKnown = Number(knownModelMaxCtx?.get?.(turnModelKey) || 0);
-        if (modelKnown > 0) return modelKnown;
-      }
-      if (data?.hasActiveLimits && Number(data?.maxContextTokens || 0) > 0) {
-        return Number(data.maxContextTokens);
-      }
-      const fallbackKnown = Number(knownModelMaxCtx?.get?.(turnModelKey || lastModelKey) || 0);
-      if (fallbackKnown > 0) return fallbackKnown;
-      const convoMax = Number(data?.maxContextTokens || 0);
-      if (convoMax > 0) return convoMax;
-      return 256000;
-    };
 
     const findDirectTurnBar = (host) => {
       const kids = host?.children;
@@ -1476,14 +1492,15 @@
       const dSign = t.ctxDelta >= 0 ? '+' : '';
       const dCls = t.ctxDelta >= 15000 ? 'is-high' : t.ctxDelta >= 5000 ? 'is-mid' : 'is-low';
       const shortModel = String(t.model || data.lastModel || '').replace(/\s*\([^)]*\)\s*/g, '').trim() || 'Model';
-      if (heatBarOn) {
+      const ctxMax = Number(t.ctxMax);
+      const hasContextHeatEvidence = t.ctxUsedKnown !== false && Number.isFinite(ctxMax) && ctxMax > 0;
+      if (heatBarOn && (heatMode !== 'context' || hasContextHeatEvidence)) {
         let realPct = 0;
         let heatLevel = 'low';
         let heatTip = '';
         if (heatMode === 'context') {
           const ctxUsed = Math.max(0, Number(t?.ctxUsed || 0));
-          const ctxMax = resolveTurnMaxContext(t);
-          realPct = ctxMax > 0 ? Math.round(Math.min(100, Math.max(0, (ctxUsed / ctxMax) * 100))) : 0;
+          realPct = Math.round(Math.min(100, Math.max(0, (ctxUsed / ctxMax) * 100)));
           heatLevel = realPct >= 75 ? 'high' : realPct >= 50 ? 'mid' : 'low';
           heatTip =
             lang === 'zh-CN'
@@ -1570,9 +1587,46 @@
     const convoRunning = Boolean(
       data.isRunning || data.isThinking || getDomConvoSignal(data.cascadeId).domRunning
     );
+    const hasLocalInProgressDom = (resp) => {
+      if (!resp || resp.isConnected === false) return false;
+      const isOwnedIndicator = (el) => {
+        if (!el || isNodeHiddenForDots(el) || runtime.isOwnPluginNode(el)) return false;
+        if (typeof el.closest === 'function') {
+          const ownerResp = el.closest('[data-testid="agent-response"]');
+          if (ownerResp && ownerResp !== resp) return false;
+        }
+        return true;
+      };
+      if (typeof resp.querySelectorAll === 'function') {
+        const shimmers = resp.querySelectorAll('.animate-shimmer-text');
+        for (let i = 0; i < shimmers.length; i += 1) {
+          if (isOwnedIndicator(shimmers[i]) && !isInsideForbiddenDotsAncestor(shimmers[i])) return true;
+        }
+        const loadings = resp.querySelectorAll('[data-testid="agent-loading"]');
+        for (let i = 0; i < loadings.length; i += 1) {
+          if (isOwnedIndicator(loadings[i]) && !isInsideForbiddenDotsAncestor(loadings[i])) return true;
+        }
+        return false;
+      }
+      const shimmer = resp.querySelector?.('.animate-shimmer-text');
+      if (shimmer && isOwnedIndicator(shimmer) && !isInsideForbiddenDotsAncestor(shimmer)) return true;
+      const loading = resp.querySelector?.('[data-testid="agent-loading"]');
+      if (loading && isOwnedIndicator(loading) && !isInsideForbiddenDotsAncestor(loading)) return true;
+      return false;
+    };
     const isTargetInProgress = (target) => {
       const fi = target?.fiberInfo;
-      return Boolean(fi?.hasRunningStep || fi?.isEmptySteps);
+      if (fi?.hasRunningStep || fi?.isEmptySteps) return true;
+      const resps =
+        Array.isArray(target?.resps) && target.resps.length > 0
+          ? target.resps
+          : target?.resp
+          ? [target.resp]
+          : [];
+      for (let i = 0; i < resps.length; i += 1) {
+        if (hasLocalInProgressDom(resps[i])) return true;
+      }
+      return false;
     };
 
     const hasIndexedTurns = turns.some((td) => td.userStepIdx >= 0);
@@ -1835,7 +1889,25 @@
     return true;
   }
 
-  function syncTopQuota(hud, card, buckets, windows, ui, quotaLabelMode, key) {
+  function resolveQuotaTipFreshnessLine(ui, lang) {
+    const updatedAt = Number(runtime.quotaCacheUpdatedAt || 0);
+    if (!(updatedAt > 0) || typeof usageCore?.fmtQuotaAge !== 'function') return '';
+    const src = runtime.quotaCacheSource;
+    const nowMs = Date.now();
+    const showLine = src === 'snapshot' || src === 'manual' || (nowMs - updatedAt >= 120000);
+    if (!showLine) return '';
+    const age = usageCore.fmtQuotaAge(updatedAt, nowMs, lang);
+    if (!age) return '';
+    const label =
+      src === 'manual'
+        ? ui.quotaSourceManual || 'Refreshed'
+        : src === 'snapshot'
+        ? ui.quotaSourceSnapshot || 'Cached'
+        : ui.quotaSourceHost || 'Local cache';
+    return `${label} · ${age}`;
+  }
+
+  function syncTopQuota(hud, card, buckets, windows, ui, quotaLabelMode, key, freshLine = '') {
     let btn = hud.quota;
     if (!buckets.length) {
       if (btn) {
@@ -1867,10 +1939,12 @@
       hud.row.setAttribute('data-hud-quota', '1');
     }
     const ringStyle = runtime.cfg?.quotaRingStyle === 'apple' ? 'apple' : 'claude';
-    const fullKey = `${key}|${ringStyle}|${quotaLabelMode}`;
+    const fullKey = `${key}|${ringStyle}|${quotaLabelMode}|${freshLine}`;
     const intact = isQuotaPillIntact(btn, buckets, quotaLabelMode);
     if (btn._agCsQuotaKey === fullKey && intact) return;
-    const tip = buckets.map(b => ui.quotaTipRow(b)).join('\n');
+    const tipLines = buckets.map(b => ui.quotaTipRow(b));
+    if (freshLine) tipLines.push(freshLine);
+    const tip = tipLines.join('\n');
     btn.setAttribute('data-quota-tip', tip);
     btn.setAttribute('aria-label', ui.tabQuotas + ': ' + tip);
     if (runtime.quotaTipOwner === btn && runtime.quotaTip.textContent !== tip) runtime.quotaTip.textContent = tip;
@@ -1967,9 +2041,10 @@
         }
       }
       const quotaLabelMode = runtime.cfg?.hudTopBarQuotaLabel === 'reset' ? 'reset' : 'window';
-      const quotaKey = buckets.map(b => `${b.window}:${b.remainingPct}:${b.resetIn}:${b.resetCompact}`).join('|');
+      const freshLine = buckets.length ? resolveQuotaTipFreshnessLine(ui, lang) : '';
+      const quotaKey = buckets.map(b => `${b.window}:${b.remainingPct}:${b.resetIn}:${b.resetCompact}:${b.deltaPct ?? ''}`).join('|');
       const ringStyle = runtime.cfg.quotaRingStyle === 'apple' ? 'apple' : 'claude';
-      const topKey = `${topBarMode}|${ctxRemPctRound}|${ctxUsedPctRound}|${lowCtxAttr}|${ring.remainingTokens}|${totalW}|${ring.usedTokens}|${d.sysTokens || 0}|${d.toolsTokens || 0}|${chatMsgs}|${d.toolResultsTokens || 0}|${d.overheadTokens || 0}|${draftEst.tokens}|${Math.round(d.cacheHitPct || 0)}|${topSpeed}|${lang}|${runtime.cfg.hudTopBarQuota}|${remaining}|${quotaKey}|${ringStyle}|${quotaLabelMode}`;
+      const topKey = `${topBarMode}|${ctxRemPctRound}|${ctxUsedPctRound}|${lowCtxAttr}|${ring.remainingTokens}|${totalW}|${ring.usedTokens}|${d.sysTokens || 0}|${d.toolsTokens || 0}|${chatMsgs}|${d.toolResultsTokens || 0}|${d.overheadTokens || 0}|${draftEst.tokens}|${Math.round(d.cacheHitPct || 0)}|${topSpeed}|${lang}|${runtime.cfg.hudTopBarQuota}|${remaining}|${quotaKey}|${ringStyle}|${quotaLabelMode}|${freshLine}`;
       if (topBar.getAttribute('data-ag-cs-top-key') !== topKey) {
         topBar.setAttribute('data-ag-cs-top-key', topKey);
         const hud = topBar._agCsHud;
@@ -1989,9 +2064,9 @@
         });
         if (lowCtxAttr) runtime.setAttrIfChanged(hud.compact, 'data-ctx-low', lowCtxAttr);
         else runtime.removeAttrIfPresent(hud.compact, 'data-ctx-low');
-        syncTopQuota(hud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey);
+        syncTopQuota(hud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey, freshLine);
       } else if (buckets.length > 0 && topBar._agCsHud?.quota && !isQuotaPillIntact(topBar._agCsHud.quota, buckets, quotaLabelMode)) {
-        syncTopQuota(topBar._agCsHud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey);
+        syncTopQuota(topBar._agCsHud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey, freshLine);
       }
     } else if (topBar) {
       topBar.remove();

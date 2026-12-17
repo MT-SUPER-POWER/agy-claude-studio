@@ -545,6 +545,19 @@
 .ag-cs-ctx-quota-bucket strong {
   color: var(--secondary-foreground);
 }
+.ag-cs-ctx-quota-delta {
+  display: inline-block;
+  margin-left: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ag-cs-ctx-quota-delta.is-up {
+  color: var(--ag-cs-quota-inner, #14b8a6);
+}
+.ag-cs-ctx-quota-delta.is-down {
+  color: var(--ag-cs-warn-fg, #d97706);
+}
 .ag-cs-ctx-subagent-tag {
   color: #c084fc;
   font-weight: 600;

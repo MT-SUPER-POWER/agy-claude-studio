@@ -27,7 +27,7 @@ test('system appearance follows Antigravity host theme with OS fallback, restore
     for (const obs of observers) obs.cb?.([]);
     for (const run of frames.splice(0)) run();
   };
-  const cfg = { ...cdp.DEFAULT_CONFIG, palette: 'claude-dark', mascot: 'off', quotaAutoWarmup: false };
+  const cfg = { ...cdp.DEFAULT_CONFIG, palette: 'claude-dark', mascot: 'off' };
   t.after(() => {
     w.__agClaudeStudio?.destroy();
     for (const timer of timers) clearTimeout(timer);
@@ -43,6 +43,7 @@ test('system appearance follows Antigravity host theme with OS fallback, restore
   w.__agClaudeStudio.refreshConfig(auto);
   assert.equal(palette(), 'claude');
   assert.equal(listeners.size, 1);
+
   // Switching Antigravity host class to theme-dark updates the effective palette via observer
   body.className = 'theme-dark';
   flushObs();
@@ -375,7 +376,6 @@ function createPaletteWindow() {
 
 test('ui-runtime treats claude-dark and obsidian-dark as dark theme even under body.theme-light', async () => {
   const { win, html, body, modelBtn, effortSpan, timers } = createPaletteWindow();
-
   try {
     const expr = cdp.buildInjectExpression({
       ...cdp.DEFAULT_CONFIG,

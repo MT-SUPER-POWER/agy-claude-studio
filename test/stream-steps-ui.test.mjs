@@ -1093,3 +1093,241 @@ test('only closing the final Worked-for trims its turn; reopen, new turn, toggle
     assert.match(STYLE_CSS, /\[data-ag-cs-collapsed-last-turn="1"\]:last-child\s*\{\s*min-height: 0 !important;/);
   } finally { dom.cleanup(); }
 });
+
+test('systemMessage background-task finished rows get monochrome step icons while ordinary system messages stay untouched', async () => {
+  const makeSysTaskStep = ({
+    eventType = 'task_notification',
+    status = 3,
+    title = 'Run full unit test suite finished',
+    hidden = false,
+    showOnError = false,
+    icon = '',
+    aggregationKey = '',
+    blocks = [{ block: { case: 'terminal', value: { command: 'npm test', exitCode: 0 } } }],
+  } = {}) => ({
+    type: 101,
+    status,
+    step: {
+      case: 'systemMessage',
+      value: {
+        eventType,
+        message: '[Message] sender=cid/task-1 content=Task finished',
+        renderInfo: { title, hidden, showOnError, icon, aggregationKey, contentBlocks: blocks },
+      },
+    },
+  });
+
+  // 1. Core classification: terminal task_notification -> 'terminal', non-terminal task_notification -> 'agent'
+  const termTaskStep = makeSysTaskStep({ title: 'Run full unit test suite in review-pr43 finished' });
+  const subTaskStep = makeSysTaskStep({ title: 'Final GPT-6.3-Astra verification of PR 43 hardening finished', blocks: [] });
+  const hiddenTaskStep = makeSysTaskStep({ hidden: true });
+  const plainSysStep = { type: 101, status: 3, step: { case: 'systemMessage', value: { message: 'Reminder: work efficiently.' } } };
+  const errorSysStep = { type: 101, status: 3, step: { case: 'systemMessage', value: { eventType: 'error_notice', renderInfo: { title: 'Command failed', hidden: false } } } };
+
+  assert.equal(core.classifyStepAction({ step: termTaskStep, text: 'Run full unit test suite in review-pr43 finished' }), 'terminal');
+  assert.equal(core.classifyStepAction({ step: subTaskStep, text: 'Final GPT-6.3-Astra verification of PR 43 hardening finished' }), 'agent');
+  assert.equal(core.classifyStepAction({ step: hiddenTaskStep, text: 'Hidden task finished' }), null);
+  assert.equal(core.classifyStepAction({ step: plainSysStep, text: 'Reminder: work efficiently.' }), null);
+  assert.equal(core.classifyStepAction({ step: errorSysStep, text: 'Command failed' }), null);
+  assert.equal(core.classifyStepAction({ stepCase: 'systemMessage', text: 'Something finished' }), null);
+
+  // Completed background terminal task_notification keeps 'terminal' icon even when command exited non-zero (matching foreground run_command)
+  assert.equal(
+    core.classifyStepAction({
+      step: makeSysTaskStep({
+        status: 'CORTEX_STEP_STATUS_DONE',
+        title: 'Fetch Issue 42 details from GitHub finished',
+        blocks: [{ block: { case: 'terminal', value: { cmd: 'curl.exe -sS ...', exitCode: 1 } } }],
+      }),
+      text: 'Fetch Issue 42 details from GitHub finished',
+    }),
+    'terminal',
+    'DONE terminal task_notification with non-zero exitCode should still get terminal icon'
+  );
+  assert.equal(
+    core.classifyStepAction({
+      step: makeSysTaskStep({
+        title: 'Fetch Issue 42 details from GitHub finished · Exited with code 1',
+        blocks: [{ block: { case: 'terminal', value: { cmd: 'curl.exe -sS ...', exitCode: 1 } } }],
+      }),
+      text: 'Fetch Issue 42 details from GitHub finished · Exited with code 1',
+    }),
+    'terminal',
+    'DONE terminal task_notification with finished title and Exited with code 1 suffix should still get terminal icon'
+  );
+
+  // P2-01: task_notification with error/running/hidden/non-completion signals MUST still return null
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ showOnError: true }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(
+    core.classifyStepAction({
+      step: makeSysTaskStep({
+        showOnError: true,
+        blocks: [{ block: { case: 'terminal', value: { command: 'npm test', exitCode: 1 } } }],
+      }),
+      text: 'Run full unit test suite finished',
+    }),
+    null
+  );
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 4 }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 2 }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 1 }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 'CORTEX_STEP_STATUS_ERROR' }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 'CORTEX_STEP_STATUS_RUNNING' }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 'CORTEX_STEP_STATUS_PENDING' }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 'CORTEX_STEP_STATUS_CANCELED' }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(
+    core.classifyStepAction({
+      step: makeSysTaskStep({
+        title: 'Command exited with code 1',
+        blocks: [{ block: { case: 'terminal', value: { command: 'npm test', exitCode: 1 } } }],
+      }),
+      text: 'Command exited with code 1',
+    }),
+    null,
+    'Terminal notice without completion wording must still return null'
+  );
+  assert.equal(
+    core.classifyStepAction({
+      step: makeSysTaskStep({
+        title: 'Finished with errors',
+        blocks: [{ block: { case: 'terminal', value: { command: 'npm test', exitCode: 1 } } }],
+      }),
+      text: 'Finished with errors',
+    }),
+    null,
+    'Terminal notice with error wording must still return null'
+  );
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Command failed', blocks: [] }), text: 'Command failed' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Still running', blocks: [] }), text: 'Still running' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Running tests...', blocks: [] }), text: 'Running tests...' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Finished with errors', blocks: [] }), text: 'Finished with errors' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Task completed with exit code 1', blocks: [] }), text: 'Task completed with exit code 1' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Task completed with exit code 0', blocks: [] }), text: 'Task completed with exit code 0' }), 'agent');
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Running tests finished', blocks: [] }), text: 'Running tests finished' }), 'agent');
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: '任务已完成，退出码 1', blocks: [] }), text: '任务已完成，退出码 1' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: '任務已完成，退出碼：2', blocks: [] }), text: '任務已完成，退出碼：2' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: '任务已完成，退出码 0', blocks: [] }), text: '任务已完成，退出码 0' }), 'agent');
+
+  // Worked-for / tool-group counters must still exclude systemMessage from tool counts
+  assert.equal(core.isVisibleToolStep(termTaskStep), false);
+  assert.equal(core.isVisibleToolStep(subTaskStep), false);
+  assert.deepEqual(core.summarizeWorkedForSteps([termTaskStep, subTaskStep, makeGenericStep('run_command')]), {
+    progress: 0,
+    tools: 1,
+    thoughts: 0,
+  });
+
+  // 2. Runtime DOM tagging, P2-02 toolbar guard, native icon guard, workingDots coexistence, and clean teardown
+  const dom = createMiniDom();
+  try {
+    const view = dom.makeEl('div', { attrs: { 'data-testid': 'conversation-view' } });
+
+    // Collapsible terminal task_notification row (.group.flex.items-center)
+    const stepTerm = dom.makeEl('div', { attrs: { 'data-step-index': '301' } });
+    const rowTerm = dom.makeEl('div', {
+      className: 'group flex items-center',
+      attrs: { role: 'button', 'aria-expanded': 'false' },
+      text: 'Run full unit test suite in review-pr43 finished',
+    });
+    stepTerm.__reactFiber$test = { return: { memoizedProps: { step: termTaskStep } } };
+    stepTerm.appendChild(rowTerm);
+
+    // Non-collapsible single-line sub-task notification row (div.flex.items-center without .group/button)
+    const stepSub = dom.makeEl('div', { attrs: { 'data-step-index': '302' } });
+    const rowSub = dom.makeEl('div', {
+      className: 'flex items-center',
+      text: 'Final GPT-6.3-Astra verification of PR 43 hardening finished',
+    });
+    stepSub.__reactFiber$test = { return: { memoizedProps: { step: subTaskStep } } };
+    stepSub.appendChild(rowSub);
+
+    // P2-02 (a): Action toolbar sibling ('Copy') before actual title div -> icon must attach ONLY to title div, never Copy!
+    const bgTitleStep = makeSysTaskStep({ title: 'Background task finished', blocks: [] });
+    const stepCopyToolbar = dom.makeEl('div', { attrs: { 'data-step-index': '305' } });
+    const copyToolbarDiv = dom.makeEl('div', { className: 'flex items-center', text: 'Copy' });
+    const bgTitleDiv = dom.makeEl('div', { text: 'Background task finished' });
+    stepCopyToolbar.__reactFiber$test = { return: { memoizedProps: { step: bgTitleStep } } };
+    stepCopyToolbar.append(copyToolbarDiv, bgTitleDiv);
+
+    // P2-02 (b): Nested wrapper with button toolbar + inner title row -> must tag innermost title row, never button or outer wrapper!
+    const stepNestedWrap = dom.makeEl('div', { attrs: { 'data-step-index': '306' } });
+    const outerWrap = dom.makeEl('div', { className: 'wrapper' });
+    const copyBtn = dom.makeEl('button', { text: 'Copy' });
+    const innerTitleRow = dom.makeEl('div', { className: 'flex items-center' });
+    innerTitleRow.appendChild(dom.makeEl('span', { text: 'Background task finished' }));
+    outerWrap.append(copyBtn, innerTitleRow);
+    stepNestedWrap.__reactFiber$test = { return: { memoizedProps: { step: bgTitleStep } } };
+    stepNestedWrap.appendChild(outerWrap);
+
+    // P2-02 (c): No unambiguous matching title row -> skip mounting icon completely!
+    const stepUnmatched = dom.makeEl('div', { attrs: { 'data-step-index': '307' } });
+    const unmatchedCopy = dom.makeEl('div', { className: 'flex items-center', text: 'Copy' });
+    stepUnmatched.__reactFiber$test = { return: { memoizedProps: { step: bgTitleStep } } };
+    stepUnmatched.appendChild(unmatchedCopy);
+
+    // Ordinary systemMessage row -> must NOT be tagged
+    const stepPlain = dom.makeEl('div', { attrs: { 'data-step-index': '303' } });
+    const rowPlain = dom.makeEl('div', { className: 'group flex items-center', text: 'Model switched' });
+    stepPlain.__reactFiber$test = { return: { memoizedProps: { step: plainSysStep } } };
+    stepPlain.appendChild(rowPlain);
+
+    // Task notification that already has a leading native <svg> -> must NOT double-tag
+    const stepNative = dom.makeEl('div', { attrs: { 'data-step-index': '304' } });
+    const rowNative = dom.makeEl('div', { className: 'group flex items-center' });
+    rowNative.append(dom.makeEl('svg'), dom.makeEl('span', { text: 'Run full unit test suite in review-pr43 finished' }));
+    stepNative.__reactFiber$test = { return: { memoizedProps: { step: termTaskStep } } };
+    stepNative.appendChild(rowNative);
+
+    view.append(stepTerm, stepSub, stepCopyToolbar, stepNestedWrap, stepUnmatched, stepPlain, stepNative);
+    dom.body.appendChild(view);
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      language: 'en',
+      stepTimelineStyle: 'card',
+      workedForSummary: false,
+      homeLayout: 'off',
+      mascot: 'off',
+      usageStatsEnabled: false,
+      quotaAutoRetry: false,
+    }), dom.sandbox);
+
+    assert.equal(rowTerm.getAttribute('data-ag-cs-step-icon'), 'terminal');
+    assert.equal(rowTerm.children.length, 0, 'pure ::before mask adds zero DOM children');
+    assert.equal(rowSub.getAttribute('data-ag-cs-step-icon'), 'agent');
+    assert.equal(copyToolbarDiv.hasAttribute('data-ag-cs-step-icon'), false, 'must not attach step icon to Copy toolbar div');
+    assert.equal(bgTitleDiv.getAttribute('data-ag-cs-step-icon'), 'agent', 'attaches icon to matching Background task finished title div');
+    assert.equal(copyBtn.hasAttribute('data-ag-cs-step-icon'), false, 'must not attach step icon to nested Copy button');
+    assert.equal(outerWrap.hasAttribute('data-ag-cs-step-icon'), false, 'must not tag outer wrapper when inner title row matches');
+    assert.equal(innerTitleRow.getAttribute('data-ag-cs-step-icon'), 'agent', 'tags innermost title row inside nested wrapper');
+    assert.equal(unmatchedCopy.hasAttribute('data-ag-cs-step-icon'), false, 'skips mounting when no unambiguous title row exists');
+    assert.equal(rowPlain.hasAttribute('data-ag-cs-step-icon'), false);
+    assert.equal(rowNative.hasAttribute('data-ag-cs-step-icon'), false, 'native leading icon prevents duplicate icon');
+
+    // Working dots CSS rule cleanly hides ::before on any [data-ag-cs-step-icon] host
+    assert.match(STYLE_CSS, /\[data-ag-cs-working-dots-host="1"\]\[data-ag-cs-step-icon\]::before/);
+
+    // Disable & REMOVE_EXPRESSION clean teardown
+    dom.sandbox.__agClaudeStudio.refreshConfig({ stepTimelineStyle: 'off' });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(rowTerm.hasAttribute('data-ag-cs-step-icon'), false);
+    assert.equal(rowSub.hasAttribute('data-ag-cs-step-icon'), false);
+    assert.equal(bgTitleDiv.hasAttribute('data-ag-cs-step-icon'), false);
+    assert.equal(innerTitleRow.hasAttribute('data-ag-cs-step-icon'), false);
+
+    dom.sandbox.__agClaudeStudio.refreshConfig({ stepTimelineStyle: 'guide' });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(rowTerm.getAttribute('data-ag-cs-step-icon'), 'terminal');
+    assert.equal(rowSub.getAttribute('data-ag-cs-step-icon'), 'agent');
+    assert.equal(bgTitleDiv.getAttribute('data-ag-cs-step-icon'), 'agent');
+    assert.equal(innerTitleRow.getAttribute('data-ag-cs-step-icon'), 'agent');
+
+    vm.runInContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    assert.equal(rowTerm.hasAttribute('data-ag-cs-step-icon'), false);
+    assert.equal(rowSub.hasAttribute('data-ag-cs-step-icon'), false);
+    assert.equal(bgTitleDiv.hasAttribute('data-ag-cs-step-icon'), false);
+    assert.equal(innerTitleRow.hasAttribute('data-ag-cs-step-icon'), false);
+  } finally {
+    dom.cleanup();
+  }
+});

@@ -368,6 +368,97 @@ test('C1 & C4: disabled thoughtTranslate, compactEnhance, quotaAutoRetry, toolba
   }
 });
 
+test('C1 & C4: orchestratorCompactIcon performs zero trigger-internal slot scans when off and zero generic menu scans when closed', async () => {
+  const dom = createPerfDom();
+  try {
+    const inputBox = dom.makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+    const card = dom.makeEl('div', { className: 'surface-composer-card' });
+    const footer = dom.makeEl('div', { className: 'agy-composer-footer' });
+    const modelBtn = dom.makeEl('button', {
+      id: 'model-trigger-perf',
+      attrs: { 'data-testid': 'model-selector-trigger', 'aria-expanded': 'false' },
+    });
+    const labelSpan = dom.makeEl('span', {
+      attrs: { 'data-testid': 'model-selector-trigger-label' },
+      text: 'Orchestrator (Neon)',
+    });
+    modelBtn.appendChild(labelSpan);
+    const modelOptions = [
+      { label: 'Gemini 4 Neon Medium', model: 'MODEL_NEON_MED', value: 'm1' },
+      { label: 'Orchestrator (Neon)', model: 'MODEL_ORCH_NEON', value: 'orch_ne' },
+    ];
+    modelBtn.__reactFiber$test = {
+      memoizedProps: {
+        modelOptions,
+        selectedModel: modelOptions[1],
+        setSelectedModel() {},
+      },
+      return: null,
+    };
+    footer.appendChild(modelBtn);
+    card.appendChild(footer);
+    inputBox.appendChild(card);
+    dom.body.appendChild(inputBox);
+
+    let triggerSlotQueryCount = 0;
+    const origBtnQs = modelBtn.querySelector.bind(modelBtn);
+    const origBtnQsa = modelBtn.querySelectorAll.bind(modelBtn);
+    modelBtn.querySelector = (sel) => {
+      if (String(sel).includes('data-ag-cs-orch-menu-icon')) triggerSlotQueryCount += 1;
+      return origBtnQs(sel);
+    };
+    modelBtn.querySelectorAll = (sel) => {
+      if (String(sel).includes('data-ag-cs-orch-menu-icon')) triggerSlotQueryCount += 1;
+      return origBtnQsa(sel);
+    };
+
+    const offCfg = {
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: false,
+      homeLayout: 'off',
+      mascot: 'off',
+      usageStatsEnabled: false,
+      thoughtTranslate: false,
+      compactEnhance: false,
+      quotaAutoRetry: false,
+      toolbarPluginPin: false,
+      pollIntervalMs: 60000,
+    };
+
+    vm.runInNewContext(cdp.buildInjectExpression(offCfg), dom.sandbox);
+    await new Promise((r) => setTimeout(r, 25));
+
+    dom.resetQueryCounts();
+    triggerSlotQueryCount = 0;
+    dom.sandbox.__agClaudeStudio.refreshConfig(offCfg);
+    await new Promise((r) => setTimeout(r, 25));
+
+    const offMenuScans = Array.from(dom.queryCounts.entries())
+      .filter(([sel]) => sel.includes('model-selector-menu') || sel.includes('[role="menu"]'))
+      .reduce((sum, [, n]) => sum + n, 0);
+    assert.equal(offMenuScans, 0, 'zero global menu container scans when orchestratorCompactIcon=false');
+    assert.equal(triggerSlotQueryCount, 0, 'zero trigger-internal [data-ag-cs-orch-menu-icon] queries when orchestratorCompactIcon=false');
+
+    // Enable orchestratorCompactIcon while trigger remains explicitly closed (aria-expanded="false")
+    dom.sandbox.__agClaudeStudio.refreshConfig({ ...offCfg, orchestratorCompactIcon: true });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), '1');
+
+    dom.resetQueryCounts();
+    dom.sandbox.__agClaudeStudio.refreshConfig({ ...offCfg, orchestratorCompactIcon: true });
+    await new Promise((r) => setTimeout(r, 25));
+
+    const closedGenericScans = Array.from(dom.queryCounts.entries())
+      .filter(([sel]) => sel.includes('[role="menu"]') || sel.includes('[role="listbox"]') || sel.includes('aria-labelledby'))
+      .reduce((sum, [, n]) => sum + n, 0);
+    assert.equal(closedGenericScans, 0, 'zero generic menu or aria-labelledby scans when all model triggers are aria-expanded="false"');
+  } finally {
+    dom.cleanup();
+  }
+});
+
 test('C2: syncComposers caches getBoundingClientRect across unchanged syncs and invalidates on model/effort/resize changes', async () => {
   const dom = createPerfDom();
   try {

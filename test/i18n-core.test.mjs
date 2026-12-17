@@ -840,7 +840,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const cloudPack = {
       schemaVersion: 1,
       lang: 'zh-CN',
-      agyVersion: '2.40.1',
+      agyVersion: '2.41.1',
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { s: '秒', m: '分钟', h: '小时', d: '天', day: '天', hour: '小时', joiner: '' },
@@ -856,7 +856,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const packSha = crypto.createHash('sha256').update(packText, 'utf8').digest('hex');
     const mockManifest = {
       schemaVersion: 1,
-      agyVersion: '2.40.1',
+      agyVersion: '2.41.1',
       updatedAt: '2099-01-01',
       locales: { 'zh-CN': { file: 'zh-CN.json', sha256: packSha } },
     };
@@ -877,7 +877,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     });
     assert.equal(syncRes.ok, true);
     assert.equal(syncRes.source, 'cloud');
-    assert.equal(syncRes.agyVersion, '2.40.1');
+    assert.equal(syncRes.agyVersion, '2.41.1');
     assert.equal(syncRes.dictCount, 2);
 
     const statusCloud = i18nSync.getLocalePackStatus('zh-CN', dataDir);
@@ -961,7 +961,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
       lang: 'zh-CN',
       label: '简体中文',
       bundled: true,
-      agyVersion: '2.40.1',
+      agyVersion: '2.41.1',
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { sec: '秒' },
@@ -974,7 +974,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
     const newPackSha = crypto.createHash('sha256').update(newPackText, 'utf8').digest('hex');
     const newerManifest = {
       schemaVersion: 1,
-      agyVersion: '2.40.1',
+      agyVersion: '2.41.1',
       updatedAt: '2099-01-01',
       locales: {
         ...bundledManifest.locales,
@@ -1810,6 +1810,147 @@ test('AGY v2.40.1 sweep translates browser tab mute, scroll to top, seasonal tou
     assert.equal(muteTab.textContent, 'Mute Tab');
     assert.equal(scrollTop.textContent, 'Scroll to Top');
     assert.equal(subagents.textContent, 'Started 3 subagents');
+    translator.destroy();
+  } finally {
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+  }
+});
+
+test('AGY v2.41.1 sweep translates manual plan refresh, upload limits, Reveal, enterprise policies, inline widgets, streaming tool calls, and reverts cleanly', () => {
+  const { doc, body, makeEl, NodeFilter, MutationObserver } = createMiniDom();
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = MutationObserver;
+  try {
+    const refreshPlan = makeEl('button', { text: 'Refresh plan and quota' });
+    const nowOn = makeEl('div', { text: 'You are now on Google AI Ultra' });
+    const nowOnTeam = makeEl('div', { text: 'You are now on Team Premium' });
+    const reveal = makeEl('button', { text: 'Show in File Explorer' });
+    const uploadLimit = makeEl('div', { text: 'Too many files to upload' });
+    const folderLimit = makeEl('div', { text: 'The folder "assets" exceeds the 50 file upload limit.' });
+    const inlineWidget = makeEl('span', { text: 'Inline Widget' });
+    const orgBlocked = makeEl('span', { text: 'Blocked by Organization Policy' });
+    const mcpBlocked = makeEl('span', { text: 'github-mcp blocked by organization policy' });
+    const prepTools = makeEl('span', { text: 'Preparing tool calls (4)' });
+    const openPlugin = makeEl('button', { text: 'Open the Firecrawl plugin' });
+    const outOfQuota = makeEl('span', { text: 'Out of quota · resets in 2h 15m' });
+    const thisModelResetSwitch = makeEl('div', {
+      text: 'Your quota for this model will reset on Dec 17. Switch to another available model to continue.',
+    });
+    const thisModelResetsAt = makeEl('div', { text: 'Your quota for this model resets at 4:00 PM.' });
+    const namedModelResetsAt = makeEl('div', { text: 'Your quota for Gemini Pro resets at 4:00 PM.' });
+    const signInProvider = makeEl('button', { text: 'Sign in to GitHub' });
+    const negNotBlocked = makeEl('div', { text: 'This request was not blocked by organization policy' });
+    const negWasntBlocked = makeEl('div', { text: "This request wasn't blocked by organization policy" });
+    const negUpperNotBlocked = makeEl('div', { text: 'Access NOT blocked by organization policy' });
+    const negPageNum = makeEl('div', { text: 'You are now on page 2 of 3.' });
+    const negProjectSettings = makeEl('div', { text: 'You are now on Project Settings' });
+    const negProfile = makeEl('div', { text: 'You are now on Profile' });
+    const negSignInContinue = makeEl('div', { text: 'Sign in to continue.' });
+    body.append(
+      refreshPlan,
+      nowOn,
+      nowOnTeam,
+      reveal,
+      uploadLimit,
+      folderLimit,
+      inlineWidget,
+      orgBlocked,
+      mcpBlocked,
+      prepTools,
+      openPlugin,
+      outOfQuota,
+      thisModelResetSwitch,
+      thisModelResetsAt,
+      namedModelResetsAt,
+      signInProvider,
+      negNotBlocked,
+      negWasntBlocked,
+      negUpperNotBlocked,
+      negPageNum,
+      negProjectSettings,
+      negProfile,
+      negSignInContinue
+    );
+
+    const assertNegativesUntouched = () => {
+      assert.equal(negNotBlocked.textContent, 'This request was not blocked by organization policy');
+      assert.equal(negWasntBlocked.textContent, "This request wasn't blocked by organization policy");
+      assert.equal(negUpperNotBlocked.textContent, 'Access NOT blocked by organization policy');
+      assert.equal(negPageNum.textContent, 'You are now on page 2 of 3.');
+      assert.equal(negProjectSettings.textContent, 'You are now on Project Settings');
+      assert.equal(negProfile.textContent, 'You are now on Profile');
+      assert.equal(negSignInContinue.textContent, 'Sign in to continue.');
+    };
+
+    const translator = i18nCore.createDomTranslator(i18nLocales.resolveLocaleBundle);
+    translator.setLanguage('zh-CN', doc);
+    assert.equal(refreshPlan.textContent, '刷新套餐与配额');
+    assert.equal(nowOn.textContent, '你当前已切换至 Google AI Ultra');
+    assert.equal(nowOnTeam.textContent, '你当前已切换至 Team Premium');
+    assert.equal(reveal.textContent, '在文件资源管理器中显示');
+    assert.equal(uploadLimit.textContent, '要上传的文件数量过多');
+    assert.equal(folderLimit.textContent, '文件夹“assets”超出了 50 个文件的上传数量限制。');
+    assert.equal(inlineWidget.textContent, '内联小组件');
+    assert.equal(orgBlocked.textContent, '已被组织策略阻止');
+    assert.equal(mcpBlocked.textContent, 'github-mcp 已被组织策略阻止');
+    assert.equal(prepTools.textContent, '正在准备工具调用 (4)');
+    assert.equal(openPlugin.textContent, '打开 Firecrawl 插件');
+    assert.equal(outOfQuota.textContent, '配额已用尽 · 2小时15分钟后重置');
+    assert.equal(thisModelResetSwitch.textContent, '此模型的配额将于 Dec 17 重置，请切换至其他可用模型继续。');
+    assert.equal(thisModelResetsAt.textContent, '此模型的配额将于 4:00 PM 重置。');
+    assert.equal(namedModelResetsAt.textContent, 'Gemini Pro 的配额将于 4:00 PM 重置。');
+    assert.equal(signInProvider.textContent, '登录 GitHub');
+    assertNegativesUntouched();
+
+    translator.setLanguage('zh-TW', doc);
+    assert.equal(refreshPlan.textContent, '重新整理方案與配額');
+    assert.equal(nowOn.textContent, '您目前已切換至 Google AI Ultra');
+    assert.equal(nowOnTeam.textContent, '您目前已切換至 Team Premium');
+    assert.equal(reveal.textContent, '在檔案總管中顯示');
+    assert.equal(mcpBlocked.textContent, 'github-mcp 已被組織原則封鎖');
+    assert.equal(prepTools.textContent, '正在準備工具呼叫 (4)');
+    assert.equal(openPlugin.textContent, '開啟 Firecrawl 外掛');
+    assert.equal(thisModelResetSwitch.textContent, '此模型的配額將於 Dec 17 重設，請切換至其他可用模型繼續。');
+    assert.equal(thisModelResetsAt.textContent, '此模型的配額將於 4:00 PM 重設。');
+    assert.equal(signInProvider.textContent, '登入 GitHub');
+    assertNegativesUntouched();
+
+    translator.setLanguage('yue', doc);
+    assert.equal(refreshPlan.textContent, '重新整理方案同配額');
+    assert.equal(nowOn.textContent, '你而家已經轉咗做 Google AI Ultra');
+    assert.equal(nowOnTeam.textContent, '你而家已經轉咗做 Team Premium');
+    assert.equal(uploadLimit.textContent, '要上載嘅檔案太多');
+    assert.equal(mcpBlocked.textContent, 'github-mcp 俾組織策略封鎖咗');
+    assert.equal(prepTools.textContent, '準備緊工具呼叫 (4)');
+    assert.equal(openPlugin.textContent, '打開 Firecrawl 插件');
+    assert.equal(thisModelResetSwitch.textContent, '呢個模型嘅配額會喺 Dec 17 重設，請轉用其他可用模型繼續。');
+    assert.equal(thisModelResetsAt.textContent, '呢個模型嘅配額將於 4:00 PM 重設。');
+    assert.equal(signInProvider.textContent, '登入 GitHub');
+    assertNegativesUntouched();
+
+    translator.setLanguage('ja', doc);
+    assert.equal(refreshPlan.textContent, 'プランとクォータを更新');
+    assert.equal(nowOn.textContent, '現在のプランが Google AI Ultra に更新されました');
+    assert.equal(nowOnTeam.textContent, '現在のプランが Team Premium に更新されました');
+    assert.equal(inlineWidget.textContent, 'インラインウィジェット');
+    assert.equal(mcpBlocked.textContent, 'github-mcp は組織ポリシーによりブロックされています');
+    assert.equal(prepTools.textContent, 'ツール呼び出しを準備中 (4)');
+    assert.equal(openPlugin.textContent, 'Firecrawl プラグインを開く');
+    assert.equal(thisModelResetSwitch.textContent, 'このモデルのクォータは Dec 17 にリセットされます。別の利用可能なモデルに切り替えて続行してください。');
+    assert.equal(thisModelResetsAt.textContent, 'このモデルのクォータは 4:00 PM にリセットされます。');
+    assert.equal(signInProvider.textContent, 'GitHub にログイン');
+    assertNegativesUntouched();
+
+    translator.setLanguage('en', doc);
+    assert.equal(refreshPlan.textContent, 'Refresh plan and quota');
+    assert.equal(folderLimit.textContent, 'The folder "assets" exceeds the 50 file upload limit.');
+    assert.equal(prepTools.textContent, 'Preparing tool calls (4)');
+    assert.equal(outOfQuota.textContent, 'Out of quota · resets in 2h 15m');
+    assert.equal(thisModelResetsAt.textContent, 'Your quota for this model resets at 4:00 PM.');
+    assert.equal(signInProvider.textContent, 'Sign in to GitHub');
     translator.destroy();
   } finally {
     globalThis.NodeFilter = prevNF;
