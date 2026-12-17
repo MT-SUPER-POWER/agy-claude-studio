@@ -787,7 +787,6 @@ html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer [data-test
 /* Icons adapted from Lucide (https://lucide.dev), ISC License */
 html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-compact="1"]::after,
 html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-testid="model-selector-trigger"][data-ag-cs-orch-trigger-icon="1"]::after,
-html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-testid="model-selector-orchestrator"]:not([data-ag-cs-orch-menu-item]) > span[data-icon]:empty:first-child,
 html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-ag-cs-orch-menu-icon="1"],
 html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-ag-cs-orch-menu-item="inline"]::before,
 html[data-ag-cs-style][data-ag-cs-composer="on"][data-ag-cs-orch-icon="on"] [data-ag-cs-orch-menu-item="inset"]::before {

@@ -501,16 +501,47 @@
     taggedOrchMenuItems.clear();
   }
 
-  function isMenuContainerEligible(box) {
+  function getCachedComputedStyle(el, styleCache) {
+    if (!el || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return null;
+    if (styleCache && styleCache.has(el)) return styleCache.get(el);
+    let cs = null;
+    try {
+      cs = window.getComputedStyle(el) || null;
+    } catch {}
+    if (styleCache) styleCache.set(el, cs);
+    return cs;
+  }
+
+  function isNodeHiddenOrClosed(node, stopAt, styleCache, checkComputedDisplay) {
+    let cur = node;
+    while (cur && cur !== stopAt) {
+      if (cur.hidden === true) return true;
+      if (
+        cur.getAttribute?.('aria-hidden') === 'true' ||
+        cur.getAttribute?.('data-state') === 'closed' ||
+        cur.hasAttribute?.('hidden')
+      ) {
+        return true;
+      }
+      const inlineDisp = cur.style?.display || cur.style?.getPropertyValue?.('display') || '';
+      if (inlineDisp === 'none') return true;
+      if (checkComputedDisplay) {
+        const compDisp = getCachedComputedStyle(cur, styleCache)?.display || '';
+        if (compDisp === 'none') return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isMenuContainerEligible(box, styleCache) {
     if (!box || !box.isConnected || runtime.isOwnPluginNode?.(box)) return false;
-    if (box.hidden === true) return false;
     if (box.closest?.(CLOSED_OR_HIDDEN_SEL)) return false;
     if (box.closest?.(NON_MODEL_MENU_SEL)) return false;
+    if (isNodeHiddenOrClosed(box, null, styleCache, true)) return false;
     if (box.querySelector?.('[data-testid="menu-option-label"], [data-testid="menu-option-description"]')) {
       return false;
     }
-    const disp = box.style?.display || box.style?.getPropertyValue?.('display') || '';
-    if (disp === 'none') return false;
     return true;
   }
 
@@ -523,9 +554,11 @@
     return 'unknown';
   }
 
-  function isLeafMenuCandidate(item, menu) {
+  function isLeafMenuCandidate(item, menu, styleCache) {
     if (!item || runtime.isOwnPluginNode?.(item)) return false;
     if (item.getAttribute?.('data-testid') === 'model-selector-trigger') return false;
+    if (item.closest?.(NON_MODEL_MENU_SEL)) return false;
+    if (isNodeHiddenOrClosed(item, menu, styleCache, false)) return false;
     if (item.querySelector?.('[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"]')) {
       return false;
     }
@@ -564,6 +597,7 @@
     const rawTxt = String(item.textContent || '').replace(/\s+/g, ' ').trim();
     if (rawTxt && (rawTxt.length > 120 || ORCH_MENU_EXCLUDE_RE.test(rawTxt))) return false;
     const tid = String(item.getAttribute?.('data-testid') || '');
+    if (/^model-selector-.*(?:settings|selection|config|manage|usage|footer)/i.test(tid)) return false;
     if (tid === 'model-selector-orchestrator') return true;
     if (!rawTxt) return false;
     const lower = rawTxt.toLowerCase();
@@ -574,7 +608,7 @@
     return ORCH_MENU_BARE_RE.test(rawTxt) || ORCH_MENU_PAREN_RE.test(rawTxt);
   }
 
-  function looksLikeModelSelectorMenu(box, knownModels) {
+  function looksLikeModelSelectorMenu(box, knownModels, displayCache) {
     if (!box) return false;
     const tid = String(box.getAttribute?.('data-testid') || '');
     if (tid.startsWith('model-selector') && tid !== 'model-selector-trigger') return true;
@@ -586,7 +620,7 @@
     const standardLabels = knownModels?.standardLabels;
     const orchLabels = knownModels?.orchLabels;
     for (const item of candidates) {
-      if (!isLeafMenuCandidate(item, box)) continue;
+      if (!isLeafMenuCandidate(item, box, displayCache)) continue;
       const txt = String(item.textContent || '').replace(/\s+/g, ' ').trim();
       if (!txt || txt.length > 120) continue;
       if (VIEW_USAGE_ROW_RE.test(txt)) {
@@ -610,32 +644,29 @@
     return false;
   }
 
-  function resolveMenuIconRefPaddingLeft(leafItems) {
+  function readComputedPaddingLeft(el, styleCache) {
+    const cs = getCachedComputedStyle(el, styleCache);
+    if (!cs) return NaN;
+    return parseFloat(cs.paddingLeft || '');
+  }
+
+  function resolveMenuIconRefPaddingLeft(leafItems, styleCache) {
     if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return null;
     for (const sib of leafItems) {
       if (!sib) continue;
       if (!inspectLeadingIconSlot(sib).hasNativeIcon) continue;
-      try {
-        const sibPad = parseFloat(window.getComputedStyle(sib)?.paddingLeft || '');
-        if (Number.isFinite(sibPad)) return sibPad;
-      } catch {}
+      const sibPad = readComputedPaddingLeft(sib, styleCache);
+      if (Number.isFinite(sibPad)) return sibPad;
     }
     return null;
   }
 
-  function detectMenuItemFallbackMode(item, refIconPad) {
-    if (
-      refIconPad !== null &&
-      Number.isFinite(refIconPad) &&
-      typeof window !== 'undefined' &&
-      typeof window.getComputedStyle === 'function'
-    ) {
-      try {
-        const itemPad = parseFloat(window.getComputedStyle(item)?.paddingLeft || '');
-        if (Number.isFinite(itemPad) && itemPad - refIconPad >= 12) {
-          return { mode: 'inset', leftPx: Math.max(4, Math.round(refIconPad)) };
-        }
-      } catch {}
+  function detectMenuItemFallbackMode(item, refIconPad, styleCache) {
+    if (refIconPad !== null && Number.isFinite(refIconPad)) {
+      const itemPad = readComputedPaddingLeft(item, styleCache);
+      if (Number.isFinite(itemPad) && itemPad - refIconPad >= 12) {
+        return { mode: 'inset', leftPx: Math.max(4, Math.round(refIconPad)) };
+      }
     }
     return { mode: 'inline', leftPx: null };
   }
@@ -653,10 +684,11 @@
       return;
     }
 
+    const styleCache = new WeakMap();
     const triggers = Array.from(document.querySelectorAll('[data-testid="model-selector-trigger"]')).filter(
       (t) => t?.isConnected && !runtime.isOwnPluginNode?.(t)
     );
-    const menus = new Set();
+    const rawMenus = new Set();
     let allTriggersClosed = triggers.length > 0;
     for (const trigger of triggers) {
       const openState = getTriggerOpenState(trigger);
@@ -666,18 +698,18 @@
         for (const ctrlId of ctrlIds) {
           if (!SAFE_ID_RE.test(ctrlId) || typeof document.getElementById !== 'function') continue;
           const controlled = document.getElementById(ctrlId);
-          if (isMenuContainerEligible(controlled)) menus.add(controlled);
+          if (isMenuContainerEligible(controlled, styleCache)) rawMenus.add(controlled);
         }
         const tid = trigger.id || trigger.getAttribute?.('id') || '';
         if (tid && SAFE_ID_RE.test(tid)) {
           for (const el of document.querySelectorAll(`[aria-labelledby="${tid}"]`)) {
-            if (isMenuContainerEligible(el)) menus.add(el);
+            if (isMenuContainerEligible(el, styleCache)) rawMenus.add(el);
           }
         }
       }
     }
     for (const box of document.querySelectorAll(MODEL_MENU_TESTID_SEL)) {
-      if (!menus.has(box) && isMenuContainerEligible(box)) menus.add(box);
+      if (!rawMenus.has(box) && isMenuContainerEligible(box, styleCache)) rawMenus.add(box);
     }
 
     let knownModels = null;
@@ -686,17 +718,23 @@
       return knownModels;
     };
 
-    if (menus.size === 0 && triggers.length > 0 && !allTriggersClosed) {
+    if (rawMenus.size === 0 && triggers.length > 0 && !allTriggersClosed) {
       for (const box of document.querySelectorAll(GENERIC_MENU_CONTAINER_SEL)) {
-        if (menus.has(box) || !isMenuContainerEligible(box)) continue;
-        if (looksLikeModelSelectorMenu(box, getKnownModels())) menus.add(box);
+        if (rawMenus.has(box) || !isMenuContainerEligible(box, styleCache)) continue;
+        if (looksLikeModelSelectorMenu(box, getKnownModels(), styleCache)) rawMenus.add(box);
       }
     }
 
-    if (menus.size === 0) {
+    if (rawMenus.size === 0) {
       if (taggedOrchMenuSlots.size > 0 || taggedOrchMenuItems.size > 0) clearOrchMenuIcons();
       return;
     }
+
+    // Deduplicate nested candidate containers (e.g. model-selector-menu wrapping model-selector-content)
+    const rawMenuList = Array.from(rawMenus);
+    const menus = rawMenuList.filter(
+      (box) => !rawMenuList.some((other) => other !== box && other.contains?.(box))
+    );
 
     const knownLabels = getKnownModels().orchLabels;
     const nextSlots = new Set();
@@ -704,7 +742,7 @@
 
     for (const menu of menus) {
       const leafItems = Array.from(menu.querySelectorAll(MENU_ITEM_SEL)).filter((el) =>
-        isLeafMenuCandidate(el, menu)
+        isLeafMenuCandidate(el, menu, styleCache)
       );
       const matchedInMenu = new Set();
       let menuRefIconPadLoaded = false;
@@ -712,7 +750,7 @@
       const getMenuRefIconPad = () => {
         if (!menuRefIconPadLoaded) {
           menuRefIconPadLoaded = true;
-          menuRefIconPad = resolveMenuIconRefPaddingLeft(leafItems);
+          menuRefIconPad = resolveMenuIconRefPaddingLeft(leafItems, styleCache);
         }
         return menuRefIconPad;
       };
@@ -738,7 +776,7 @@
             lead.slot.setAttribute('data-ag-cs-orch-menu-icon', '1');
           }
         } else {
-          const fb = detectMenuItemFallbackMode(item, getMenuRefIconPad());
+          const fb = detectMenuItemFallbackMode(item, getMenuRefIconPad(), styleCache);
           nextItems.add(item);
           if (item.getAttribute('data-ag-cs-orch-menu-item') !== fb.mode) {
             item.setAttribute('data-ag-cs-orch-menu-item', fb.mode);

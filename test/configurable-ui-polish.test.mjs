@@ -1652,9 +1652,10 @@ test('orchestratorCompactIcon shows orbit icon on Remote flat Orchestrator trigg
     composerCss,
     /\[data-ag-cs-orch-icon="on"\] \[data-testid="model-selector-trigger"\]\[data-ag-cs-orch-trigger-icon="1"\]::after/
   );
-  assert.match(
+  assert.doesNotMatch(
     composerCss,
-    /\[data-ag-cs-orch-icon="on"\] \[data-testid="model-selector-orchestrator"\]:not\(\[data-ag-cs-orch-menu-item\]\) > span\[data-icon\]:empty:first-child/
+    /\[data-testid="model-selector-orchestrator"\][^,]*span\[data-icon\]:empty/,
+    'legacy empty data-icon fallback removed so JS data-ag-cs-orch-menu-icon is the sole slot drawer (no nested double icons)'
   );
   assert.match(composerCss, /\[data-ag-cs-orch-icon="on"\] \[data-ag-cs-orch-menu-icon="1"\]/);
   assert.match(composerCss, /\[data-ag-cs-orch-icon="on"\] \[data-ag-cs-orch-menu-item="inline"\]::before/);
@@ -2058,6 +2059,97 @@ test('orchestratorCompactIcon hardens menu discovery, excludes settings rows and
     assert.equal(h.html.getAttribute('data-ag-cs-orch-icon'), 'off');
     assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), null, 'stray trigger moved outside card must be cleaned on toggle off');
     assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-compact'), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('orchestratorCompactIcon handles hidden ancestors, closed submenus, short settings testids, and nested menu dedup', () => {
+  const h = createPolishHarness({
+    modelText: 'Orchestrator (Neon)',
+    modelOptions: [
+      { label: 'Gemini 4 Neon (High)', model: 'MODEL_PLACEHOLDER_M26' },
+      { label: 'Orchestrator (Neon)', model: 'MODEL_ORCH_NEON', isOrchestrator: true },
+    ],
+    selectedModel: { label: 'Orchestrator (Neon)', model: 'MODEL_ORCH_NEON', isOrchestrator: true },
+  });
+  // Trigger without aria-expanded -> enters unknown compatibility path
+  h.modelBtn.removeAttribute('aria-expanded');
+
+  // 1. Ancestor display:none wrapping a dedicated model-selector-menu must NOT preempt visible generic listbox
+  const hiddenParent = h.makeEl('div');
+  hiddenParent.style.display = 'none';
+  const hiddenDedicated = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-menu' } });
+  const hiddenDedicatedOrch = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  hiddenDedicatedOrch.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  hiddenDedicated.appendChild(hiddenDedicatedOrch);
+  hiddenParent.appendChild(hiddenDedicated);
+  h.body.appendChild(hiddenParent);
+
+  const visibleListbox = h.makeEl('div', { attrs: { role: 'listbox' } });
+  const visGem = h.makeEl('div', { attrs: { role: 'option' }, text: 'Gemini 4 Neon (High)' });
+  const visOrch = h.makeEl('div', { attrs: { role: 'option' }, text: 'Orchestrator (Neon)' });
+  visibleListbox.appendChild(visGem);
+  visibleListbox.appendChild(visOrch);
+  h.body.appendChild(visibleListbox);
+
+  // 2. Nested dedicated menu (model-selector-menu -> model-selector-content) + closed submenu + short settings testid
+  const outerMenu = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-menu' } });
+  const innerContent = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-content' } });
+  const refNativeRow = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  const refSvg = h.makeEl('svg', { attrs: { 'data-testid': 'model-selector-icon' } });
+  refNativeRow.appendChild(refSvg);
+  refNativeRow.appendChild(h.makeEl('span', { text: 'Gemini 4 Neon (High)' }));
+  innerContent.appendChild(refNativeRow);
+
+  const nestedOrchRow = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  nestedOrchRow.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  innerContent.appendChild(nestedOrchRow);
+
+  const shortSettingsRow = h.makeEl('div', {
+    attrs: { role: 'menuitem', 'data-testid': 'model-selector-orchestrator-settings' },
+    text: 'Orchestrator',
+  });
+  innerContent.appendChild(shortSettingsRow);
+
+  const closedSubmenu = h.makeEl('div', { attrs: { 'data-state': 'closed' } });
+  const closedSubOrch = h.makeEl('div', { attrs: { role: 'menuitem' }, text: 'Orchestrator (Neon)' });
+  closedSubmenu.appendChild(closedSubOrch);
+  innerContent.appendChild(closedSubmenu);
+
+  outerMenu.appendChild(innerContent);
+
+  let refPadReads = 0;
+  h.sandbox.getComputedStyle = (el) => {
+    if (el === refNativeRow) {
+      refPadReads += 1;
+      return { paddingLeft: '8px', display: 'flex' };
+    }
+    if (el === nestedOrchRow) return { paddingLeft: '28px', display: 'flex' };
+    return { paddingLeft: '8px', display: el === hiddenParent ? 'none' : 'flex' };
+  };
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), h.sandbox);
+
+    // Ancestor display:none dedicated menu must stay untagged AND must not block visible listbox
+    assert.equal(hiddenDedicatedOrch.getAttribute('data-ag-cs-orch-menu-item'), null, 'ancestor display:none dedicated menu stays untagged');
+    assert.equal(visOrch.getAttribute('data-ag-cs-orch-menu-item'), 'inline', 'visible listbox is not preempted by hidden dedicated menu');
+
+    // Now mount nested dedicated menu (outer + inner) and resync
+    h.body.appendChild(outerMenu);
+    refPadReads = 0;
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+
+    assert.equal(nestedOrchRow.getAttribute('data-ag-cs-orch-menu-item'), 'inset');
+    assert.equal(refPadReads, 1, 'nested model-selector-menu/content deduplicated so ref row paddingLeft read only once');
+    assert.equal(shortSettingsRow.getAttribute('data-ag-cs-orch-menu-item'), null, 'short-label settings testid must NOT fall through to text match');
+    assert.equal(closedSubOrch.getAttribute('data-ag-cs-orch-menu-item'), null, 'closed submenu inside visible menu must stay untagged');
   } finally {
     h.cleanup();
   }
