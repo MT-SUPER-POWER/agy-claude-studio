@@ -1131,17 +1131,71 @@ test('systemMessage background-task finished rows get monochrome step icons whil
   assert.equal(core.classifyStepAction({ step: errorSysStep, text: 'Command failed' }), null);
   assert.equal(core.classifyStepAction({ stepCase: 'systemMessage', text: 'Something finished' }), null);
 
-  // P2-01: task_notification with error/running/non-zero-exit/non-completion signals MUST return null
-  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ showOnError: true }), text: 'Run full unit test suite finished' }), null);
-  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 4 }), text: 'Run full unit test suite finished' }), null);
-  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 2 }), text: 'Run full unit test suite finished' }), null);
+  // Completed background terminal task_notification keeps 'terminal' icon even when command exited non-zero (matching foreground run_command)
   assert.equal(
     core.classifyStepAction({
-      step: makeSysTaskStep({ blocks: [{ block: { case: 'terminal', value: { command: 'npm test', exitCode: 1 } } }] }),
+      step: makeSysTaskStep({
+        status: 'CORTEX_STEP_STATUS_DONE',
+        title: 'Fetch Issue 42 details from GitHub finished',
+        blocks: [{ block: { case: 'terminal', value: { cmd: 'curl.exe -sS ...', exitCode: 1 } } }],
+      }),
+      text: 'Fetch Issue 42 details from GitHub finished',
+    }),
+    'terminal',
+    'DONE terminal task_notification with non-zero exitCode should still get terminal icon'
+  );
+  assert.equal(
+    core.classifyStepAction({
+      step: makeSysTaskStep({
+        title: 'Fetch Issue 42 details from GitHub finished · Exited with code 1',
+        blocks: [{ block: { case: 'terminal', value: { cmd: 'curl.exe -sS ...', exitCode: 1 } } }],
+      }),
+      text: 'Fetch Issue 42 details from GitHub finished · Exited with code 1',
+    }),
+    'terminal',
+    'DONE terminal task_notification with finished title and Exited with code 1 suffix should still get terminal icon'
+  );
+
+  // P2-01: task_notification with error/running/hidden/non-completion signals MUST still return null
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ showOnError: true }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(
+    core.classifyStepAction({
+      step: makeSysTaskStep({
+        showOnError: true,
+        blocks: [{ block: { case: 'terminal', value: { command: 'npm test', exitCode: 1 } } }],
+      }),
       text: 'Run full unit test suite finished',
     }),
+    null
+  );
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 4 }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 2 }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 1 }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 'CORTEX_STEP_STATUS_ERROR' }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 'CORTEX_STEP_STATUS_RUNNING' }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 'CORTEX_STEP_STATUS_PENDING' }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ status: 'CORTEX_STEP_STATUS_CANCELED' }), text: 'Run full unit test suite finished' }), null);
+  assert.equal(
+    core.classifyStepAction({
+      step: makeSysTaskStep({
+        title: 'Command exited with code 1',
+        blocks: [{ block: { case: 'terminal', value: { command: 'npm test', exitCode: 1 } } }],
+      }),
+      text: 'Command exited with code 1',
+    }),
     null,
-    'Non-zero terminal exitCode must not get completion icon'
+    'Terminal notice without completion wording must still return null'
+  );
+  assert.equal(
+    core.classifyStepAction({
+      step: makeSysTaskStep({
+        title: 'Finished with errors',
+        blocks: [{ block: { case: 'terminal', value: { command: 'npm test', exitCode: 1 } } }],
+      }),
+      text: 'Finished with errors',
+    }),
+    null,
+    'Terminal notice with error wording must still return null'
   );
   assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Command failed', blocks: [] }), text: 'Command failed' }), null);
   assert.equal(core.classifyStepAction({ step: makeSysTaskStep({ title: 'Still running', blocks: [] }), text: 'Still running' }), null);
