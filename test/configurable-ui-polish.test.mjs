@@ -41,7 +41,9 @@ function createPolishHarness({
       nodeType: 1,
       parentElement: null,
       children,
-      childNodes: children,
+      get childNodes() {
+        return el._text ? [{ nodeType: 3, nodeValue: el._text, textContent: el._text }, ...children] : children;
+      },
       get childElementCount() { return children.length; },
       _text: opts.text || '',
       get textContent() {
@@ -1587,6 +1589,7 @@ test('orchestratorCompactIcon accepts all official Orchestrator locale prefixes 
     return { lang, prefix: translated };
   });
   localePrefixes.push({ lang: 'en', prefix: 'Orchestrator' });
+  localePrefixes.push({ lang: 'ko', prefix: '오케스트레이터' });
 
   for (const { lang, prefix } of localePrefixes) {
     const h = createPolishHarness({
@@ -1637,6 +1640,11 @@ test('orchestratorCompactIcon accepts all official Orchestrator locale prefixes 
       hStd.modelBtn.getAttribute('data-ag-cs-orch-compact'),
       null,
       'Standard-mode model label must still be rejected by hasValidOrchCompactStructure'
+    );
+    assert.equal(
+      hStd.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'),
+      null,
+      'Standard-mode model label must also NOT receive data-ag-cs-orch-trigger-icon'
     );
   } finally {
     hStd.cleanup();
@@ -2147,5 +2155,532 @@ test('context heat rejects cloud model mismatch, distinct window-spec variants, 
     assert.equal(barCross.getAttribute('title'), null);
   } finally {
     hSub.cleanup();
+  }
+});
+
+test('orchestratorCompactIcon shows orbit icon on Remote flat Orchestrator trigger without hiding text, avoids duplicate native icons, and sweeps cleanly', () => {
+  const composerCss = fs.readFileSync(path.join(ROOT, 'src', 'styles', 'composer.css'), 'utf8');
+  assert.match(
+    composerCss,
+    /\[data-ag-cs-orch-icon="on"\] \[data-testid="model-selector-trigger"\]\[data-ag-cs-orch-compact="1"\]::after/
+  );
+  assert.match(
+    composerCss,
+    /\[data-ag-cs-orch-icon="on"\] \[data-testid="model-selector-trigger"\]\[data-ag-cs-orch-trigger-icon="1"\]::after/
+  );
+  assert.doesNotMatch(
+    composerCss,
+    /\[data-testid="model-selector-orchestrator"\][^,]*span\[data-icon\]:empty/,
+    'legacy empty data-icon fallback removed so JS data-ag-cs-orch-menu-icon is the sole slot drawer (no nested double icons)'
+  );
+  assert.match(composerCss, /\[data-ag-cs-orch-icon="on"\] \[data-ag-cs-orch-menu-icon="1"\]/);
+  assert.match(composerCss, /\[data-ag-cs-orch-icon="on"\] \[data-ag-cs-orch-menu-item="inline"\]::before/);
+  assert.match(composerCss, /\[data-ag-cs-orch-icon="on"\] \[data-ag-cs-orch-menu-item="inset"\]::before/);
+  assert.match(composerCss, /--ag-cs-orch-ico-left/);
+
+  const remoteOpts = [
+    { label: 'Gemini 4 Neon Medium', model: 'MODEL_NEON_MED', value: 'm1' },
+    { label: 'Orchestrator (Neon)', model: 'MODEL_ORCH_NEON', value: 'orch_ne' },
+    { label: 'Orchestrator (Carbon)', model: 'MODEL_ORCH_CARBON', value: 'orch_c' },
+    { label: 'Orchestrator (Argon)', model: 'MODEL_ORCH_ARGON', value: 'orch_ar' },
+    { label: 'Claude Opus 5.5 Medium', model: 'MODEL_CLAUDE_OPUS', value: 'claude_opus' },
+  ];
+  const h = createPolishHarness({
+    orchestratorSelected: true,
+    realV240Dom: true,
+    noEffortSpan: true,
+    labelPrefix: 'Orchestrator (Neon)',
+    modelOptions: remoteOpts,
+    selectedModelIndex: 1,
+  });
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: false,
+    }), h.sandbox);
+
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-compact'), null);
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), null);
+
+    // Enable orchestratorCompactIcon => flat Remote label keeps full text (no orch-compact) and gets trigger icon
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-compact'), null, 'Remote flat label must NOT collapse prefix with font-size: 0');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), '1', 'Remote flat Orchestrator label gets trigger orbit icon');
+
+    // If Antigravity adds a native SVG model-selector-icon before text, do not render a duplicate icon
+    const nativeSvg = h.makeEl('svg', { attrs: { 'data-testid': 'model-selector-icon' } });
+    h.modelBtn.insertBefore(nativeSvg, h.labelOuter);
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), null, 'must not double-render icon when native model-selector-icon exists');
+    nativeSvg.remove();
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), '1');
+
+    // Switching to standard model clears trigger icon
+    h.setModelState({ selected: remoteOpts[0] });
+    h.labelOuter.textContent = 'Gemini 4 Neon Medium';
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), null, 'switching to standard model clears trigger icon');
+
+    // Switch back to Orchestrator, verify turning orchestratorCompactIcon off clears it
+    h.setModelState({ selected: remoteOpts[1] });
+    h.labelOuter.textContent = 'Orchestrator (Neon)';
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), '1');
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: false });
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), null);
+
+    // Controllerless REMOVE_EXPRESSION sweeps trigger & menu attrs/vars
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), '1');
+    const straySlot = h.makeEl('span', { attrs: { 'data-ag-cs-orch-menu-icon': '1' } });
+    const strayItem = h.makeEl('div', { attrs: { 'data-ag-cs-orch-menu-item': 'inset' } });
+    strayItem.style.setProperty('--ag-cs-orch-ico-left', '8px');
+    h.body.appendChild(straySlot);
+    h.body.appendChild(strayItem);
+
+    delete h.sandbox.window.__agClaudeStudio;
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, h.sandbox);
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), null, 'REMOVE_EXPRESSION sweeps trigger icon attr');
+    assert.equal(straySlot.getAttribute('data-ag-cs-orch-menu-icon'), null, 'REMOVE_EXPRESSION sweeps menu icon slot attr');
+    assert.equal(strayItem.getAttribute('data-ag-cs-orch-menu-item'), null, 'REMOVE_EXPRESSION sweeps menu item attr');
+    assert.equal(strayItem.style.getPropertyValue('--ag-cs-orch-ico-left'), '', 'REMOVE_EXPRESSION sweeps --ag-cs-orch-ico-left');
+  } finally {
+    h.cleanup();
+  }
+
+  // Stale DOM ("Gemini 4 Neon <span>High</span>") while Fiber says orchestratorSelected must reject BOTH compact and trigger icon
+  const hBad = createPolishHarness({
+    orchestratorSelected: true,
+    realV240Dom: true,
+    labelPrefix: 'Gemini 4 Neon ',
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), hBad.sandbox);
+    assert.equal(hBad.modelBtn.getAttribute('data-ag-cs-orch-compact'), null);
+    assert.equal(hBad.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), null);
+  } finally {
+    hBad.cleanup();
+  }
+});
+
+test('orchestratorCompactIcon tags Remote Model dropdown menu Orchestrator rows without touching trailing slots, non-Orch rows, or unrelated menus', () => {
+  const remoteOpts = [
+    { label: 'Gemini 4 Neon Medium', model: 'MODEL_NEON_MED', value: 'm1' },
+    { label: 'Orchestrator (Neon)', model: 'MODEL_ORCH_NEON', value: 'orch_ne' },
+    { label: 'Orchestrator (Carbon)', model: 'MODEL_ORCH_CARBON', value: 'orch_c' },
+    { label: 'Orchestrator (Argon)', model: 'MODEL_ORCH_ARGON', value: 'orch_ar' },
+    { label: 'Claude Opus 5.5 Medium', model: 'MODEL_CLAUDE_OPUS', value: 'claude_opus' },
+  ];
+  const h = createPolishHarness({
+    orchestratorSelected: true,
+    realV240Dom: true,
+    noEffortSpan: true,
+    labelPrefix: 'Orchestrator (Neon)',
+    modelOptions: remoteOpts,
+    selectedModelIndex: 1,
+  });
+
+  // Build native Remote Model dropdown menu
+  const modelMenu = h.makeEl('div', { attrs: { role: 'menu' } });
+
+  const rowGemini = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  const gemLead = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  gemLead.appendChild(h.makeEl('svg'));
+  rowGemini.appendChild(gemLead);
+  rowGemini.appendChild(h.makeEl('span', { text: 'Gemini 4 Neon Medium' }));
+  modelMenu.appendChild(rowGemini);
+
+  const rowNeon = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  const neonLead = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  rowNeon.appendChild(neonLead);
+  rowNeon.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon) New' }));
+  rowNeon.appendChild(h.makeEl('svg')); // trailing info icon
+  rowNeon.appendChild(h.makeEl('svg')); // trailing check icon
+  modelMenu.appendChild(rowNeon);
+
+  const rowCarbon = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  const carbonLead = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  const carbonTrailingCheckSlot = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  rowCarbon.appendChild(carbonLead);
+  rowCarbon.appendChild(h.makeEl('span', { text: 'Orchestrator (Carbon) New' }));
+  rowCarbon.appendChild(carbonTrailingCheckSlot);
+  modelMenu.appendChild(rowCarbon);
+
+  const rowArgon = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  rowArgon.appendChild(h.makeEl('span', { text: 'Orchestrator (Argon) New' }));
+  modelMenu.appendChild(rowArgon);
+
+  const rowClaude = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  const claudeLead = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  claudeLead.appendChild(h.makeEl('svg'));
+  rowClaude.appendChild(claudeLead);
+  rowClaude.appendChild(h.makeEl('span', { text: 'Claude Opus 5.5 Medium' }));
+  modelMenu.appendChild(rowClaude);
+
+  const rowUsage = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  const usageLead = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  usageLead.appendChild(h.makeEl('svg'));
+  rowUsage.appendChild(usageLead);
+  rowUsage.appendChild(h.makeEl('span', { text: 'View Usage' }));
+  modelMenu.appendChild(rowUsage);
+
+  // Build unrelated menu containing "Orchestrator Settings"
+  const otherMenu = h.makeEl('div', { attrs: { role: 'menu' } });
+  const rowSettings = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  const settingsLead = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  rowSettings.appendChild(settingsLead);
+  rowSettings.appendChild(h.makeEl('span', { text: 'Orchestrator Settings' }));
+  otherMenu.appendChild(rowSettings);
+
+  h.body.appendChild(modelMenu);
+  h.body.appendChild(otherMenu);
+
+  // Override getComputedStyle to verify inset left padding calculation for fallback rowArgon
+  h.sandbox.getComputedStyle = (el) => {
+    if (el === rowArgon) return { paddingLeft: '28px', display: 'flex', visibility: 'visible', opacity: '1' };
+    if (el === rowGemini) return { paddingLeft: '8px', display: 'flex', visibility: 'visible', opacity: '1' };
+    return { paddingLeft: '8px', display: 'flex', visibility: 'visible', opacity: '1', backgroundColor: 'rgb(255,255,255)' };
+  };
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: false,
+    }), h.sandbox);
+
+    assert.equal(neonLead.getAttribute('data-ag-cs-orch-menu-icon'), null);
+    assert.equal(carbonLead.getAttribute('data-ag-cs-orch-menu-icon'), null);
+    assert.equal(rowArgon.getAttribute('data-ag-cs-orch-menu-item'), null);
+
+    // Enable orchestratorCompactIcon
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+
+    assert.equal(neonLead.getAttribute('data-ag-cs-orch-menu-icon'), '1', 'Orchestrator (Neon) leading icon slot tagged');
+    assert.equal(carbonLead.getAttribute('data-ag-cs-orch-menu-icon'), '1', 'Orchestrator (Carbon) leading icon slot tagged');
+    assert.equal(carbonTrailingCheckSlot.getAttribute('data-ag-cs-orch-menu-icon'), null, 'trailing empty checkmark slot must NOT be tagged');
+    assert.equal(rowArgon.getAttribute('data-ag-cs-orch-menu-item'), 'inset', 'fallback Orchestrator (Argon) row uses inset mode when indented');
+    assert.equal(rowArgon.style.getPropertyValue('--ag-cs-orch-ico-left'), '8px', 'inset mode aligns left icon offset with siblings');
+
+    // Non-Orchestrator rows and unrelated menu stay untagged
+    assert.equal(gemLead.getAttribute('data-ag-cs-orch-menu-icon'), null);
+    assert.equal(rowGemini.getAttribute('data-ag-cs-orch-menu-item'), null);
+    assert.equal(claudeLead.getAttribute('data-ag-cs-orch-menu-icon'), null);
+    assert.equal(usageLead.getAttribute('data-ag-cs-orch-menu-icon'), null);
+    assert.equal(settingsLead.getAttribute('data-ag-cs-orch-menu-icon'), null, 'unrelated menu Orchestrator Settings must stay untagged');
+    assert.equal(rowSettings.getAttribute('data-ag-cs-orch-menu-item'), null);
+
+    // Inline fallback check when sibling padding matches
+    h.sandbox.getComputedStyle = () => ({ paddingLeft: '8px', display: 'flex', visibility: 'visible', opacity: '1' });
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+    assert.equal(rowArgon.getAttribute('data-ag-cs-orch-menu-item'), 'inline', 'fallback uses inline mode when padding matches siblings');
+    assert.equal(rowArgon.style.getPropertyValue('--ag-cs-orch-ico-left'), '', 'inline mode clears inset left offset');
+
+    // Turning orchestratorCompactIcon off cleanly clears all menu icon tags & CSS vars
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: false });
+    assert.equal(neonLead.getAttribute('data-ag-cs-orch-menu-icon'), null);
+    assert.equal(carbonLead.getAttribute('data-ag-cs-orch-menu-icon'), null);
+    assert.equal(rowArgon.getAttribute('data-ag-cs-orch-menu-item'), null);
+    assert.equal(rowArgon.style.getPropertyValue('--ag-cs-orch-ico-left'), '');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('orchestratorCompactIcon hardens menu discovery, excludes settings rows and non-model menus, avoids tail-slot double icons, cleans stray triggers, and caches menu padding lookup', () => {
+  const remoteOpts = [
+    { label: 'Gemini 4 Neon Medium', model: 'MODEL_NEON_MED', value: 'm1' },
+    { label: 'Orchestrator (Neon)', model: 'MODEL_ORCH_NEON', value: 'orch_ne' },
+    { label: 'Orchestrator (Carbon)', model: 'MODEL_ORCH_CARBON', value: 'orch_c' },
+    { label: 'Orchestrator (Argon)', model: 'MODEL_ORCH_ARGON', value: 'orch_ar' },
+    { label: 'Claude Opus 5.5 Medium', model: 'MODEL_CLAUDE_OPUS', value: 'claude_opus' },
+  ];
+  const h = createPolishHarness({
+    orchestratorSelected: true,
+    realV240Dom: true,
+    noEffortSpan: true,
+    labelPrefix: 'Orchestrator (Neon)',
+    modelOptions: remoteOpts,
+    selectedModelIndex: 1,
+  });
+
+  // Model trigger explicitly closed initially -> generic menus / @ mention list must be ignored
+  h.modelBtn.setAttribute('aria-expanded', 'false');
+
+  // 1. @ mention listbox with filenames matching "Gemini 4 ..." and "Orchestrator (Neon) ..."
+  const mentionMenu = h.makeEl('div', { attrs: { role: 'listbox', 'data-mention-menu': '' } });
+  const mentionGem = h.makeEl('div', { attrs: { role: 'option' } });
+  mentionGem.appendChild(h.makeEl('span', { text: 'Gemini 4 Neon notes.md' }));
+  const mentionOrch = h.makeEl('div', { attrs: { role: 'option' } });
+  mentionOrch.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon) Guide.md' }));
+  mentionMenu.appendChild(mentionGem);
+  mentionMenu.appendChild(mentionOrch);
+  h.body.appendChild(mentionMenu);
+
+  // 2. Unrelated listbox with only View Usage + non-model Orchestrator text
+  const usageOnlyList = h.makeEl('div', { attrs: { role: 'listbox' } });
+  const usageOnlyRow = h.makeEl('div', { attrs: { role: 'option' } });
+  usageOnlyRow.appendChild(h.makeEl('span', { text: 'View Usage' }));
+  const nonModelOrchRow = h.makeEl('div', { attrs: { role: 'option' } });
+  nonModelOrchRow.appendChild(h.makeEl('span', { text: 'Orchestrator (example) not a model' }));
+  const bareOrchNoStdRow = h.makeEl('div', { attrs: { role: 'option' } });
+  bareOrchNoStdRow.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  usageOnlyList.appendChild(usageOnlyRow);
+  usageOnlyList.appendChild(nonModelOrchRow);
+  usageOnlyList.appendChild(bareOrchNoStdRow);
+  h.body.appendChild(usageOnlyList);
+
+  // 3. Closed / hidden model menus (hidden, aria-hidden="true", data-state="closed")
+  const hiddenMenu = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-menu', hidden: '' } });
+  const hiddenOrch = h.makeEl('div', { attrs: { role: 'menuitem', 'data-testid': 'model-selector-orchestrator' } });
+  const hiddenSlot = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  hiddenOrch.appendChild(hiddenSlot);
+  hiddenOrch.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  hiddenMenu.appendChild(hiddenOrch);
+  h.body.appendChild(hiddenMenu);
+
+  const ariaHiddenMenu = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-popover', 'aria-hidden': 'true' } });
+  const ariaHiddenOrch = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  ariaHiddenOrch.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  ariaHiddenMenu.appendChild(ariaHiddenOrch);
+  h.body.appendChild(ariaHiddenMenu);
+
+  const closedStateMenu = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-content', 'data-state': 'closed' } });
+  const closedStateOrch = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  closedStateOrch.appendChild(h.makeEl('span', { text: 'Orchestrator (Carbon)' }));
+  closedStateMenu.appendChild(closedStateOrch);
+  h.body.appendChild(closedStateMenu);
+
+  // 4. Real open model menu linked via aria-controls, containing:
+  //    - multiple native-icon rows
+  //    - settings rows WITH orchestrator-like testids
+  //    - a [data-testid="model-selector-orchestrator"] row with ONLY text + trailing empty check slot
+  //    - two slotless fallback rows to verify menu-level getComputedStyle reference caching
+  const openMenu = h.makeEl('div', { attrs: { id: 'real-model-menu', role: 'menu' } });
+  const nativeRows = [];
+  for (let i = 0; i < 4; i++) {
+    const r = h.makeEl('div', { attrs: { role: 'menuitem' } });
+    const ic = h.makeEl('span', { attrs: { 'data-icon': '' } });
+    ic.appendChild(h.makeEl('svg'));
+    r.appendChild(ic);
+    r.appendChild(h.makeEl('span', { text: i === 0 ? 'Gemini 4 Neon Medium' : `Claude Opus 5.${i} Medium` }));
+    openMenu.appendChild(r);
+    nativeRows.push(r);
+  }
+
+  const rowOrchSettings = h.makeEl('div', {
+    attrs: { role: 'menuitem', 'data-testid': 'model-selector-orchestrator-settings' },
+  });
+  const settingsSlot = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  rowOrchSettings.appendChild(settingsSlot);
+  rowOrchSettings.appendChild(h.makeEl('span', { text: 'Orchestrator Settings' }));
+  openMenu.appendChild(rowOrchSettings);
+
+  const rowOrchSelection = h.makeEl('div', {
+    attrs: { role: 'menuitem', 'data-testid': 'model-selector-orchestrator-selection' },
+  });
+  rowOrchSelection.appendChild(h.makeEl('span', { text: 'Orchestrator model selection' }));
+  openMenu.appendChild(rowOrchSelection);
+
+  const rowTailOnly = h.makeEl('div', {
+    attrs: { role: 'menuitem', 'data-testid': 'model-selector-orchestrator' },
+  });
+  const tailEmptyCheckSlot = h.makeEl('span', { attrs: { 'data-icon': '' } });
+  rowTailOnly.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  rowTailOnly.appendChild(tailEmptyCheckSlot);
+  openMenu.appendChild(rowTailOnly);
+
+  const rowFallback2 = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  rowFallback2.appendChild(h.makeEl('span', { text: 'Orchestrator (Carbon)' }));
+  openMenu.appendChild(rowFallback2);
+
+  const rowFallback3 = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  rowFallback3.appendChild(h.makeEl('span', { text: 'Orchestrator (Argon)' }));
+  openMenu.appendChild(rowFallback3);
+
+  let styleCallsOnNative = 0;
+  let styleCallsOnFallback = 0;
+  h.sandbox.getComputedStyle = (el) => {
+    if (nativeRows.includes(el)) {
+      styleCallsOnNative += 1;
+      return { paddingLeft: '8px', display: 'flex', visibility: 'visible', opacity: '1' };
+    }
+    if (el === rowTailOnly || el === rowFallback2 || el === rowFallback3) {
+      styleCallsOnFallback += 1;
+      return { paddingLeft: '28px', display: 'flex', visibility: 'visible', opacity: '1' };
+    }
+    return { paddingLeft: '8px', display: 'flex', visibility: 'visible', opacity: '1', backgroundColor: 'rgb(255,255,255)' };
+  };
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), h.sandbox);
+
+    // While trigger is closed: mention list, usage-only list, and hidden/closed menus all stay untagged
+    assert.equal(mentionOrch.getAttribute('data-ag-cs-orch-menu-item'), null, '@ mention list must stay untagged');
+    assert.equal(nonModelOrchRow.getAttribute('data-ag-cs-orch-menu-item'), null, 'non-model listbox must stay untagged');
+    assert.equal(bareOrchNoStdRow.getAttribute('data-ag-cs-orch-menu-item'), null, 'View Usage + bare Orch without standard models must stay untagged');
+    assert.equal(hiddenSlot.getAttribute('data-ag-cs-orch-menu-icon'), null, 'hidden model menu must stay untagged');
+    assert.equal(ariaHiddenOrch.getAttribute('data-ag-cs-orch-menu-item'), null, 'aria-hidden model menu must stay untagged');
+    assert.equal(closedStateOrch.getAttribute('data-ag-cs-orch-menu-item'), null, 'data-state=closed model menu must stay untagged');
+
+    // Open the real model menu via aria-expanded="true" + aria-controls
+    h.body.appendChild(openMenu);
+    h.modelBtn.setAttribute('aria-expanded', 'true');
+    h.modelBtn.setAttribute('aria-controls', 'real-model-menu');
+    styleCallsOnNative = 0;
+    styleCallsOnFallback = 0;
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+
+    // Settings rows inside the SAME real model menu must NOT be tagged
+    assert.equal(settingsSlot.getAttribute('data-ag-cs-orch-menu-icon'), null, 'model-selector-orchestrator-settings slot must NOT be tagged');
+    assert.equal(rowOrchSettings.getAttribute('data-ag-cs-orch-menu-item'), null, 'model-selector-orchestrator-settings row must NOT be tagged');
+    assert.equal(rowOrchSelection.getAttribute('data-ag-cs-orch-menu-item'), null, 'model-selector-orchestrator-selection row must NOT be tagged');
+
+    // Trailing empty check slot on [data-testid="model-selector-orchestrator"] is NOT tagged as leading slot;
+    // row gets inset fallback (and CSS excludes :not([data-ag-cs-orch-menu-item]) and requires :first-child)
+    assert.equal(tailEmptyCheckSlot.getAttribute('data-ag-cs-orch-menu-icon'), null, 'trailing empty check slot must stay untagged');
+    assert.equal(rowTailOnly.getAttribute('data-ag-cs-orch-menu-item'), 'inset');
+    assert.equal(rowTailOnly.style.getPropertyValue('--ag-cs-orch-ico-left'), '8px');
+    assert.equal(rowFallback2.getAttribute('data-ag-cs-orch-menu-item'), 'inset');
+    assert.equal(rowFallback3.getAttribute('data-ag-cs-orch-menu-item'), 'inset');
+
+    // Reference icon-row getComputedStyle is cached once per menu (1 native read + 3 fallback reads, NOT 3 * 4)
+    assert.equal(styleCallsOnNative, 1, 'reference icon row paddingLeft must be read at most once per menu');
+    assert.equal(styleCallsOnFallback, 3, 'each slotless fallback row reads its own paddingLeft once');
+
+    // Unrelated menus stay untagged even while model trigger is open
+    assert.equal(mentionOrch.getAttribute('data-ag-cs-orch-menu-item'), null);
+    assert.equal(nonModelOrchRow.getAttribute('data-ag-cs-orch-menu-item'), null);
+
+    // Move already-tagged flat trigger button outside the composer card (still connected to document.body),
+    // then turn off orchestratorCompactIcon -> stray trigger must be cleaned cleanly
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), '1');
+    h.body.appendChild(h.modelBtn);
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: false });
+    assert.equal(h.html.getAttribute('data-ag-cs-orch-icon'), 'off');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-trigger-icon'), null, 'stray trigger moved outside card must be cleaned on toggle off');
+    assert.equal(h.modelBtn.getAttribute('data-ag-cs-orch-compact'), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('orchestratorCompactIcon handles hidden ancestors, closed submenus, short settings testids, and nested menu dedup', () => {
+  const h = createPolishHarness({
+    modelText: 'Orchestrator (Neon)',
+    modelOptions: [
+      { label: 'Gemini 4 Neon (High)', model: 'MODEL_PLACEHOLDER_M26' },
+      { label: 'Orchestrator (Neon)', model: 'MODEL_ORCH_NEON', isOrchestrator: true },
+    ],
+    selectedModel: { label: 'Orchestrator (Neon)', model: 'MODEL_ORCH_NEON', isOrchestrator: true },
+  });
+  // Trigger without aria-expanded -> enters unknown compatibility path
+  h.modelBtn.removeAttribute('aria-expanded');
+
+  // 1. Ancestor display:none wrapping a dedicated model-selector-menu must NOT preempt visible generic listbox
+  const hiddenParent = h.makeEl('div');
+  hiddenParent.style.display = 'none';
+  const hiddenDedicated = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-menu' } });
+  const hiddenDedicatedOrch = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  hiddenDedicatedOrch.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  hiddenDedicated.appendChild(hiddenDedicatedOrch);
+  hiddenParent.appendChild(hiddenDedicated);
+  h.body.appendChild(hiddenParent);
+
+  const visibleListbox = h.makeEl('div', { attrs: { role: 'listbox' } });
+  const visGem = h.makeEl('div', { attrs: { role: 'option' }, text: 'Gemini 4 Neon (High)' });
+  const visOrch = h.makeEl('div', { attrs: { role: 'option' }, text: 'Orchestrator (Neon)' });
+  visibleListbox.appendChild(visGem);
+  visibleListbox.appendChild(visOrch);
+  h.body.appendChild(visibleListbox);
+
+  // 2. Nested dedicated menu (model-selector-menu -> model-selector-content) + CSS-hidden submenu + closed submenu + short settings testid
+  const outerMenu = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-menu' } });
+  const innerContent = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-content' } });
+
+  // Place a CSS-class-only display:none submenu BEFORE the visible native ref row to verify it neither gets tagged nor steals ref padding
+  const cssHiddenSubmenu = h.makeEl('div', { attrs: { role: 'menu', class: 'hidden-submenu' } });
+  const cssHiddenRefRow = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  cssHiddenRefRow.appendChild(h.makeEl('svg'));
+  const cssHiddenOrchRow = h.makeEl('div', { attrs: { role: 'menuitem' }, text: 'Orchestrator (Neon)' });
+  cssHiddenSubmenu.appendChild(cssHiddenRefRow);
+  cssHiddenSubmenu.appendChild(cssHiddenOrchRow);
+  innerContent.appendChild(cssHiddenSubmenu);
+
+  const refNativeRow = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  const refSvg = h.makeEl('svg', { attrs: { 'data-testid': 'model-selector-icon' } });
+  refNativeRow.appendChild(refSvg);
+  refNativeRow.appendChild(h.makeEl('span', { text: 'Gemini 4 Neon (High)' }));
+  innerContent.appendChild(refNativeRow);
+
+  const nestedOrchRow = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  nestedOrchRow.appendChild(h.makeEl('span', { text: 'Orchestrator (Neon)' }));
+  innerContent.appendChild(nestedOrchRow);
+
+  const shortSettingsRow = h.makeEl('div', {
+    attrs: { role: 'menuitem', 'data-testid': 'model-selector-orchestrator-settings' },
+    text: 'Orchestrator',
+  });
+  innerContent.appendChild(shortSettingsRow);
+
+  const closedSubmenu = h.makeEl('div', { attrs: { 'data-state': 'closed' } });
+  const closedSubOrch = h.makeEl('div', { attrs: { role: 'menuitem' }, text: 'Orchestrator (Neon)' });
+  closedSubmenu.appendChild(closedSubOrch);
+  innerContent.appendChild(closedSubmenu);
+
+  outerMenu.appendChild(innerContent);
+
+  let refPadReads = 0;
+  h.sandbox.getComputedStyle = (el) => {
+    if (el === cssHiddenSubmenu || el === hiddenParent) return { paddingLeft: '8px', display: 'none' };
+    if (el === cssHiddenRefRow) return { paddingLeft: '28px', display: 'flex' };
+    if (el === refNativeRow) {
+      refPadReads += 1;
+      return { paddingLeft: '8px', display: 'flex' };
+    }
+    if (el === nestedOrchRow) return { paddingLeft: '28px', display: 'flex' };
+    return { paddingLeft: '8px', display: 'flex' };
+  };
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      composerRestyle: true,
+      orchestratorSwitch: true,
+      orchestratorCompactIcon: true,
+    }), h.sandbox);
+
+    // Ancestor display:none dedicated menu must stay untagged AND must not block visible listbox
+    assert.equal(hiddenDedicatedOrch.getAttribute('data-ag-cs-orch-menu-item'), null, 'ancestor display:none dedicated menu stays untagged');
+    assert.equal(visOrch.getAttribute('data-ag-cs-orch-menu-item'), 'inline', 'visible listbox is not preempted by hidden dedicated menu');
+
+    // Now mount nested dedicated menu (outer + inner) and resync
+    h.body.appendChild(outerMenu);
+    refPadReads = 0;
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
+
+    assert.equal(cssHiddenOrchRow.getAttribute('data-ag-cs-orch-menu-item'), null, 'CSS-computed display:none submenu row stays untagged');
+    assert.equal(nestedOrchRow.getAttribute('data-ag-cs-orch-menu-item'), 'inset', 'visible row keeps inset mode without hidden ref stealing padding');
+    assert.equal(nestedOrchRow.style.getPropertyValue('--ag-cs-orch-ico-left'), '8px');
+    assert.equal(refPadReads, 1, 'nested model-selector-menu/content deduplicated so ref row getComputedStyle read only once');
+    assert.equal(shortSettingsRow.getAttribute('data-ag-cs-orch-menu-item'), null, 'short-label settings testid must NOT fall through to text match');
+    assert.equal(closedSubOrch.getAttribute('data-ag-cs-orch-menu-item'), null, 'closed submenu inside visible menu must stay untagged');
+  } finally {
+    h.cleanup();
   }
 });

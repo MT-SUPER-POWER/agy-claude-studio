@@ -12,7 +12,7 @@
     openContextPopover, fetchActiveConvo, syncCrab, syncWorkingDots, clearTurnBadges, syncTurnBadges,
     hasAnySurroundHudEnabled, syncSurroundHud, closeEffortPopover, getModelFiberProps,
     stripEffortBadgeSuffix, findModelEffortBadgeSpan, clearInlineEffortBadge, isModelButtonLocked, syncPeriodicTrigger,
-    syncOrchestratorSwitch, syncEffortSwitch, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
+    syncOrchestratorSwitch, syncEffortSwitch, pruneStaleOrchTriggers, syncSmoothCaret, syncCrabClearance, cleanupUsageMonitorFooterSplit,
     syncPinRightPane, setAttrIfChanged, removeAttrIfPresent,
     findHomeRoot, isHomeComposer, isHostViewHidden, pickPrimaryComposer,
     requestAnimationFrame, cancelAnimationFrame,
@@ -629,6 +629,7 @@
     currentPrimaryCard = primaryCard;
     let activeInfoForCrab = null;
     let cascadeIdForCrab = '';
+    const activeModelBtns = new Set();
 
     for (const card of cards) {
       const inputBox = card.closest('[data-testid="agent-input-box"]');
@@ -656,6 +657,7 @@
 
       // 2. Sync model controls & Effort trigger/badge inside [data-testid="model-selector-trigger"]
       const modelBtn = card.querySelector('[data-testid="model-selector-trigger"]');
+      if (modelBtn) activeModelBtns.add(modelBtn);
       const isHomeCard = isHomeComposer(card, home);
       const footer = card.querySelector('.agy-composer-footer') ||
         (isHomeCard ? card.querySelector('[data-testid="input-box-bottom-toolbar"]') : null);
@@ -728,7 +730,7 @@
           modelBtn._agCsHasEffortTagged = true;
           const winW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
           const effortAttr = activeEffortSpan.getAttribute ? activeEffortSpan.getAttribute('data-ag-cs-effort') || '' : '';
-          const cutSig = `${runtime.effortCutEpoch}|${winW}|${String(modelBtn.textContent || '')}|${modelBtn.getAttribute('data-ag-cs-orch-compact') || ''}|${String(activeEffortSpan.textContent || '')}|${effortAttr}|${runtime.cfg.effortSliderStyle || ''}|${runtime.cfg.effortAccent !== false ? '1' : '0'}`;
+          const cutSig = `${runtime.effortCutEpoch}|${winW}|${String(modelBtn.textContent || '')}|${modelBtn.getAttribute('data-ag-cs-orch-compact') || ''}|${modelBtn.getAttribute('data-ag-cs-orch-trigger-icon') || ''}|${String(activeEffortSpan.textContent || '')}|${effortAttr}|${runtime.cfg.effortSliderStyle || ''}|${runtime.cfg.effortAccent !== false ? '1' : '0'}`;
           const cachedCut = effortCutCache.get(modelBtn);
           let cutVal;
           if (cachedCut && cachedCut.sig === cutSig && cachedCut.span === activeEffortSpan) {
@@ -831,6 +833,7 @@
       }
     }
 
+    pruneStaleOrchTriggers?.(activeModelBtns);
     cleanupUsageMonitorFooterSplit();
     syncCrab(primaryCard, activeInfoForCrab, cascadeIdForCrab);
     syncWorkingDots(primaryCard, activeInfoForCrab, cascadeIdForCrab);
