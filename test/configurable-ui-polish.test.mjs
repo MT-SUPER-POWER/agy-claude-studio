@@ -2093,9 +2093,19 @@ test('orchestratorCompactIcon handles hidden ancestors, closed submenus, short s
   visibleListbox.appendChild(visOrch);
   h.body.appendChild(visibleListbox);
 
-  // 2. Nested dedicated menu (model-selector-menu -> model-selector-content) + closed submenu + short settings testid
+  // 2. Nested dedicated menu (model-selector-menu -> model-selector-content) + CSS-hidden submenu + closed submenu + short settings testid
   const outerMenu = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-menu' } });
   const innerContent = h.makeEl('div', { attrs: { 'data-testid': 'model-selector-content' } });
+
+  // Place a CSS-class-only display:none submenu BEFORE the visible native ref row to verify it neither gets tagged nor steals ref padding
+  const cssHiddenSubmenu = h.makeEl('div', { attrs: { role: 'menu', class: 'hidden-submenu' } });
+  const cssHiddenRefRow = h.makeEl('div', { attrs: { role: 'menuitem' } });
+  cssHiddenRefRow.appendChild(h.makeEl('svg'));
+  const cssHiddenOrchRow = h.makeEl('div', { attrs: { role: 'menuitem' }, text: 'Orchestrator (Neon)' });
+  cssHiddenSubmenu.appendChild(cssHiddenRefRow);
+  cssHiddenSubmenu.appendChild(cssHiddenOrchRow);
+  innerContent.appendChild(cssHiddenSubmenu);
+
   const refNativeRow = h.makeEl('div', { attrs: { role: 'menuitem' } });
   const refSvg = h.makeEl('svg', { attrs: { 'data-testid': 'model-selector-icon' } });
   refNativeRow.appendChild(refSvg);
@@ -2121,12 +2131,14 @@ test('orchestratorCompactIcon handles hidden ancestors, closed submenus, short s
 
   let refPadReads = 0;
   h.sandbox.getComputedStyle = (el) => {
+    if (el === cssHiddenSubmenu || el === hiddenParent) return { paddingLeft: '8px', display: 'none' };
+    if (el === cssHiddenRefRow) return { paddingLeft: '28px', display: 'flex' };
     if (el === refNativeRow) {
       refPadReads += 1;
       return { paddingLeft: '8px', display: 'flex' };
     }
     if (el === nestedOrchRow) return { paddingLeft: '28px', display: 'flex' };
-    return { paddingLeft: '8px', display: el === hiddenParent ? 'none' : 'flex' };
+    return { paddingLeft: '8px', display: 'flex' };
   };
 
   try {
@@ -2146,8 +2158,10 @@ test('orchestratorCompactIcon handles hidden ancestors, closed submenus, short s
     refPadReads = 0;
     h.sandbox.window.__agClaudeStudio.refreshConfig({ orchestratorCompactIcon: true });
 
-    assert.equal(nestedOrchRow.getAttribute('data-ag-cs-orch-menu-item'), 'inset');
-    assert.equal(refPadReads, 1, 'nested model-selector-menu/content deduplicated so ref row paddingLeft read only once');
+    assert.equal(cssHiddenOrchRow.getAttribute('data-ag-cs-orch-menu-item'), null, 'CSS-computed display:none submenu row stays untagged');
+    assert.equal(nestedOrchRow.getAttribute('data-ag-cs-orch-menu-item'), 'inset', 'visible row keeps inset mode without hidden ref stealing padding');
+    assert.equal(nestedOrchRow.style.getPropertyValue('--ag-cs-orch-ico-left'), '8px');
+    assert.equal(refPadReads, 1, 'nested model-selector-menu/content deduplicated so ref row getComputedStyle read only once');
     assert.equal(shortSettingsRow.getAttribute('data-ag-cs-orch-menu-item'), null, 'short-label settings testid must NOT fall through to text match');
     assert.equal(closedSubOrch.getAttribute('data-ag-cs-orch-menu-item'), null, 'closed submenu inside visible menu must stay untagged');
   } finally {

@@ -650,11 +650,12 @@
     return parseFloat(cs.paddingLeft || '');
   }
 
-  function resolveMenuIconRefPaddingLeft(leafItems, styleCache) {
+  function resolveMenuIconRefPaddingLeft(leafItems, menu, styleCache) {
     if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return null;
     for (const sib of leafItems) {
       if (!sib) continue;
       if (!inspectLeadingIconSlot(sib).hasNativeIcon) continue;
+      if (isNodeHiddenOrClosed(sib, menu, styleCache, true)) continue;
       const sibPad = readComputedPaddingLeft(sib, styleCache);
       if (Number.isFinite(sibPad)) return sibPad;
     }
@@ -750,7 +751,7 @@
       const getMenuRefIconPad = () => {
         if (!menuRefIconPadLoaded) {
           menuRefIconPadLoaded = true;
-          menuRefIconPad = resolveMenuIconRefPaddingLeft(leafItems, styleCache);
+          menuRefIconPad = resolveMenuIconRefPaddingLeft(leafItems, menu, styleCache);
         }
         return menuRefIconPad;
       };
@@ -766,6 +767,7 @@
         }
         if (hasMatchedAncestor) continue;
         if (!isOrchestratorMenuRow(item, knownLabels)) continue;
+        if (isNodeHiddenOrClosed(item, menu, styleCache, true)) continue;
         matchedInMenu.add(item);
 
         const lead = inspectLeadingIconSlot(item);
