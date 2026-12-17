@@ -21,10 +21,10 @@ on:
         type: boolean
         default: false
       include_installers:
-        description: 'Also build Windows (.exe) and macOS (.dmg) installers for pre-releases'
+        description: 'Build Windows (.exe) and macOS (.dmg) installers and sync Homebrew Tap (enabled by default)'
         required: false
         type: boolean
-        default: false
+        default: true
 
 concurrency:
   group: release-${{ github.ref }}
@@ -108,10 +108,10 @@ jobs:
             DRAFT="false"
           fi
 
-          if [ "$PRERELEASE" != "true" ] || [ "$INPUT_INCLUDE_INSTALLERS" = "true" ]; then
-            INCLUDE_INSTALLERS="true"
-          else
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "$PRERELEASE" = "true" ] && [ "$INPUT_INCLUDE_INSTALLERS" = "false" ]; then
             INCLUDE_INSTALLERS="false"
+          else
+            INCLUDE_INSTALLERS="true"
           fi
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
