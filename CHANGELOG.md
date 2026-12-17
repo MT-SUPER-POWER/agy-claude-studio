@@ -2,6 +2,24 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.6.0-beta.5] - 2026-12-17
+
+> [中文](#v260-beta5-更新亮点) · [English](#whats-new-in-v260-beta5)
+
+### v2.6.0-beta.5 更新亮点
+
+- **多窗格 Claude 六态语义圆点动画独立挂载（上游 PR [#52](https://github.com/eosglyph/agy-claude-studio/pull/52)）**。将 `workingDots` 从单宿主全局单例重构为按窗格作用域隔离的多插槽管理，通过单一共享 `requestAnimationFrame` 循环同时驱动主会话、Side Question（`side-question-tab-*`）、Subagent（`subagent-tab-*`）、`side-panel-v2` 与 Swarm 通用 `[data-cascade-id]` 子窗格；严格按作用域解析本地 `cascadeId` 并支持无输入框次级窗格轨迹更新，同时保持无挂载时的零空闲轮询与关闭/卸载完整清理。
+
+---
+
+### What's New in v2.6.0-beta.5
+
+- **Independent multi-pane Claude 6-state working dots (Upstream PR [#52](https://github.com/eosglyph/agy-claude-studio/pull/52)).** Refactors `workingDots` from a single-host singleton into per-scope slots driven by one shared `requestAnimationFrame` loop across main conversations, Side Question (`side-question-tab-*`), Subagent (`subagent-tab-*`), `side-panel-v2`, and generic `[data-cascade-id]` Swarm panes, isolating scope-local `cascadeId` resolution and composer-less sub-pane trajectory updates with zero idle polling and full teardown.
+
+[完整变更 / Full changelog](https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.6.0-beta.4...v2.6.0-beta.5)
+
+---
+
 ## [v2.6.0-beta.4] - 2026-12-16
 
 > [中文](#v260-beta4-更新亮点) · [English](#whats-new-in-v260-beta4)
