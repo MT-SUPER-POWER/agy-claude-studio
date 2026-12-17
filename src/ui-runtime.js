@@ -540,7 +540,8 @@
     cancelSideQuestionRestore, openSideQuestion, fillCompactCommand,
     syncCompactPlanCards, teardownCompactPlanCards,
     renderContextPopoverContent, positionPopoverAboveAnchor, openContextPopover, stepCrab,
-    clearCrabPress, syncCrabVisibility, unmountCrab, syncWorkingDotsVisibility, unmountWorkingDots, clearTurnBadges, hideQuotaTip,
+    clearCrabPress, syncCrabVisibility, unmountCrab, syncWorkingDotsVisibility, unmountWorkingDots,
+    hasMountedWorkingDots, isInsideWorkingDotsHost, clearTurnBadges, hideQuotaTip,
     closeDetachedHudOverlays, closeEffortPopover, refreshOpenEffortPopover,
     positionEffortPopover, openEffortPopover, closePeriodicSelector,
     refreshOpenPeriodicSelector, isModelButtonLocked, openPeriodicSelector,
@@ -1406,14 +1407,9 @@
       }
     }
     if (cfg.workingDots !== false) {
-      const dotsHost = runtime.workingDotsState?.host;
       if (
         targetEl.classList?.contains?.('animate-shimmer-text') ||
-        (dotsHost &&
-          (targetEl === dotsHost ||
-            (typeof dotsHost.contains === 'function'
-              ? dotsHost.contains(targetEl)
-              : Boolean(targetEl.closest?.('[data-ag-cs-working-dots-host="1"]')))))
+        isInsideWorkingDotsHost(targetEl)
       ) {
         return true;
       }
@@ -1465,8 +1461,9 @@
       return !isTrackedHostClassMutation(m, targetEl);
     }
     if (m.type === 'characterData') {
+      if (cfg.workingDots !== false && isInsideWorkingDotsHost(targetEl)) return false;
       if (!targetEl || typeof targetEl.closest !== 'function') return true;
-      return !targetEl.closest('[data-testid="conversation-view"], [data-testid="agent-input-box"]');
+      return !targetEl.closest('[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="agent-input-box"]');
     }
     if (m.type === 'childList') {
       if (
@@ -1860,7 +1857,7 @@
       if (home && cfg.homeLayout === 'studio') {
         refreshUsageRollup(false);
       }
-      if (home || document.querySelector('[data-testid="conversation-view"], [data-testid="agent-input-box"]')) {
+      if (home || hasMountedWorkingDots() || document.querySelector('[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-conversation"], [data-testid="agent-input-box"]')) {
         scheduleSync();
       } else {
         if (cfg.sidebarPolish || cfg.sidebarEmptyCollapse || cfg.sidebarExtensionsSection) syncLeftSidebar();
@@ -2031,7 +2028,7 @@
         hasPanel: Boolean(runtime.panelEl && runtime.panelEl.isConnected),
         hasRipple: Boolean(runtime.rippleMount && runtime.rippleMount.canvas.isConnected),
         hasCrab: Boolean(runtime.crabState.root && runtime.crabState.root.isConnected),
-        hasWorkingDots: Boolean(runtime.workingDotsState?.root && runtime.workingDotsState.root.isConnected),
+        hasWorkingDots: hasMountedWorkingDots(),
         hasPinnedDock: Boolean(pinnedDock.el && pinnedDock.el.isConnected),
         pinnedDockCollapsed: Boolean(pinnedDock.collapsed),
         pinnedDockSolo: Boolean(pinnedDock.soloMode),

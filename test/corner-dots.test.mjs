@@ -870,7 +870,7 @@ test('workingDots mounts on outer [data-step-index] headerRow to suppress duplic
   vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
 });
 
-test('workingDots isolates main conversation from side-panel, nested conversation-view, and prose shimmers', () => {
+test('workingDots mounts independently across main conversation, side-panel, and nested conversation-view while isolating prose shimmers', () => {
   const dom = createWorkingDotsDom();
   const cfg = {
     ...cdp.DEFAULT_CONFIG,
@@ -910,26 +910,49 @@ test('workingDots isolates main conversation from side-panel, nested conversatio
   prose.appendChild(proseP);
   dom.stepRows.appendChild(prose);
 
-  vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
 
-  assert.equal(mainReadingBtn.getAttribute('data-ag-cs-working-dots-host'), '1');
-  assert.equal(mainReadingBtn.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'read');
-  assert.equal(sideBtn.getAttribute('data-ag-cs-working-dots-host'), null);
-  assert.equal(nestedBtn.getAttribute('data-ag-cs-working-dots-host'), null);
-  assert.equal(proseP.getAttribute('data-ag-cs-working-dots-host'), null);
-  assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 1);
+    assert.equal(mainReadingBtn.getAttribute('data-ag-cs-working-dots-host'), '1');
+    assert.equal(mainReadingBtn.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'read');
+    assert.equal(sideBtn.getAttribute('data-ag-cs-working-dots-host'), '1');
+    assert.equal(sideBtn.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'code');
+    assert.equal(nestedBtn.getAttribute('data-ag-cs-working-dots-host'), '1');
+    assert.equal(nestedBtn.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'code');
+    assert.equal(proseP.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 3);
+    assert.equal(dom.activeRafCount(), 1, 'all active panes must share a single rAF loop');
 
-  // Once main reading row completes, side-panel / nested / prose shimmers must NOT hijack the dots
-  mainReadingShimmer.classList.remove('animate-shimmer-text');
-  dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
-  dom.flushRaf(0);
-  assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
-  assert.equal(sideBtn.getAttribute('data-ag-cs-working-dots-host'), null);
-  assert.equal(nestedBtn.getAttribute('data-ag-cs-working-dots-host'), null);
-  assert.equal(proseP.getAttribute('data-ag-cs-working-dots-host'), null);
-  assert.equal(dom.activeRafCount(), 0);
+    // Main reading row completes -> main unmounts independently while side-panel & nested keep animating
+    mainReadingShimmer.classList.remove('animate-shimmer-text');
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    dom.flushRaf(0);
+    assert.equal(mainReadingBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(sideBtn.getAttribute('data-ag-cs-working-dots-host'), '1');
+    assert.equal(nestedBtn.getAttribute('data-ag-cs-working-dots-host'), '1');
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 2);
+    assert.equal(dom.activeRafCount(), 1);
 
-  vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    // Side-panel completes -> nested still stays mounted
+    sideShimmer.classList.remove('animate-shimmer-text');
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    dom.flushRaf(0);
+    assert.equal(sideBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(nestedBtn.getAttribute('data-ag-cs-working-dots-host'), '1');
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 1);
+    assert.equal(dom.activeRafCount(), 1);
+
+    // Nested completes -> all unmounted, zero rAF, prose remains ignored
+    nestedShimmer.classList.remove('animate-shimmer-text');
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    dom.flushRaf(0);
+    assert.equal(nestedBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(proseP.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
+    assert.equal(dom.activeRafCount(), 0);
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
 });
 
 test('workingDots unmounts instead of resuming rAF when shimmer ended while document was hidden', () => {
@@ -1227,6 +1250,494 @@ test('workingDots blocks prose shimmer inside [data-step-index], ignores CSS-hid
     nestedShimmer.classList.remove('animate-shimmer-text');
     dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
     assert.equal(nestedSvg.getAttribute('data-ag-cs-working-dots-native-icon'), null);
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
+});
+
+test('workingDots mounts on Side Question (side-panel-v2) while main conversation is idle, hands off smoothly, rejects non-conversation shimmers, and cleans up via MutationObserver', () => {
+  const dom = createWorkingDotsDom();
+  const cfg = {
+    ...cdp.DEFAULT_CONFIG,
+    workingDots: true,
+    mascot: 'off',
+    usageStatsEnabled: false,
+    homeLayout: 'off',
+  };
+
+  // Side-panel nested inside main stepRows containing an unrelated non-conversation shimmer
+  const sidePanelNested = dom.makeEl('div', { attrs: { 'data-testid': 'side-panel-v2' } });
+  const terminalTab = dom.makeEl('div', { className: 'terminal-tab' });
+  const terminalShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Running terminal build' });
+  terminalTab.appendChild(terminalShimmer);
+  sidePanelNested.appendChild(terminalTab);
+  dom.stepRows.appendChild(sidePanelNested);
+
+  // Standalone Side-Question pane without an inner conversation-view (direct step-rows & triggers)
+  const sidePanelDirect = dom.makeEl('div', { attrs: { 'data-testid': 'side-panel-v2' } });
+  const sideStepRows = dom.makeEl('div', { attrs: { 'data-step-rows': 'true' } });
+  const sideThinkBtn = dom.makeEl('button', { attrs: { 'data-testid': 'thinking-collapsible-trigger' } });
+  const sideThinkWrap = dom.makeEl('span', { className: 'text-muted-foreground' });
+  const sideThinkShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Thinking for 3s' });
+  sideThinkWrap.appendChild(sideThinkShimmer);
+  sideThinkBtn.appendChild(sideThinkWrap);
+  sideStepRows.appendChild(sideThinkBtn);
+  sidePanelDirect.appendChild(sideStepRows);
+  dom.doc.body.appendChild(sidePanelDirect);
+
+  // Separate Side-Question pane with an inner conversation-view
+  const sidePanelWithView = dom.makeEl('div', { attrs: { 'data-testid': 'side-panel-v2' } });
+  const sideInnerView = dom.makeEl('div', { attrs: { 'data-testid': 'conversation-view' } });
+  const sideInnerBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const sideInnerShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Reading docs.md' });
+  sideInnerBtn.appendChild(sideInnerShimmer);
+  sideInnerView.appendChild(sideInnerBtn);
+  sidePanelWithView.appendChild(sideInnerView);
+  dom.doc.body.appendChild(sidePanelWithView);
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+
+    // Non-conversation bare shimmer inside side-panel-v2 must be ignored even when nested under main stepRows
+    assert.equal(terminalTab.getAttribute('data-ag-cs-working-dots-host'), null);
+
+    // Both Side-Question forms mount independently while main conversation is idle
+    const directDots = sideThinkBtn.querySelector('.ag-cs-working-dots');
+    assert.ok(directDots, 'side-panel-v2 without inner conversation-view should mount working dots');
+    assert.equal(directDots.getAttribute('data-dot-state'), 'think');
+    assert.equal(sideInnerBtn.querySelector('.ag-cs-working-dots')?.getAttribute('data-dot-state'), 'read');
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 2);
+    assert.equal(dom.activeRafCount(), 1);
+    assert.equal(dom.sandbox.__agClaudeStudio.getState().hasWorkingDots, true);
+
+    // Smooth host handoff inside direct side-panel-v2 reuses the exact same dots node
+    sideThinkShimmer.classList.remove('animate-shimmer-text');
+    const sideToolBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+    const sideToolWrap = dom.makeEl('span', { className: 'text-muted-foreground' });
+    const sideToolShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Searching files' });
+    sideToolWrap.appendChild(sideToolShimmer);
+    sideToolBtn.appendChild(sideToolWrap);
+    sideStepRows.appendChild(sideToolBtn);
+
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    dom.flushRaf(0);
+    assert.equal(sideToolBtn.querySelector('.ag-cs-working-dots'), directDots);
+    assert.equal(sideThinkBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(sideToolBtn.getAttribute('data-ag-cs-working-dots-host'), '1');
+    for (let i = 0; i < 160; i += 1) {
+      if (directDots.getAttribute('data-dot-state') === 'search') break;
+      dom.flushRaf(20);
+    }
+    assert.equal(directDots.getAttribute('data-dot-state'), 'search');
+
+    // MutationObserver cleanup when grandchild shimmer loses class in side-panel-v2
+    dom.advanceTime(200);
+    sideToolShimmer.classList.remove('animate-shimmer-text');
+    sideInnerShimmer.classList.remove('animate-shimmer-text');
+    dom.emitMutation([
+      { type: 'attributes', attributeName: 'class', target: sideToolShimmer },
+      { type: 'attributes', attributeName: 'class', target: sideInnerShimmer },
+    ]);
+    dom.flushTimers();
+    dom.flushRaf(0);
+
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
+    assert.equal(sideToolBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(sideInnerBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(dom.activeRafCount(), 0);
+    assert.equal(dom.sandbox.__agClaudeStudio.getState().hasWorkingDots, false);
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
+});
+
+test('workingDots isolates trajectories across main, subagent/swarm (with and without composer), and nested side-panel while avoiding idle fetches', async () => {
+  const dom = createWorkingDotsDom();
+  const mainCid = '22222222-2222-2222-2222-222222222222';
+  const subComposerCid = '33333333-3333-3333-3333-333333333333';
+  const subReadOnlyCid = '44444444-4444-4444-4444-444444444444';
+  const sideCid = '55555555-5555-5555-5555-555555555555';
+
+  dom.convView.setAttribute('data-cascade-id', mainCid);
+
+  const fetchedIds = [];
+  const trajectories = {
+    [mainCid]: {
+      steps: [{ status: 2, metadata: { toolCall: { name: 'edit_file' } }, step: { case: 'replaceFileContent', value: {} } }],
+    },
+    [subComposerCid]: {
+      steps: [{ status: 2, metadata: { toolCall: { name: 'grep_search' } }, step: { case: 'grepSearch', value: {} } }],
+    },
+    [subReadOnlyCid]: {
+      steps: [{ status: 1, step: { case: 'thinking', value: {} } }],
+    },
+    [sideCid]: {
+      steps: [{ status: 2, metadata: { toolCall: { name: 'read_file' } }, step: { case: 'viewFile', value: {} } }],
+    },
+  };
+  const store = {
+    getState: () => ({
+      conversation: { convoState: { type: 'active', cascadeId: mainCid } },
+      trajectorySummaries: {
+        summaries: {
+          [mainCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700000100, nanos: 0 } },
+          [subComposerCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700000200, nanos: 0 } },
+          [subReadOnlyCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700000300, nanos: 0 } },
+          [sideCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700000400, nanos: 0 } },
+        },
+      },
+    }),
+    subscribe: () => () => {},
+  };
+  const svc = {
+    async getCascadeTrajectory({ cascadeId }) {
+      fetchedIds.push(cascadeId);
+      return { cascadeId, trajectory: trajectories[cascadeId] || { steps: [] } };
+    },
+  };
+  dom.convView.__reactFiber$test = {
+    memoizedProps: { store },
+    dependencies: { firstContext: { memoizedValue: svc, next: null } },
+    return: null,
+  };
+
+  // Subagent / Swarm worker 1: has its own composer card
+  const subTabWithComposer = dom.makeEl('div', {
+    attrs: { 'data-testid': 'subagent-tab-conversation', 'data-cascade-id': subComposerCid },
+  });
+  const subComposerBox = dom.makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+  const subComposerCard = dom.makeEl('div', { className: 'surface-composer-card' });
+  subComposerBox.appendChild(subComposerCard);
+  const subComposerBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const subComposerShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' });
+  subComposerBtn.appendChild(subComposerShimmer);
+  subTabWithComposer.appendChild(subComposerBtn);
+  subTabWithComposer.appendChild(subComposerBox);
+  dom.doc.body.appendChild(subTabWithComposer);
+
+  // Subagent / Swarm worker 2: read-only tab without composer card, cascadeId via fiber
+  const subTabReadOnly = dom.makeEl('div', { attrs: { 'data-testid': 'subagent-tab-conversation' } });
+  subTabReadOnly.__reactFiber$test = { memoizedProps: { childConversationId: subReadOnlyCid }, return: null };
+  const subReadOnlyBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const subReadOnlyShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' });
+  subReadOnlyBtn.appendChild(subReadOnlyShimmer);
+  subTabReadOnly.appendChild(subReadOnlyBtn);
+  dom.doc.body.appendChild(subTabReadOnly);
+
+  // Side-Question nested inside main convView without inner conversation-view, carrying its own cascadeId & composer
+  const nestedSidePanel = dom.makeEl('div', {
+    attrs: { 'data-testid': 'side-panel-v2', 'data-cascade-id': sideCid },
+  });
+  const sideBox = dom.makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+  const sideCard = dom.makeEl('div', { className: 'surface-composer-card' });
+  sideBox.appendChild(sideCard);
+  const sideBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const sideShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' });
+  sideBtn.appendChild(sideShimmer);
+  nestedSidePanel.appendChild(sideBtn);
+  nestedSidePanel.appendChild(sideBox);
+  dom.stepRows.appendChild(nestedSidePanel);
+
+  // Secondary pane whose fiber leaks mainCid must NOT adopt mainCid's edit_file state
+  const leakedSubTab = dom.makeEl('div', { attrs: { 'data-testid': 'subagent-tab-conversation' } });
+  leakedSubTab.__reactFiber$test = { memoizedProps: { cascadeId: mainCid }, return: null };
+  const leakedBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const leakedShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' });
+  leakedBtn.appendChild(leakedShimmer);
+  leakedSubTab.appendChild(leakedBtn);
+  dom.doc.body.appendChild(leakedSubTab);
+
+  // Initially hide all shimmers to verify zero idle trajectory fetches when HUD and Clawd are off
+  for (const s of [subComposerShimmer, subReadOnlyShimmer, sideShimmer, leakedShimmer]) {
+    s.classList.remove('animate-shimmer-text');
+  }
+
+  const flushMicrotasks = () => new Promise(setImmediate);
+
+  const cfg = {
+    ...cdp.DEFAULT_CONFIG,
+    usageStatsEnabled: false,
+    mascot: 'off',
+    workingDots: true,
+    homeLayout: 'off',
+  };
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+    await flushMicrotasks();
+    assert.deepEqual(fetchedIds, [], 'idle secondary panes must not trigger trajectory fetches');
+
+    // Now activate main and all 4 secondary shimmers concurrently
+    const mainBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+    const mainShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' });
+    mainBtn.appendChild(mainShimmer);
+    dom.stepRows.appendChild(mainBtn);
+    for (const s of [subComposerShimmer, subReadOnlyShimmer, sideShimmer, leakedShimmer]) {
+      s.classList.add('animate-shimmer-text');
+    }
+
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    dom.flushRaf(0);
+    await flushMicrotasks();
+
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 5);
+    assert.equal(dom.activeRafCount(), 1);
+    assert.deepEqual(
+      fetchedIds.slice().sort(),
+      [mainCid, subComposerCid, subReadOnlyCid, sideCid].sort(),
+      'each distinct active scope should fetch its own cascadeId once'
+    );
+
+    const mainDots = mainBtn.querySelector('.ag-cs-working-dots');
+    const subCompDots = subComposerBtn.querySelector('.ag-cs-working-dots');
+    const subRoDots = subReadOnlyBtn.querySelector('.ag-cs-working-dots');
+    const sideDots = sideBtn.querySelector('.ag-cs-working-dots');
+    const leakedDots = leakedBtn.querySelector('.ag-cs-working-dots');
+
+    // Advance through seam -> hub -> target states
+    for (let i = 0; i < 200; i += 1) {
+      dom.flushRaf(25);
+    }
+
+    assert.equal(mainDots.getAttribute('data-dot-state'), 'write');
+    assert.equal(subCompDots.getAttribute('data-dot-state'), 'search');
+    assert.equal(subRoDots.getAttribute('data-dot-state'), 'think');
+    assert.equal(sideDots.getAttribute('data-dot-state'), 'read');
+    assert.equal(leakedDots.getAttribute('data-dot-state'), 'default', 'leaked mainCid must stay isolated from secondary pane');
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
+});
+
+test('workingDots multi-pane visibility pause/resume, workingDots toggle off, and REMOVE_EXPRESSION full teardown', () => {
+  const dom = createWorkingDotsDom();
+  const cfg = {
+    ...cdp.DEFAULT_CONFIG,
+    workingDots: true,
+    mascot: 'off',
+    usageStatsEnabled: false,
+    homeLayout: 'off',
+  };
+
+  const mainBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const mainShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Reading a.js' });
+  mainBtn.appendChild(mainShimmer);
+  dom.stepRows.appendChild(mainBtn);
+
+  const subTab = dom.makeEl('div', { attrs: { 'data-testid': 'subagent-tab-conversation' } });
+  const subBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const subShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Searching b.js' });
+  subBtn.appendChild(subShimmer);
+  subTab.appendChild(subBtn);
+  dom.doc.body.appendChild(subTab);
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 2);
+    assert.equal(dom.activeRafCount(), 1);
+
+    // Hide document -> pauses shared rAF
+    dom.doc.hidden = true;
+    dom.doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.equal(dom.activeRafCount(), 0);
+
+    // Main finishes while hidden, subagent remains active
+    mainShimmer.classList.remove('animate-shimmer-text');
+    dom.doc.hidden = false;
+    dom.doc.dispatchEvent({ type: 'visibilitychange' });
+    dom.flushRaf(0);
+    assert.equal(mainBtn.getAttribute('data-ag-cs-working-dots-host'), null);
+    assert.equal(subBtn.getAttribute('data-ag-cs-working-dots-host'), '1');
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 1);
+    assert.equal(dom.activeRafCount(), 1);
+
+    // Restore main too, then toggle workingDots off
+    mainShimmer.classList.add('animate-shimmer-text');
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 2);
+
+    dom.sandbox.__agClaudeStudio.refreshConfig({ ...cfg, workingDots: false });
+    dom.flushRaf(0);
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
+    assert.equal(dom.doc.querySelectorAll('[data-ag-cs-working-dots-host]').length, 0);
+    assert.equal(dom.activeRafCount(), 0);
+    assert.equal(dom.sandbox.__agClaudeStudio.getState().hasWorkingDots, false);
+
+    // Re-enable and verify full REMOVE_EXPRESSION teardown across all panes
+    dom.sandbox.__agClaudeStudio.refreshConfig({ ...cfg, workingDots: true });
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 2);
+
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 0);
+    assert.equal(dom.doc.querySelectorAll('[data-ag-cs-working-dots-host]').length, 0);
+    assert.equal(dom.doc.querySelectorAll('[data-ag-cs-working-dots-native-icon]').length, 0);
+    assert.equal(dom.html.getAttribute('data-ag-cs-working-dots'), null);
+    assert.equal(dom.activeRafCount(), 0);
+  } finally {
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
+  }
+});
+
+test('workingDots mounts on live Antigravity Side Question DOM (side-question-tab-content/conversation/composer) and generic [data-cascade-id] Swarm worker pane', async () => {
+  const dom = createWorkingDotsDom();
+  const mainCid = '66666666-6666-6666-6666-666666666666';
+  const sideCid = '77777777-7777-7777-7777-777777777777';
+  const swarmCid = '88888888-8888-8888-8888-888888888888';
+
+  dom.convView.setAttribute('data-cascade-id', mainCid);
+
+  const fetchedIds = [];
+  const trajectories = {
+    [mainCid]: {
+      steps: [{ status: 2, metadata: { toolCall: { name: 'edit_file' } }, step: { case: 'replaceFileContent', value: {} } }],
+    },
+    [sideCid]: {
+      steps: [{ status: 1, step: { case: 'thinking', value: {} } }],
+    },
+    [swarmCid]: {
+      steps: [{ status: 2, metadata: { toolCall: { name: 'run_command' } }, step: { case: 'runCommand', value: {} } }],
+    },
+  };
+  const store = {
+    getState: () => ({
+      conversation: { convoState: { type: 'active', cascadeId: mainCid } },
+      trajectorySummaries: {
+        summaries: {
+          [mainCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700001100, nanos: 0 } },
+          [sideCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700001200, nanos: 0 } },
+          [swarmCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700001300, nanos: 0 } },
+        },
+      },
+    }),
+    subscribe: () => () => {},
+  };
+  const svc = {
+    async getCascadeTrajectory({ cascadeId }) {
+      fetchedIds.push(cascadeId);
+      return { cascadeId, trajectory: trajectories[cascadeId] || { steps: [] } };
+    },
+  };
+  dom.convView.__reactFiber$test = {
+    memoizedProps: { store },
+    dependencies: { firstContext: { memoizedValue: svc, next: null } },
+    return: null,
+  };
+
+  // Exact live Antigravity Side Question DOM under [data-aux-pane-open="true"]
+  const auxPane = dom.makeEl('div', { attrs: { 'data-aux-pane-open': 'true' } });
+  const sqContent = dom.makeEl('div', { attrs: { 'data-testid': 'side-question-tab-content' } });
+  const sqInner = dom.makeEl('div', { className: 'relative flex flex-col h-full' });
+  const sqConvo = dom.makeEl('div', {
+    attrs: { 'data-testid': 'side-question-tab-conversation', 'data-cascade-id': sideCid },
+  });
+  const sqViewport = dom.makeEl('div', { attrs: { 'data-testid': 'autoscroll-viewport' } });
+  const sqResp = dom.makeEl('div', { attrs: { 'data-testid': 'agent-response' } });
+  const sqLoading = dom.makeEl('div', { attrs: { 'data-testid': 'agent-loading' }, text: 'Working' });
+  sqResp.appendChild(sqLoading);
+  sqViewport.appendChild(sqResp);
+  sqConvo.appendChild(sqViewport);
+
+  const sqComposerWrap = dom.makeEl('div', { attrs: { 'data-testid': 'side-question-tab-composer' } });
+  const sqInputBox = dom.makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+  const sqCard = dom.makeEl('div', { className: 'surface-composer-card' });
+  // Composer fiber carries mainCid in an outer context alongside the side pane
+  sqInputBox.__reactFiber$test = {
+    dependencies: { firstContext: { memoizedValue: { cascadeId: mainCid }, next: null } },
+    return: null,
+  };
+  sqInputBox.appendChild(sqCard);
+  sqComposerWrap.appendChild(sqInputBox);
+  sqInner.appendChild(sqConvo);
+  sqInner.appendChild(sqComposerWrap);
+  sqContent.appendChild(sqInner);
+  auxPane.appendChild(sqContent);
+
+  // Generic [data-cascade-id] Swarm worker pane without known testids
+  const swarmPane = dom.makeEl('div', { attrs: { 'data-cascade-id': swarmCid } });
+  const swarmBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+  const swarmShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Working' });
+  swarmBtn.appendChild(swarmShimmer);
+  const swarmInputBox = dom.makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+  const swarmCard = dom.makeEl('div', { className: 'surface-composer-card' });
+  swarmInputBox.appendChild(swarmCard);
+  swarmPane.appendChild(swarmBtn);
+  swarmPane.appendChild(swarmInputBox);
+  auxPane.appendChild(swarmPane);
+
+  dom.doc.body.appendChild(auxPane);
+
+  const cfg = {
+    ...cdp.DEFAULT_CONFIG,
+    usageStatsEnabled: false,
+    mascot: 'off',
+    workingDots: true,
+    homeLayout: 'off',
+  };
+
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression(cfg), dom.sandbox);
+    dom.flushRaf(0);
+    await new Promise(setImmediate);
+
+    assert.equal(dom.doc.querySelectorAll('.ag-cs-working-dots').length, 2);
+    assert.equal(dom.activeRafCount(), 1);
+    assert.deepEqual(
+      fetchedIds.slice().sort(),
+      [sideCid, swarmCid].sort(),
+      'idle main conversation must not fetch; side-question and swarm worker must fetch their own cascadeIds'
+    );
+
+    const sqDots = sqLoading.querySelector('.ag-cs-working-dots');
+    const swarmDots = swarmBtn.querySelector('.ag-cs-working-dots');
+    assert.ok(sqDots, 'working dots must mount on live Side Question agent-loading');
+    assert.ok(swarmDots, 'working dots must mount on generic [data-cascade-id] Swarm worker pane');
+
+    for (let i = 0; i < 200; i += 1) {
+      dom.flushRaf(25);
+    }
+    assert.equal(sqDots.getAttribute('data-dot-state'), 'think');
+    assert.equal(swarmDots.getAttribute('data-dot-state'), 'code');
+
+    // Handoff inside side-question-tab-conversation: agent-loading -> thinking-collapsible-trigger -> tool-group-collapsible
+    sqLoading.remove();
+    const sqThinkBtn = dom.makeEl('button', { attrs: { 'data-testid': 'thinking-collapsible-trigger' } });
+    const sqThinkShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Thinking for 3s' });
+    sqThinkBtn.appendChild(sqThinkShimmer);
+    sqResp.appendChild(sqThinkBtn);
+
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    dom.flushRaf(0);
+    assert.equal(sqThinkBtn.querySelector('.ag-cs-working-dots'), sqDots, 'should reuse dots wrapper on thinking row');
+
+    sqThinkShimmer.classList.remove('animate-shimmer-text');
+    const sqToolBtn = dom.makeEl('button', { attrs: { 'data-testid': 'tool-group-collapsible' } });
+    const sqToolShimmer = dom.makeEl('span', { className: 'animate-shimmer-text', text: 'Searching files' });
+    sqToolBtn.appendChild(sqToolShimmer);
+    sqResp.appendChild(sqToolBtn);
+
+    // Override trajectory step to grep_search so activeInfo matches search too
+    trajectories[sideCid] = {
+      steps: [{ status: 2, metadata: { toolCall: { name: 'grep_search' } }, step: { case: 'grepSearch', value: {} } }],
+    };
+    store.getState = () => ({
+      conversation: { convoState: { type: 'active', cascadeId: mainCid } },
+      trajectorySummaries: {
+        summaries: {
+          [mainCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700001100, nanos: 0 } },
+          [sideCid]: { stepCount: 3, status: 2, lastModifiedTime: { seconds: 1700001205, nanos: 0 } },
+          [swarmCid]: { stepCount: 2, status: 2, lastModifiedTime: { seconds: 1700001300, nanos: 0 } },
+        },
+      },
+    });
+
+    dom.sandbox.__agClaudeStudio.refreshConfig(cfg);
+    dom.flushRaf(0);
+    await new Promise(setImmediate);
+    assert.equal(sqToolBtn.querySelector('.ag-cs-working-dots'), sqDots, 'should reuse dots wrapper on tool-group row');
+    for (let i = 0; i < 200; i += 1) {
+      dom.flushRaf(25);
+    }
+    assert.equal(sqDots.getAttribute('data-dot-state'), 'search');
   } finally {
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
   }
