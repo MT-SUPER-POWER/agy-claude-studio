@@ -118,6 +118,17 @@
       return parts.filter(Boolean).join(' · ');
     }
 
+    function formatTurnBadgesSummary(cfg, t) {
+      const subT = t.subCluster || {};
+      const heatShort = subT.turnBadgeHeatShort || t.items?.turnBadgeHeatBar?.[0] || 'Heat Bar';
+      if (cfg?.turnBadgeHeatBar !== true) {
+        return subT.turnBadgeHeatOff || `${heatShort}: Off`;
+      }
+      const heatMode = cfg?.turnBadgeHeatMode === 'context' ? 'context' : 'default';
+      const modeShort = subT.turnBadgeHeatModeShort?.[heatMode] || getOptionLabel(t.items, 'turnBadgeHeatMode', heatMode);
+      return [heatShort, modeShort].filter(Boolean).join(' · ');
+    }
+
     function formatCompactPresetSummary(cfg, t) {
       const subT = t.subCluster || {};
       const presetMode = cfg?.compactPreset || 'clean';
@@ -141,6 +152,9 @@
         }
         if ((key === 'inlineStats' || key === 'usageStatsEnabled') && !cb.checked) {
           expandedClusters.delete('inlineStats');
+        }
+        if ((key === 'turnBadges' || key === 'usageStatsEnabled') && !cb.checked) {
+          expandedClusters.delete('turnBadges');
         }
         if (key === 'compactEnhance' && !cb.checked) {
           expandedClusters.delete('compactEnhance');
@@ -169,7 +183,7 @@
         key === 'glassEffect' || key === 'orchestratorSwitch' || key === 'pluginPageTranslate' ||
         key === 'thoughtTranslate' || key === 'toolbarPluginPin' || key === 'workedForSummary' ||
         key === 'conversationFork' || key === 'quotaAutoRetry' || key === 'compactEnhance' ||
-        key === 'geminiLoader' || key === 'workingDots' || key === 'hudTopBarQuota' || key === 'smartRenameMenu'
+        key === 'geminiLoader' || key === 'workingDots' || key === 'turnBadges' || key === 'hudTopBarQuota' || key === 'smartRenameMenu'
       ) return cfg[key] !== false;
       if (key === 'mascot') return cfg[key] === 'crab';
       if (key === 'pinRightPane') return getEffectivePinRightPane(cfg) === 'studio';
@@ -188,6 +202,7 @@
       if (key === 'quotaCycleMode') return ['auto', '5h', 'weekly'].includes(cfg.quotaCycleMode) ? cfg.quotaCycleMode : 'auto';
       if (key === 'hudTopBarMode') return cfg.hudTopBarMode || 'remaining';
       if (key === 'hudTopBarQuotaLabel') return cfg.hudTopBarQuotaLabel === 'reset' ? 'reset' : 'window';
+      if (key === 'turnBadgeHeatMode') return cfg.turnBadgeHeatMode === 'context' ? 'context' : 'default';
       if (key === 'ringMode') {
         return ['quota', 'quota-used', 'context', 'context-used', 'off'].includes(cfg.ringMode) ? cfg.ringMode : 'quota';
       }
@@ -257,6 +272,7 @@
           : null;
         row.appendChild(buildSwitchControl(key, isSwitchChecked(key, cfg, statsOn), dimmed, {
           small: smallSwitch,
+          ariaLabel: labelText,
           onChange: customOnChange,
         }));
       } else {
@@ -717,6 +733,9 @@
       }
       if (!statsOn || cfg?.inlineStats === false) {
         expandedClusters.delete('inlineStats');
+      }
+      if (!statsOn || cfg?.turnBadges === false) {
+        expandedClusters.delete('turnBadges');
       }
       if (cfg?.compactEnhance === false) {
         expandedClusters.delete('compactEnhance');
@@ -1288,6 +1307,49 @@
             continue;
           }
 
+          if (key === 'turnBadges') {
+            consumedKeys.add('turnBadgeHeatBar');
+            consumedKeys.add('turnBadgeHeatMode');
+            const mainRow = buildStandardRow('turnBadges', cfg, t, statsOn);
+            if (cfg.turnBadges !== false) {
+              const isOpen = expandedClusters.has('turnBadges');
+              const cluster = createClusterWrapper('turnBadges');
+              if (mainRow) {
+                const lbl = mainRow.querySelector('.row-label');
+                if (lbl) {
+                  lbl.classList.add('cluster-parent-trigger');
+                  lbl.addEventListener('click', () => toggleClusterExpanded('turnBadges'));
+                }
+                cluster.appendChild(mainRow);
+              }
+              cluster.appendChild(
+                buildClusterSummaryBtn(
+                  'turnBadges',
+                  formatTurnBadgesSummary(cfg, t),
+                  isOpen,
+                  subT.configure || '配置',
+                  subT.collapse || '收起'
+                )
+              );
+              if (isOpen) {
+                const drawer = document.createElement('div');
+                drawer.className = 'cluster-drawer';
+                const heatBarRow = buildStandardRow('turnBadgeHeatBar', cfg, t, statsOn, { attached: true, smallSwitch: true });
+                if (heatBarRow) drawer.appendChild(heatBarRow);
+                if (!isRowCollapsedByParent('turnBadgeHeatMode', cfg)) {
+                  const heatModeRow = buildStandardRow('turnBadgeHeatMode', cfg, t, statsOn, { attached: true, segmented: true });
+                  if (heatModeRow) drawer.appendChild(heatModeRow);
+                }
+                cluster.appendChild(drawer);
+              }
+              body.appendChild(cluster);
+            } else {
+              expandedClusters.delete('turnBadges');
+              if (mainRow) body.appendChild(mainRow);
+            }
+            continue;
+          }
+
           if (key === 'hudTopBar') {
             consumedKeys.add('hudTopBarMode');
             consumedKeys.add('hudTopBarQuota');
@@ -1576,6 +1638,7 @@
         } else if (focusTarget.kind === 'sub-seg') {
           restoreEl = container.querySelector?.(`button.sub-seg-btn[data-seg-key="${focusTarget.key}"][data-seg-val="${focusTarget.val}"]`)
             || container.querySelector?.(`[data-row-key="${focusTarget.key}"] button.sub-seg-btn`)
+            || (focusTarget.key === 'turnBadgeHeatMode' ? container.querySelector?.('[data-row-key="turnBadgeHeatBar"] input') : null)
             || (focusTarget.clusterParent
               ? (container.querySelector?.(`button.cluster-summary-btn[data-cluster-key="${focusTarget.clusterParent}"]`)
                 || container.querySelector?.(`[data-row-key="${focusTarget.clusterParent}"] input, [data-row-key="${focusTarget.clusterParent}"] select`))

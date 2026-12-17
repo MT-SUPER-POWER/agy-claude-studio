@@ -903,26 +903,66 @@
     return null;
   }
 
+  const FIBER_EFFORT_PAREN_RE =
+    /\s*\(\s*(?:xhigh|extra\s*high|very\s*high|high|medium|med|low|minimal|none|thinking|default|fast)\s*\)\s*/gi;
+
+  function normFiberModelKey(label) {
+    const stripped = String(label || '')
+      .replace(FIBER_EFFORT_PAREN_RE, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    return stripped || String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
   function summarizeFiberSteps(steps, fallbackModel, prevCtxUsed) {
     let ctxUsed = 0;
+    let ctxUsedKnown = false;
+    let ctxMax = 0;
     let outSum = 0;
     let thinkSum = 0;
-    let lastIn = 0;
+    let lastPrompt = 0;
     let lastCr = 0;
     let toolCalls = 0;
     let llmCalls = 0;
     for (const s of steps) {
       const sc = s?.step?.case;
-      const mu = s?.metadata?.modelUsage || s?.step?.value?.metadata?.modelUsage;
+      const md = s?.metadata;
+      const inner = s?.step?.value?.metadata;
+      const mu = md?.modelUsage || inner?.modelUsage;
       if (mu) {
         const inp = Number(mu.inputTokens || 0);
         const cr = Number(mu.cacheReadTokens || 0);
+        const cw = Number(mu.cacheWriteTokens || 0);
         const out = Number(mu.outputTokens || 0);
-        if (inp + cr > 0) {
-          ctxUsed = inp + cr;
-          lastIn = inp;
+        const think = Number(mu.thinkingOutputTokens || 0);
+        const resp = Number(mu.responseOutputTokens || Math.max(0, out - think) || 0);
+        const promptTokens = inp + cr + cw;
+        const hasAnyTokens = promptTokens > 0 || out > 0 || think > 0;
+        if (promptTokens > 0) {
+          ctxUsed = promptTokens + resp;
+          ctxUsedKnown = true;
+          const info = md?.modelInfo || inner?.modelInfo;
+          const expectedKey = normFiberModelKey(mu.modelDisplayName);
+          const infoKey = normFiberModelKey(info?.displayName);
+          const modelMismatch = Boolean(expectedKey && expectedKey !== 'unknown' && infoKey && expectedKey !== infoKey);
+          const stepMax = modelMismatch
+            ? 0
+            : Number(
+                md?.contextWindowMetadata?.maxContextTokens ||
+                inner?.contextWindowMetadata?.maxContextTokens ||
+                info?.maxTokens ||
+                0
+              );
+          ctxMax = Number.isFinite(stepMax) && stepMax > 0 ? stepMax : 0;
+          lastPrompt = promptTokens;
           lastCr = cr;
           llmCalls++;
+        } else if (hasAnyTokens) {
+          // Output-only trailing call: keep prior ctxUsed for legacy badge text,
+          // but mark context heat evidence unknown so stale heat is never shown.
+          ctxUsedKnown = false;
+          ctxMax = 0;
         }
         outSum += out;
       }
@@ -935,12 +975,13 @@
         toolCalls++;
       }
     }
-    const promptTot = lastIn + lastCr;
-    const cacheHitPct = promptTot > 0 ? Math.round((lastCr / promptTot) * 100) : 0;
+    const cacheHitPct = lastPrompt > 0 ? Math.round((lastCr / lastPrompt) * 100) : 0;
     const ctxDelta = prevCtxUsed > 0 && ctxUsed > 0 ? ctxUsed - prevCtxUsed : ctxUsed;
     return {
       model: fallbackModel || 'Model',
       ctxUsed,
+      ctxUsedKnown,
+      ctxMax,
       ctxDelta,
       output: outSum,
       thinking: thinkSum,
@@ -1079,9 +1120,13 @@
     const turns = data.turnDetails;
     const activeSet = new Set();
     const polishedHud = runtime.cfg.hudPolish === true;
+    const heatBarOn = runtime.cfg.turnBadgeHeatBar === true;
+    const heatMode = runtime.cfg.turnBadgeHeatMode === 'context' ? 'context' : 'default';
     const turnWeight = (x) =>
       Math.max(0, Number(x?.ctxDelta || 0)) + Math.max(0, Number(x?.output || 0)) + Math.max(0, Number(x?.thinking || 0));
-    const maxTurnWeight = polishedHud ? turns.reduce((m, x) => Math.max(m, turnWeight(x)), 0) : 0;
+    const maxTurnWeight = heatBarOn && heatMode === 'default'
+      ? turns.reduce((m, x) => Math.max(m, turnWeight(x)), 0)
+      : 0;
 
     const findDirectTurnBar = (host) => {
       const kids = host?.children;
@@ -1128,27 +1173,57 @@
       const dSign = t.ctxDelta >= 0 ? '+' : '';
       const dCls = t.ctxDelta >= 15000 ? 'is-high' : t.ctxDelta >= 5000 ? 'is-mid' : 'is-low';
       const shortModel = String(t.model || data.lastModel || '').replace(/\s*\([^)]*\)\s*/g, '').trim() || 'Model';
-      if (polishedHud) {
-        const w = turnWeight(t);
-        const realPct = maxTurnWeight > 0 ? Math.round(Math.min(100, Math.max(0, (w / maxTurnWeight) * 100))) : 0;
+      const ctxMax = Number(t.ctxMax);
+      const hasContextHeatEvidence = t.ctxUsedKnown !== false && Number.isFinite(ctxMax) && ctxMax > 0;
+      if (heatBarOn && (heatMode !== 'context' || hasContextHeatEvidence)) {
+        let realPct = 0;
+        let heatLevel = 'low';
+        let heatTip = '';
+        if (heatMode === 'context') {
+          const ctxUsed = Math.max(0, Number(t?.ctxUsed || 0));
+          realPct = Math.round(Math.min(100, Math.max(0, (ctxUsed / ctxMax) * 100)));
+          heatLevel = realPct >= 75 ? 'high' : realPct >= 50 ? 'mid' : 'low';
+          heatTip =
+            lang === 'zh-CN'
+              ? `本轮上下文占比：${realPct}%（${formatCompactK(ctxUsed)} / ${formatCompactK(ctxMax)}）· 点击查看轮次明细`
+              : lang === 'zh-TW'
+              ? `本輪上下文佔比：${realPct}%（${formatCompactK(ctxUsed)} / ${formatCompactK(ctxMax)}）· 點擊查看輪次明細`
+              : lang === 'yue'
+              ? `今輪上下文佔比：${realPct}%（${formatCompactK(ctxUsed)} / ${formatCompactK(ctxMax)}）· 撳呢度睇輪次明細`
+              : lang === 'ja'
+              ? `このターンのコンテキスト使用率：${realPct}%（${formatCompactK(ctxUsed)} / ${formatCompactK(ctxMax)}）· クリックで詳細`
+              : lang === 'ko'
+              ? `이번 턴 컨텍스트 점유율: ${realPct}% (${formatCompactK(ctxUsed)} / ${formatCompactK(ctxMax)}) · 클릭하여 세부 보기`
+              : `Turn context usage: ${realPct}% (${formatCompactK(ctxUsed)} / ${formatCompactK(ctxMax)}) · Click for turn details`;
+        } else {
+          const w = turnWeight(t);
+          realPct = maxTurnWeight > 0 ? Math.round(Math.min(100, Math.max(0, (w / maxTurnWeight) * 100))) : 0;
+          heatLevel = realPct >= 75 ? 'high' : realPct >= 40 ? 'mid' : 'low';
+          heatTip =
+            lang === 'zh-CN'
+              ? `本轮相对权重估算：最重轮次的 ${realPct}% · 点击查看轮次明细`
+              : lang === 'zh-TW'
+              ? `本輪相對權重估算：最重輪次的 ${realPct}% · 點擊查看輪次明細`
+              : lang === 'yue'
+              ? `今輪相對權重估算：最重輪次嘅 ${realPct}% · 撳呢度睇輪次明細`
+              : lang === 'ja'
+              ? `このターンの相対負荷目安：最大ターンの ${realPct}% · クリックで詳細`
+              : lang === 'ko'
+              ? `이번 턴 상대 부하 추정: 최대 턴의 ${realPct}% · 클릭하여 세부 보기`
+              : `Estimated turn load: ${realPct}% of the heaviest turn · Click for turn details`;
+        }
         const barPct = Math.max(8, realPct);
-        const heatLevel = realPct >= 75 ? 'high' : realPct >= 40 ? 'mid' : 'low';
         if (bar.style.getPropertyValue('--ag-cs-turn-heat') !== `${barPct}%`) bar.style.setProperty('--ag-cs-turn-heat', `${barPct}%`);
         if (bar.getAttribute('data-heat-level') !== heatLevel) bar.setAttribute('data-heat-level', heatLevel);
-        const barKey = `${t.turn}|${t.ctxUsed}|${t.ctxDelta}|${t.output}|${t.thinking}|${t.toolCalls || 0}|${t.speed}|${t.cacheHitPct}|${t.subagentCalls}|${barPct}|${realPct}|${lang}|v3`;
-        const heatTip =
-          lang === 'zh-CN'
-            ? `本轮相对权重估算：最重轮次的 ${realPct}% · 点击查看轮次明细`
-            : lang === 'zh-TW'
-            ? `本輪相對權重估算：最重輪次的 ${realPct}% · 點擊查看輪次明細`
-            : lang === 'yue'
-            ? `今輪相對權重估算：最重輪次嘅 ${realPct}% · 撳呢度睇輪次明細`
-            : lang === 'ja'
-            ? `このターンの相対負荷目安：最大ターンの ${realPct}% · クリックで詳細`
-            : lang === 'ko'
-            ? `이번 턴 상대 부하 추정: 최대 턴의 ${realPct}% · 클릭하여 세부 보기`
-            : `Estimated turn load: ${realPct}% of the heaviest turn · Click for turn details`;
         if (bar.getAttribute('title') !== heatTip) bar.setAttribute('title', heatTip);
+      } else {
+        if (bar.style?.getPropertyValue?.('--ag-cs-turn-heat')) bar.style.removeProperty('--ag-cs-turn-heat');
+        if (bar.hasAttribute('data-heat-level')) bar.removeAttribute('data-heat-level');
+        if (bar.hasAttribute('title')) bar.removeAttribute('title');
+      }
+
+      if (polishedHud) {
+        const barKey = `${t.turn}|${t.ctxUsed}|${t.ctxDelta}|${t.output}|${t.thinking}|${t.toolCalls || 0}|${t.speed}|${t.cacheHitPct}|${t.subagentCalls}|${lang}|v3`;
         if (bar.getAttribute('data-ag-cs-turn-key') !== barKey) {
           bar.setAttribute('data-ag-cs-turn-key', barKey);
           const cacheTip = `${escapeHtml(ui.cacheShort || 'Cache')} ${t.cacheHitPct}%`;
@@ -1169,9 +1244,6 @@
           `;
         }
       } else {
-        if (bar.style?.getPropertyValue?.('--ag-cs-turn-heat')) bar.style.removeProperty('--ag-cs-turn-heat');
-        if (bar.hasAttribute('data-heat-level')) bar.removeAttribute('data-heat-level');
-        if (bar.hasAttribute('title')) bar.removeAttribute('title');
         const barKey = `${t.turn}|${t.ctxUsed}|${t.ctxDelta}|${t.output}|${t.thinking}|${t.toolCalls || 0}|${t.speed}|${t.cacheHitPct}|${t.subagentCalls}|${lang}|v2`;
         if (bar.getAttribute('data-ag-cs-turn-key') !== barKey) {
           bar.setAttribute('data-ag-cs-turn-key', barKey);

@@ -188,7 +188,7 @@ flowchart TD
 - `src/runtime/host-and-home.js` — 宿主顶栏/壳层适配、首页用量看板与字符波纹海挂载。
 - `src/runtime/composer-hud.js` — 输入区上下文用量双环 HUD 与快捷操作胶囊。仅显式刷新时点击当前输入框的宿主指示器；统一承接原生 View Usage 被动读取、手动刷新与跨重启脱敏快照恢复（与 180 秒手动冷却解耦），切换账号或匿名会话时隔离并暂禁旧 `modelQuotaApi` 缓存、中止在途手动刷新，零自动配额 RPC。
 - `src/runtime/context-inspector.js` — 对话上下文检查器浮层与 `/compact` / `/btw` 交互协同。
-- `src/runtime/mascot-and-badges.js` — 像素小螃蟹 Clawd 渲染、协作模式徽章与对话装饰。
+- `src/runtime/mascot-and-badges.js` — 像素小螃蟹 Clawd 渲染、协作模式徽章与对话装饰。轮次上下文热力条只使用 `usage-core.js` 从本轮同模型调用或关联步骤提取的 `turnDetails[].ctxMax`，子会话使用对应 Fiber 步骤的窗口与对齐的上下文口径；缺失时隐藏热力线并清除旧提示，不套用当前会话或父会话上限。
 - `src/runtime/effort.js` — 思考强度滑块与宿主原生选项同步；通过 `resolveModelEffortContext()` 导出真实多档位/可提交判定与稳定 `contextKey`，供行内徽章与停靠胶囊共享并维护弹窗生命周期。
 - `src/runtime/periodic-selector.js` — 元素周期表模型选择器弹窗、编排模式快捷开关/紧凑轨道图标（`syncOrchCompact`），以及停靠推理胶囊（`syncEffortSwitch`，按 `hasRealVariants && canCommitSelection` 守卫并同步隐藏原生档位后缀）。
 - `src/runtime/caret-and-footer.js` — 丝滑打字光标、输入框底部信息栏与快捷预设。

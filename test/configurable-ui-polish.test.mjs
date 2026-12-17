@@ -299,7 +299,7 @@ function createPolishHarness({
             outputTokens: String(t.output ?? 300),
             ...(t.thinking != null ? { thinkingTokens: String(t.thinking) } : {}),
           },
-          chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: t.ctxUsed || 20000, maxContextTokens: 200000 } },
+          chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: t.ctxUsed || 20000, maxContextTokens: t.ctxMax || 200000 } },
           ...(lastStepEpochMs && i === turns.length - 1 ? { completedAt: new Date(lastStepEpochMs).toISOString() } : {}),
         },
       },
@@ -540,8 +540,10 @@ test('orchestratorCompactIcon defaults off, toggles compact prefix and orbit ico
   }
 });
 
-test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, and Context HUD 75% tick cleanly', async () => {
+test('hudPolish defaults off, toggles Lucide inline stats, Lucide turn badge icons, and Context HUD 75% tick cleanly without forcing turn heat bar', async () => {
   assert.equal(cdp.DEFAULT_CONFIG.hudPolish, false);
+  assert.equal(cdp.DEFAULT_CONFIG.turnBadgeHeatBar, false);
+  assert.equal(cdp.DEFAULT_CONFIG.turnBadgeHeatMode, 'default');
   const h = createPolishHarness({
     turns: [{ prompt: 'Analyze', model: 'Gemini 4 Neon (High)', input: 40000, cache: 80000, output: 1200, toolCalls: 2, ctxUsed: 120000 }],
   });
@@ -551,11 +553,13 @@ test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, a
       usageStatsEnabled: true,
       inlineStats: true,
       turnBadges: true,
+      turnBadgeHeatBar: false,
       hudPolish: false,
     }), h.sandbox);
     await new Promise((r) => setTimeout(r, 80));
 
     assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'off');
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'off');
     const statsBtn = h.footer.querySelector('.ag-cs-inline-stats');
     assert.ok(statsBtn);
     assert.equal(statsBtn.querySelector('.ag-cs-stat-svg'), null, 'classic inline stats has no Lucide SVG');
@@ -564,6 +568,7 @@ test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, a
     const turnBar = h.body.querySelector('.ag-cs-turn-bar');
     assert.ok(turnBar);
     assert.equal(turnBar.getAttribute('data-heat-level'), null, 'classic turn bar has no heat level');
+    assert.equal(turnBar.style.getPropertyValue('--ag-cs-turn-heat'), '');
     assert.equal(turnBar.querySelector('.ag-cs-tb-ico'), null);
     assert.ok(turnBar.textContent.includes('🔧'));
 
@@ -573,17 +578,18 @@ test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, a
     assert.equal(pop.querySelector('.ag-cs-ctx-compact-tick'), null, 'classic HUD popover has no 75% tick');
     assert.equal(pop.querySelector('.ag-cs-ctx-row.has-fill'), null, 'classic HUD rows have no proportion fill');
 
-    // Toggle hudPolish ON
+    // Toggle hudPolish ON while turnBadgeHeatBar stays OFF
     h.sandbox.window.__agClaudeStudio.refreshConfig({ hudPolish: true });
     await new Promise((r) => setTimeout(r, 80));
 
     assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'on');
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'off');
     assert.ok(statsBtn.querySelector('.ag-cs-stat-svg'), 'polished inline stats renders Lucide SVGs');
     assert.equal(statsBtn.querySelector('.ag-cs-stat-turns .ag-cs-stat-val')?.textContent, '1/4');
     assert.match(statsBtn.getAttribute('title') || '', /1 轮 · 4 步/);
 
-    assert.ok(turnBar.getAttribute('data-heat-level'), 'polished turn bar sets heat level');
-    assert.ok(turnBar.style.getPropertyValue('--ag-cs-turn-heat'));
+    assert.equal(turnBar.getAttribute('data-heat-level'), null, 'hudPolish alone does not enable decoupled turn heat bar');
+    assert.equal(turnBar.style.getPropertyValue('--ag-cs-turn-heat'), '');
     assert.ok(turnBar.querySelector('.ag-cs-tb-ico'), 'polished turn bar renders Lucide SVGs');
     assert.equal(turnBar.textContent.includes('🔧'), false);
 
@@ -595,6 +601,7 @@ test('hudPolish defaults off, toggles Lucide inline stats, turn cost hairline, a
     await new Promise((r) => setTimeout(r, 80));
 
     assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'off');
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'off');
     assert.equal(statsBtn.querySelector('.ag-cs-stat-svg'), null);
     assert.equal(statsBtn.getAttribute('title'), null);
     assert.match(statsBtn.textContent, /1 轮 4 步/);
@@ -952,6 +959,8 @@ test('hudPolish preserves narrow-width @container rules, centered effort order, 
       inlineStats: true,
       cacheTtlHint: true,
       turnBadges: true,
+      turnBadgeHeatBar: true,
+      turnBadgeHeatMode: 'default',
       effortSliderStyle: 'chatgpt',
       effortDockPill: true,
       hudPolish: true,
@@ -1631,5 +1640,512 @@ test('orchestratorCompactIcon accepts all official Orchestrator locale prefixes 
     );
   } finally {
     hStd.cleanup();
+  }
+});
+
+test('turnBadgeHeatBar toggles independently of hudPolish, supports default and context modes across 5 locales, and preserves legacy hudPolish upgrade', async () => {
+  // 1. Validators, legacy upgrade preservation, and explicit opt-out retention
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatBar', true), true);
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatBar', false), true);
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatBar', 'yes'), false);
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatMode', 'default'), true);
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatMode', 'context'), true);
+  assert.equal(cdp.validateConfigSetting('turnBadgeHeatMode', 'tokens'), false);
+
+  assert.equal(cdp.sanitizeConfig({ hudPolish: true }).turnBadgeHeatBar, true, 'legacy hudPolish=true preserves heat bar when turnBadgeHeatBar is omitted');
+  assert.equal(cdp.sanitizeConfig({ hudPolish: true, turnBadgeHeatBar: false }).turnBadgeHeatBar, false, 'explicit turnBadgeHeatBar=false overrides legacy hudPolish=true');
+  assert.equal(cdp.sanitizeConfig({ hudPolish: false }).turnBadgeHeatBar, false);
+
+  const up1 = cdp.upgradePersistedConfig({ configSchemaVersion: 3, hudPolish: true });
+  assert.equal(up1.migrated, true);
+  assert.equal(up1.config.turnBadgeHeatBar, true);
+  assert.equal(cdp.upgradePersistedConfig(up1.config).migrated, false);
+
+  // 2. CSS contract: independent data-ag-cs-turn-heat gate with no :has()
+  const tokenHudCss = fs.readFileSync(path.join(ROOT, 'src', 'styles', 'token-hud.css'), 'utf8');
+  assert.doesNotMatch(tokenHudCss, /:has\(/i);
+  assert.match(tokenHudCss, /html\[data-ag-cs-turn-heat="on"\]\s+\.ag-cs-turn-bar\[data-heat-level\]::after/);
+  assert.doesNotMatch(tokenHudCss, /html\[data-ag-cs-hud-polish="on"\]\s+\.ag-cs-turn-bar::after/);
+
+  // 3. Independent runtime rendering in classic (hudPolish=false) and polished (hudPolish=true) modes + default vs context formula
+  const h = createPolishHarness({
+    turns: [
+      { prompt: 'Turn 1 (1%)', model: 'Gemini 4 Neon (High)', input: 500, cache: 9000, output: 500, toolCalls: 1, ctxUsed: 10000, ctxMax: 1000000 },
+      { prompt: 'Turn 2 (49%)', model: 'Gemini 4 Neon (High)', input: 500, cache: 489500, output: 500, toolCalls: 1, ctxUsed: 490500, ctxMax: 1000000 },
+      { prompt: 'Turn 3 (52%)', model: 'Gemini 4 Neon (High)', input: 500, cache: 519000, output: 500, toolCalls: 1, ctxUsed: 520000, ctxMax: 1000000 },
+      { prompt: 'Turn 4 (76%)', model: 'Gemini 4 Neon (High)', input: 500, cache: 759000, output: 500, toolCalls: 1, ctxUsed: 760000, ctxMax: 1000000 },
+    ],
+  });
+  try {
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG,
+      language: 'zh-CN',
+      usageStatsEnabled: true,
+      turnBadges: true,
+      turnBadgeHeatBar: true,
+      turnBadgeHeatMode: 'default',
+      hudPolish: false,
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'off');
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'on');
+    const bars = h.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 4);
+    assert.ok(bars[0].textContent.includes('🔧'), 'classic icons preserved while heat bar is enabled');
+    // Turn 2 has largest relative weight (ctxDelta=480500 + output=500 = 481000 -> 100%)
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '100%');
+    assert.equal(bars[1].getAttribute('data-heat-level'), 'high');
+    assert.match(bars[1].getAttribute('title') || '', /本轮相对权重估算：最重轮次的 100%/);
+
+    // Switch calculation formula to 'context' while hudPolish stays OFF
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadgeHeatMode: 'context' });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(bars[0].style.getPropertyValue('--ag-cs-turn-heat'), '8%', '1% context clamps visual bar to 8%');
+    assert.equal(bars[0].getAttribute('data-heat-level'), 'low');
+    assert.match(bars[0].getAttribute('title') || '', /本轮上下文占比：1%（10\.0K \/ 1\.00M）/);
+
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '49%');
+    assert.equal(bars[1].getAttribute('data-heat-level'), 'low', '49% < 50% stays low');
+    assert.match(bars[1].getAttribute('title') || '', /本轮上下文占比：49%（490\.5K \/ 1\.00M）/);
+
+    assert.equal(bars[2].style.getPropertyValue('--ag-cs-turn-heat'), '52%');
+    assert.equal(bars[2].getAttribute('data-heat-level'), 'mid', '52% in [50, 74] is mid');
+
+    assert.equal(bars[3].style.getPropertyValue('--ag-cs-turn-heat'), '76%');
+    assert.equal(bars[3].getAttribute('data-heat-level'), 'high', '76% >= 75% is high');
+
+    // Verify 5-locale context tooltips
+    for (const [lang, expectedRe] of [
+      ['zh-TW', /本輪上下文佔比：49%（490\.5K \/ 1\.00M）/],
+      ['yue', /今輪上下文佔比：49%（490\.5K \/ 1\.00M）/],
+      ['ja', /このターンのコンテキスト使用率：49%（490\.5K \/ 1\.00M）/],
+      ['en', /Turn context usage: 49% \(490\.5K \/ 1\.00M\)/],
+    ]) {
+      h.sandbox.window.__agClaudeStudio.refreshConfig({ language: lang });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.match(bars[1].getAttribute('title') || '', expectedRe, `${lang} context tooltip matches`);
+    }
+
+    // Toggle hudPolish ON -> Lucide icons appear while context heat bar stays active
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ hudPolish: true });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(h.html.getAttribute('data-ag-cs-hud-polish'), 'on');
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'on');
+    assert.ok(bars[0].querySelector('.ag-cs-tb-ico'));
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '49%');
+
+    // Toggle turnBadgeHeatBar OFF -> clears hairline attributes/style while hudPolish stays ON
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadgeHeatBar: false });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'off');
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(bars[1].getAttribute('data-heat-level'), null);
+    assert.equal(bars[1].getAttribute('title'), null);
+    assert.ok(bars[0].querySelector('.ag-cs-tb-ico'), 'hudPolish Lucide icons remain active when heat bar is disabled');
+
+    // Turn turnBadgeHeatBar back ON, then turnBadges OFF -> clean teardown
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadgeHeatBar: true });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'on');
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadges: false });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(h.html.getAttribute('data-ag-cs-turn-heat'), 'off');
+    assert.equal(h.body.querySelectorAll('.ag-cs-turn-bar').length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('context heat uses only call-local window evidence across model switches, normalized step modelInfo, and live snapshots', async () => {
+  const a = 'Gemini 4 Neon (High)', b = 'Claude Sonnet';
+  const h = createPolishHarness({
+    turns: [a, b, a, b, a].map((model) => ({
+      model, ctxUsed: 160000, ctxMax: model === a ? 1000000 : 200000,
+      input: 109000, cache: 50000, output: 1000,
+    })),
+  });
+  try {
+    const { trajectory: t } = await h.sandbox.electronNative.getCascadeTrajectory();
+    for (const i of [2, 3, 4]) delete t.generatorMetadata[i].metadata.value.chatStartMetadata;
+    // Turn 3 step uses unparenthesized displayName 'Gemini 4 Neon' — normalized match against 'Gemini 4 Neon (High)'
+    t.steps[5].metadata = { modelInfo: { displayName: 'Gemini 4 Neon', maxTokens: 1000000 } };
+    t.steps[7].metadata = { modelInfo: { displayName: b, maxTokens: 200000 } };
+    // Turn 5 carries mismatched model B metadata on its step — must NOT be borrowed by model A
+    t.steps[9].metadata = { modelInfo: { displayName: b, maxTokens: 200000 } };
+    // Active conversation live window override (734K) must remain for HUD, not rewrite historical turns
+    t.contextWindowUsage = { maxContextTokens: 734000, estimatedTokensUsed: 160000 };
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true, turnBadgeHeatBar: true,
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = h.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 5);
+    assert.ok(bars[4].getAttribute('title'), 'relative default mode initially renders heat tooltip on turn 5');
+
+    h.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadgeHeatMode: 'context' });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(bars.map((bar) => bar.getAttribute('data-heat-level')), ['low', 'high', 'low', 'high', null]);
+    assert.deepEqual(bars.map((bar) => bar.style.getPropertyValue('--ag-cs-turn-heat')), ['16%', '80%', '16%', '80%', '']);
+    assert.match(bars[2].getAttribute('title') || '', /16% .*1\.00M/);
+    assert.match(bars[3].getAttribute('title') || '', /80% .*200\.0K/);
+    assert.equal(bars[4].getAttribute('title'), null, 'missing/mismatched evidence hides heat bar and clears old relative title');
+    assert.ok(bars[4].textContent.includes('#T5'), 'turn badge text stays intact when heat bar is hidden');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('multi-call turn preserves same-model call-local window max and refuses cross-model borrowing', async () => {
+  const h = createPolishHarness({
+    turns: [
+      { prompt: 'Turn 1 multi-call same model', model: 'Gemini 4 Neon (High)', input: 109000, cache: 50000, output: 1000, toolCalls: 1, ctxUsed: 160000, ctxMax: 1000000 },
+      { prompt: 'Turn 2 multi-call cross model', model: 'Gemini 4 Neon (High)', input: 109000, cache: 50000, output: 1000, toolCalls: 1, ctxUsed: 160000, ctxMax: 1000000 },
+    ],
+  });
+  try {
+    const { trajectory: t } = await h.sandbox.electronNative.getCascadeTrajectory();
+    // Turn 1: step indices [0, 1, 2]; split into call 1 (has chatStartMetadata 1M) + call 2 (tool continuation, no chatStartMetadata, same model w/o effort suffix)
+    t.generatorMetadata[0].stepIndices = [0, 1];
+    // Turn 2: step indices [3, 4, 5]; split into call 1 (Gemini 4 Neon 1M) + call 2 (switched to Claude Sonnet, no chatStartMetadata)
+    t.generatorMetadata[1].stepIndices = [3, 4];
+    t.generatorMetadata.splice(1, 0, {
+      stepIndices: [2],
+      metadata: {
+        value: {
+          modelDisplayName: 'Gemini 4 Neon',
+          usage: { inputTokens: '109000', cacheReadTokens: '50000', outputTokens: '1000' },
+        },
+      },
+    });
+    t.generatorMetadata.push({
+      stepIndices: [5],
+      metadata: {
+        value: {
+          modelDisplayName: 'Claude Sonnet',
+          usage: { inputTokens: '109000', cacheReadTokens: '50000', outputTokens: '1000' },
+        },
+      },
+    });
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const bars = h.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 2);
+    // Turn 1 recovers 1M from earlier same-model call in the same turn
+    assert.equal(bars[0].getAttribute('data-heat-level'), 'low');
+    assert.equal(bars[0].style.getPropertyValue('--ag-cs-turn-heat'), '16%');
+    assert.match(bars[0].getAttribute('title') || '', /16% .*1\.00M/);
+    // Turn 2 final call is Claude Sonnet without window max; must NOT borrow Gemini 4 Neon's 1M
+    assert.equal(bars[1].getAttribute('data-heat-level'), null);
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(bars[1].getAttribute('title'), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('cloud window stays live for the HUD but does not relabel historical turn heat', async () => {
+  const h = createPolishHarness({ turns: [{}, {}] });
+  try {
+    const { trajectory: t } = await h.sandbox.electronNative.getCascadeTrajectory();
+    t.generatorMetadata = [];
+    t.contextWindowUsage = { maxContextTokens: 1048576, estimatedTokensUsed: 170300 };
+    t.steps[1].metadata = { modelInfo: { displayName: 'Claude Sonnet', maxTokens: 200000 }, modelUsage: { inputTokens: '159000', outputTokens: '1000' } };
+    t.steps[3].metadata = { modelInfo: { displayName: 'Gemini 4 Neon', maxTokens: 1048576 }, modelUsage: { inputTokens: '169300', outputTokens: '1000' } };
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = h.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.deepEqual(bars.map((bar) => bar.getAttribute('data-heat-level')), ['high', 'low']);
+    assert.equal(bars[0].style.getPropertyValue('--ag-cs-turn-heat'), '80%');
+    assert.match(bars[0].getAttribute('title') || '', /80% .*200\.0K/);
+    assert.match(bars[1].getAttribute('title') || '', /16% .*1\.05M/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('subagent fiber badges align ctxUsed with main chain and never borrow parent window max', async () => {
+  const h = createPolishHarness({
+    turns: [
+      { prompt: 'Parent turn', model: 'Gemini 4 Neon (High)', input: 109000, cache: 50000, output: 1000, ctxUsed: 160000, ctxMax: 1000000 },
+    ],
+  });
+  try {
+    const subWrap = h.makeEl('div', { attrs: { 'data-testid': 'subagent-tab-conversation' } });
+    // Subagent turn 1: has modelUsage only (no window metadata) -> must hide heat bar, never borrow parent 1M
+    const subHostNoMax = h.makeEl('div', { attrs: { 'data-turn-content': 'sub-1' } });
+    const subRespNoMax = h.makeEl('div', { attrs: { 'data-testid': 'agent-response' }, text: 'Subagent 1 done' });
+    subRespNoMax.__reactFiber$test = {
+      memoizedProps: {
+        cascadeId: 'sub-cascade-1',
+        stepIndex: 1,
+        container: {
+          cascadeId: 'sub-cascade-1',
+          steps: [
+            {
+              stepIndex: 1,
+              status: 3,
+              metadata: {
+                modelUsage: { inputTokens: '100000', cacheReadTokens: '20000', cacheWriteTokens: '32000', outputTokens: '10000', thinkingOutputTokens: '2000' },
+              },
+              step: { case: 'plannerResponse', value: { response: 'Subagent 1 done' } },
+            },
+          ],
+        },
+      },
+      return: null,
+    };
+    subHostNoMax.appendChild(subRespNoMax);
+
+    // Subagent turn 2: has modelInfo.maxTokens=200K + cacheWrite + visible response (100K+20K+32K+8K = 160K -> 80% high)
+    const subHostWithMax = h.makeEl('div', { attrs: { 'data-turn-content': 'sub-2' } });
+    const subRespWithMax = h.makeEl('div', { attrs: { 'data-testid': 'agent-response' }, text: 'Subagent 2 done' });
+    subRespWithMax.__reactFiber$test = {
+      memoizedProps: {
+        cascadeId: 'sub-cascade-2',
+        stepIndex: 1,
+        container: {
+          cascadeId: 'sub-cascade-2',
+          steps: [
+            {
+              stepIndex: 1,
+              status: 3,
+              metadata: {
+                modelInfo: { displayName: 'Claude Sonnet', maxTokens: 200000 },
+                modelUsage: { inputTokens: '100000', cacheReadTokens: '20000', cacheWriteTokens: '32000', outputTokens: '10000', thinkingOutputTokens: '2000' },
+              },
+              step: { case: 'plannerResponse', value: { response: 'Subagent 2 done' } },
+            },
+          ],
+        },
+      },
+      return: null,
+    };
+    subHostWithMax.appendChild(subRespWithMax);
+
+    subWrap.appendChild(subHostNoMax);
+    subWrap.appendChild(subHostWithMax);
+    h.turnHosts[0].appendChild(subWrap);
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), h.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const parentBar = h.turnHosts[0].children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    const subBarNoMax = subHostNoMax.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    const subBarWithMax = subHostWithMax.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    assert.ok(parentBar && subBarNoMax && subBarWithMax, 'all parent and subagent badges mount');
+
+    assert.equal(parentBar.getAttribute('data-heat-level'), 'low');
+    assert.match(parentBar.getAttribute('title') || '', /16% .*1\.00M/);
+
+    assert.equal(subBarNoMax.getAttribute('data-heat-level'), null, 'subagent without step max hides context heat bar');
+    assert.equal(subBarNoMax.style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(subBarNoMax.getAttribute('title'), null);
+    assert.ok(subBarNoMax.textContent.includes('160.0K'), 'subagent badge ctxUsed aligns with main chain (inp+cr+cw+resp)');
+
+    assert.equal(subBarWithMax.getAttribute('data-heat-level'), 'high');
+    assert.equal(subBarWithMax.style.getPropertyValue('--ag-cs-turn-heat'), '80%');
+    assert.match(subBarWithMax.getAttribute('title') || '', /80% .*160\.0K \/ 200\.0K/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('context heat rejects cloud model mismatch, distinct window-spec variants, and output-only turns with unknown ctxUsed', async () => {
+  // 1. Cloud step with modelUsage displayName !== modelInfo displayName must not adopt mismatched modelInfo.maxTokens
+  const hCloud = createPolishHarness({ turns: [{}, {}] });
+  try {
+    const { trajectory: t } = await hCloud.sandbox.electronNative.getCascadeTrajectory();
+    t.generatorMetadata = [];
+    // Turn 1: A (1M) with prompt tokens -> valid 16% low
+    // Turn 2: modelUsage says Model A, modelInfo says Model B (200K) -> mismatch, must hide heat bar
+    t.steps[1].metadata = {
+      modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+      modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+    };
+    t.steps[3].metadata = {
+      modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+      modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+    };
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hCloud.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = hCloud.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 2);
+    assert.equal(bars[0].getAttribute('data-heat-level'), 'low');
+    assert.equal(bars[1].getAttribute('data-heat-level'), null, 'cloud modelUsage/modelInfo mismatch hides heat bar');
+    assert.equal(bars[1].getAttribute('title'), null);
+  } finally {
+    hCloud.cleanup();
+  }
+
+  // 2. Same-turn multi-call with distinct parenthesized window specs (1M vs 200K) must NOT merge denominators
+  const hVariant = createPolishHarness({
+    turns: [{ model: 'Model X (200K)', ctxUsed: 160000, ctxMax: 200000, input: 109000, cache: 50000, output: 1000 }],
+  });
+  try {
+    const { trajectory: t } = await hVariant.sandbox.electronNative.getCascadeTrajectory();
+    const call1 = structuredClone(t.generatorMetadata[0]);
+    call1.metadata.value.modelDisplayName = 'Model X (1M)';
+    call1.metadata.value.chatStartMetadata.contextWindowMetadata.maxContextTokens = 1000000;
+    const call2 = structuredClone(t.generatorMetadata[0]);
+    call2.metadata.value.modelDisplayName = 'Model X (200K)';
+    delete call2.metadata.value.chatStartMetadata;
+    t.generatorMetadata = [call1, call2];
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hVariant.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = hVariant.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 1);
+    assert.equal(bars[0].getAttribute('data-heat-level'), null, 'distinct (1M) vs (200K) variants must not borrow denominator');
+    assert.equal(bars[0].getAttribute('title'), null);
+  } finally {
+    hVariant.cleanup();
+  }
+
+  // 3. Output-only cloud turn (no prompt tokens -> ctxUsed falls back to prevCtx for badge) must hide context heat bar
+  const hUnknownUsed = createPolishHarness({ turns: [{}, {}] });
+  try {
+    const { trajectory: t } = await hUnknownUsed.sandbox.electronNative.getCascadeTrajectory();
+    t.generatorMetadata = [];
+    t.steps[1].metadata = {
+      modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+      modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+    };
+    t.steps[3].metadata = {
+      modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+      modelUsage: { modelDisplayName: 'Model B', inputTokens: '0', outputTokens: '1000' },
+    };
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hUnknownUsed.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+    const bars = hUnknownUsed.body.querySelectorAll('.ag-cs-turn-bar');
+    assert.equal(bars.length, 2);
+    assert.equal(bars[0].getAttribute('data-heat-level'), 'low');
+    assert.equal(bars[1].getAttribute('data-heat-level'), null, 'output-only turn with fallback prevCtx hides context heat bar');
+    assert.equal(bars[1].style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(bars[1].getAttribute('title'), null);
+  } finally {
+    hUnknownUsed.cleanup();
+  }
+
+  // 4. Subagent Fiber: reject modelUsage/modelInfo mismatch AND output-only trailing call (same-model & cross-model), clearing prior heat
+  const hSub = createPolishHarness({
+    turns: [{ prompt: 'Parent', model: 'Gemini 4 Neon (High)', input: 109000, cache: 50000, output: 1000, ctxUsed: 160000, ctxMax: 1000000 }],
+  });
+  try {
+    const subWrap = hSub.makeEl('div', { attrs: { 'data-testid': 'subagent-tab-conversation' } });
+    const makeSubHost = (id, steps) => {
+      const host = hSub.makeEl('div', { attrs: { 'data-turn-content': id } });
+      const resp = hSub.makeEl('div', { attrs: { 'data-testid': 'agent-response' }, text: `${id} done` });
+      resp.__reactFiber$test = {
+        memoizedProps: { cascadeId: id, stepIndex: steps.length, container: { cascadeId: id, steps } },
+        return: null,
+      };
+      host.appendChild(resp);
+      subWrap.appendChild(host);
+      return { host, resp };
+    };
+    const subMismatch = makeSubHost('sub-mismatch', [
+      {
+        stepIndex: 1,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'mismatch' } },
+      },
+    ]);
+    const subSameModelTrailing = makeSubHost('sub-same-trail', [
+      {
+        stepIndex: 1,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'step 1' } },
+      },
+      {
+        stepIndex: 2,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '0', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'step 2' } },
+      },
+    ]);
+    const subCrossModelSteps = [
+      {
+        stepIndex: 1,
+        status: 3,
+        metadata: {
+          modelUsage: { modelDisplayName: 'Model A', inputTokens: '159000', outputTokens: '1000' },
+          modelInfo: { displayName: 'Model A', maxTokens: 1000000 },
+        },
+        step: { case: 'plannerResponse', value: { response: 'step 1' } },
+      },
+    ];
+    const subCrossModel = makeSubHost('sub-cross-trail', subCrossModelSteps);
+    hSub.turnHosts[0].appendChild(subWrap);
+
+    vm.runInNewContext(cdp.buildInjectExpression({
+      ...cdp.DEFAULT_CONFIG, language: 'en', usageStatsEnabled: true, turnBadges: true,
+      turnBadgeHeatBar: true, turnBadgeHeatMode: 'context',
+    }), hSub.sandbox);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const barMismatch = subMismatch.host.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    const barSameTrail = subSameModelTrailing.host.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    const barCross = subCrossModel.host.children.find((c) => c.classList.contains('ag-cs-turn-bar'));
+    assert.ok(barMismatch && barSameTrail && barCross);
+    assert.equal(barMismatch.getAttribute('data-heat-level'), null, 'Fiber modelUsage/modelInfo mismatch hides heat bar');
+    assert.equal(barMismatch.getAttribute('title'), null);
+    assert.equal(barSameTrail.getAttribute('data-heat-level'), null, 'Fiber same-model output-only trailing call hides heat bar');
+    assert.equal(barSameTrail.getAttribute('title'), null);
+    assert.equal(barCross.getAttribute('data-heat-level'), 'low', 'Fiber initially shows known 16% low heat before trailing call');
+    assert.match(barCross.getAttribute('title') || '', /16% .*1\.00M/);
+
+    // Append output-only cross-model call -> must clear prior heat attributes, style, and title
+    subCrossModelSteps.push({
+      stepIndex: 2,
+      status: 3,
+      metadata: {
+        modelUsage: { modelDisplayName: 'Model B', inputTokens: '0', outputTokens: '1000' },
+        modelInfo: { displayName: 'Model B', maxTokens: 200000 },
+      },
+      step: { case: 'plannerResponse', value: { response: 'step 2' } },
+    });
+    subCrossModel.resp.__reactFiber$test.memoizedProps.stepIndex = 2;
+    hSub.sandbox.window.__agClaudeStudio.refreshConfig({ turnBadgeHeatMode: 'context' });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(barCross.getAttribute('data-heat-level'), null, 'Fiber cross-model output-only trailing call clears prior heat level');
+    assert.equal(barCross.style.getPropertyValue('--ag-cs-turn-heat'), '');
+    assert.equal(barCross.getAttribute('title'), null);
+  } finally {
+    hSub.cleanup();
   }
 });
