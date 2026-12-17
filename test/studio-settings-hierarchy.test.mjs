@@ -542,6 +542,9 @@ test('All 5 locales define subCluster copy and Studio CSS keeps performance guar
     }
     assert.ok(TEXTS[lang]?.items?.turnBadgeHeatBar?.[0], `${lang} defines items.turnBadgeHeatBar`);
     assert.ok(TEXTS[lang]?.items?.turnBadgeHeatMode?.[2]?.length === 2, `${lang} defines items.turnBadgeHeatMode options`);
+    if (lang === 'ja') {
+      assert.equal(TEXTS[lang].items.turnBadgeHeatMode[2][1][1], '上限比', 'Japanese context heat mode label stays compact for 220px narrow drawer');
+    }
 
     await ctx.saveOne('language', lang);
     await flush();
@@ -1212,6 +1215,7 @@ test('turnBadges collapsible summary drawer toggles turnBadgeHeatBar, switches t
   assert.ok(drawer());
   assert.equal(docRef.activeElement, summaryBtn());
   assert.ok(drawer().querySelector('[data-row-key="turnBadgeHeatBar"] .switch.is-sub-sm'));
+  assert.equal(heatCb().getAttribute('aria-label'), '轮次底部热力条', 'turnBadgeHeatBar switch exposes localized aria-label');
   assert.equal(heatCb().checked, false);
   assert.equal(drawer().querySelector('[data-row-key="turnBadgeHeatMode"]'), null, 'turnBadgeHeatMode hides when turnBadgeHeatBar is off');
 

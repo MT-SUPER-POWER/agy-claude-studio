@@ -6,7 +6,7 @@
     usageCore, mascotCore, crabAssets, cornerDotsCore, isUsageStatsEnabled, setTimeout, clearTimeout,
     requestAnimationFrame, cancelAnimationFrame, getLang,
     uiText, fmtBucketReset, fmtBucketResetCompact, sameCascadeId, motionReduced, activeTrajCache,
-    getKnownMaxContextForCard, knownModelMaxCtx, normalizeModelCtxKey, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
+    getKnownMaxContextForCard, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
     formatCompactK, escapeHtml, getRingTelemetryForCard, fillCompactCommand, ringDasharray,
     singleRingSvg, dualRingSvg, quotaTag, quotaBucketLabelHtml, compactQuotaHtml, openContextPopover,
     getDomConvoSignal, scheduleSync,
@@ -908,26 +908,34 @@
     let ctxMax = 0;
     let outSum = 0;
     let thinkSum = 0;
-    let lastIn = 0;
+    let lastPrompt = 0;
     let lastCr = 0;
     let toolCalls = 0;
     let llmCalls = 0;
     for (const s of steps) {
       const sc = s?.step?.case;
-      const stepCtxMax = Number(
-        s?.metadata?.contextWindowMetadata?.maxContextTokens ||
-        s?.step?.value?.metadata?.contextWindowMetadata?.maxContextTokens ||
-        0
-      );
-      if (stepCtxMax > 0) ctxMax = stepCtxMax;
-      const mu = s?.metadata?.modelUsage || s?.step?.value?.metadata?.modelUsage;
+      const md = s?.metadata;
+      const inner = s?.step?.value?.metadata;
+      const mu = md?.modelUsage || inner?.modelUsage;
       if (mu) {
         const inp = Number(mu.inputTokens || 0);
         const cr = Number(mu.cacheReadTokens || 0);
+        const cw = Number(mu.cacheWriteTokens || 0);
         const out = Number(mu.outputTokens || 0);
-        if (inp + cr > 0) {
-          ctxUsed = inp + cr;
-          lastIn = inp;
+        const think = Number(mu.thinkingOutputTokens || 0);
+        const resp = Number(mu.responseOutputTokens || Math.max(0, out - think) || 0);
+        const promptTokens = inp + cr + cw;
+        if (promptTokens > 0) {
+          ctxUsed = promptTokens + resp;
+          const stepMax = Number(
+            md?.contextWindowMetadata?.maxContextTokens ||
+            inner?.contextWindowMetadata?.maxContextTokens ||
+            md?.modelInfo?.maxTokens ||
+            inner?.modelInfo?.maxTokens ||
+            0
+          );
+          ctxMax = Number.isFinite(stepMax) && stepMax > 0 ? stepMax : 0;
+          lastPrompt = promptTokens;
           lastCr = cr;
           llmCalls++;
         }
@@ -942,8 +950,7 @@
         toolCalls++;
       }
     }
-    const promptTot = lastIn + lastCr;
-    const cacheHitPct = promptTot > 0 ? Math.round((lastCr / promptTot) * 100) : 0;
+    const cacheHitPct = lastPrompt > 0 ? Math.round((lastCr / lastPrompt) * 100) : 0;
     const ctxDelta = prevCtxUsed > 0 && ctxUsed > 0 ? ctxUsed - prevCtxUsed : ctxUsed;
     return {
       model: fallbackModel || 'Model',
@@ -1094,27 +1101,6 @@
     const maxTurnWeight = heatBarOn && heatMode === 'default'
       ? turns.reduce((m, x) => Math.max(m, turnWeight(x)), 0)
       : 0;
-    const normCtxModel = typeof normalizeModelCtxKey === 'function'
-      ? normalizeModelCtxKey
-      : (label) => String(label || '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-    const lastModelKey = normCtxModel(data.lastModel || '');
-    const resolveTurnMaxContext = (t) => {
-      const explicit = Number(t?.ctxMax || 0);
-      if (explicit > 0) return explicit;
-      const turnModelKey = normCtxModel(t?.model || '');
-      if (turnModelKey && turnModelKey !== lastModelKey) {
-        const modelKnown = Number(knownModelMaxCtx?.get?.(turnModelKey) || 0);
-        if (modelKnown > 0) return modelKnown;
-      }
-      if (data?.hasActiveLimits && Number(data?.maxContextTokens || 0) > 0) {
-        return Number(data.maxContextTokens);
-      }
-      const fallbackKnown = Number(knownModelMaxCtx?.get?.(turnModelKey || lastModelKey) || 0);
-      if (fallbackKnown > 0) return fallbackKnown;
-      const convoMax = Number(data?.maxContextTokens || 0);
-      if (convoMax > 0) return convoMax;
-      return 256000;
-    };
 
     const findDirectTurnBar = (host) => {
       const kids = host?.children;
@@ -1161,14 +1147,14 @@
       const dSign = t.ctxDelta >= 0 ? '+' : '';
       const dCls = t.ctxDelta >= 15000 ? 'is-high' : t.ctxDelta >= 5000 ? 'is-mid' : 'is-low';
       const shortModel = String(t.model || data.lastModel || '').replace(/\s*\([^)]*\)\s*/g, '').trim() || 'Model';
-      if (heatBarOn) {
+      const ctxMax = Number(t.ctxMax);
+      if (heatBarOn && (heatMode !== 'context' || (Number.isFinite(ctxMax) && ctxMax > 0))) {
         let realPct = 0;
         let heatLevel = 'low';
         let heatTip = '';
         if (heatMode === 'context') {
           const ctxUsed = Math.max(0, Number(t?.ctxUsed || 0));
-          const ctxMax = resolveTurnMaxContext(t);
-          realPct = ctxMax > 0 ? Math.round(Math.min(100, Math.max(0, (ctxUsed / ctxMax) * 100))) : 0;
+          realPct = Math.round(Math.min(100, Math.max(0, (ctxUsed / ctxMax) * 100)));
           heatLevel = realPct >= 75 ? 'high' : realPct >= 50 ? 'mid' : 'low';
           heatTip =
             lang === 'zh-CN'

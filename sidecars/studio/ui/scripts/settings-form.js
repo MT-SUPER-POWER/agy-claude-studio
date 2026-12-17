@@ -272,6 +272,7 @@
           : null;
         row.appendChild(buildSwitchControl(key, isSwitchChecked(key, cfg, statsOn), dimmed, {
           small: smallSwitch,
+          ariaLabel: labelText,
           onChange: customOnChange,
         }));
       } else {

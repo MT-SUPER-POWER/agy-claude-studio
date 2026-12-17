@@ -1439,6 +1439,31 @@
       return last;
     };
     const groupTotal = (groups) => groups.reduce((sum, g) => sum + Number(g?.numTokens || 0), 0);
+    // Only call-local evidence belongs on historical turn badges. Keep the
+    // conversation-wide fallbacks for the existing HUD and call.contextMax.
+    const normModelKey = (label) => {
+      const stripped = String(label || '')
+        .replace(/\s*\([^)]*\)\s*/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+      return stripped || String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    };
+    const stepWindowMax = (step, expectedModel) => {
+      const md = step?.metadata;
+      const inner = step?.step?.value?.metadata;
+      const info = md?.modelInfo || inner?.modelInfo;
+      const expKey = normModelKey(expectedModel);
+      const infoKey = normModelKey(info?.displayName);
+      if (expKey && expKey !== 'unknown' && infoKey && expKey !== infoKey) return 0;
+      const max = Number(
+        md?.contextWindowMetadata?.maxContextTokens ||
+        inner?.contextWindowMetadata?.maxContextTokens ||
+        info?.maxTokens ||
+        0
+      );
+      return Number.isFinite(max) && max > 0 ? max : 0;
+    };
     const callList = [];
     const callArrIndicesMap = new Map();
     let sumInput = 0;
@@ -1628,6 +1653,15 @@
           ? callCreatedAtSec + callDurationSec
           : 0;
 
+      const callModelName = cleanModelName(val, firstStepObj?.metadata, gmList[i]);
+      const expectedStepModel = val.modelDisplayName || (callModelName !== 'unknown' ? callModelName : '');
+      let ownWindowMax = Number(cwMeta?.maxContextTokens || 0);
+      if (!Number.isFinite(ownWindowMax) || ownWindowMax <= 0) {
+        ownWindowMax = 0;
+        for (let j = arrIndices.length - 1; j >= 0 && !(ownWindowMax > 0); j--) {
+          ownWindowMax = stepWindowMax(steps[arrIndices[j]], expectedStepModel);
+        }
+      }
       const callObj = {
         callNumber: callList.length + 1,
         stepIndices,
@@ -1638,11 +1672,12 @@
             ? `#${stepIndices[0]}`
             : `#${stepIndices[0]}–${stepIndices[stepIndices.length - 1]}`
           : '—',
-        modelDisplayName: cleanModelName(val, firstStepObj?.metadata, gmList[i]),
+        modelDisplayName: callModelName,
         responseModel: val.responseModel || '',
         modelId: Number(val.model || 0),
         contextUsed: callCtxUsed,
         contextMax: Number(cwMeta?.maxContextTokens || latestCwMaxTokens || 0),
+        ownWindowMax,
         inputTokens: inp,
         cacheReadTokens: cr,
         cacheWriteTokens: cw,
@@ -1776,6 +1811,7 @@
           modelId: Number(mu.model || md.generatorModel || md.requestedModel?.choice?.value || 0),
           contextUsed: callCtxUsed,
           contextMax: Number(latestCwMaxTokens || md.modelInfo?.maxTokens || latestModelInfoMaxTokens || 0),
+          ownWindowMax: stepWindowMax(st),
           inputTokens: inp,
           cacheReadTokens: cr,
           cacheWriteTokens: cw,
@@ -2383,7 +2419,7 @@
             calls: 1,
             toolCalls: 0,
             ctxUsed: ctxU,
-            ctxMax: Number(c.contextMax || 0),
+            ctxMax: Number(c.ownWindowMax || 0),
             ctxDelta,
             output: c.outputTokens || 0,
             thinking: c.thinkingTokens || 0,
@@ -2450,6 +2486,18 @@
           ) {
             turnInProgress = true;
           }
+          const turnModelKey = normModelKey(lastC.modelDisplayName);
+          let turnCtxMax = Number(lastC.ownWindowMax || 0);
+          if (!(turnCtxMax > 0) && turnModelKey && turnModelKey !== 'unknown') {
+            for (let k = b.calls.length - 2; k >= 0; k--) {
+              const cand = b.calls[k];
+              const candMax = Number(cand?.ownWindowMax || 0);
+              if (candMax > 0 && normModelKey(cand?.modelDisplayName) === turnModelKey) {
+                turnCtxMax = candMax;
+                break;
+              }
+            }
+          }
           turnDetails.push({
             turn: turnDetails.length + 1,
             userStepIdx: toRealStepIdx(b.userStepIdx),
@@ -2462,7 +2510,7 @@
             calls: b.calls.length,
             toolCalls: turnToolCalls,
             ctxUsed: ctxU,
-            ctxMax: Number(lastC.contextMax || 0),
+            ctxMax: turnCtxMax,
             ctxDelta,
             output: outSum,
             thinking: thinkSum,
