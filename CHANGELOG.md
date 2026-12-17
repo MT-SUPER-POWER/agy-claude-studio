@@ -2,6 +2,32 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.6.0-beta.6] - 2026-12-17
+
+> [中文](#v260-beta6-更新亮点) · [English](#whats-new-in-v260-beta6)
+
+### v2.6.0-beta.6 更新亮点
+
+- **上游 PR #50 / #51 加固同步**。将单轮次 `#T` 上下文热力条分母严格限定为当前调用本地上下文证据，并对齐子代理 Fiber 模型及未知用量守卫；收紧 Remote Orchestrator orbit 图标的下拉菜单匹配，过滤隐藏祖先与嵌套子菜单，减少无意义 DOM 扫描。
+- **账号隔离配额快照与过期管理（上游 Issue #45）**。统一双环配额 HUD 的跨账号隔离存储、无 PII `localStorage` 持久化与基于 `resetTime` 的窗口 tombstone 清理，取代原有 `quotaAutoWarmup` 自动查询实现零自动配额 RPC。
+- **Antigravity v2.41.1 本地化词条同步**。同步 `zh-CN`、`zh-TW`、`yue`、`ja` 四语言界面翻译规则，并收紧正则匹配顺序与词界守卫。
+- **Sidecar 升级生命周期与稳定性增强**。新增进程级启动 HTML 快照、待重启横幅与跨代写保护，避免旧守护/Sidecar 覆盖新版本文件；同步修复子代理结束通知过滤（host RPC）、Side Question 删除刷新延迟、Windows 重启/安装器安全加固，以及中间轮次徽章与已完成任务终端图标展示。
+- **预发布自动化流水线改进**。所有 `v*-beta.*` 预发布标签默认构建 Windows（`.exe`）与 macOS（`.dmg`）安装包并自动同步 Homebrew `claude-studio@beta` Cask。
+
+---
+
+### What's New in v2.6.0-beta.6
+
+- **Upstream PR #50 / #51 hardening sync.** Scopes per-turn `#T` context heat bar denominators strictly to call-local window evidence with subagent Fiber model alignment and unknown-usage guards, and hardens Remote Orchestrator orbit icon menu discovery by filtering hidden ancestors/submenus with lower scan overhead.
+- **Account-isolated quota snapshot retention and expiry (Upstream Issue #45).** Unifies dual-ring quota HUD retention with SHA-256 account isolation, PII-free `localStorage` persistence, and `resetTime`-based window tombstones, replacing `quotaAutoWarmup` for zero automatic quota RPCs.
+- **Antigravity v2.41.1 locale sync.** Updates UI translation rules across `zh-CN`, `zh-TW`, `yue`, and `ja` with tighter regex ordering and word-boundary guards.
+- **Sidecar upgrade lifecycle and stability fixes.** Adds startup HTML snapshots, persistent restart-required banners, and cross-generation write protection alongside host-RPC subagent stop filtering, faster Side Question deletion refresh, Windows relaunch/installer hardening, mid-turn badge stability, and finished-task terminal icons.
+- **Pre-release installer and Homebrew Tap automation.** Builds Windows (`.exe`) and macOS (`.dmg`) installers and updates the Homebrew `claude-studio@beta` cask by default for all `v*-beta.*` tag pushes.
+
+[完整变更 / Full changelog](https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.6.0-beta.5...v2.6.0-beta.6)
+
+---
+
 ## [v2.6.0-beta.5] - 2026-12-17
 
 > [中文](#v260-beta5-更新亮点) · [English](#whats-new-in-v260-beta5)
