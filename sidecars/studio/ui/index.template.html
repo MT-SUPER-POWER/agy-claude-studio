@@ -8,11 +8,21 @@
   <script id="studio-first-paint">
     (() => {
       const root = document.documentElement;
-      const palette = root.getAttribute('data-initial-palette');
+      let palette = root.getAttribute('data-initial-palette');
       let theme;
       if (palette !== 'host') {
+        if (root.getAttribute('data-initial-follow-system') === '1') {
+          try { theme = sessionStorage.getItem('agCsStudioHostScheme'); } catch {}
+          if (theme === 'dark' || theme === 'light') {
+            root.setAttribute('data-initial-host-theme', theme);
+          } else {
+            theme = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          }
+          palette = palette.replace(/-dark$/, '') + (theme === 'dark' ? '-dark' : '');
+        } else {
+          theme = palette.endsWith('-dark') ? 'dark' : 'light';
+        }
         root.setAttribute('data-palette', palette);
-        theme = palette.endsWith('-dark') ? 'dark' : 'light';
       } else {
         // Per-window hint only; never persist conversation IDs, content or host CSS.
         try { theme = sessionStorage.getItem('agCsStudioHostScheme'); } catch {}
@@ -39,7 +49,7 @@
         </div>
       </div>
       <div class="header-right">
-        <button type="button" class="upgrade-pill" id="btn-header-upgrade" hidden>↓ 升级</button>
+        <button type="button" class="upgrade-pill" id="btn-header-upgrade" hidden>升级</button>
         <div class="status-pill" id="status-pill">
           <span class="dot" id="status-dot"></span>
           <span id="status-text">...</span>
@@ -53,6 +63,14 @@
       <button type="button" class="tab-btn" id="tab-btn-settings" data-tab="settings" role="tab" aria-selected="false">设置</button>
     </div>
   </div>
+
+  <section class="restart-banner" id="restart-banner" role="status" aria-live="polite" hidden>
+    <div class="restart-banner-title" id="restart-banner-title"></div>
+    <div class="restart-banner-desc" id="restart-banner-desc"></div>
+    <div class="restart-banner-actions">
+      <button type="button" class="primary" id="btn-restart-relaunch"></button>
+    </div>
+  </section>
 
   <div class="banner" id="cdp-banner">
     <div class="banner-title" id="cdp-banner-title"></div>
@@ -477,6 +495,32 @@
       </div>
     </div>
   </div>
+
+  <dialog id="upgrade-notes-modal" class="upgrade-notes-dialog" closedby="any" aria-labelledby="upgrade-notes-title">
+    <div class="upgrade-notes-card">
+      <div class="upgrade-notes-head">
+        <div class="upgrade-notes-head-row">
+          <div class="upgrade-notes-badges">
+            <span class="upgrade-notes-ver" id="upgrade-notes-ver"></span>
+            <span class="upgrade-notes-beta" id="upgrade-notes-beta" hidden>Beta</span>
+          </div>
+          <button type="button" class="upgrade-notes-close" id="btn-upgrade-notes-close" aria-label="关闭">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          </button>
+        </div>
+        <h1 class="upgrade-notes-title" id="upgrade-notes-title"></h1>
+        <p class="upgrade-notes-meta" id="upgrade-notes-meta" hidden></p>
+      </div>
+      <div class="upgrade-notes-body" id="upgrade-notes-body"></div>
+      <div class="upgrade-notes-foot">
+        <a class="upgrade-notes-ext" id="upgrade-notes-link" href="https://github.com/eosglyph/agy-claude-studio/releases/latest" target="_blank" rel="noopener noreferrer"></a>
+        <div class="upgrade-notes-actions">
+          <button type="button" class="risk-modal-btn" id="btn-upgrade-notes-cancel" autofocus></button>
+          <button type="button" class="risk-modal-btn is-primary" id="btn-upgrade-notes-confirm"></button>
+        </div>
+      </div>
+    </div>
+  </dialog>
 
   <div class="toast" id="toast"></div>
   </div>

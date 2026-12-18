@@ -2,6 +2,66 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.7.0] - 2026-12-19
+
+> [中文](#v270-更新亮点) · [English](#whats-new-in-v270)
+
+### v2.7.0 更新亮点
+
+`v2.7.0` 是一次覆盖主题外观、多窗格动效、配额快照、在线升级体验与 Antigravity `v2.42.0` 适配的综合版本：拆分「主题」与「外观（跟随系统 / 浅色 / 深色）」（[#47](https://github.com/eosglyph/agy-claude-studio/pull/47)），新增每轮底部热力条独立开关与上下文占比模式（[#50](https://github.com/eosglyph/agy-claude-studio/pull/50)）、多窗格语义圆点独立动效与 Remote Orchestrator 轨道图标（[#51](https://github.com/eosglyph/agy-claude-studio/pull/51), [#52](https://github.com/eosglyph/agy-claude-studio/pull/52)），上线升级更新说明弹窗、常驻顶栏升级胶囊与待重启防混跑保护，并在 Antigravity 开启官方多语种界面时自动避让；同步统一双圈 HUD 配额快照留存与过期作废机制（[#45](https://github.com/eosglyph/agy-claude-studio/issues/45)），修复非 Git 环境在线更新超时（[#49](https://github.com/eosglyph/agy-claude-studio/issues/49)）及多项稳定性问题。
+
+#### 新功能
+
+- **主题与外观分离并支持跟随系统明暗（[#47](https://github.com/eosglyph/agy-claude-studio/pull/47)）**：控制室拆分为「主题（Claude / 黑曜石 / 原生）」与「外观（跟随系统 / 浅色 / 深色）」，跟随模式下优先同步 Antigravity 宿主明暗并回退系统外观（感谢 [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) 贡献 [#47](https://github.com/eosglyph/agy-claude-studio/pull/47)）。
+- **每轮底部热力条独立开关与上下文占比模式（[#50](https://github.com/eosglyph/agy-claude-studio/pull/50)）**：将热力条从 HUD 精致样式拆出为独立开关并收拢至轮次统计抽屉，新增「上下文占比」模式直观呈现单轮相对模型窗口的占用比例（感谢 [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) 贡献 [#50](https://github.com/eosglyph/agy-claude-studio/pull/50)）。
+- **多窗格语义圆点独立动效与 Remote Orchestrator 轨道图标（[#51](https://github.com/eosglyph/agy-claude-studio/pull/51), [#52](https://github.com/eosglyph/agy-claude-studio/pull/52)）**：Claude 六态语义圆点现支持在主会话、`/btw` 旁支问题、子代理与侧栏 Swarm 窗格中独立运行显示，并为 Remote Orchestrator 触发器及模型菜单补齐轨道图标（感谢 [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) 贡献 [#51](https://github.com/eosglyph/agy-claude-studio/pull/51), [#52](https://github.com/eosglyph/agy-claude-studio/pull/52)）。
+- **升级更新说明弹窗、常驻顶栏升级胶囊与待重启横幅**：点击升级前先弹窗展示当前语种的更新要点，常驻三栏模式下升级胶囊自动上提至最顶栏防止标题截断；升级后持续显示待重启提示与一键重启入口，防止新旧版本混跑。
+- **适配 Antigravity `v2.42.0` 与官方界面多语种自动避让**：检测到 Antigravity 开启官方非英文界面时自动礼让宿主正文翻译，同时保留控制室界面与按需翻译能力并在设置页注明状态；4 语种离线词库同步升级至 `v2.42.0`（累计 2,840 条静态词条、229 条动态规则）。
+
+#### 优化与调整
+
+- **双圈 HUD 配额快照留存与过期作废统一机制（[#45](https://github.com/eosglyph/agy-claude-studio/issues/45)）**：统一「查看用量」被动快照与手动刷新缓存并按账号哈希隔离，各周期窗口到期后自动作废不再展示陈旧余量，冷启动与重启后可展示快照新鲜度与余量变化，且始终不触发任何隐式自动配额请求。
+- **后台终端完成通知图标与轮次徽章稳定展示**：为后台终端任务完成通知补齐单色线条图标（涵盖非零退出码完成行），并消除多步思考切换期间的轮次徽章闪现。
+- **Windows 安装器与重启脚本安全加固**：升级过程改为预解压原子替换并新增硬链接防护与官方/个人自定义脚本哈希区分，重启脚本完整兼容含中文与特殊字符的路径。
+
+#### 问题修复
+
+- **修复非 Git 安装环境一键更新下载超时（[#49](https://github.com/eosglyph/agy-claude-studio/issues/49)）**：在线更新优先下载经 SHA256 校验的精简插件 ZIP 包（缺包时自动回退源码包），升级为流式空闲超时与总超时双控，显著降低弱网更新失败率。
+- **修复紧凑编排模型标签裁切与轮次统计条错位（[#46](https://github.com/eosglyph/agy-claude-studio/pull/46), [#48](https://github.com/eosglyph/agy-claude-studio/pull/48)）**：修复紧凑编排模式下模型名称下沿被裁切的问题，并保证轮次统计条在后续内容追加后始终锚定在轮次末尾（感谢 [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) 贡献 [#46](https://github.com/eosglyph/agy-claude-studio/pull/46), [#48](https://github.com/eosglyph/agy-claude-studio/pull/48)）。
+- **修复手机推送子会话误报与 `/btw` 旁支删除刷新延迟**：「仅推送主会话」现通过宿主状态准确识别并静默子代理、Swarm 与 `/btw` 通知，同时保留分叉主会话提醒；删除 `/btw` 旁支或子会话时右侧栏可更快自动刷新同步。
+- **修复更新日志工具缺少版本明细与分叉父缓存滞后统计偏差**：更新日志抓取脚本切至官方 Markdown 日志源，恢复最新版本完整改进与修复明细及 `--all` 全量展开；修正分叉会话在父会话缓存滞后时的首页用量计算偏差。
+
+---
+
+### What's New in v2.7.0
+
+`v2.7.0` brings decoupled theme and appearance controls ([#47](https://github.com/eosglyph/agy-claude-studio/pull/47)), configurable per-turn heat bars with context-ratio mode ([#50](https://github.com/eosglyph/agy-claude-studio/pull/50)), independent multi-pane working dots and Remote Orchestrator orbit icons ([#51](https://github.com/eosglyph/agy-claude-studio/pull/51), [#52](https://github.com/eosglyph/agy-claude-studio/pull/52)), an in-app upgrade release-notes modal with restart-guard protection, and Antigravity `v2.42.0` support with automatic official i18n yielding—alongside unified quota snapshot retention and expiry ([#45](https://github.com/eosglyph/agy-claude-studio/issues/45)), slim ZIP self-update reliability ([#49](https://github.com/eosglyph/agy-claude-studio/issues/49)), and installer hardening.
+
+#### New Features
+
+- **Separate Theme & Appearance with System Sync ([#47](https://github.com/eosglyph/agy-claude-studio/pull/47))**: Splits Studio appearance into **Theme** (Claude / Obsidian / Native) and **Appearance** (Follow System / Light / Dark), syncing with Antigravity's host theme first and falling back to OS preference (thanks to [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) in [#47](https://github.com/eosglyph/agy-claude-studio/pull/47)).
+- **Configurable Per-Turn Heat Bar & Context-Ratio Mode ([#50](https://github.com/eosglyph/agy-claude-studio/pull/50))**: Extracts the per-turn heat bar into its own toggle inside the Turn Stats drawer and adds a **Context** mode showing each turn's share of the model context window (thanks to [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) in [#50](https://github.com/eosglyph/agy-claude-studio/pull/50)).
+- **Multi-Pane Working Dots & Remote Orchestrator Orbit Icon ([#51](https://github.com/eosglyph/agy-claude-studio/pull/51), [#52](https://github.com/eosglyph/agy-claude-studio/pull/52))**: Attaches 6-state semantic working dots independently across main chat, `/btw` side questions, subagent views, and docked Swarm panes, and adds the orbit icon to Remote Orchestrator triggers and model menus (thanks to [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) in [#51](https://github.com/eosglyph/agy-claude-studio/pull/51), [#52](https://github.com/eosglyph/agy-claude-studio/pull/52)).
+- **Upgrade Release-Notes Modal, Dock Header Pill & Pending-Restart Guard**: Shows localized release highlights before upgrading, promotes the upgrade pill to the top dock header when docked to prevent title clipping, and keeps a persistent pending-restart banner with one-click relaunch to avoid mixed-version runs.
+- **Antigravity `v2.42.0` Support & Automatic Official i18n Yield**: Automatically yields host UI translation when Antigravity enables a non-English official UI while keeping Studio panels and on-demand translation available, with an explanatory note in Settings and updated 4-locale offline packs (2,840 entries, 229 rules).
+
+#### Improvements
+
+- **Unified Account-Isolated Quota Snapshot Retention & Expiry ([#45](https://github.com/eosglyph/agy-claude-studio/issues/45))**: Unifies manual refreshes and passive quota snapshots with hashed per-account isolation, expires individual windows automatically past reset time without showing stale remainders, displays freshness and deltas across restarts, and never triggers implicit quota requests.
+- **Background Terminal Step Icons & Stable Turn Badges**: Adds monochrome terminal icons for completed background task notifications (including non-zero exit codes) and prevents mid-turn badge flicker between multi-step transitions.
+- **Windows Installer & Relaunch Hardening**: Upgrades installer writes to pre-staged atomic replacement with hardlink protection and hash-tracked official vs. custom ops scripts, plus Unicode-safe Windows relaunch handling.
+
+#### Bug Fixes
+
+- **Fix One-Click Update Download Timeouts on Non-Git Installs ([#49](https://github.com/eosglyph/agy-claude-studio/issues/49))**: Prefers the SHA256-verified slim plugin ZIP from GitHub Releases (falling back to source tarball when absent) with streaming idle and total timeouts for reliable updates on slower connections.
+- **Fix Compact Model Label Clipping & Turn Stats Anchoring ([#46](https://github.com/eosglyph/agy-claude-studio/pull/46), [#48](https://github.com/eosglyph/agy-claude-studio/pull/48))**: Prevents descender clipping on compact orchestrator model labels and keeps per-turn stats bars anchored at the bottom when trailing cards appear (thanks to [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) in [#46](https://github.com/eosglyph/agy-claude-studio/pull/46), [#48](https://github.com/eosglyph/agy-claude-studio/pull/48)).
+- **Fix Subagent Push Notification Filtering & `/btw` Deletion Refresh Lag**: Uses host session state so **Main session only** accurately silences subagent, Swarm, and `/btw` notifications while keeping forked main chats, and speeds up sidebar refresh after deleting side questions or sub-conversations.
+- **Fix Changelog Fetcher Missing Details & Lagging Fork Parent Rollups**: Switches the changelog helper to Antigravity's official Markdown source to restore full latest-release details and `--all` output, and corrects Home fork usage rollups when the parent cache lags behind.
+
+**Full Changelog**: https://github.com/eosglyph/agy-claude-studio/compare/v2.6.0...v2.7.0
+
+---
+
 ## [v2.6.0] - 2026-12-15
 
 > [中文](#v260-更新亮点) · [English](#whats-new-in-v260)

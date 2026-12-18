@@ -37,7 +37,7 @@ description: >-
 
 当用户说类似「换成黑曜石深色主题」「关掉顶栏插件钉选」「把 `/compact` 预设改成保留接口文档和报错堆栈」「关掉像素螃蟹」时：
 1. 对照插件目录 `src/cdp.js` 中的 `DEFAULT_CONFIG` 与 `CONFIG_VALIDATORS` 确认合法键名与取值（如 `palette` 取 `claude` / `claude-dark` / `obsidian` / `obsidian-dark` / `host`、`glassEffect`、`language`、`pluginPageTranslate`、`fileLinkContextMenu`、`pinRightPane` 取 `studio` / `off`、`toolbarPluginPin`、`composerRestyle`、`effortSliderStyle` 取 `chatgpt` / `claude` / `off`、`orchestratorSwitch`、`periodicSelector`、`compactPreset`、`compactCustomText`、`mascot`、`geminiLoader`、`smoothCaret`、`homeRipple`、`usageStatsEnabled`、`receivePrerelease` 等）。
-2. 通过 `src/cdp.js` 的 `updateConfigSetting` 安全写入 `config.json`。
+2. 通过 `src/cdp.js` 的 `updateConfigSetting` 安全写入 `config.json`。显式要求固定浅色或深色时，同时设 `paletteFollowSystem: false`，否则系统外观会覆盖该选择。仅要求更换主题时保留现有外观模式；选择原生配色时仅设 `palette: "host"`，由宿主决定外观。
 3. 运行 `node src/inject.js` 立即热生效，并告知用户已生效（随时可撤销）。
 
 下次可直接输入 `@Claude Studio`（`@[plugin:agy-claude-studio]`）再描述症状。自然语言修改设置也同样适用；无论走诊断还是调参，收尾都附上 [Claude Studio](sidecar://agy-claude-studio/studio/) 控制室入口。

@@ -90,7 +90,7 @@ test('dock skeleton uses only fixed localized chrome, real row classes and a bou
   assert.match(assembled, /\.dock-width-skeleton \.tab-bar\s*\{\s*grid-template-columns: repeat\(3, 1fr\)/);
   assert.match(assembled, /@container studio-activity/);
   f.msg('request'); f.flush();
-  assert.deepEqual(m.fields(), { brand: 'Claude Studio', upgrade: '↓ v8.8.8', status: 'Waiting for CDP',
+  assert.deepEqual(m.fields(), { brand: 'Claude Studio', upgrade: 'Update v8.8.8', status: 'Waiting for CDP',
     chat: 'Chat', tools: 'Tools', settings: 'Settings', activity: 'Activity', subs: 'Subagents (88)',
     language: 'Interface Language', compact: 'Compact Sidebar' });
   const first = f.posts[0];

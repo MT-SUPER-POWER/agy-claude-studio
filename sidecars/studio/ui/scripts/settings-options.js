@@ -31,6 +31,8 @@
       'quotaRingStyle',
       'nativeContextRing',
       'ringOrder',
+      'turnBadgeHeatBar',
+      'turnBadgeHeatMode',
       'hudTopBarMode',
       'hudTopBarQuota',
       'hudTopBarQuotaLabel',
@@ -68,6 +70,8 @@
           || cfg?.nativeContextRing === 'hide'
           || cfg?.nativeContextRing === false;
       }
+      if (key === 'turnBadgeHeatBar') return cfg?.turnBadges === false;
+      if (key === 'turnBadgeHeatMode') return cfg?.turnBadges === false || cfg?.turnBadgeHeatBar !== true;
       if (key === 'hudTopBarMode' || key === 'hudTopBarQuota') return cfg?.hudTopBar !== true;
       if (key === 'hudTopBarQuotaLabel') return cfg?.hudTopBar !== true || cfg?.hudTopBarQuota === false;
       if (key === 'thoughtAutoExpand') return cfg?.thoughtTranslate === false || !cfg?.thoughtAutoTranslate;
@@ -110,6 +114,8 @@
           cfg.nativeContextRing === 'hide' ||
           cfg.nativeContextRing === false)
       ) return true;
+      if (key === 'turnBadgeHeatBar' && cfg?.turnBadges === false) return true;
+      if (key === 'turnBadgeHeatMode' && (cfg?.turnBadges === false || cfg?.turnBadgeHeatBar !== true)) return true;
       if ((key === 'hudTopBarMode' || key === 'hudTopBarQuota') && cfg.hudTopBar !== true) return true;
       if (key === 'hudTopBarQuotaLabel') return cfg?.hudTopBar !== true || cfg?.hudTopBarQuota === false;
       if (key === 'thoughtAutoExpand' && (cfg.thoughtTranslate === false || !cfg.thoughtAutoTranslate)) return true;
@@ -123,6 +129,15 @@
       return found ? found[1] : String(value || '');
     }
 
+    function paletteFamily(palette) {
+      return (palette || 'claude').replace(/-dark$/, '');
+    }
+
+    function paletteMode(palette, followSystem = false) {
+      if (followSystem) return 'system';
+      return palette?.endsWith('-dark') ? 'dark' : 'light';
+    }
+
     function hasSmartRenameControls() {
       return typeof smartRenameState !== 'undefined' && !smartRenameState.unavailable &&
         typeof updateSmartRenameConfig === 'function' && typeof formatSmartRenameSummary === 'function' &&
@@ -131,7 +146,9 @@
 
     function getGroupBadgeInfo(groupId, cfg, t, statsOn) {
       if (groupId === 'basics') {
-        const pal = getOptionLabel(t.items, 'palette', cfg.palette || 'claude');
+        const family = getOptionLabel(t.items, 'palette', paletteFamily(cfg.palette));
+        const mode = getOptionLabel(t.items, 'paletteMode', paletteMode(cfg.palette, cfg.paletteFollowSystem));
+        const pal = cfg.palette === 'host' ? family : `${family} · ${mode}`;
         const homeLbl = getOptionLabel(t.items, 'homeLayout', cfg.homeLayout || 'studio');
         return { text: `${pal} · ${homeLbl}`, cls: '' };
       }

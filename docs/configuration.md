@@ -58,7 +58,8 @@ Each run sends a short conversation digest and title instructions to Hydrogen (`
 | --- | --- | --- | --- |
 | `language` | `'zh-CN'` \| `'zh-TW'` \| `'yue'` \| `'en'` \| `'ja'` | `'zh-CN'` | 界面与控制室语言（`zh-CN` / `en` 内置，其余按需下载） / UI & sidecar language |
 | `translationDepth` | `'full'` \| `'keep-terms'` | `'full'` | 完整翻译界面，或保留受支持的英文技术术语；不更改思考翻译服务 / Translate UI labels fully or keep recognized technical terms in English; independent of thought translation |
-| `palette` | `'claude'` \| `'claude-dark'` \| `'obsidian'` \| `'obsidian-dark'` \| `'host'` | `'claude'` | 5 套对称显式浅色/深色配色，或 `'host'` 跟随宿主 / Explicit light/dark palettes or follow host |
+| `palette` | `'claude'` \| `'claude-dark'` \| `'obsidian'` \| `'obsidian-dark'` \| `'host'` | `'claude'` | 先选 Claude、黑曜石或原生主题。固定深色带 `-dark` 后缀。原生主题由 Antigravity 控制。 / Choose Claude, Obsidian or Native. The `-dark` suffix records the manual dark setting. |
+| `paletteFollowSystem` | `boolean` | `false` | Claude 和黑曜石的「外观」可选跟随系统（同步 Antigravity 当前明暗，无宿主信号时回退操作系统外观）、浅色或深色。选择浅色或深色即单独覆盖。 / For Claude and Obsidian, choose System (syncs with Antigravity’s resolved light/dark theme, with OS fallback), Light or Dark under Appearance. Selecting Light or Dark overrides it independently. |
 | `glassEffect` | `boolean` | `true` | 毛玻璃质感、浮层与侧边栏半透明基础开关 / Frosted glass & translucent chrome |
 | `sidebarGlassOpacity` | `number` (`0`–`100`) | `100` | 侧边栏不透明度（`100` 实色、`<100` 半透明磨砂、`0` 壁纸透底） / Sidebar opacity (`0` = full wallpaper passthrough) |
 | `homeLayout` | `'studio'` \| `'classic'` \| `'off'` | `'studio'` | 新会话首页布局 / New conversation home layout |
@@ -118,13 +119,15 @@ Each run sends a short conversation digest and title instructions to Hydrogen (`
 | `nativeContextRing` | `'auto'` \| `'hide'` | `'auto'` | Studio 圆环启用时是否并排显示宿主原生圆环 / Show the native context ring alongside the Studio quota or context ring |
 | `ringOrder` | `'native-left'` \| `'studio-left'` | `'native-left'` | *(需开启 Claude 风格输入框且双环并排显示时)* 右下角两枚圆环位置：`native-left`（原生上下文左、配额右）或 `studio-left`（配额左、原生上下文右） / Dual-ring order (requires Claude Composer Style & both rings visible) |
 | `turnBadges` | `boolean` | `true` | *(需开启总开关)* 对话轮次 `#T` 徽章 / Conversation turn badges |
+| `turnBadgeHeatBar` | `boolean` | `false` | *(需开启 `#T` 徽章)* 在每轮 `#T` 徽章底部显示 2px 热力条（升级前已开启 `hudPolish` 且未显式配置此键时自动保留开启） / Show a 2px bottom heat bar under `#T` badges (legacy `hudPolish: true` configs preserve `true` on upgrade) |
+| `turnBadgeHeatMode` | `'default'` \| `'context'` | `'default'` | *(需开启轮次热力条)* 热力条计算方式：`default`（本轮相对消耗权重）或 `context`（本轮累计上下文占模型窗口上限比例） / Heat bar formula: `default` (relative turn load) or `context` (context window share) |
 | `hudTopBar` | `boolean` | `true` | *(需开启总开关)* 顶部精简上下文/配额状态条 / Top HUD bar |
 | `hudTopBarMode` | `'remaining'` \| `'used'` | `'remaining'` | 顶部 HUD 百分比展示口径（剩余 / 已用） / Top HUD percentage mode |
 | `hudTopBarQuota` | `boolean` | `true` | 顶部 HUD 同步显示 5h / 7d 配额胶囊 / Show 5h / 7d quota pills in top HUD |
 | `hudTopBarQuotaLabel` | `'window'` \| `'reset'` | `'window'` | 顶部配额标签显示周期或重置倒计时（如 `12% 2h12m`）；没有未来重置时间时保留原标签。 / Show the quota window or time until reset in the top HUD. Keep the usual label if no future reset is known. |
 | `hudBottomBar` | `boolean` | `false` | *(需开启总开关)* 底部统计条 / Bottom HUD bar |
 | `hudRimProgress` | `boolean` | `false` | *(需开启总开关)* 顶部环绕进度细条 / Top rim progress bar |
-| `hudPolish` | `boolean` | `false` | *(需开启总开关)* 线性图标底栏统计、轮次热力条与 75% 压缩刻度 / Linear icons, turn cost hairline & 75% /compact tick |
+| `hudPolish` | `boolean` | `false` | *(需开启总开关)* 线性图标底栏统计与徽章图标、75% 压缩刻度与占比底纹 / Linear footer & turn badge icons, 75% `/compact` tick & row fills |
 
 ### 4. 翻译、更新与运行时 / Translation, Updates & Runtime
 

@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 import {
+  CHANGELOG_URL,
   TRANSLATED_CACHE_VERSION,
   parseCliArgs,
+  isHtmlDocument,
   parseLatestReleases,
   structureRelease,
   formatCountsBadge,
@@ -799,4 +801,167 @@ test('translateLinesBatched and translateLineDetailed clamp AbortSignal timeout 
   assert.deepEqual(seenTimeouts, [500, 180]);
   assert.equal(lineRes.failed, false);
   assert.equal(lineRes.text, '修复崩溃。');
+});
+
+test('fetch-agy-changelog targets changelog.md, parses Markdown releases completely, and expands only latest release on --all', async () => {
+  assert.equal(CHANGELOG_URL, 'https://antigravity.google/docs/changelog.md');
+  assert.equal(isHtmlDocument('<!doctype html><html><body>hi</body></html>'), true);
+  assert.equal(isHtmlDocument('# Changelog\n\n## Antigravity App\n\nMentions <details> tag.\n'), false);
+
+  const mdSample = [
+    '# Changelog',
+    '',
+    '## Antigravity App',
+    '',
+    '### [v2.42.0](/releases?tab=hub&version=2.42.0 "View release 2.42.0")',
+    '',
+    'Latest',
+    '',
+    'December 17, 2026',
+    '',
+    '### Sectioned settings and pinch zoom',
+    '',
+    'This release reorganizes settings and includes 2 improvements and 2 fixes.',
+    '',
+    '**Improvements:**',
+    '',
+    '*   Settings are now organized into Preferences, Agent, and System.',
+    '*   Added trackpad pinch zoom on images.',
+    '',
+    '**Fixes:**',
+    '',
+    '*   Fixed single tilde rendering.',
+    '*   Fixed Windows plugin folder locks.',
+    '',
+    '---',
+    '',
+    '### [v2.41.2](/releases?tab=hub&version=2.41.2 "View release 2.41.2")',
+    '',
+    'December 15, 2026',
+    '',
+    '### Fixes unexpected sign-outs',
+    '',
+    '**Fixes:**',
+    '',
+    '*   Fixed session sign-out bug.',
+    '',
+    '## Antigravity CLI',
+    '',
+    '### [v0.9.0](/releases?tab=cli&version=0.9.0)',
+  ].join('\n');
+
+  const releases = parseLatestReleases(mdSample, 5);
+  assert.equal(releases.length, 2);
+  assert.equal(releases[0].version, 'v2.42.0');
+  assert.equal(releases[0].date, 'December 17, 2026');
+  assert.equal(releases[0].headline, 'Sectioned settings and pinch zoom');
+
+  const s0 = structureRelease(releases[0], { useTranslated: false });
+  assert.equal(s0.summary, 'This release reorganizes settings and includes 2 improvements and 2 fixes.');
+  assert.deepEqual(s0.counts, { improvements: 2, fixes: 2 });
+  assert.equal(s0.sections.length, 2);
+  assert.equal(s0.sections[0].items.length, 2);
+  assert.equal(s0.sections[1].items.length, 2);
+
+  // Batch translation should skip standalone category markers ('Improvements', 'Fixes')
+  const sentQueries = [];
+  const batched = await translateLinesBatched(releases[0].bullets, 'zh-CN', {
+    fetchFn: async (_url, opts) => {
+      const q = new URLSearchParams(opts.body).get('q');
+      sentQueries.push(q);
+      const out = q.split('\n').map((l) => `译:${l}`).join('\n');
+      return { ok: true, status: 200, json: async () => [[[out]]] };
+    },
+    providerState: { googleTripped: false, myMemoryTripped: false },
+  });
+  assert.equal(sentQueries.length, 1);
+  assert.doesNotMatch(sentQueries[0], /^(?:Improvements|Fixes)$/m);
+  assert.equal(batched[1].text, 'Improvements');
+
+  // --all expands only the latest 1 release (never older releases) and never prints misleading --all hint
+  const reportAll = formatChangelogReport({ releases, showAll: true, rawOnly: true });
+  assert.match(reportAll, /### v2\.42\.0 更新详情/);
+  assert.doesNotMatch(reportAll, /### v2\.41\.2 更新详情/);
+  assert.match(reportAll, /Fixed Windows plugin folder locks\./);
+  assert.doesNotMatch(reportAll, /可加 `--all` 参数查看完整内容/);
+});
+
+test('parseLatestReleases preserves >120 items per release, ends releases at ---, merges indented continuations, and handles CRLF and **Fixes**:', () => {
+  // 1. >120 items across sections must not drop Fixes or hide content hash changes
+  const imp120 = Array.from({ length: 120 }, (_, i) => `*   Improvement #${i + 1}.`);
+  const makeBigMd = (fixText) => [
+    '## Antigravity App',
+    '',
+    '### [v2.50.0](/releases?tab=hub&version=2.50.0)',
+    'December 20, 2026',
+    '### Big Release',
+    'Summary paragraph.',
+    '**Improvements:**',
+    ...imp120,
+    '**Fixes**:',
+    `*   ${fixText}`,
+  ].join('\n');
+
+  const bigA = parseLatestReleases(makeBigMd('Critical fix A.'), 2);
+  const bigB = parseLatestReleases(makeBigMd('Critical fix B.'), 2);
+  const sBigA = structureRelease(bigA[0], { useTranslated: false });
+  assert.deepEqual(sBigA.counts, { improvements: 120, fixes: 1 });
+  assert.equal(sBigA.sections[1].items[0], 'Critical fix A.');
+  assert.notEqual(buildReleaseContentHash(bigA[0]), buildReleaseContentHash(bigB[0]));
+
+  // 2. Horizontal rule --- separates standalone non-version announcements; indented continuations & sub-bullets merge
+  const noisyMd = [
+    '# Antigravity App',
+    '',
+    '### v2.42.0',
+    'December 17, 2026',
+    '### Title',
+    '',
+    '**Improvements**:',
+    '- first line',
+    '  continuation text',
+    '  - nested detail',
+    '',
+    '---',
+    '',
+    'Model launch · December 18, 2026',
+    '### Unrelated announcement',
+    'Announcement body must not leak into v2.42.0.',
+    '',
+    '### v2.41.2',
+    'December 15, 2026',
+    '### Sign-out fix',
+    '**Fixes:**',
+    '*   Fixed sign-out.',
+  ].join('\n');
+
+  const parsedNoisy = parseLatestReleases(noisyMd, 5);
+  assert.equal(parsedNoisy.length, 2);
+  const sNoisy0 = structureRelease(parsedNoisy[0], { useTranslated: false });
+  assert.deepEqual(sNoisy0.counts, { improvements: 1 });
+  assert.equal(sNoisy0.sections[0].items[0], 'first line continuation text · nested detail');
+  assert.equal(parsedNoisy[1].version, 'v2.41.2');
+
+  // 3. CRLF plain-text format still parses cleanly
+  const crlfPlain = 'Antigravity App\r\nv2.42.0\r\nDecember 17, 2026\r\nHeadline\r\nFixes(1)One fix.\r\n';
+  const parsedCrlf = parseLatestReleases(crlfPlain, 2);
+  assert.equal(parsedCrlf.length, 1);
+  assert.equal(parsedCrlf[0].version, 'v2.42.0');
+
+  // 4. Uniformly indented sibling lists stay distinct items while deeper sub-bullets merge into parent (P2-R2)
+  const indentedListMd = [
+    '## Antigravity App',
+    '### v2.42.0',
+    'December 17, 2026',
+    '### Title',
+    '**Improvements:**',
+    '  - one',
+    '  - two',
+    '    - nested',
+    '  - three',
+  ].join('\n');
+  const parsedIndented = parseLatestReleases(indentedListMd, 2);
+  const sIndented = structureRelease(parsedIndented[0], { useTranslated: false });
+  assert.deepEqual(sIndented.counts, { improvements: 3 });
+  assert.deepEqual(sIndented.sections[0].items, ['one', 'two · nested', 'three']);
 });

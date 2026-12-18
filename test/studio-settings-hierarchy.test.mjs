@@ -182,6 +182,7 @@ function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellMo
 
   const windowEvents = {};
   let customFetchHandler = null;
+  let hostThemeRequests = 0;
   const storageMap = new Map();
   const ctx = vm.createContext({
     Set, Array, Object, Map, JSON, Math, Number, String, Boolean,
@@ -218,7 +219,7 @@ function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellMo
     loadNotifyConfig() {},
     loadAiTranslateConfig() {},
     syncHostThemeAttr() {},
-    requestHostThemeFromParent() {},
+    requestHostThemeFromParent() { hostThemeRequests += 1; },
     renderStaticChrome() {},
     renderNotifySection() {},
     renderSettingsRail() {},
@@ -266,6 +267,7 @@ function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellMo
     docRef,
     focusCalls,
     apiCalls,
+    getHostThemeRequests: () => hostThemeRequests,
     setCustomFetchHandler: (fn) => { customFetchHandler = fn; },
     flush: () => new Promise(setImmediate),
   };
@@ -304,6 +306,7 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
 
   // Telemetry clusters
   assert.ok(q('[data-cluster-parent="inlineStats"] button.cluster-summary-btn[data-cluster-key="inlineStats"]'));
+  assert.ok(q('[data-cluster-parent="turnBadges"] button.cluster-summary-btn[data-cluster-key="turnBadges"]'));
   assert.ok(q('[data-cluster-parent="hudTopBar"] [data-row-key="hudTopBarControls"] .sub-chip-row'));
   assert.ok(q('[data-group-id="telemetry"] [data-row-key="hudPolish"] .switch'));
 
@@ -532,6 +535,16 @@ test('All 5 locales define subCluster copy and Studio CSS keeps performance guar
     for (const ql of ['window', 'reset']) {
       assert.ok(subT.topBarQuotaLabelShort?.[ql], `${lang} defines topBarQuotaLabelShort.${ql}`);
     }
+    assert.ok(subT?.turnBadgeHeatShort, `${lang} defines subCluster.turnBadgeHeatShort`);
+    assert.ok(subT?.turnBadgeHeatOff, `${lang} defines subCluster.turnBadgeHeatOff`);
+    for (const hm of ['default', 'context']) {
+      assert.ok(subT.turnBadgeHeatModeShort?.[hm], `${lang} defines turnBadgeHeatModeShort.${hm}`);
+    }
+    assert.ok(TEXTS[lang]?.items?.turnBadgeHeatBar?.[0], `${lang} defines items.turnBadgeHeatBar`);
+    assert.ok(TEXTS[lang]?.items?.turnBadgeHeatMode?.[2]?.length === 2, `${lang} defines items.turnBadgeHeatMode options`);
+    if (lang === 'ja') {
+      assert.equal(TEXTS[lang].items.turnBadgeHeatMode[2][1][1], '上限比', 'Japanese context heat mode label stays compact for 220px narrow drawer');
+    }
 
     await ctx.saveOne('language', lang);
     await flush();
@@ -691,7 +704,7 @@ test('Precise subtitle deduplication hides redundant .row-desc (preserving hover
   }
 
   // 2. Guidance / location / host-path rows preserve visible .row-desc
-  for (const key of ['sidebarPolish', 'periodicSelector', 'toolbarPluginPin', 'conversationFork', 'inlineStats', 'thoughtTranslate']) {
+  for (const key of ['paletteMode', 'sidebarPolish', 'periodicSelector', 'toolbarPluginPin', 'conversationFork', 'inlineStats', 'thoughtTranslate']) {
     const r = row(key);
     assert.ok(r?.querySelector('.row-desc')?.textContent, `${key} keeps visible guidance .row-desc`);
   }
@@ -1043,4 +1056,229 @@ test('Risk confirmation modal fails closed when DOM is missing, traps Tab/Shift+
   assert.match(trapHarness.toastEl.textContent, /Restart Antigravity/i, 'shows friendly restart guidance instead of generic invalid error');
   assert.equal(trapHarness.toastEl.classList.contains('is-err'), true);
   assert.equal(trapHarness.sectionsEl.querySelector('[data-row-key="sidebarExtensionsSection"] input').checked, false);
+});
+
+test('theme and appearance use separate native dropdowns and preserve keyboard focus', async () => {
+  const { sectionsEl, docRef, apiCalls, getHostThemeRequests, flush } = createStudioSettingsHarness({ palette: 'claude-dark' });
+  const row = key => sectionsEl.querySelector('[data-row-key="' + key + '"]');
+  const select = key => row(key)?.querySelector('select');
+  const current = key => select(key).children.filter(option => option.selected).map(option => option.value);
+  const choose = async (key, value) => {
+    const control = select(key);
+    control.focus();
+    control.value = value;
+    control.fire('change');
+    await flush();
+    assert.deepEqual(current(key), [value]);
+    assert.equal(docRef.activeElement, select(key));
+  };
+  const body = row('homeLayout').parentElement;
+  assert.equal(row('paletteFollowSystem'), null);
+  for (const key of ['palette', 'paletteMode']) {
+    assert.ok(row(key).parentElement === body, key + ' uses the same row hover and spacing as Home Layout');
+    assert.equal(row(key).classList.contains('is-attached-sub'), false);
+    assert.equal(row(key).querySelector('input, button'), null);
+    assert.equal(row(key).querySelectorAll('select').length, 1);
+    assert.equal(select(key).getAttribute('aria-label'), row(key).querySelector('.row-name').textContent);
+  }
+  assert.deepEqual(select('palette').children.map(opt => opt.value), ['claude', 'obsidian', 'host']);
+  assert.deepEqual(select('paletteMode').children.map(opt => opt.value), ['system', 'light', 'dark']);
+  assert.equal(row('palette').querySelector('.row-desc'), null);
+  assert.match(row('paletteMode').querySelector('.row-desc')?.textContent || '', /Antigravity/);
+  assert.deepEqual(current('palette'), ['claude']);
+  assert.deepEqual(current('paletteMode'), ['dark']);
+  const reqsBeforeSystem = getHostThemeRequests();
+  await choose('paletteMode', 'system');
+  assert.deepEqual(apiCalls.at(-1).payload, { updates: { paletteFollowSystem: true } });
+  assert.equal(getHostThemeRequests(), reqsBeforeSystem + 1, 'enabling System appearance requests host theme handshake');
+  const afterSystem = apiCalls.length;
+  await choose('paletteMode', 'system');
+  assert.equal(apiCalls.length, afterSystem, 'selecting the current mode does not save');
+  await choose('palette', 'obsidian');
+  assert.deepEqual(apiCalls.at(-1).payload, { key: 'palette', value: 'obsidian-dark' });
+  assert.deepEqual(current('paletteMode'), ['system']);
+  const beforeManual = apiCalls.length;
+  await choose('paletteMode', 'light');
+  assert.equal(apiCalls.length, beforeManual + 1, 'change the palette and leave System in one request');
+  assert.deepEqual(apiCalls.at(-1).payload, { updates: { palette: 'obsidian', paletteFollowSystem: false } });
+  await choose('paletteMode', 'dark');
+  assert.deepEqual(apiCalls.at(-1).payload, { updates: { palette: 'obsidian-dark', paletteFollowSystem: false } });
+  await choose('paletteMode', 'system');
+  await choose('paletteMode', 'dark');
+  assert.deepEqual(apiCalls.at(-1).payload, { updates: { palette: 'obsidian-dark', paletteFollowSystem: false } });
+  await choose('palette', 'host');
+  assert.deepEqual(apiCalls.at(-1).payload, { key: 'palette', value: 'host' });
+  assert.equal(row('paletteMode'), null);
+  assert.match(row('palette').querySelector('.row-desc').textContent, /Antigravity/);
+  await choose('palette', 'claude');
+  assert.ok(select('paletteMode'));
+  assert.equal(apiCalls.filter(c => c.payload?.key === 'paletteMode').length, 0);
+});
+
+test('stale second window explicit Dark save always sends palette and paletteFollowSystem: false (cached manual vs server system)', async () => {
+  const winB = createStudioSettingsHarness({ palette: 'claude', paletteFollowSystem: false });
+  let serverCfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', palette: 'claude', paletteFollowSystem: true };
+  winB.setCustomFetchHandler(async (url, opts) => {
+    const payload = JSON.parse(opts.body);
+    winB.apiCalls.push({ url, payload });
+    const updates = payload.updates || { [payload.key]: payload.value };
+    serverCfg = { ...serverCfg, ...updates };
+    return { ok: true, json: async () => ({ ok: true, config: { ...serverCfg } }) };
+  });
+
+  const modeSelect = winB.sectionsEl.querySelector('[data-row-key="paletteMode"] select');
+  modeSelect.value = 'dark';
+  modeSelect.fire('change');
+  await winB.flush();
+
+  assert.deepEqual(winB.apiCalls.at(-1).payload, {
+    updates: { palette: 'claude-dark', paletteFollowSystem: false },
+  });
+  assert.equal(serverCfg.palette, 'claude-dark');
+  assert.equal(serverCfg.paletteFollowSystem, false);
+  assert.equal(
+    winB.sectionsEl.querySelector('[data-row-key="paletteMode"] select').children.find(o => o.selected).value,
+    'dark',
+  );
+});
+
+test('stale second window explicit Dark save always sends palette and paletteFollowSystem: false (cached system-dark vs server light)', async () => {
+  const winB = createStudioSettingsHarness({ palette: 'claude-dark', paletteFollowSystem: true });
+  let serverCfg = { ...cdp.DEFAULT_CONFIG, language: 'zh-CN', palette: 'claude', paletteFollowSystem: false };
+  winB.setCustomFetchHandler(async (url, opts) => {
+    const payload = JSON.parse(opts.body);
+    winB.apiCalls.push({ url, payload });
+    const updates = payload.updates || { [payload.key]: payload.value };
+    serverCfg = { ...serverCfg, ...updates };
+    return { ok: true, json: async () => ({ ok: true, config: { ...serverCfg } }) };
+  });
+
+  const modeSelect = winB.sectionsEl.querySelector('[data-row-key="paletteMode"] select');
+  modeSelect.value = 'dark';
+  modeSelect.fire('change');
+  await winB.flush();
+
+  assert.deepEqual(winB.apiCalls.at(-1).payload, {
+    updates: { palette: 'claude-dark', paletteFollowSystem: false },
+  });
+  assert.equal(serverCfg.palette, 'claude-dark');
+  assert.equal(serverCfg.paletteFollowSystem, false);
+  assert.equal(
+    winB.sectionsEl.querySelector('[data-row-key="paletteMode"] select').children.find(o => o.selected).value,
+    'dark',
+  );
+});
+
+test('rapid dropdown changes resolve against queued appearance and theme settings', async () => {
+  const { sectionsEl, apiCalls, flush } = createStudioSettingsHarness({ palette: 'claude-dark', paletteFollowSystem: true });
+  const select = key => sectionsEl.querySelector('[data-row-key="' + key + '"] select');
+  assert.equal(select('paletteMode').children.find(opt => opt.selected).value, 'system');
+  for (const [key, value] of [['paletteMode', 'light'], ['palette', 'obsidian'], ['paletteMode', 'system']]) {
+    select(key).value = value;
+    select(key).fire('change');
+  }
+  await flush();
+  assert.deepEqual(apiCalls.slice(-3).map(call => call.payload), [
+    { updates: { palette: 'claude', paletteFollowSystem: false } },
+    { key: 'palette', value: 'obsidian' },
+    { updates: { paletteFollowSystem: true } },
+  ]);
+  assert.equal(select('palette').children.find(opt => opt.selected).value, 'obsidian');
+  assert.equal(select('paletteMode').children.find(opt => opt.selected).value, 'system');
+});
+
+test('turnBadges collapsible summary drawer toggles turnBadgeHeatBar, switches turnBadgeHeatMode segmented pills, resets on parent/stats OFF, and restores focus', async () => {
+  const { ctx, sectionsEl, docRef, apiCalls, flush } = createStudioSettingsHarness({
+    usageStatsEnabled: true,
+    turnBadges: true,
+    turnBadgeHeatBar: false,
+    turnBadgeHeatMode: 'default',
+  });
+
+  const cluster = () => sectionsEl.querySelector('[data-cluster-parent="turnBadges"]');
+  const summaryBtn = () => cluster()?.querySelector('button.cluster-summary-btn[data-cluster-key="turnBadges"]');
+  const summaryText = () => summaryBtn()?.querySelector('.cluster-summary-text')?.textContent;
+  const drawer = () => cluster()?.querySelector('.cluster-drawer');
+  const heatCb = () => drawer()?.querySelector('[data-row-key="turnBadgeHeatBar"] input');
+  const modePill = val => drawer()?.querySelector(`button.sub-seg-btn[data-seg-key="turnBadgeHeatMode"][data-seg-val="${val}"]`);
+
+  // 1. Collapsed by default with off summary
+  assert.ok(cluster());
+  assert.equal(summaryBtn().getAttribute('aria-expanded'), 'false');
+  assert.equal(drawer(), null);
+  assert.equal(summaryText(), '热力条：关');
+
+  // 2. Click summary button -> expands drawer, preserves focus on summary button, hides turnBadgeHeatMode when heat bar is off
+  summaryBtn().focus();
+  summaryBtn().fire('click');
+  assert.equal(summaryBtn().getAttribute('aria-expanded'), 'true');
+  assert.ok(drawer());
+  assert.equal(docRef.activeElement, summaryBtn());
+  assert.ok(drawer().querySelector('[data-row-key="turnBadgeHeatBar"] .switch.is-sub-sm'));
+  assert.equal(heatCb().getAttribute('aria-label'), '轮次底部热力条', 'turnBadgeHeatBar switch exposes localized aria-label');
+  assert.equal(heatCb().checked, false);
+  assert.equal(drawer().querySelector('[data-row-key="turnBadgeHeatMode"]'), null, 'turnBadgeHeatMode hides when turnBadgeHeatBar is off');
+
+  // 3. Toggle turnBadgeHeatBar ON -> keeps drawer open, updates summary, reveals segmented mode pills, preserves focus
+  heatCb().focus();
+  heatCb().checked = true;
+  heatCb().fire('change');
+  await flush();
+  assert.deepEqual(apiCalls.at(-1).payload, { key: 'turnBadgeHeatBar', value: true });
+  assert.ok(drawer());
+  assert.equal(heatCb().checked, true);
+  assert.equal(summaryText(), '热力条 · 默认');
+  assert.equal(docRef.activeElement, heatCb());
+  assert.ok(drawer().querySelector('[data-row-key="turnBadgeHeatMode"] .sub-seg-control'));
+  assert.equal(modePill('default').getAttribute('aria-pressed'), 'true');
+  assert.equal(modePill('context').getAttribute('aria-pressed'), 'false');
+
+  // 4. Click context pill -> saves, keeps drawer open, updates summary, preserves focus on context pill
+  modePill('context').focus();
+  modePill('context').fire('click');
+  await flush();
+  assert.deepEqual(apiCalls.at(-1).payload, { key: 'turnBadgeHeatMode', value: 'context' });
+  assert.ok(drawer());
+  assert.equal(summaryText(), '热力条 · 上下文');
+  assert.equal(modePill('default').getAttribute('aria-pressed'), 'false');
+  assert.equal(modePill('context').getAttribute('aria-pressed'), 'true');
+  assert.equal(docRef.activeElement, modePill('context'));
+
+  // 5. Turn turnBadgeHeatBar OFF while context pill holds focus -> hides mode row, updates summary, restores focus to heatCb
+  await ctx.saveOne('turnBadgeHeatBar', false);
+  await flush();
+  assert.equal(drawer().querySelector('[data-row-key="turnBadgeHeatMode"]'), null);
+  assert.equal(summaryText(), '热力条：关');
+  assert.equal(docRef.activeElement, heatCb());
+
+  // 6. Turn parent turnBadges OFF -> unwraps cluster & resets expansion; turning back ON starts collapsed
+  const parentOffCb = cluster().querySelector('[data-row-key="turnBadges"] input');
+  parentOffCb.checked = false;
+  parentOffCb.fire('change');
+  await flush();
+  assert.equal(cluster(), null);
+  assert.ok(sectionsEl.querySelector('[data-row-key="turnBadges"]'));
+
+  const parentOnCb = sectionsEl.querySelector('[data-row-key="turnBadges"] input');
+  parentOnCb.checked = true;
+  parentOnCb.fire('change');
+  await flush();
+  assert.equal(summaryBtn().getAttribute('aria-expanded'), 'false');
+  assert.equal(drawer(), null);
+
+  // 7. Expand again, then turn usageStatsEnabled OFF and back ON -> resets turnBadges back to collapsed
+  summaryBtn().fire('click');
+  assert.equal(summaryBtn().getAttribute('aria-expanded'), 'true');
+  assert.ok(drawer());
+
+  const statsOffCb = sectionsEl.querySelector('[data-row-key="usageStatsEnabled"] input');
+  statsOffCb.checked = false;
+  statsOffCb.fire('change');
+  await flush();
+  const statsOnCb = sectionsEl.querySelector('[data-row-key="usageStatsEnabled"] input');
+  statsOnCb.checked = true;
+  statsOnCb.fire('change');
+  await flush();
+  assert.equal(summaryBtn().getAttribute('aria-expanded'), 'false');
+  assert.equal(drawer(), null);
 });

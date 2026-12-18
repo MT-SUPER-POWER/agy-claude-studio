@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -14,13 +15,103 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { crc32 as nodeCrc32, inflateRawSync } from 'node:zlib';
 import { cdp, lifecycle, PLUGIN_ROOT_DIR, resolveNotifyDir, resolveScriptsDir } from './shared.mjs';
+
+const DEFAULT_ARCHIVE_TOTAL_TIMEOUT_MS = 120000;
+const DEFAULT_ARCHIVE_IDLE_TIMEOUT_MS = 30000;
+const MAX_ARCHIVE_DOWNLOAD_BYTES = 32 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 2000;
+const MAX_ZIP_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+const MAX_ZIP_PATH_DEPTH = 32;
+const MAX_ZIP_PATH_BYTES = 1024;
 
 const LATEST_RELEASE_API_URL = 'https://api.github.com/repos/eosglyph/agy-claude-studio/releases/latest';
 const RELEASES_LIST_API_URL = 'https://api.github.com/repos/eosglyph/agy-claude-studio/releases?per_page=10';
+const RELEASE_TAG_API_BASE = 'https://api.github.com/repos/eosglyph/agy-claude-studio/releases/tags/';
 const LATEST_RELEASE_WEB_URL = 'https://github.com/eosglyph/agy-claude-studio/releases/latest';
 const RELEASES_LIST_WEB_URL = 'https://github.com/eosglyph/agy-claude-studio/releases';
 const LATEST_PACKAGE_RAW_URL = 'https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/package.json';
+const RAW_CHANGELOG_URL_BASE = 'https://raw.githubusercontent.com/eosglyph/agy-claude-studio/';
+const MAX_RELEASE_NOTES_CHARS = 65536;
+const RELEASE_TAG_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const RELEASE_NOTES_CACHE_TTL_MS = 10 * 60 * 1000;
+const RELEASE_NOTES_CACHE_MAX = 20;
+
+function normalizeReleaseNotesText(raw) {
+  const s = String(raw || '').replace(/\r\n?/g, '\n').trim();
+  if (!s) return '';
+  return s.length > MAX_RELEASE_NOTES_CHARS ? s.slice(0, MAX_RELEASE_NOTES_CHARS).trimEnd() : s;
+}
+
+function stripReleaseInstallTail(raw) {
+  let s = normalizeReleaseNotesText(raw);
+  if (!s) return '';
+  // Strip leading bilingual jump links such as `> [中文](#...) · [English](#...)`
+  s = s.replace(/^(?:>\s*\[[^\]]+\]\(#[^)]+\)(?:\s*[·|]\s*\[[^\]]+\]\(#[^)]+\))*\s*\n+)+/i, '');
+  // Strip trailing installation section appended by release workflow
+  s = s.replace(/(?:^|\n)##\s+(?:下载与安装|下載與安裝|Downloads?\s*(?:&|and)\s*Install)(?=\s|\/|·|$)[\s\S]*$/i, '');
+  // Strip trailing horizontal rules and Full Changelog link in either order
+  s = s.replace(/(?:\n---+\s*)+$/g, '').trimEnd();
+  s = s.replace(/(?:^|\n)\*\*Full Changelog\*\*:[^\n]*\s*$/i, '').trimEnd();
+  s = s.replace(/(?:\n---+\s*)+$/g, '');
+  return s.trim();
+}
+
+function extractChangelogSection(changelogMd, targetTag) {
+  const cleanTag = String(targetTag || '').trim();
+  const bareVer = cleanTag.replace(/^v/i, '');
+  if (!bareVer || !RELEASE_TAG_RE.test(cleanTag)) return '';
+  const text = String(changelogMd || '').replace(/\r\n?/g, '\n');
+  if (!text) return '';
+  const wantVer = bareVer.toLowerCase();
+  const headingRe = /^##\s+(?:\[(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]|(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?))(?:\s|$)/i;
+  const lines = text.split('\n');
+  let startIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(headingRe);
+    const token = (m?.[1] || m?.[2] || '').replace(/^v/i, '').toLowerCase();
+    if (token && token === wantVer) {
+      startIdx = i + 1;
+      break;
+    }
+  }
+  if (startIdx < 0) return '';
+  let endIdx = lines.length;
+  for (let i = startIdx; i < lines.length; i += 1) {
+    if (/^##\s+/.test(lines[i])) {
+      endIdx = i;
+      break;
+    }
+  }
+  return stripReleaseInstallTail(lines.slice(startIdx, endIdx).join('\n'));
+}
+
+function selectLocalizedReleaseNotes(rawNotes, lang = 'zh-CN') {
+  const clean = stripReleaseInstallTail(rawNotes);
+  if (!clean) return '';
+  const zhRe = /^#{2,3}\s+(?:v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\s*(?:更新亮点|更新亮點|更新说明|更新說明)|中文(?:更新说明|更新說明|说明|說明)?)\s*$/im;
+  const enRe = /^#{2,3}\s+(?:What'?s\s+New(?:\s+in\s+v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)?|English(?:\s+Notes)?)\s*$/im;
+  const zhMatch = zhRe.exec(clean);
+  const enMatch = enRe.exec(clean);
+  const wantZh = lang === 'zh-CN' || lang === 'zh-TW' || lang === 'yue';
+  if (zhMatch && enMatch) {
+    const zhStart = zhMatch.index;
+    const enStart = enMatch.index;
+    let slice = '';
+    if (wantZh) {
+      slice = zhStart < enStart
+        ? clean.slice(zhStart + zhMatch[0].length, enStart)
+        : clean.slice(zhStart + zhMatch[0].length);
+    } else {
+      slice = enStart < zhStart
+        ? clean.slice(enStart + enMatch[0].length, zhStart)
+        : clean.slice(enStart + enMatch[0].length);
+    }
+    return slice.replace(/(?:\n---+\s*)+$/g, '').trim();
+  }
+  return clean;
+}
 
 function parseSemver(raw) {
   const clean = String(raw || '').trim().replace(/^v/i, '').split('+')[0];
@@ -134,9 +225,11 @@ async function inspectGitRepoStateAsyncCached(pluginDir = PLUGIN_ROOT_DIR) {
 
 const UPDATE_CHECK_CACHE_TTL_MS = 10 * 60 * 1000;
 let updateCheckCache = { at: 0, channel: '', value: null };
+const releaseNotesCache = new Map();
 
 function clearUpdateCheckCache() {
   updateCheckCache = { at: 0, channel: '', value: null };
+  releaseNotesCache.clear();
 }
 
 function isValidStudioPluginDir(pluginDir) {
@@ -202,10 +295,11 @@ async function checkStudioUpdate({
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const ua = `agy-claude-studio/${currentVersion}`;
 
-  const buildOkResult = ({ latestTag, releaseName, publishedAt, releaseUrl, source, isPrerelease = false }) => {
+  const buildOkResult = ({ latestTag, releaseName, publishedAt, releaseUrl, source, isPrerelease = false, releaseNotes = '' }) => {
     const cleanTag = String(latestTag || '').trim();
     const latestVersion = cleanTag.replace(/^v/i, '');
     const hasUpdate = Boolean(latestVersion && compareSemver(latestVersion, currentVersion) > 0);
+    const cleanedNotes = stripReleaseInstallTail(releaseNotes);
     const result = {
       ok: true,
       source,
@@ -217,10 +311,17 @@ async function checkStudioUpdate({
       releaseName: String(releaseName || cleanTag || ''),
       publishedAt: String(publishedAt || ''),
       releaseUrl: String(releaseUrl || LATEST_RELEASE_WEB_URL),
+      releaseNotes: cleanedNotes,
       ...extraState,
     };
     if (isDefaultCall) {
       updateCheckCache = { at: Date.now(), channel, value: result };
+      if (cleanedNotes && result.latestTag) {
+        releaseNotesCache.set(result.latestTag.toLowerCase(), {
+          at: Date.now(),
+          value: { ok: true, tag: result.latestTag, releaseNotes: cleanedNotes, source },
+        });
+      }
     }
     return result;
   };
@@ -254,6 +355,7 @@ async function checkStudioUpdate({
                 releaseUrl: best.html_url || RELEASES_LIST_WEB_URL,
                 source: 'github-releases-api',
                 isPrerelease: Boolean(best.prerelease || isPrereleaseTag(best.tag_name)),
+                releaseNotes: best.body || '',
               });
             }
           }
@@ -314,6 +416,7 @@ async function checkStudioUpdate({
             publishedAt: data?.published_at || '',
             releaseUrl: data?.html_url || LATEST_RELEASE_WEB_URL,
             source: 'github-api',
+            releaseNotes: data?.body || '',
           });
         }
       } else {
@@ -383,6 +486,124 @@ async function checkStudioUpdate({
       currentVersion,
       ...extraState,
       releaseUrl: LATEST_RELEASE_WEB_URL,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchReleaseNotes({
+  tag = '',
+  fetchFn = typeof fetch === 'function' ? fetch : null,
+  currentVersion = cdp.PLUGIN_VERSION,
+  timeoutMs = 8000,
+  forceRefresh = false,
+} = {}) {
+  const cleanTag = String(tag || '').trim();
+  if (!cleanTag || !RELEASE_TAG_RE.test(cleanTag)) {
+    return { ok: false, tag: cleanTag, releaseNotes: '', error: 'invalid_tag' };
+  }
+  const canonicalTag = /^v/i.test(cleanTag) ? `v${cleanTag.slice(1)}` : `v${cleanTag}`;
+  const cacheKey = canonicalTag.toLowerCase();
+  const isDefaultCall = fetchFn === fetch || fetchFn === null;
+
+  if (isDefaultCall && !forceRefresh) {
+    if (
+      updateCheckCache.value?.latestTag &&
+      String(updateCheckCache.value.latestTag).toLowerCase() === cacheKey &&
+      updateCheckCache.value.releaseNotes
+    ) {
+      return {
+        ok: true,
+        tag: canonicalTag,
+        releaseNotes: updateCheckCache.value.releaseNotes,
+        source: 'update-cache',
+      };
+    }
+    const cached = releaseNotesCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < RELEASE_NOTES_CACHE_TTL_MS) {
+      return cached.value;
+    }
+  }
+
+  if (!fetchFn) {
+    return { ok: false, tag: canonicalTag, releaseNotes: '', error: 'fetch_unavailable' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const ua = `agy-claude-studio/${currentVersion}`;
+
+  const saveAndReturn = (notes, source) => {
+    const res = { ok: true, tag: canonicalTag, releaseNotes: notes, source };
+    if (isDefaultCall) {
+      if (releaseNotesCache.size >= RELEASE_NOTES_CACHE_MAX) {
+        const firstKey = releaseNotesCache.keys().next().value;
+        if (firstKey !== undefined) releaseNotesCache.delete(firstKey);
+      }
+      releaseNotesCache.set(cacheKey, { at: Date.now(), value: res });
+    }
+    return res;
+  };
+
+  let lastErr = '';
+  try {
+    // 1. Primary: Raw CHANGELOG.md at exact release tag (no GitHub REST API 60/hr limit)
+    try {
+      const res = await fetchFn(`${RAW_CHANGELOG_URL_BASE}${encodeURIComponent(canonicalTag)}/CHANGELOG.md`, {
+        headers: { 'User-Agent': ua },
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        const section = extractChangelogSection(await res.text(), canonicalTag);
+        if (section) return saveAndReturn(section, 'raw-changelog-tag');
+      } else {
+        lastErr = `HTTP ${res.status}`;
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      lastErr = err?.message || 'network error';
+    }
+
+    // 2. Secondary: GitHub Releases tag API (covers pre-releases whose notes live only on Release body)
+    try {
+      const apiRes = await fetchFn(`${RELEASE_TAG_API_BASE}${encodeURIComponent(canonicalTag)}`, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': ua },
+        signal: controller.signal,
+      });
+      if (apiRes.ok) {
+        const data = await apiRes.json();
+        const body = stripReleaseInstallTail(data?.body || '');
+        if (body) return saveAndReturn(body, 'github-release-tag-api');
+      } else {
+        lastErr = `HTTP ${apiRes.status}`;
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      lastErr = err?.message || 'network error';
+    }
+
+    // 3. Tertiary: Raw CHANGELOG.md on main branch
+    try {
+      const mainRes = await fetchFn(`${RAW_CHANGELOG_URL_BASE}main/CHANGELOG.md`, {
+        headers: { 'User-Agent': ua },
+        signal: controller.signal,
+      });
+      if (mainRes.ok) {
+        const section = extractChangelogSection(await mainRes.text(), canonicalTag);
+        if (section) return saveAndReturn(section, 'raw-changelog-main');
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+    }
+
+    return { ok: false, tag: canonicalTag, releaseNotes: '', error: lastErr || 'release_notes_unavailable' };
+  } catch (err) {
+    return {
+      ok: false,
+      tag: canonicalTag,
+      releaseNotes: '',
+      error: err?.name === 'AbortError' ? 'timeout' : err?.message || 'network error',
     };
   } finally {
     clearTimeout(timer);
@@ -481,8 +702,17 @@ function applyArchiveCopyPlan(files, backupDir) {
         rollbackFailed = true;
       }
     }
-    if (rollbackFailed) throw new Error('Archive update failed and could not restore every file', { cause: error });
-    throw error;
+    if (rollbackFailed) {
+      const wrapped = new Error('Archive update failed and could not restore every file', { cause: error });
+      wrapped.incompleteRollback = true;
+      wrapped.rollbackComplete = false;
+      wrapped.code = 'INCOMPLETE_ROLLBACK';
+      throw wrapped;
+    }
+    const wrapped = error instanceof Error ? error : new Error(String(error));
+    wrapped.incompleteRollback = false;
+    wrapped.rollbackComplete = true;
+    throw wrapped;
   }
 }
 
@@ -544,8 +774,496 @@ const UPDATE_NOT_APPLIED = Object.freeze({
   ok: false, filesUpdated: false, reinjectOk: null, reinjectError: '', needsRestart: false,
 });
 
+class ArchiveDownloadTimeoutError extends Error {
+  constructor(kind, ms) {
+    const sec = Math.max(1, Math.round(Number(ms || 0) / 1000));
+    super(kind === 'idle' ? `Update download stalled for ${sec}s` : `Update download timed out after ${sec}s`);
+    this.name = 'ArchiveDownloadTimeoutError';
+    this.code = 'DOWNLOAD_TIMEOUT';
+    this.timeoutKind = kind;
+  }
+}
+
+function isAbortOrTimeoutError(err) {
+  if (!err) return false;
+  if (err instanceof ArchiveDownloadTimeoutError || err.code === 'DOWNLOAD_TIMEOUT') return true;
+  if (err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+  return /operation was aborted|timed out/i.test(String(err.message || ''));
+}
+
+let fallbackCrcTable = null;
+function computeCrc32(buf) {
+  if (typeof nodeCrc32 === 'function') return nodeCrc32(buf) >>> 0;
+  if (!fallbackCrcTable) {
+    fallbackCrcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i += 1) {
+      let c = i;
+      for (let k = 0; k < 8; k += 1) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      fallbackCrcTable[i] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = fallbackCrcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function parseSha256Sums(text) {
+  const map = new Map();
+  let validLines = 0;
+  let invalidLines = 0;
+  let conflict = false;
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = line.match(/^([a-f0-9]{64})\s+\*?(.+)$/i);
+    if (!match) {
+      invalidLines += 1;
+      continue;
+    }
+    validLines += 1;
+    const name = match[2].trim();
+    const hash = match[1].toLowerCase();
+    if (map.has(name) && map.get(name) !== hash) {
+      conflict = true;
+    }
+    map.set(name, hash);
+  }
+  map._meta = { validLines, invalidLines, conflict };
+  return map;
+}
+
+function cancelResponseBodySafe(res) {
+  try {
+    const body = res?.body;
+    if (body && typeof body.cancel === 'function') {
+      Promise.resolve(body.cancel()).catch(() => {});
+    }
+  } catch {}
+}
+
+function cancelReaderSafe(reader) {
+  try {
+    if (reader && typeof reader.cancel === 'function') {
+      Promise.resolve(reader.cancel()).catch(() => {});
+    }
+  } catch {}
+}
+
+async function downloadBufferWithTimeout(
+  fetchFn,
+  url,
+  {
+    headers = {},
+    totalDeadlineMs,
+    idleTimeoutMs = DEFAULT_ARCHIVE_IDLE_TIMEOUT_MS,
+    maxBytes = MAX_ARCHIVE_DOWNLOAD_BYTES,
+  } = {}
+) {
+  const remainingTotal = totalDeadlineMs - Date.now();
+  if (remainingTotal <= 0) {
+    throw new ArchiveDownloadTimeoutError('total', idleTimeoutMs);
+  }
+  const effectiveIdleMs = Math.max(1, Math.min(idleTimeoutMs, remainingTotal));
+  const ctrl = new AbortController();
+  let timeoutKind = '';
+  let timeoutDuration = remainingTotal;
+  let idleTimer = null;
+  const totalTimer = setTimeout(() => {
+    timeoutKind = 'total';
+    timeoutDuration = remainingTotal;
+    ctrl.abort();
+  }, remainingTotal);
+  const armIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    const left = totalDeadlineMs - Date.now();
+    if (left <= 0) {
+      timeoutKind = 'total';
+      timeoutDuration = remainingTotal;
+      ctrl.abort();
+      return;
+    }
+    const wait = Math.max(1, Math.min(effectiveIdleMs, left));
+    idleTimer = setTimeout(() => {
+      timeoutKind = 'idle';
+      timeoutDuration = wait;
+      ctrl.abort();
+    }, wait);
+  };
+
+  let res = null;
+  let reader = null;
+  let onAbortReject = null;
+  const abortPromise = new Promise((_, reject) => {
+    onAbortReject = () => reject(new ArchiveDownloadTimeoutError(timeoutKind || 'total', timeoutDuration));
+    ctrl.signal.addEventListener('abort', onAbortReject, { once: true });
+  });
+  abortPromise.catch(() => {});
+  try {
+    armIdleTimer();
+    res = await Promise.race([
+      fetchFn(url, {
+        redirect: 'follow',
+        headers,
+        signal: ctrl.signal,
+      }),
+      abortPromise,
+    ]);
+    if (!res?.ok) {
+      const status = Number(res?.status || 0);
+      cancelResponseBodySafe(res);
+      res = null;
+      return { ok: false, status, buffer: null };
+    }
+    const declaredLen = Number(res.headers?.get?.('content-length') || 0);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      ctrl.abort();
+      cancelResponseBodySafe(res);
+      res = null;
+      throw new Error(`Downloaded archive exceeds maximum allowed size (${maxBytes} bytes)`);
+    }
+    armIdleTimer();
+
+    if (res.body && typeof res.body.getReader === 'function') {
+      reader = res.body.getReader();
+      const readAll = async () => {
+        const chunks = [];
+        let totalBytes = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (ctrl.signal.aborted) {
+            throw new ArchiveDownloadTimeoutError(timeoutKind || 'total', timeoutDuration);
+          }
+          if (!value || value.byteLength === 0) continue;
+          armIdleTimer();
+          const chunk = Buffer.isBuffer(value)
+            ? value
+            : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+          totalBytes += chunk.length;
+          if (totalBytes > maxBytes) {
+            throw new Error(`Downloaded archive exceeds maximum allowed size (${maxBytes} bytes)`);
+          }
+          chunks.push(chunk);
+        }
+        return Buffer.concat(chunks, totalBytes);
+      };
+      const buf = await Promise.race([readAll(), abortPromise]);
+      try {
+        reader.releaseLock?.();
+      } catch {}
+      reader = null;
+      return { ok: true, status: Number(res.status || 200), buffer: buf };
+    }
+
+    const buf = Buffer.from(await Promise.race([res.arrayBuffer(), abortPromise]));
+    if (buf.length > maxBytes) {
+      throw new Error(`Downloaded archive exceeds maximum allowed size (${maxBytes} bytes)`);
+    }
+    return { ok: true, status: Number(res.status || 200), buffer: buf };
+  } catch (err) {
+    if (!ctrl.signal.aborted) {
+      try {
+        ctrl.abort();
+      } catch {}
+    }
+    if (timeoutKind || isAbortOrTimeoutError(err)) {
+      throw new ArchiveDownloadTimeoutError(timeoutKind || 'total', timeoutDuration);
+    }
+    throw err;
+  } finally {
+    clearTimeout(totalTimer);
+    if (idleTimer) clearTimeout(idleTimer);
+    if (onAbortReject) ctrl.signal.removeEventListener('abort', onAbortReject);
+    if (reader) {
+      cancelReaderSafe(reader);
+      reader = null;
+    } else if (ctrl.signal.aborted && res) {
+      cancelResponseBodySafe(res);
+    }
+  }
+}
+
+async function verifyPluginZipChecksum(
+  zipBuf,
+  pluginZipName,
+  checksumsUrl,
+  { fetchFn, headers, totalDeadlineMs, idleTimeoutMs }
+) {
+  const remaining = totalDeadlineMs - Date.now();
+  if (remaining <= 0) {
+    throw new ArchiveDownloadTimeoutError('total', idleTimeoutMs);
+  }
+  const checksumDeadline = Date.now() + Math.min(15000, remaining);
+  let res;
+  try {
+    res = await downloadBufferWithTimeout(fetchFn, checksumsUrl, {
+      headers,
+      totalDeadlineMs: checksumDeadline,
+      idleTimeoutMs: Math.min(15000, idleTimeoutMs),
+      maxBytes: 256 * 1024,
+    });
+  } catch (err) {
+    if (err instanceof ArchiveDownloadTimeoutError && totalDeadlineMs - Date.now() <= 0) {
+      throw err;
+    }
+    if (/exceeds maximum allowed size/i.test(String(err?.message || ''))) {
+      return { status: 'invalid', error: 'Release SHA256SUMS manifest exceeds size limit' };
+    }
+    return { status: 'unavailable' };
+  }
+  if (!res.ok) {
+    if (res.status === 404 || res.status === 410) {
+      return { status: 'unavailable' };
+    }
+    return { status: 'invalid', error: `Failed to verify SHA256SUMS manifest (HTTP ${res.status})` };
+  }
+  if (!res.buffer || res.buffer.length === 0) {
+    return { status: 'invalid', error: 'Release SHA256SUMS manifest is empty' };
+  }
+  const sums = parseSha256Sums(res.buffer.toString('utf8'));
+  const meta = sums._meta || { validLines: 0, invalidLines: 0, conflict: false };
+  if (meta.validLines === 0 || meta.invalidLines > 0 || meta.conflict) {
+    return { status: 'invalid', error: 'Release SHA256SUMS manifest is malformed' };
+  }
+  const expected = sums.get(pluginZipName);
+  if (!expected) {
+    return { status: 'invalid', error: `Release SHA256SUMS manifest missing entry for ${pluginZipName}` };
+  }
+  const actual = createHash('sha256').update(zipBuf).digest('hex');
+  if (actual !== expected) {
+    return { status: 'mismatch', expected, actual };
+  }
+  return { status: 'verified', expected, actual };
+}
+
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+function hasZip64ExtraField(extraBuf) {
+  let off = 0;
+  while (off + 4 <= extraBuf.length) {
+    const headerId = extraBuf.readUInt16LE(off);
+    const dataSize = extraBuf.readUInt16LE(off + 2);
+    if (headerId === 0x0001) return true;
+    off += 4 + dataSize;
+  }
+  return false;
+}
+
+function isUnsafeZipSegment(seg) {
+  if (!seg || seg === '.' || seg === '..') return true;
+  if (seg.includes(':') || /[\x00-\x1f]/.test(seg)) return true;
+  if (/[ .]$/.test(seg)) return true;
+  if (WINDOWS_RESERVED_NAME_RE.test(seg)) return true;
+  return false;
+}
+
+function extractZipArchive(zipBuf, extractDir) {
+  if (!Buffer.isBuffer(zipBuf) || zipBuf.length < 22) {
+    throw new Error('Invalid ZIP archive: buffer too short');
+  }
+  const minEocdPos = Math.max(0, zipBuf.length - 65557);
+  let eocdPos = -1;
+  for (let i = zipBuf.length - 22; i >= minEocdPos; i -= 1) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = zipBuf.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === zipBuf.length) {
+        eocdPos = i;
+        break;
+      }
+    }
+  }
+  if (eocdPos < 0) {
+    throw new Error('Invalid ZIP archive: missing end-of-central-directory record');
+  }
+
+  const diskNum = zipBuf.readUInt16LE(eocdPos + 4);
+  const cdDisk = zipBuf.readUInt16LE(eocdPos + 6);
+  const entriesOnDisk = zipBuf.readUInt16LE(eocdPos + 8);
+  const entryCount = zipBuf.readUInt16LE(eocdPos + 10);
+  const cdSize = zipBuf.readUInt32LE(eocdPos + 12);
+  const cdOffset = zipBuf.readUInt32LE(eocdPos + 16);
+  if (diskNum !== 0 || cdDisk !== 0 || entriesOnDisk !== entryCount) {
+    throw new Error('Unsupported multi-disk ZIP archive');
+  }
+  if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error('Unsupported ZIP64 archive');
+  }
+  if (entryCount > MAX_ZIP_ENTRIES) {
+    throw new Error(`ZIP archive exceeds maximum entry limit (${MAX_ZIP_ENTRIES})`);
+  }
+  if (cdOffset + cdSize > eocdPos) {
+    throw new Error('Invalid ZIP archive: central directory out of bounds');
+  }
+
+  mkdirSync(extractDir, { recursive: true });
+  const resolvedExtractDir = realpathSync.native(extractDir);
+  let pos = cdOffset;
+  let totalUncompressed = 0;
+  const seenPaths = new Map(); // normalized lower path -> 'file' | 'dir'
+  const explicitDirs = new Set();
+
+  for (let i = 0; i < entryCount; i += 1) {
+    if (pos + 46 > cdOffset + cdSize || zipBuf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error('Invalid ZIP archive: corrupted central directory entry');
+    }
+    const versionMadeBy = zipBuf.readUInt16LE(pos + 4);
+    const flags = zipBuf.readUInt16LE(pos + 8);
+    const method = zipBuf.readUInt16LE(pos + 10);
+    const expectedCrc = zipBuf.readUInt32LE(pos + 16);
+    const compressedSize = zipBuf.readUInt32LE(pos + 20);
+    const uncompressedSize = zipBuf.readUInt32LE(pos + 24);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const diskNumberStart = zipBuf.readUInt16LE(pos + 34);
+    const externalAttrs = zipBuf.readUInt32LE(pos + 38);
+    const localHeaderOffset = zipBuf.readUInt32LE(pos + 42);
+    const nextPos = pos + 46 + nameLen + extraLen + commentLen;
+    if (nextPos > cdOffset + cdSize) {
+      throw new Error('Invalid ZIP archive: truncated central directory entry');
+    }
+    if (diskNumberStart !== 0) {
+      throw new Error('Unsupported multi-disk ZIP archive');
+    }
+    if (
+      compressedSize === 0xffffffff ||
+      uncompressedSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff ||
+      hasZip64ExtraField(zipBuf.subarray(pos + 46 + nameLen, pos + 46 + nameLen + extraLen))
+    ) {
+      throw new Error('Unsupported ZIP64 archive');
+    }
+    if ((flags & 0x1) !== 0) {
+      throw new Error('Unsupported encrypted ZIP archive');
+    }
+    if ((versionMadeBy >> 8) === 3) {
+      const modeType = (externalAttrs >>> 16) & 0o170000;
+      if (modeType !== 0 && modeType !== 0o100000 && modeType !== 0o040000) {
+        throw new Error('Release archive contains an unsupported file type');
+      }
+    }
+
+    const cdNameBuf = zipBuf.subarray(pos + 46, pos + 46 + nameLen);
+    if (cdNameBuf.length > MAX_ZIP_PATH_BYTES) {
+      throw new Error('Unsafe ZIP entry path: path exceeds maximum length');
+    }
+    const rawName = cdNameBuf.toString('utf8');
+    pos = nextPos;
+    if (!rawName || rawName.includes('\0') || rawName.includes('\\')) {
+      throw new Error(`Unsafe ZIP entry path: ${rawName}`);
+    }
+    if (rawName.startsWith('/') || /^[A-Za-z]:/.test(rawName)) {
+      throw new Error(`Unsafe ZIP entry path: ${rawName}`);
+    }
+    const isDir = rawName.endsWith('/');
+    const trimmed = isDir ? rawName.slice(0, -1) : rawName;
+    if (!trimmed) continue;
+    const segments = trimmed.split('/');
+    if (segments.length > MAX_ZIP_PATH_DEPTH || segments.some(isUnsafeZipSegment)) {
+      throw new Error(`Unsafe ZIP entry path: ${rawName}`);
+    }
+
+    const destPath = resolve(resolvedExtractDir, ...segments);
+    if (!containsUpdatePath(resolvedExtractDir, destPath) || destPath === resolvedExtractDir) {
+      throw new Error(`Unsafe ZIP entry path: ${rawName}`);
+    }
+
+    // Validate Local File Header consistency for both directory and file entries
+    if (localHeaderOffset + 30 > cdOffset || zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      throw new Error('Invalid ZIP archive: corrupted local file header');
+    }
+    const localFlags = zipBuf.readUInt16LE(localHeaderOffset + 6);
+    const localMethod = zipBuf.readUInt16LE(localHeaderOffset + 8);
+    const localCrc = zipBuf.readUInt32LE(localHeaderOffset + 14);
+    const localCompSize = zipBuf.readUInt32LE(localHeaderOffset + 18);
+    const localUncompSize = zipBuf.readUInt32LE(localHeaderOffset + 22);
+    const localNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > cdOffset) {
+      throw new Error('Invalid ZIP archive: entry data out of bounds');
+    }
+    const localNameBuf = zipBuf.subarray(localHeaderOffset + 30, localHeaderOffset + 30 + localNameLen);
+    if (!localNameBuf.equals(cdNameBuf)) {
+      throw new Error(`Invalid ZIP archive: local/central filename mismatch for ${rawName}`);
+    }
+    if (localMethod !== method || localFlags !== flags) {
+      throw new Error(`Invalid ZIP archive: local/central header mismatch for ${rawName}`);
+    }
+    if (
+      localCompSize === 0xffffffff ||
+      localUncompSize === 0xffffffff ||
+      hasZip64ExtraField(zipBuf.subarray(localHeaderOffset + 30 + localNameLen, dataStart))
+    ) {
+      throw new Error('Unsupported ZIP64 archive');
+    }
+    if ((localFlags & 0x0008) === 0 && (localCrc !== expectedCrc || localCompSize !== compressedSize || localUncompSize !== uncompressedSize)) {
+      throw new Error(`Invalid ZIP archive: local/central size or CRC mismatch for ${rawName}`);
+    }
+
+    // Validate parent directory types against earlier entries
+    for (let p = 1; p < segments.length; p += 1) {
+      const parentKey = segments.slice(0, p).join('/').toLowerCase();
+      const existingParent = seenPaths.get(parentKey);
+      if (existingParent === 'file') {
+        throw new Error(`ZIP path collision with existing file: ${rawName}`);
+      }
+      seenPaths.set(parentKey, 'dir');
+    }
+
+    const normKey = segments.join('/').toLowerCase();
+    if (isDir) {
+      if (seenPaths.get(normKey) === 'file') {
+        throw new Error(`ZIP path collision between directory and file: ${rawName}`);
+      }
+      if (explicitDirs.has(normKey)) {
+        throw new Error(`Duplicate ZIP directory entry: ${rawName}`);
+      }
+      explicitDirs.add(normKey);
+      seenPaths.set(normKey, 'dir');
+      mkdirSync(destPath, { recursive: true });
+      continue;
+    }
+
+    if (seenPaths.has(normKey)) {
+      throw new Error(`Duplicate or conflicting ZIP entry path: ${rawName}`);
+    }
+    seenPaths.set(normKey, 'file');
+
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      throw new Error(`ZIP archive exceeds maximum uncompressed size (${MAX_ZIP_UNCOMPRESSED_BYTES} bytes)`);
+    }
+
+    const compSlice = zipBuf.subarray(dataStart, dataEnd);
+    let out;
+    if (method === 0) {
+      out = Buffer.from(compSlice);
+    } else if (method === 8) {
+      out = inflateRawSync(compSlice, { maxOutputLength: Math.max(uncompressedSize, 1) });
+    } else {
+      throw new Error(`Unsupported ZIP compression method: ${method}`);
+    }
+    if (out.length !== uncompressedSize) {
+      throw new Error(`Invalid ZIP archive: uncompressed size mismatch for ${rawName}`);
+    }
+    if (computeCrc32(out) !== expectedCrc) {
+      throw new Error(`Invalid ZIP archive: CRC32 mismatch for ${rawName}`);
+    }
+
+    mkdirSync(dirname(destPath), { recursive: true });
+    writeFileSync(destPath, out, { flag: 'wx' });
+  }
+
+  if (pos !== cdOffset + cdSize) {
+    throw new Error('Invalid ZIP archive: trailing bytes in central directory');
+  }
+}
+
 const NON_BACKEND_EXEMPT_EXACT = new Set([
-  'src/ui-runtime.js',
   'src/style.css',
   'src/effort-core.js',
   'src/i18n-core.js',
@@ -555,8 +1273,25 @@ const NON_BACKEND_EXEMPT_EXACT = new Set([
   'sidecars/studio/index.html',
 ]);
 
+function normalizeUpdateRelPath(file) {
+  return String(file || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function isManifestListedPartPath(relPath) {
+  const lower = normalizeUpdateRelPath(relPath).toLowerCase();
+  return (
+    /^src\/(?:runtime\/[^/]+\.js|styles\/[^/]+\.css)$/.test(lower) ||
+    lower.startsWith('sidecars/studio/ui/')
+  );
+}
+
+function isStudioUiAssetPath(relPath) {
+  const lower = normalizeUpdateRelPath(relPath).toLowerCase();
+  return lower.startsWith('sidecars/studio/ui/') || lower === 'sidecars/studio/index.html';
+}
+
 function requiresBackendRestart(file) {
-  const norm = String(file || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  const norm = normalizeUpdateRelPath(file);
   if (!norm) return false;
   const lower = norm.toLowerCase();
   if (/^src\/(?:runtime\/[^/]+\.js|styles\/[^/]+\.css)$/.test(lower)) return false;
@@ -569,12 +1304,15 @@ function requiresBackendRestart(file) {
   return true;
 }
 
-function isManifestRuntimeChanged(relPath, srcPath, dstPath) {
-  const norm = String(relPath || '').trim().replace(/\\/g, '/').toLowerCase();
+function isManifestRuntimeChangedContent(relPath, nextRaw, prevRaw) {
+  const norm = normalizeUpdateRelPath(relPath).toLowerCase();
   if (norm !== 'plugin.json' && norm !== 'package.json') return true;
+  if (nextRaw === null || nextRaw === undefined || prevRaw === null || prevRaw === undefined) return true;
   try {
-    const nextJson = cdp.parseJsonText(readFileSync(srcPath, 'utf8'));
-    const prevJson = cdp.parseJsonText(readFileSync(dstPath, 'utf8'));
+    const nextText = Buffer.isBuffer(nextRaw) ? nextRaw.toString('utf8') : String(nextRaw);
+    const prevText = Buffer.isBuffer(prevRaw) ? prevRaw.toString('utf8') : String(prevRaw);
+    const nextJson = cdp.parseJsonText(nextText);
+    const prevJson = cdp.parseJsonText(prevText);
     if (!nextJson || typeof nextJson !== 'object' || !prevJson || typeof prevJson !== 'object') return true;
     if (norm === 'plugin.json') {
       const stripVersion = (obj) => {
@@ -596,6 +1334,30 @@ function isManifestRuntimeChanged(relPath, srcPath, dstPath) {
   }
 }
 
+function isManifestRuntimeChanged(relPath, srcPath, dstPath) {
+  const norm = normalizeUpdateRelPath(relPath).toLowerCase();
+  if (norm !== 'plugin.json' && norm !== 'package.json') return true;
+  try {
+    return isManifestRuntimeChangedContent(relPath, readFileSync(srcPath, 'utf8'), readFileSync(dstPath, 'utf8'));
+  } catch {
+    return true;
+  }
+}
+
+function classifyChangeRequiresRestart({ relPath, existedBefore = true, existsAfter = true, prevBuf = null, nextBuf = null }) {
+  const norm = normalizeUpdateRelPath(relPath);
+  if (!norm) return false;
+  if (prevBuf && nextBuf && prevBuf.equals(nextBuf)) return false;
+  // Adding or deleting a file under manifest-listed UI/runtime/style parts cannot be discovered
+  // by an already-running process's frozen ESM/CJS manifest list.
+  if (isManifestListedPartPath(norm) && (!existedBefore || !existsAfter)) {
+    return true;
+  }
+  if (!requiresBackendRestart(norm)) return false;
+  if (!existedBefore || !existsAfter) return true;
+  return isManifestRuntimeChangedContent(norm, nextBuf, prevBuf);
+}
+
 async function activateUpdate(reinjectFn, filesUpdated, backendChanged) {
   try {
     const result = await reinjectFn();
@@ -604,12 +1366,19 @@ async function activateUpdate(reinjectFn, filesUpdated, backendChanged) {
     }
     return {
       filesUpdated,
+      backendChanged: Boolean(backendChanged),
       reinjectOk: true,
       reinjectError: backendChanged ? 'Restart Antigravity to load the updated plugin backend.' : '',
-      needsRestart: backendChanged,
+      needsRestart: Boolean(backendChanged),
     };
   } catch (err) {
-    return { filesUpdated, reinjectOk: false, reinjectError: err?.message || String(err), needsRestart: true };
+    return {
+      filesUpdated,
+      backendChanged: Boolean(backendChanged),
+      reinjectOk: false,
+      reinjectError: err?.message || String(err),
+      needsRestart: true,
+    };
   }
 }
 
@@ -620,7 +1389,10 @@ async function performArchiveSelfUpdate({
   fetchFn = typeof fetch === 'function' ? fetch : null,
   execFn = execFileSync,
   reinjectFn = () => runSubprocessReinject(pluginDir),
-  timeoutMs = 30000,
+  onDiskCommit = null,
+  copyPlanApplier = applyArchiveCopyPlan,
+  timeoutMs = DEFAULT_ARCHIVE_TOTAL_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_ARCHIVE_IDLE_TIMEOUT_MS,
 } = {}) {
   if (!isValidStudioPluginDir(pluginDir)) {
     return { ...UPDATE_NOT_APPLIED, reason: 'not_git_repo', releaseUrl: LATEST_RELEASE_WEB_URL };
@@ -647,46 +1419,117 @@ async function performArchiveSelfUpdate({
   }
 
   const normalizedTag = cleanTag.startsWith('v') ? cleanTag : `v${cleanTag}`;
-  const tarUrl = `https://github.com/eosglyph/agy-claude-studio/archive/refs/tags/${encodeURIComponent(normalizedTag)}.tar.gz`;
+  const encodedTag = encodeURIComponent(normalizedTag);
+  const pluginZipName = `Claude-Studio-${normalizedTag}-plugin.zip`;
+  const pluginZipUrl = `https://github.com/eosglyph/agy-claude-studio/releases/download/${encodedTag}/${encodeURIComponent(pluginZipName)}`;
+  const checksumsUrl = `https://github.com/eosglyph/agy-claude-studio/releases/download/${encodedTag}/SHA256SUMS.txt`;
+  const tarUrl = `https://github.com/eosglyph/agy-claude-studio/archive/refs/tags/${encodedTag}.tar.gz`;
   const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-cs-upd-'));
   const archivePath = join(tmpRoot, 'release.tar.gz');
   const extractDir = join(tmpRoot, 'extracted');
 
+  const effectiveTotalMs = Math.max(10, Number(timeoutMs) || DEFAULT_ARCHIVE_TOTAL_TIMEOUT_MS);
+  const effectiveIdleMs = Math.max(10, Math.min(Number(idleTimeoutMs) || DEFAULT_ARCHIVE_IDLE_TIMEOUT_MS, effectiveTotalMs));
+  const totalDeadlineMs = Date.now() + effectiveTotalMs;
+  const headers = { 'User-Agent': `agy-claude-studio/${cdp.PLUGIN_VERSION}` };
+
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    let buf = null;
+    let extractedFormat = '';
+    let primaryErr = null;
+    let primaryHttpStatus = 0;
+    let primaryZipBuf = null;
+
+    // 1. Prefer the slim runtime-only plugin ZIP published alongside every Release (~0.5 MB vs ~6.4 MB full repo tarball)
     try {
-      const res = await fetchFn(tarUrl, {
-        redirect: 'follow',
-        headers: { 'User-Agent': `agy-claude-studio/${cdp.PLUGIN_VERSION}` },
-        signal: ctrl.signal,
+      const zipRes = await downloadBufferWithTimeout(fetchFn, pluginZipUrl, {
+        headers,
+        totalDeadlineMs,
+        idleTimeoutMs: effectiveIdleMs,
       });
-      if (!res.ok) {
+      if (zipRes.ok && zipRes.buffer && zipRes.buffer.length >= 22) {
+        const b = zipRes.buffer;
+        if (b[0] === 0x50 && b[1] === 0x4b) {
+          primaryZipBuf = b;
+        } else {
+          primaryErr = new Error('Downloaded plugin package is not a valid ZIP archive');
+        }
+      } else if (!zipRes.ok) {
+        primaryHttpStatus = zipRes.status;
+        primaryErr = new Error(`HTTP ${zipRes.status}`);
+      } else {
+        primaryErr = new Error('Downloaded archive is empty');
+      }
+    } catch (err) {
+      if (err instanceof ArchiveDownloadTimeoutError && err.timeoutKind === 'total') {
+        throw err;
+      }
+      primaryErr = err;
+    }
+
+    if (primaryZipBuf) {
+      const checksum = await verifyPluginZipChecksum(primaryZipBuf, pluginZipName, checksumsUrl, {
+        fetchFn,
+        headers,
+        totalDeadlineMs,
+        idleTimeoutMs: effectiveIdleMs,
+      });
+      if (checksum.status === 'mismatch' || checksum.status === 'invalid') {
         return {
           ...UPDATE_NOT_APPLIED,
-          reason: 'archive_download_failed',
-          error: `HTTP ${res.status}`,
+          reason: 'archive_checksum_mismatch',
+          error: checksum.error || 'Downloaded plugin package failed SHA256 verification',
           releaseUrl: LATEST_RELEASE_WEB_URL,
         };
       }
-      buf = Buffer.from(await res.arrayBuffer());
-    } finally {
-      clearTimeout(timer);
+      extractZipArchive(primaryZipBuf, extractDir);
+      extractedFormat = 'plugin-zip';
     }
 
-    if (!buf || buf.length < 100) {
-      return {
-        ...UPDATE_NOT_APPLIED,
-        reason: 'archive_download_failed',
-        error: 'Downloaded archive is empty',
-        releaseUrl: LATEST_RELEASE_WEB_URL,
-      };
+    // 2. Fallback to GitHub source tag tarball if the slim plugin ZIP is absent (404) or its CDN stalled/errored
+    if (!extractedFormat) {
+      if (totalDeadlineMs - Date.now() <= 0) {
+        if (isAbortOrTimeoutError(primaryErr)) throw primaryErr;
+        throw new ArchiveDownloadTimeoutError('total', effectiveTotalMs);
+      }
+      let tarRes;
+      try {
+        tarRes = await downloadBufferWithTimeout(fetchFn, tarUrl, {
+          headers,
+          totalDeadlineMs,
+          idleTimeoutMs: effectiveIdleMs,
+        });
+      } catch (tarErr) {
+        if (isAbortOrTimeoutError(tarErr)) throw tarErr;
+        if (isAbortOrTimeoutError(primaryErr)) throw primaryErr;
+        throw tarErr;
+      }
+      if (!tarRes.ok) {
+        if (isAbortOrTimeoutError(primaryErr)) throw primaryErr;
+        return {
+          ...UPDATE_NOT_APPLIED,
+          reason: 'archive_download_failed',
+          error: `HTTP ${tarRes.status || primaryHttpStatus}`,
+          releaseUrl: LATEST_RELEASE_WEB_URL,
+        };
+      }
+      const buf = tarRes.buffer;
+      if (!buf || buf.length < 100) {
+        return {
+          ...UPDATE_NOT_APPLIED,
+          reason: 'archive_download_failed',
+          error: 'Downloaded archive is empty',
+          releaseUrl: LATEST_RELEASE_WEB_URL,
+        };
+      }
+      writeFileSync(archivePath, buf);
+      mkdirSync(extractDir, { recursive: true });
+      execFn('tar', ['-xzf', archivePath, '-C', extractDir], {
+        env: buildSafeChildEnv(),
+        encoding: 'utf8',
+        timeout: Math.max(30000, effectiveTotalMs),
+      });
+      extractedFormat = 'tarball';
     }
-
-    writeFileSync(archivePath, buf);
-    mkdirSync(extractDir, { recursive: true });
-    execFn('tar', ['-xzf', archivePath, '-C', extractDir], { env: buildSafeChildEnv(), encoding: 'utf8', timeout: timeoutMs });
 
     const sourceRoot = findExtractedStudioRoot(extractDir);
     if (!sourceRoot) {
@@ -700,14 +1543,19 @@ async function performArchiveSelfUpdate({
 
     const { installRoot, isProtected } = getUpdatePathGuard(pluginDir, pluginDataDir);
     const files = getArchiveCopyPlan(sourceRoot, installRoot, isProtected);
-    const backendChanged = files.some(({ src, dst, exists }) => {
+    let backendChanged = false;
+    let uiFilesChanged = false;
+    for (const { src, dst, exists } of files) {
       const rel = relative(installRoot, dst);
-      if (!requiresBackendRestart(rel)) return false;
-      if (!exists) return true;
-      if (readFileSync(src).equals(readFileSync(dst))) return false;
-      return isManifestRuntimeChanged(rel, src, dst);
-    });
-    applyArchiveCopyPlan(files, join(tmpRoot, 'backup'));
+      const nextBuf = readFileSync(src);
+      const prevBuf = exists ? readFileSync(dst) : null;
+      if (prevBuf && prevBuf.equals(nextBuf)) continue;
+      if (isStudioUiAssetPath(rel)) uiFilesChanged = true;
+      if (classifyChangeRequiresRestart({ relPath: rel, existedBefore: exists, existsAfter: true, prevBuf, nextBuf })) {
+        backendChanged = true;
+      }
+    }
+    copyPlanApplier(files, join(tmpRoot, 'backup'));
 
     try {
       lifecycle.cleanupLegacyFlatRootFiles(installRoot);
@@ -720,18 +1568,54 @@ async function performArchiveSelfUpdate({
     } catch {}
 
     updateCheckCache = { at: 0, value: null };
+    if (typeof onDiskCommit === 'function') {
+      onDiskCommit({
+        filesUpdated: true,
+        backendChanged,
+        uiFilesChanged,
+        installedVersion: nextVersion,
+        mode: 'archive',
+      });
+    }
 
     return {
       ok: true,
       ...(await activateUpdate(reinjectFn, true, backendChanged)),
+      uiFilesChanged,
       mode: 'archive',
+      packageFormat: extractedFormat,
       updated: true,
       version: nextVersion,
       tag: normalizedTag,
     };
   } catch (err) {
+    if (err?.incompleteRollback === true) {
+      return {
+        ok: false,
+        filesUpdated: true,
+        backendChanged: true,
+        reinjectOk: false,
+        reinjectError: err.message,
+        needsRestart: true,
+        incompleteRollback: true,
+        rollbackComplete: false,
+        reason: 'archive_rollback_incomplete',
+        error: err?.message || String(err),
+        releaseUrl: LATEST_RELEASE_WEB_URL,
+      };
+    }
+    if (isAbortOrTimeoutError(err)) {
+      return {
+        ...UPDATE_NOT_APPLIED,
+        reason: 'archive_download_timeout',
+        error: err instanceof ArchiveDownloadTimeoutError ? err.message : 'Update download timed out',
+        releaseUrl: LATEST_RELEASE_WEB_URL,
+      };
+    }
     return {
       ...UPDATE_NOT_APPLIED,
+      rollbackComplete: Boolean(err?.rollbackComplete),
+      incompleteRollback: false,
       reason: 'archive_update_failed',
       error: err?.message || String(err),
       releaseUrl: LATEST_RELEASE_WEB_URL,
@@ -751,6 +1635,10 @@ async function performStudioSelfUpdate({
   targetTag = '',
   allowArchive = true,
   reinjectFn = () => runSubprocessReinject(pluginDir),
+  onDiskCommit = null,
+  copyPlanApplier = applyArchiveCopyPlan,
+  timeoutMs = DEFAULT_ARCHIVE_TOTAL_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_ARCHIVE_IDLE_TIMEOUT_MS,
 } = {}) {
   const gitState = inspectGitRepoState(pluginDir, execFn);
   if (!gitState.isGitRepo) {
@@ -762,6 +1650,10 @@ async function performStudioSelfUpdate({
         fetchFn,
         execFn,
         reinjectFn,
+        onDiskCommit,
+        copyPlanApplier,
+        timeoutMs,
+        idleTimeoutMs,
       });
     }
     return {
@@ -804,17 +1696,117 @@ async function performStudioSelfUpdate({
     if (changes.some((file) => isProtected(resolve(installRoot, file), true))) {
       return { ...UPDATE_NOT_APPLIED, reason: 'protected_data_path', releaseUrl: LATEST_RELEASE_WEB_URL };
     }
-    const pullOut = String(execFn('git', ['merge', '--ff-only', '--no-overwrite-ignore', target], options)).trim();
+    const beforeHead = String(execFn('git', ['rev-parse', 'HEAD'], options)).trim();
+    const beforeSnapshot = new Map();
+    for (const file of changes) {
+      const abs = resolve(installRoot, file);
+      const existedBefore = existsSync(abs);
+      let prevBuf = null;
+      if (existedBefore) {
+        try {
+          prevBuf = readFileSync(abs);
+        } catch {}
+      }
+      beforeSnapshot.set(file, { existedBefore, prevBuf });
+    }
+    let pullOut = '';
+    try {
+      pullOut = String(execFn('git', ['merge', '--ff-only', '--no-overwrite-ignore', target], options)).trim();
+    } catch (mergeErr) {
+      let diskVerifiedClean = true;
+      try {
+        const afterHead = String(execFn('git', ['rev-parse', 'HEAD'], options)).trim();
+        const statusOut = String(execFn('git', ['status', '--porcelain'], options)).trim();
+        if (afterHead !== beforeHead || statusOut.length > 0) {
+          diskVerifiedClean = false;
+        } else {
+          for (const [file, snap] of beforeSnapshot.entries()) {
+            const abs = resolve(installRoot, file);
+            const existsNow = existsSync(abs);
+            if (existsNow !== snap.existedBefore) {
+              diskVerifiedClean = false;
+              break;
+            }
+            if (existsNow && snap.prevBuf && !readFileSync(abs).equals(snap.prevBuf)) {
+              diskVerifiedClean = false;
+              break;
+            }
+          }
+        }
+      } catch {
+        diskVerifiedClean = false;
+      }
+      if (!diskVerifiedClean) {
+        return {
+          ok: false,
+          filesUpdated: true,
+          backendChanged: true,
+          reinjectOk: false,
+          reinjectError: mergeErr?.message || String(mergeErr),
+          needsRestart: true,
+          incompleteRollback: true,
+          rollbackComplete: false,
+          reason: 'git_merge_incomplete',
+          error: mergeErr?.message || String(mergeErr),
+          releaseUrl: LATEST_RELEASE_WEB_URL,
+        };
+      }
+      return {
+        ...UPDATE_NOT_APPLIED,
+        rollbackComplete: true,
+        incompleteRollback: false,
+        reason: 'git_pull_failed',
+        error: mergeErr?.message || String(mergeErr),
+        releaseUrl: LATEST_RELEASE_WEB_URL,
+      };
+    }
     const updated = !/already up[ -]to[ -]date/i.test(pullOut);
+    let backendChanged = false;
+    let uiFilesChanged = false;
+    if (updated) {
+      for (const file of changes) {
+        const abs = resolve(installRoot, file);
+        const before = beforeSnapshot.get(file) || { existedBefore: false, prevBuf: null };
+        const existsAfter = existsSync(abs);
+        let nextBuf = null;
+        if (existsAfter) {
+          try {
+            nextBuf = readFileSync(abs);
+          } catch {}
+        }
+        if (isStudioUiAssetPath(file)) uiFilesChanged = true;
+        if (
+          classifyChangeRequiresRestart({
+            relPath: file,
+            existedBefore: before.existedBefore,
+            existsAfter,
+            prevBuf: before.prevBuf,
+            nextBuf,
+          })
+        ) {
+          backendChanged = true;
+        }
+      }
+    }
     let nextVersion = cdp.PLUGIN_VERSION;
     try {
       const pkg = cdp.parseJsonText(readFileSync(join(pluginDir, 'package.json'), 'utf8'));
       if (pkg?.version) nextVersion = String(pkg.version);
     } catch {}
     updateCheckCache = { at: 0, value: null };
+    if (updated && typeof onDiskCommit === 'function') {
+      onDiskCommit({
+        filesUpdated: true,
+        backendChanged,
+        uiFilesChanged,
+        installedVersion: nextVersion,
+        mode: 'git',
+      });
+    }
     return {
       ok: true,
-      ...(await activateUpdate(reinjectFn, updated, updated && changes.some(requiresBackendRestart))),
+      ...(await activateUpdate(reinjectFn, updated, backendChanged)),
+      uiFilesChanged,
       mode: 'git',
       tag,
       updated,
@@ -834,13 +1826,25 @@ async function performStudioSelfUpdate({
 
 export {
   LATEST_RELEASE_WEB_URL,
+  DEFAULT_ARCHIVE_TOTAL_TIMEOUT_MS,
+  DEFAULT_ARCHIVE_IDLE_TIMEOUT_MS,
   compareSemver,
   inspectGitRepoStateAsyncCached,
   clearUpdateCheckCache,
+  stripReleaseInstallTail,
+  extractChangelogSection,
+  selectLocalizedReleaseNotes,
   checkStudioUpdate,
+  fetchReleaseNotes,
   buildSafeChildEnv,
   runSubprocessReinject,
   requiresBackendRestart,
+  isManifestRuntimeChanged,
+  isManifestRuntimeChangedContent,
+  classifyChangeRequiresRestart,
+  applyArchiveCopyPlan,
+  parseSha256Sums,
+  extractZipArchive,
   performArchiveSelfUpdate,
   performStudioSelfUpdate,
 };

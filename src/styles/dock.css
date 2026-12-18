@@ -409,6 +409,61 @@ html[data-ag-cs-dock-dragging="1"] .ag-cs-dock-resizer {
   display: block;
 }
 
+.ag-cs-dock-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ag-cs-dock-upgrade-pill {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(59, 130, 246, 0.34);
+  background: rgba(59, 130, 246, 0.11);
+  color: #2563eb;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+
+.ag-cs-dock-upgrade-pill[hidden] {
+  display: none !important;
+}
+
+.ag-cs-dock-upgrade-pill:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(59, 130, 246, 0.52);
+}
+
+.ag-cs-dock-upgrade-pill:disabled {
+  opacity: 0.58;
+  cursor: wait;
+}
+
+html[data-ag-cs-palette="claude-dark"] .ag-cs-dock-upgrade-pill,
+html[data-ag-cs-palette="obsidian-dark"] .ag-cs-dock-upgrade-pill,
+body.theme-dark .ag-cs-dock-upgrade-pill {
+  background: rgba(96, 165, 250, 0.16);
+  border-color: rgba(96, 165, 250, 0.36);
+  color: #7cc0ff;
+}
+
+html[data-ag-cs-palette="claude-dark"] .ag-cs-dock-upgrade-pill:hover:not(:disabled),
+html[data-ag-cs-palette="obsidian-dark"] .ag-cs-dock-upgrade-pill:hover:not(:disabled),
+body.theme-dark .ag-cs-dock-upgrade-pill:hover:not(:disabled) {
+  background: rgba(96, 165, 250, 0.25);
+  border-color: rgba(96, 165, 250, 0.56);
+}
+
 .ag-cs-dock-btn {
   width: 24px;
   height: 24px;

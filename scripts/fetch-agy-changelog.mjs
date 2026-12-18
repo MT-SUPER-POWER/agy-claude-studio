@@ -2,7 +2,7 @@
 // Antigravity Official Changelog & Version (ver) Fetcher (MIT, zero external dependencies).
 // Usage:
 //   node scripts/fetch-agy-changelog.mjs [--all] [--limit N] [--json] [--push] [--raw]
-// Fetches https://antigravity.google/docs/changelog for the latest Antigravity App releases,
+// Fetches https://antigravity.google/docs/changelog.md for the latest Antigravity App releases,
 // caches & auto-translates release notes with batched requests, 429 circuit-breaking, and
 // Antigravity domain terminology cleanup, then renders a Markdown overview table + structured details.
 
@@ -17,7 +17,7 @@ const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 
-const CHANGELOG_URL = 'https://antigravity.google/docs/changelog';
+const CHANGELOG_URL = 'https://antigravity.google/docs/changelog.md';
 const GOOGLE_TRANSLATE_URL = 'https://translate.googleapis.com/translate_a/single';
 const MYMEMORY_TRANSLATE_URL = 'https://api.mymemory.translated.net/get';
 const TRANSLATED_CACHE_VERSION = 3;
@@ -122,33 +122,87 @@ const CATEGORY_HEADING_RE = /^(?:Improvements|Fixes|Features|Changes|Security|Pe
 const PARSED_ZH_CAT_RE = /^【(新功能|改进|修复|性能|安全|变更)(?:\s*\((\d+)\))?】\s*(.*)$/;
 const STANDALONE_EN_CAT_RE = /^(Improvements|Fixes|Features|Changes|Security|Performance)(?:\s*\((\d+)\))?:?$/i;
 
+const MAX_RELEASE_BULLETS = 1000;
+
+function isHtmlDocument(raw) {
+  const s = String(raw || '').trimStart();
+  if (/^<(?:!doctype|html|head|body)\b/i.test(s)) return true;
+  return /<(?:article|section|div|details)\b/i.test(s) && !/^#{1,3}\s+Antigravity App\s*$/m.test(s);
+}
+
 function parseLatestReleases(text, limit = 5) {
-  const start = text.indexOf('Antigravity App\nv');
+  const source = String(text || '').replace(/\r\n?/g, '\n');
+  const mdMatch = source.match(/^#{1,3}\s+Antigravity App\s*$/m);
+  const start = mdMatch && typeof mdMatch.index === 'number' ? mdMatch.index : source.indexOf('Antigravity App\nv');
   if (start < 0) return [];
-  const slice = text.slice(start, start + 96000);
-  const lines = slice.split('\n').map((l) => l.trim()).filter(Boolean);
+  const slice = source.slice(start, start + 240000);
+  const rawLines = slice.split('\n');
   const releases = [];
   let current = null;
   let seenCategory = false;
-  for (let i = 1; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (/^Antigravity (CLI|IDE|SDK)/.test(line)) break;
-    if (/^v\d+\.\d+\.\d+$/.test(line)) {
-      if (current) releases.push(current);
-      if (releases.length >= limit) break;
-      current = { version: line, date: '', headline: '', bullets: [] };
+  let inBullet = false;
+  let bulletIndent = null;
+
+  const finalizeCurrent = () => {
+    if (!current) return false;
+    releases.push(current);
+    current = null;
+    seenCategory = false;
+    inBullet = false;
+    bulletIndent = null;
+    return releases.length >= limit;
+  };
+
+  for (let i = 1; i < rawLines.length; i += 1) {
+    const origLine = rawLines[i];
+    const rawLine = origLine.trim();
+    if (!rawLine) continue;
+    if (/^(?:#{1,3}\s+)?(?:Antigravity (?:CLI|IDE|SDK)|IDE Extensions)\b/.test(rawLine)) break;
+    if (/^---+$/.test(rawLine)) {
+      if (finalizeCurrent()) break;
+      continue;
+    }
+    const verMatch = rawLine.match(/^(?:#{1,6}\s+)?(?:\[(v\d+\.\d+\.\d+)\]\([^)]*\)|(v\d+\.\d+\.\d+))$/);
+    if (verMatch) {
+      if (finalizeCurrent()) break;
+      current = { version: verMatch[1] || verMatch[2], date: '', headline: '', bullets: [] };
       seenCategory = false;
+      inBullet = false;
+      bulletIndent = null;
       continue;
     }
     if (!current) continue;
-    if (line === 'Latest') continue;
-    if (!current.date && /^[A-Z][a-z]+ \d{1,2}, 20\d{2}$/.test(line)) {
-      current.date = line;
+    if (rawLine === 'Latest') continue;
+    if (!current.date && /^[A-Z][a-z]+ \d{1,2}, 20\d{2}$/.test(rawLine)) {
+      current.date = rawLine;
       continue;
     }
+
+    const indentLen = origLine.match(/^[\t ]*/)[0].replace(/\t/g, '  ').length;
+    const isBulletLine = /^[*+-]\s+/.test(rawLine);
+
+    if (inBullet && bulletIndent !== null && indentLen > bulletIndent && current.bullets.length > 0) {
+      const prevIdx = current.bullets.length - 1;
+      const contText = isBulletLine ? rawLine.replace(/^[*+-]\s+/, '').trim() : rawLine;
+      if (contText) {
+        current.bullets[prevIdx] = isBulletLine
+          ? `${current.bullets[prevIdx]} · ${contText}`
+          : `${current.bullets[prevIdx]} ${contText}`;
+      }
+      continue;
+    }
+
+    const line = rawLine
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^\*\*((?:Improvements|Fixes|Features|Changes|Security|Performance)(?:\s*\(\d+\))?):?\*\*:?$/i, '$1')
+      .replace(/^[*+-]\s+/, '')
+      .trim();
+    if (!line) continue;
     if (CATEGORY_HEADING_RE.test(line)) {
       seenCategory = true;
-      if (current.bullets.length < 120) {
+      inBullet = false;
+      bulletIndent = null;
+      if (current.bullets.length < MAX_RELEASE_BULLETS) {
         current.bullets.push(cleanBulletLine(line));
       }
       continue;
@@ -157,8 +211,15 @@ function parseLatestReleases(text, limit = 5) {
       current.headline = line;
       continue;
     }
-    if (current.bullets.length < 120) {
+    if (current.bullets.length < MAX_RELEASE_BULLETS) {
       current.bullets.push(cleanBulletLine(line));
+      if (isBulletLine) {
+        inBullet = true;
+        bulletIndent = indentLen;
+      } else {
+        inBullet = false;
+        bulletIndent = null;
+      }
     }
   }
   if (current && releases.length < limit) releases.push(current);
@@ -582,7 +643,7 @@ async function translateLinesBatched(
     const line = String(lines[i] || '');
     if (!line || !/[A-Za-z]{2,}/.test(line)) continue;
     const { prefix, rawBody } = splitLinePrefix(line);
-    if (!rawBody) continue;
+    if (!rawBody || STANDALONE_EN_CAT_RE.test(rawBody)) continue;
     pending.push({
       index: i,
       line,
@@ -942,7 +1003,7 @@ function formatChangelogReport({
     lines.push(`| ${verCell} | ${dateCell} | ${scaleCell} | ${topicCell} |`);
   }
 
-  const detailLimit = showAll ? Math.min(3, structured.length) : 1;
+  const detailLimit = Math.min(1, structured.length);
   const perSectionCap = showAll ? 120 : 30;
   let anyTruncated = false;
 
@@ -966,7 +1027,11 @@ function formatChangelogReport({
       const omitted = Math.max(0, total - shown.length);
       if (omitted > 0) {
         anyTruncated = true;
-        lines.push(`- … 其余 ${omitted} 项可加 \`--all\` 参数查看完整内容`);
+        lines.push(
+          showAll
+            ? `- … 其余 ${omitted} 项已省略`
+            : `- … 其余 ${omitted} 项可加 \`--all\` 参数查看完整内容`
+        );
       }
     }
   }
@@ -975,8 +1040,8 @@ function formatChangelogReport({
     lines.push('');
     lines.push(
       anyTruncated
-        ? '提示：加 `--all` 查看完整条目并展开最近 3 个版本详情，加 `--raw` 查看英文原文。'
-        : '提示：加 `--all` 展开最近 3 个版本详情，加 `--raw` 查看英文原文。'
+        ? '提示：加 `--all` 查看当前版本完整条目，加 `--raw` 查看英文原文。'
+        : '提示：加 `--raw` 查看英文原文。'
     );
   }
 
@@ -985,11 +1050,11 @@ function formatChangelogReport({
 
 async function main() {
   const cli = parseCliArgs(process.argv.slice(2));
-  const fetchLimit = cli.limit || (cli.showAll ? 8 : 5);
-  const detailCount = cli.showAll ? 3 : 1;
+  const fetchLimit = cli.limit || 5;
+  const detailCount = 1;
 
-  const html = await fetchChangelogHtml(CHANGELOG_URL);
-  const text = stripHtml(html);
+  const rawDoc = await fetchChangelogHtml(CHANGELOG_URL);
+  const text = isHtmlDocument(rawDoc) ? stripHtml(rawDoc) : rawDoc;
   const rawReleases = parseLatestReleases(text, fetchLimit);
   if (!rawReleases.length) {
     throw new Error('Could not parse Antigravity App releases from changelog');
@@ -1075,6 +1140,7 @@ async function main() {
 }
 
 export {
+  CHANGELOG_URL,
   TRANSLATED_CACHE_VERSION,
   CHANGELOG_FETCH_TIMEOUT_MS,
   TRANSLATE_REQUEST_TIMEOUT_MS,
@@ -1082,6 +1148,7 @@ export {
   TRANSLATE_MIN_USEFUL_BUDGET_MS,
   PROVIDER_NET_ERROR_TRIP_THRESHOLD,
   parseCliArgs,
+  isHtmlDocument,
   stripHtml,
   cleanBulletLine,
   parseLatestReleases,

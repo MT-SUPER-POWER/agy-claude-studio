@@ -1,4 +1,4 @@
-import { queryHostSideQuestions, getLiveTasksCdpFallback } from './cdp-bridge.mjs';
+import { queryHostSideQuestions, invalidateSideQuestionsCache, getLiveTasksCdpFallback } from './cdp-bridge.mjs';
 import { callConversationService, callLanguageServer, createHostReadCache, snapshotHostEnv, summaryCachePolicy } from './host-services.mjs';
 import smartRename from '../../../src/smart-rename-core.js';
 
@@ -435,7 +435,48 @@ function indexSideQuestions(summaries) {
 
 const { parseTimestampMs } = smartRename;
 
-function mergeSideQuestionItems(cdpItems, activeConvoId, summaries) {
+const persistedSideQuestionsByFetch = new WeakMap();
+
+function getPersistedSideQuestionTracker(fetchFn) {
+  if (typeof fetchFn !== 'function') return null;
+  let map = persistedSideQuestionsByFetch.get(fetchFn);
+  if (!map) {
+    map = new Map();
+    persistedSideQuestionsByFetch.set(fetchFn, map);
+  }
+  return map;
+}
+
+function extractPersistedSideQuestionMeta(summaries, conversationId) {
+  const ids = new Set();
+  const parentSummary = conversationId && summaries && typeof summaries === 'object' ? summaries[conversationId] : null;
+  if (!parentSummary || typeof parentSummary !== 'object') {
+    return { hasParentSummary: false, ids, signature: '' };
+  }
+  const persistedIds = Array.isArray(parentSummary.annotations?.sideQuestionCascadeIds)
+    ? parentSummary.annotations.sideQuestionCascadeIds
+    : [];
+  const titles =
+    parentSummary.annotations?.sideQuestionTitles && typeof parentSummary.annotations.sideQuestionTitles === 'object'
+      ? parentSummary.annotations.sideQuestionTitles
+      : {};
+  for (const rawId of persistedIds) {
+    const id = String(rawId || '').trim();
+    if (id) ids.add(id);
+  }
+  for (const rawId of Object.keys(titles)) {
+    const id = String(rawId || '').trim();
+    if (id) ids.add(id);
+  }
+  const sortedIds = [...ids].sort();
+  const entries = sortedIds.map((id) => {
+    const sqSum = summaries[id];
+    return `${id}:${String(titles[id] || '').trim()}:${sqSum ? String(sqSum.status ?? '') : ''}`;
+  });
+  return { hasParentSummary: true, ids, signature: entries.join('|') };
+}
+
+function mergeSideQuestionItems(cdpItems, activeConvoId, summaries, { deletedIds = null } = {}) {
   const byKey = new Map();
   const list = [];
   const parentSummary = activeConvoId && summaries && typeof summaries === 'object' ? summaries[activeConvoId] : null;
@@ -500,7 +541,14 @@ function mergeSideQuestionItems(cdpItems, activeConvoId, summaries) {
   };
 
   if (Array.isArray(cdpItems)) {
-    for (const item of cdpItems) upsert(item);
+    for (const item of cdpItems) {
+      const cid = String(item?.cascadeId || '').trim();
+      const isActiveInHost = Boolean(item?.isOpenTab || item?.isRunning);
+      // Protect drafts (no cascadeId) and active open/running tabs; suppress lingering
+      // closed/idle CDP history or closedTab entries for previously deleted side questions.
+      if (cid && !isActiveInHost && deletedIds?.has(cid)) continue;
+      upsert(item);
+    }
   }
   for (const sqId of persistedIds) {
     const cleanId = String(sqId || '').trim();
@@ -557,14 +605,22 @@ async function getLiveTasksApi({
   unbound = false,
   fresh = false,
   dataDir = smartRename.resolveDataDir(env),
+  querySideQuestionsFn = queryHostSideQuestions,
+  invalidateSideQuestionsCacheFn = invalidateSideQuestionsCache,
 } = {}) {
   env = snapshotHostEnv(env);
   const reqConvoId = String(conversationId || '').trim();
   const isUnbound = Boolean(unbound);
   const isFresh = Boolean(fresh);
+  let sideQFromCache = false;
   const sideQPromise =
     allowCdpFallback && !isUnbound
-      ? queryHostSideQuestions(reqConvoId, { forceRefresh: isFresh }).catch(() => ({ ok: false, conversationId: reqConvoId, items: [] }))
+      ? querySideQuestionsFn(reqConvoId, {
+          forceRefresh: isFresh,
+          onCacheHit: () => {
+            sideQFromCache = true;
+          },
+        }).catch(() => ({ ok: false, conversationId: reqConvoId, items: [] }))
       : Promise.resolve({ ok: false, conversationId: '', items: [] });
   const sumPromise = callLanguageServer('GetAllCascadeTrajectories', {}, { env, fetchFn, timeoutMs: 2500, fresh: isFresh }).catch(() => ({
     ok: false,
@@ -579,7 +635,7 @@ async function getLiveTasksApi({
     sumPromise,
   ]);
   const index = sumRes.ok ? sumRes.data?.trajectorySummaries : null;
-  const hasSummaries = index && typeof index === 'object' && !Array.isArray(index);
+  let hasSummaries = Boolean(index && typeof index === 'object' && !Array.isArray(index));
   const convos = Array.isArray(listRes.data?.conversations) ? listRes.data.conversations : [];
   const internalIds = smartRename.internalIds(dataDir);
   function isInternal(id, ...records) {
@@ -590,22 +646,128 @@ async function getLiveTasksApi({
     return true;
   }
   for (const conv of convos) isInternal(conv?.id, conv);
-  const summaries = Object.fromEntries(Object.entries(hasSummaries ? index : {})
+  let summaries = Object.fromEntries(Object.entries(hasSummaries ? index : {})
     .filter(([id, summary]) => !isInternal(id, summary)));
   const fallback = !listRes.ok && !hasSummaries;
-  const [sideQ, cdpTasks] = await Promise.all([
+  let [sideQ, cdpTasks] = await Promise.all([
     sideQPromise,
     fallback && allowCdpFallback ? getLiveTasksCdpFallback() : null,
   ]);
-  const sideQMatchesReq = !reqConvoId || !sideQ?.conversationId || sideQ.conversationId === reqConvoId;
+  let sideQMatchesReq = !reqConvoId || !sideQ?.conversationId || sideQ.conversationId === reqConvoId;
   // Global activity does not identify the conversation being viewed.
   const selectedId = reqConvoId || sideQ?.conversationId || '';
   const hidesSelection = isUnbound || isInternal(selectedId);
   const activeConvoId = hidesSelection ? '' : selectedId;
+
+  let persistedMeta = hasSummaries && activeConvoId
+    ? extractPersistedSideQuestionMeta(summaries, activeConvoId)
+    : { hasParentSummary: false, ids: new Set(), signature: '' };
+
+  // Reconcile fresh CDP against a potentially cached GetAllCascadeTrajectories snapshot:
+  // if a fresh CDP probe dropped a side question still listed in the 3s summary cache,
+  // immediately verify against a fresh summary index so the deleted item is not resurrected.
+  if (!isFresh && hasSummaries && persistedMeta.hasParentSummary && sideQ?.ok === true && sideQMatchesReq && !sideQFromCache) {
+    const cdpCascadeIds = new Set(
+      (Array.isArray(sideQ?.items) ? sideQ.items : [])
+        .map((item) => String(item?.cascadeId || '').trim())
+        .filter(Boolean)
+    );
+    const summaryHasDroppedId = [...persistedMeta.ids].some((id) => !cdpCascadeIds.has(id));
+    if (summaryHasDroppedId) {
+      const freshSumRes = await callLanguageServer('GetAllCascadeTrajectories', {}, { env, fetchFn, timeoutMs: 2500, fresh: true }).catch(() => ({
+        ok: false,
+      }));
+      const freshIndex = freshSumRes.ok ? freshSumRes.data?.trajectorySummaries : null;
+      if (freshIndex && typeof freshIndex === 'object' && !Array.isArray(freshIndex)) {
+        hasSummaries = true;
+        summaries = Object.fromEntries(Object.entries(freshIndex).filter(([id, summary]) => !isInternal(id, summary)));
+        persistedMeta = extractPersistedSideQuestionMeta(summaries, activeConvoId);
+      }
+    }
+  }
+
+  // Reconcile fresh summaries against a potentially stale cached CDP side-question snapshot:
+  // track deleted persisted IDs across requests (bounded) so lingering closed/history CDP
+  // entries stay suppressed until host CDP drops them completely or they reappear in persisted
+  // annotations. Keep loading already-confirmed deleted IDs even on transient summary failures.
+  const deletedSideQuestionIds = new Set();
+  if (activeConvoId) {
+    const tracker = getPersistedSideQuestionTracker(fetchFn);
+    const trackerKey = JSON.stringify([env.ANTIGRAVITY_LS_ADDRESS, env.ANTIGRAVITY_CSRF_TOKEN, activeConvoId]);
+    const prevState = tracker?.get(trackerKey) || null;
+    if (prevState?.deletedIds) {
+      for (const oldDelId of prevState.deletedIds) deletedSideQuestionIds.add(oldDelId);
+    }
+
+    const hasAuthoritativeParentSummary = Boolean(hasSummaries && persistedMeta.hasParentSummary);
+    if (hasAuthoritativeParentSummary) {
+      let newlyDeleted = false;
+      if (prevState) {
+        for (const oldId of prevState.ids) {
+          if (!persistedMeta.ids.has(oldId)) {
+            if (!deletedSideQuestionIds.has(oldId)) newlyDeleted = true;
+            deletedSideQuestionIds.delete(oldId);
+            deletedSideQuestionIds.add(oldId);
+          }
+        }
+      }
+      for (const curId of persistedMeta.ids) {
+        deletedSideQuestionIds.delete(curId);
+      }
+      while (deletedSideQuestionIds.size > 32) {
+        deletedSideQuestionIds.delete(deletedSideQuestionIds.values().next().value);
+      }
+
+      const cdpRawItems = sideQMatchesReq && Array.isArray(sideQ?.items) ? sideQ.items : [];
+      const cdpHasDeletedItem = cdpRawItems.some((item) => {
+        const cid = String(item?.cascadeId || '').trim();
+        return Boolean(cid && !item?.isOpenTab && !item?.isRunning && deletedSideQuestionIds.has(cid));
+      });
+      const persistedChanged = Boolean(prevState && prevState.signature !== persistedMeta.signature);
+      if (newlyDeleted || persistedChanged || cdpHasDeletedItem) {
+        invalidateSideQuestionsCacheFn(activeConvoId);
+        if (allowCdpFallback && !isUnbound && sideQFromCache) {
+          sideQ = await querySideQuestionsFn(reqConvoId || activeConvoId, {
+            forceRefresh: true,
+            cacheVersion: persistedMeta.signature,
+          }).catch(() => ({ ok: false, conversationId: reqConvoId || activeConvoId, items: [] }));
+          sideQMatchesReq = !reqConvoId || !sideQ?.conversationId || sideQ.conversationId === reqConvoId;
+          sideQFromCache = false;
+        }
+      }
+    }
+
+    if (sideQ?.ok === true && sideQMatchesReq && !sideQFromCache && deletedSideQuestionIds.size > 0) {
+      const finalCdpIds = new Set(
+        (Array.isArray(sideQ?.items) ? sideQ.items : [])
+          .map((item) => String(item?.cascadeId || '').trim())
+          .filter(Boolean)
+      );
+      // Clear a deletion record only once fresh CDP confirms the ID is completely gone;
+      // display protection for genuinely open/running tabs stays in mergeSideQuestionItems.
+      for (const delId of [...deletedSideQuestionIds]) {
+        if (!finalCdpIds.has(delId)) {
+          deletedSideQuestionIds.delete(delId);
+        }
+      }
+    }
+
+    if (tracker && (hasAuthoritativeParentSummary || prevState)) {
+      tracker.delete(trackerKey);
+      tracker.set(trackerKey, {
+        ids: hasAuthoritativeParentSummary ? persistedMeta.ids : prevState.ids,
+        signature: hasAuthoritativeParentSummary ? persistedMeta.signature : prevState.signature,
+        deletedIds: new Set(deletedSideQuestionIds),
+      });
+      if (tracker.size > 64) tracker.delete(tracker.keys().next().value);
+    }
+  }
+
   const sideQuestions = hidesSelection
     ? []
-    : mergeSideQuestionItems(sideQMatchesReq ? sideQ?.items : [], activeConvoId, summaries)
-      .filter(item => !isInternal(item.id, item));
+    : mergeSideQuestionItems(sideQMatchesReq ? sideQ?.items : [], activeConvoId, summaries, {
+        deletedIds: deletedSideQuestionIds,
+      }).filter(item => !isInternal(item.id, item));
   if (fallback) {
     if (cdpTasks) {
       const wanted = item => !isInternal(item.id, item);
@@ -706,7 +868,7 @@ async function getLiveTasksApi({
           : callConversationService(
               'ListConversations',
               { pageSize: 30, parentConversationId: item.id, includeArchived: false },
-              { env, fetchFn, timeoutMs: 2500 }
+              { env, fetchFn, timeoutMs: 2500, fresh: isFresh, respectFailureCooldown: true }
             );
         const req = { cascadeId: item.id, stepOffset: Math.max(0, item.stepCount - 16) };
         const parentOnlyActiveViaChildren = !item.isSideQuestion && isRunning(item.runState) &&
@@ -733,10 +895,16 @@ async function getLiveTasksApi({
 
         const [subRes, activity] = await Promise.all([subPromise, activityPromise]);
         if (!item.isSideQuestion) {
-          const listed = subRes?.ok && Array.isArray(subRes.data?.conversations)
+          const childListSucceeded = Boolean(subRes?.ok && Array.isArray(subRes.data?.conversations));
+          const listed = childListSucceeded
             ? subRes.data.conversations.filter((s) => s?.id && !isSideQuestion(s.id) && !isInternal(s.id, s))
             : [];
-          const subs = listed.length ? listed : summaryChildren.get(item.id) || [];
+          const summaryKids = summaryChildren.get(item.id) || [];
+          const subs = listed.length
+            ? listed
+            : childListSucceeded
+            ? summaryKids.filter((s) => isSummaryStatusRunning(summaries?.[s?.id]?.status))
+            : summaryKids;
           const mapped = subs
             .map((s) => normalizeChildSubagent(s, summaries?.[s?.id]))
             .sort((a, b) => parseTimestampMs(a.createdAt) - parseTimestampMs(b.createdAt));

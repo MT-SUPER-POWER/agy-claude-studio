@@ -245,9 +245,9 @@
       data-ag-cs-fx-glass data-ag-cs-fx-glow data-ag-cs-fx-media data-ag-cs-fx-scrollbar data-ag-cs-fx-terminal
       data-ag-cs-fx-voice data-ag-cs-gemini-loader data-ag-cs-gemini-loader-host data-ag-cs-glass
       data-ag-cs-glass-search data-ag-cs-has-effort data-ag-cs-has-glyph data-ag-cs-has-hud-widgets
-      data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-orch-compact data-ag-cs-orch-icon data-ag-cs-effort-docked data-ag-cs-effort-dock-hidden data-ag-cs-effort-tier data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
-      data-ag-cs-home-ripple data-ag-cs-home-sheet data-ag-cs-host-theme data-ag-cs-hud-compact data-ag-cs-hud-polish
-      data-ag-cs-i18n-ignore data-ag-cs-in-home data-ag-cs-inline-model-wrap data-ag-cs-lang
+      data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-orch-compact data-ag-cs-orch-trigger-icon data-ag-cs-orch-menu-icon data-ag-cs-orch-menu-item data-ag-cs-orch-icon data-ag-cs-effort-docked data-ag-cs-effort-dock-hidden data-ag-cs-effort-tier data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
+      data-ag-cs-home-ripple data-ag-cs-home-sheet data-ag-cs-host-theme data-ag-cs-hud-compact data-ag-cs-hud-polish data-ag-cs-turn-heat
+      data-ag-cs-i18n-ignore data-ag-cs-i18n-yield data-ag-cs-in-home data-ag-cs-inline-model-wrap data-ag-cs-lang
       data-ag-cs-logo-ink data-ag-cs-native-quiet data-ag-cs-native-ctx-pct data-ag-cs-native-ctx-level data-ag-cs-native-ctx-ring data-ag-cs-quota-ring-style data-ag-cs-palette data-ag-cs-periodic
       data-ag-cs-periodic-open data-ag-cs-pin-sidecar data-ag-cs-placeholder data-ag-cs-pt-key
       data-ag-cs-queued data-ag-cs-quota-actions data-ag-cs-quota-banner data-ag-cs-quota-body
@@ -292,7 +292,7 @@
       strip(el);
       // React owns the slot's inline style. Only the parent holds our overlay variables.
       if (el.getAttribute?.('data-testid') === 'sidecar-iframe-slot') return;
-      for (const prop of ['--ag-cs-rim-color', '--ag-cs-crab-lift', '--ag-cs-effort-cut',
+      for (const prop of ['--ag-cs-rim-color', '--ag-cs-crab-lift', '--ag-cs-effort-cut', '--ag-cs-orch-ico-left',
         '--ag-cs-snow-top', '--ag-cs-snow-bottom', '--ag-cs-frost-top', '--ag-cs-frost-bottom',
         '--ag-cs-dock-w', '--ag-cs-dock-solo-pr', '--ag-cs-dock-inset-top', '--ag-cs-split-w',
         '--ag-cs-dock-slot-left', '--ag-cs-dock-slot-top', '--ag-cs-dock-slot-width', '--ag-cs-dock-slot-height',
@@ -539,10 +539,12 @@
     cancelSideQuestionRestore, openSideQuestion, fillCompactCommand,
     syncCompactPlanCards, teardownCompactPlanCards,
     renderContextPopoverContent, positionPopoverAboveAnchor, openContextPopover, stepCrab,
-    clearCrabPress, syncCrabVisibility, unmountCrab, syncWorkingDotsVisibility, unmountWorkingDots, clearTurnBadges, hideQuotaTip,
+    clearCrabPress, syncCrabVisibility, unmountCrab, syncWorkingDotsVisibility, unmountWorkingDots,
+    hasMountedWorkingDots, isWorkingDotsScopeNode, isInsideWorkingDotsHost, clearTurnBadges, hideQuotaTip,
     closeDetachedHudOverlays, closeEffortPopover, refreshOpenEffortPopover,
     positionEffortPopover, openEffortPopover, closePeriodicSelector,
     refreshOpenPeriodicSelector, isModelButtonLocked, openPeriodicSelector,
+    syncOrchestratorMenuIcons, clearOrchMenuIcons, clearAllOrchTriggers,
     teardownSmoothCarets, queueSmoothCaret, cleanupUsageMonitorFooterSplit,
     openRightSidecarPane, openStudioPane, pinnedDock, detachAllThemeSyncIframes,
     detachAllConvoSyncIframes, teardownPinnedStudioDock, syncAllStudioIframesHostFocus,
@@ -798,6 +800,7 @@
     syncStreamStepVisuals();
     syncWorkedForSummaries();
     syncComposers(home);
+    syncOrchestratorMenuIcons();
     syncCompactPlanCards();
     // A composer or its top bar may disappear in this very sync.
     closeDetachedHudOverlays();
@@ -1046,8 +1049,11 @@
       return;
     }
     const modelBtn = ev?.target?.closest ? ev.target.closest('[data-testid="model-selector-trigger"]') : null;
-    if (modelBtn && runtime.openEffortPop) {
-      closeEffortPopover();
+    if (modelBtn) {
+      if (runtime.openEffortPop) closeEffortPopover();
+      if (cfg.composerRestyle !== false && cfg.orchestratorSwitch !== false && cfg.orchestratorCompactIcon === true) {
+        scheduleSync();
+      }
     }
     const submitBtn = ev?.target?.closest ? ev.target.closest('button') : null;
     if (submitBtn && !runtime.quotaRetryInternalClick) {
@@ -1318,6 +1324,20 @@
     }, 180);
   }
 
+  const SECONDARY_DOTS_PANE_SEL =
+    '[data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"]';
+  const SECONDARY_DOTS_TEXT_SEL =
+    '[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="agent-input-box"]';
+  const SIDEBAR_CASCADE_EXCLUDE_SEL =
+    '[data-testid="conversation-row-sidebar"], [data-testid="conversations-sidebar"]';
+
+  function isEligibleGenericCascadeScope(el) {
+    if (!el || typeof el.hasAttribute !== 'function' || !el.hasAttribute('data-cascade-id')) return false;
+    if (el.matches?.('[data-testid="agent-input-box"], a, button, ' + SIDEBAR_CASCADE_EXCLUDE_SEL)) return false;
+    if (typeof el.closest === 'function' && el.closest(SIDEBAR_CASCADE_EXCLUDE_SEL)) return false;
+    return true;
+  }
+
   function isDockStateAttrMutation(m) {
     if (!m || m.type !== 'attributes') return false;
     const attr = m.attributeName;
@@ -1353,10 +1373,21 @@
       );
     }
     if (attr === 'data-cascade-id') {
-      return Boolean(
+      if (
         targetEl.matches?.('[data-testid="conversation-view"], [data-testid="agent-input-box"]') ||
-          targetEl.closest('[data-testid="conversation-view"]')
-      );
+        targetEl.closest('[data-testid="conversation-view"]')
+      ) {
+        return true;
+      }
+      if (cfg.workingDots !== false && !targetEl.closest(SIDEBAR_CASCADE_EXCLUDE_SEL)) {
+        return Boolean(
+          targetEl.matches?.(SECONDARY_DOTS_PANE_SEL) ||
+            targetEl.closest(SECONDARY_DOTS_PANE_SEL) ||
+            isWorkingDotsScopeNode?.(targetEl) ||
+            isEligibleGenericCascadeScope(targetEl)
+        );
+      }
+      return false;
     }
     if (attr === 'data-visible') {
       return Boolean(
@@ -1383,8 +1414,18 @@
 
   const VIEW_MARKERS = '.agy-sheet, .agy-home, [data-testid="home-greeting"], [data-testid="conversation-view"], [data-testid="agent-input-box"]';
   function isViewVisibilityMutation(m) {
-    return (m.attributeName === 'hidden' || m.attributeName === 'aria-hidden' || m.attributeName === 'data-visible') &&
-      m.target?.matches?.(VIEW_MARKERS);
+    if (m.attributeName !== 'hidden' && m.attributeName !== 'aria-hidden' && m.attributeName !== 'data-visible') {
+      return false;
+    }
+    if (m.target?.matches?.(VIEW_MARKERS)) return true;
+    if (cfg.workingDots !== false) {
+      return Boolean(
+        m.target?.matches?.(SECONDARY_DOTS_PANE_SEL) ||
+          isWorkingDotsScopeNode?.(m.target) ||
+          isEligibleGenericCascadeScope(m.target)
+      );
+    }
+    return false;
   }
 
   function isTrackedHostClassMutation(m, targetEl) {
@@ -1400,14 +1441,9 @@
       }
     }
     if (cfg.workingDots !== false) {
-      const dotsHost = runtime.workingDotsState?.host;
       if (
         targetEl.classList?.contains?.('animate-shimmer-text') ||
-        (dotsHost &&
-          (targetEl === dotsHost ||
-            (typeof dotsHost.contains === 'function'
-              ? dotsHost.contains(targetEl)
-              : Boolean(targetEl.closest?.('[data-ag-cs-working-dots-host="1"]')))))
+        isInsideWorkingDotsHost(targetEl)
       ) {
         return true;
       }
@@ -1443,6 +1479,9 @@
     if (m.type === 'attributes' && m.target !== document.body && m.target !== document.documentElement) {
       if (m.attributeName === 'aria-expanded' && cfg.smartRenameMenu !== false &&
           targetEl?.getAttribute?.('data-testid') === 'conversation-kebab') return false;
+      if (m.attributeName === 'aria-expanded' &&
+          cfg.composerRestyle !== false && cfg.orchestratorSwitch !== false && cfg.orchestratorCompactIcon === true &&
+          targetEl?.getAttribute?.('data-testid') === 'model-selector-trigger') return false;
       if (m.attributeName === 'aria-expanded' && cfg.stepTimelineStyle !== 'off' &&
           targetEl?.getAttribute?.('data-testid') === 'worked-for-collapsible') return false;
       if (isViewVisibilityMutation(m) || isDockStateAttrMutation(m)) return false;
@@ -1456,7 +1495,11 @@
       return !isTrackedHostClassMutation(m, targetEl);
     }
     if (m.type === 'characterData') {
+      if (cfg.workingDots !== false && isInsideWorkingDotsHost(targetEl)) return false;
       if (!targetEl || typeof targetEl.closest !== 'function') return true;
+      if (cfg.workingDots !== false) {
+        return !targetEl.closest(SECONDARY_DOTS_TEXT_SEL);
+      }
       return !targetEl.closest('[data-testid="conversation-view"], [data-testid="agent-input-box"]');
     }
     if (m.type === 'childList') {
@@ -1659,7 +1702,10 @@
     coreTornDown = true;
     cancelReady();
     runtime.destroyed = true;
+    runtime.syncSystemPaletteListener();
     runtime.teardownWindowUnreadBadge();
+    clearOrchMenuIcons?.();
+    clearAllOrchTriggers?.();
     for (const finish of snapshotWaiters) finish();
     for (const clear of clockCleanups) clear();
     cancelScheduledSync();
@@ -1703,6 +1749,7 @@
     runtime.cachedQuotaData = null;
     runtime.quotaFetchPromise = null;
     runtime.lastManualQuotaRefreshAt = 0;
+    runtime.resetQuotaSnapshotState?.();
     runtime.manualQuotaSnapshot = null;
     runtime.quotaCacheSource = 'none';
     runtime.quotaCacheUpdatedAt = 0;
@@ -1849,7 +1896,7 @@
       if (home && cfg.homeLayout === 'studio') {
         refreshUsageRollup(false);
       }
-      if (home || document.querySelector('[data-testid="conversation-view"], [data-testid="agent-input-box"]')) {
+      if (home || hasMountedWorkingDots() || document.querySelector('[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-conversation"], [data-testid="agent-input-box"]')) {
         scheduleSync();
       } else {
         if (cfg.sidebarPolish || cfg.sidebarEmptyCollapse || cfg.sidebarExtensionsSection) syncLeftSidebar();
@@ -2014,7 +2061,7 @@
         hasPanel: Boolean(runtime.panelEl && runtime.panelEl.isConnected),
         hasRipple: Boolean(runtime.rippleMount && runtime.rippleMount.canvas.isConnected),
         hasCrab: Boolean(runtime.crabState.root && runtime.crabState.root.isConnected),
-        hasWorkingDots: Boolean(runtime.workingDotsState?.root && runtime.workingDotsState.root.isConnected),
+        hasWorkingDots: hasMountedWorkingDots(),
         hasPinnedDock: Boolean(pinnedDock.el && pinnedDock.el.isConnected),
         pinnedDockCollapsed: Boolean(pinnedDock.collapsed),
         pinnedDockSolo: Boolean(pinnedDock.soloMode),
@@ -2026,6 +2073,7 @@
         hasContextPopover: Boolean(runtime.openPopover && runtime.openPopover.isConnected),
         hasPeriodicSelector: Boolean(runtime.openPsDrawer && runtime.openPsDrawer.isConnected),
         quotaSource: runtime.quotaCacheSource,
+        quotaUpdatedAt: runtime.quotaCacheUpdatedAt,
         quotaManualCooldownMs: getQuotaManualCooldown().remainingMs,
       };
     },

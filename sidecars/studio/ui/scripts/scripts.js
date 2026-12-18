@@ -1,4 +1,8 @@
     function openScriptForm(script = null) {
+      if (typeof isRestartRequiredState === 'function' && isRestartRequiredState()) {
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return;
+      }
       const box = document.getElementById('script-form-box');
       if (!box) return;
       document.getElementById('script-field-id').value = script?.id || '';
@@ -101,15 +105,23 @@
         runBtn.textContent = isRunning ? c.btnRunning : c.btnRun;
         runBtn.addEventListener('click', () => void triggerRunScript(sc.id));
 
+        const restartLocked = typeof isRestartRequiredState === 'function' && isRestartRequiredState();
+
         const editBtn = document.createElement('button');
         editBtn.type = 'button';
         editBtn.className = 'script-mini-btn';
+        editBtn.setAttribute('data-script-write', '1');
+        editBtn.disabled = restartLocked;
+        if (restartLocked) editBtn.setAttribute('aria-disabled', 'true');
         editBtn.textContent = c.btnEdit;
         editBtn.addEventListener('click', () => openScriptForm(sc));
 
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = 'script-mini-btn is-del';
+        delBtn.setAttribute('data-script-write', '1');
+        delBtn.disabled = restartLocked;
+        if (restartLocked) delBtn.setAttribute('aria-disabled', 'true');
         delBtn.textContent = c.btnDel;
         delBtn.addEventListener('click', () => void triggerDeleteScript(sc.id));
 
@@ -190,6 +202,10 @@
     }
 
     async function triggerSaveScript() {
+      if (typeof isRestartRequiredState === 'function' && isRestartRequiredState()) {
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return;
+      }
       const c = getOverviewExtrasCopy(currentConfig?.language || 'zh-CN');
       const payload = {
         id: document.getElementById('script-field-id').value.trim() || undefined,
@@ -209,6 +225,7 @@
           body: JSON.stringify(payload),
         });
         const data = await res.json();
+        if (typeof handleUpgradeGuardResponse === 'function' && handleUpgradeGuardResponse(data)) return;
         if (data?.ok) {
           customScripts = data.scripts || [];
           closeScriptForm();
@@ -223,12 +240,17 @@
     }
 
     async function triggerDeleteScript(id) {
+      if (typeof isRestartRequiredState === 'function' && isRestartRequiredState()) {
+        showToast(getT().upgradeRestartLockedToast || getT().upgradeNeedsRestart, 'err');
+        return;
+      }
       const c = getOverviewExtrasCopy(currentConfig?.language || 'zh-CN');
       try {
         const res = await apiFetch('/api/scripts/delete', {
           body: JSON.stringify({ id }),
         });
         const data = await res.json();
+        if (typeof handleUpgradeGuardResponse === 'function' && handleUpgradeGuardResponse(data)) return;
         if (data?.ok) {
           customScripts = data.scripts || [];
           scriptRunOutputs.delete(id);

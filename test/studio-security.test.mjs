@@ -294,6 +294,7 @@ test('requiresBackendRestart only flags persistent backend files and UI refreshe
     'src/sidecar-core.js',
     'src/inject.js',
     'src/remove.js',
+    'src/ui-runtime.js',
     'src/usage-core.js',
     'src/periodic-sync.js',
     'src/periodic-core.js',
@@ -304,7 +305,6 @@ test('requiresBackendRestart only flags persistent backend files and UI refreshe
     assert.equal(requiresBackendRestart(file), true, `expected backend restart for ${file}`);
   }
   for (const file of [
-    'src/ui-runtime.js',
     'src/style.css',
     'src/runtime/dock.js',
     'src\\styles\\dock.css',
@@ -327,7 +327,7 @@ test('requiresBackendRestart only flags persistent backend files and UI refreshe
   const studioHtml = readStudioHtml();
   assert.match(
     studioHtml,
-    /if \(data\.reinjectOk === false \|\| data\.needsRestart === true\) \{\s*showToast\(t\.upgradeNeedsRestart\);\s*await refreshStatus\(\);\s*return;\s*\}/
+    /if \(data\.reinjectOk === false \|\| data\.needsRestart === true \|\| data\.upgradeState\?\.phase === 'restart_required'\) \{[\s\S]*?applyUpgradeStatePatch\([\s\S]*?renderStaticChrome\(\);[\s\S]*?showToast\(t\.upgradeNeedsRestart\);[\s\S]*?await refreshStatus\(\);[\s\S]*?return;\s*\}/
   );
 });
 

@@ -118,6 +118,17 @@
       return parts.filter(Boolean).join(' · ');
     }
 
+    function formatTurnBadgesSummary(cfg, t) {
+      const subT = t.subCluster || {};
+      const heatShort = subT.turnBadgeHeatShort || t.items?.turnBadgeHeatBar?.[0] || 'Heat Bar';
+      if (cfg?.turnBadgeHeatBar !== true) {
+        return subT.turnBadgeHeatOff || `${heatShort}: Off`;
+      }
+      const heatMode = cfg?.turnBadgeHeatMode === 'context' ? 'context' : 'default';
+      const modeShort = subT.turnBadgeHeatModeShort?.[heatMode] || getOptionLabel(t.items, 'turnBadgeHeatMode', heatMode);
+      return [heatShort, modeShort].filter(Boolean).join(' · ');
+    }
+
     function formatCompactPresetSummary(cfg, t) {
       const subT = t.subCluster || {};
       const presetMode = cfg?.compactPreset || 'clean';
@@ -141,6 +152,9 @@
         }
         if ((key === 'inlineStats' || key === 'usageStatsEnabled') && !cb.checked) {
           expandedClusters.delete('inlineStats');
+        }
+        if ((key === 'turnBadges' || key === 'usageStatsEnabled') && !cb.checked) {
+          expandedClusters.delete('turnBadges');
         }
         if (key === 'compactEnhance' && !cb.checked) {
           expandedClusters.delete('compactEnhance');
@@ -169,7 +183,7 @@
         key === 'glassEffect' || key === 'orchestratorSwitch' || key === 'pluginPageTranslate' ||
         key === 'thoughtTranslate' || key === 'toolbarPluginPin' || key === 'workedForSummary' ||
         key === 'conversationFork' || key === 'quotaAutoRetry' || key === 'compactEnhance' ||
-        key === 'geminiLoader' || key === 'workingDots' || key === 'hudTopBarQuota' || key === 'smartRenameMenu'
+        key === 'geminiLoader' || key === 'workingDots' || key === 'turnBadges' || key === 'hudTopBarQuota' || key === 'smartRenameMenu'
       ) return cfg[key] !== false;
       if (key === 'mascot') return cfg[key] === 'crab';
       if (key === 'pinRightPane') return getEffectivePinRightPane(cfg) === 'studio';
@@ -179,6 +193,8 @@
     }
 
     function getSelectCurrentValue(key, cfg) {
+      if (key === 'palette') return paletteFamily(cfg.palette);
+      if (key === 'paletteMode') return paletteMode(cfg.palette, cfg.paletteFollowSystem);
       if (key === 'compactPreset') return cfg.compactPreset || 'clean';
       if (key === 'stepTimelineStyle') return cfg.stepTimelineStyle || 'card';
       if (key === 'footerLayout') return cfg.footerLayout === 'centered' ? 'centered' : 'compact';
@@ -186,6 +202,7 @@
       if (key === 'quotaCycleMode') return ['auto', '5h', 'weekly'].includes(cfg.quotaCycleMode) ? cfg.quotaCycleMode : 'auto';
       if (key === 'hudTopBarMode') return cfg.hudTopBarMode || 'remaining';
       if (key === 'hudTopBarQuotaLabel') return cfg.hudTopBarQuotaLabel === 'reset' ? 'reset' : 'window';
+      if (key === 'turnBadgeHeatMode') return cfg.turnBadgeHeatMode === 'context' ? 'context' : 'default';
       if (key === 'ringMode') {
         return ['quota', 'quota-used', 'context', 'context-used', 'off'].includes(cfg.ringMode) ? cfg.ringMode : 'quota';
       }
@@ -255,6 +272,7 @@
           : null;
         row.appendChild(buildSwitchControl(key, isSwitchChecked(key, cfg, statsOn), dimmed, {
           small: smallSwitch,
+          ariaLabel: labelText,
           onChange: customOnChange,
         }));
       } else {
@@ -281,6 +299,41 @@
         row.appendChild(sel);
       }
       return row;
+    }
+
+    // Keep the existing fixed palette IDs in config. Following the system never
+    // overwrites the user's manual appearance, even while changing families.
+    function appendPaletteRows(body, cfg, t, statsOn) {
+      const native = cfg.palette === 'host';
+      const paletteId = (family, mode) => family !== 'host' && mode === 'dark' ? family + '-dark' : family;
+      body.appendChild(buildStandardRow('palette', cfg, t, statsOn, {
+        hideDesc: !native,
+        onSelect: family => {
+          const latest = getEffectiveConfig();
+          const mode = latest.palette === 'host' ? document.documentElement.getAttribute('data-theme') : paletteMode(latest.palette);
+          const next = paletteId(family, mode);
+          if (next !== latest.palette) void saveOne('palette', next);
+        },
+      }));
+      if (native) return;
+      body.appendChild(buildStandardRow('paletteMode', cfg, t, statsOn, {
+        onSelect: mode => {
+          const latest = getEffectiveConfig();
+          if (latest.palette === 'host') return;
+          const currentMode = paletteMode(latest.palette, latest.paletteFollowSystem);
+          if (mode === currentMode) return;
+          if (mode === 'system') {
+            void saveMany({ paletteFollowSystem: true }, 'paletteMode');
+            return;
+          }
+          if (mode === 'light' || mode === 'dark') {
+            void saveMany({
+              palette: paletteId(paletteFamily(latest.palette), mode),
+              paletteFollowSystem: false,
+            }, 'paletteMode');
+          }
+        },
+      }));
     }
 
     let activeRiskModalTrigger = null;
@@ -681,6 +734,9 @@
       if (!statsOn || cfg?.inlineStats === false) {
         expandedClusters.delete('inlineStats');
       }
+      if (!statsOn || cfg?.turnBadges === false) {
+        expandedClusters.delete('turnBadges');
+      }
       if (cfg?.compactEnhance === false) {
         expandedClusters.delete('compactEnhance');
         compactDraftDirty = false;
@@ -1024,6 +1080,11 @@
             continue;
           }
 
+          if (key === 'palette') {
+            appendPaletteRows(body, cfg, t, statsOn);
+            continue;
+          }
+
           if (key === 'glassEffect') {
             consumedKeys.add('sidebarGlassOpacity');
             const mainRow = buildStandardRow('glassEffect', cfg, t, statsOn);
@@ -1241,6 +1302,49 @@
               body.appendChild(cluster);
             } else {
               expandedClusters.delete('inlineStats');
+              if (mainRow) body.appendChild(mainRow);
+            }
+            continue;
+          }
+
+          if (key === 'turnBadges') {
+            consumedKeys.add('turnBadgeHeatBar');
+            consumedKeys.add('turnBadgeHeatMode');
+            const mainRow = buildStandardRow('turnBadges', cfg, t, statsOn);
+            if (cfg.turnBadges !== false) {
+              const isOpen = expandedClusters.has('turnBadges');
+              const cluster = createClusterWrapper('turnBadges');
+              if (mainRow) {
+                const lbl = mainRow.querySelector('.row-label');
+                if (lbl) {
+                  lbl.classList.add('cluster-parent-trigger');
+                  lbl.addEventListener('click', () => toggleClusterExpanded('turnBadges'));
+                }
+                cluster.appendChild(mainRow);
+              }
+              cluster.appendChild(
+                buildClusterSummaryBtn(
+                  'turnBadges',
+                  formatTurnBadgesSummary(cfg, t),
+                  isOpen,
+                  subT.configure || '配置',
+                  subT.collapse || '收起'
+                )
+              );
+              if (isOpen) {
+                const drawer = document.createElement('div');
+                drawer.className = 'cluster-drawer';
+                const heatBarRow = buildStandardRow('turnBadgeHeatBar', cfg, t, statsOn, { attached: true, smallSwitch: true });
+                if (heatBarRow) drawer.appendChild(heatBarRow);
+                if (!isRowCollapsedByParent('turnBadgeHeatMode', cfg)) {
+                  const heatModeRow = buildStandardRow('turnBadgeHeatMode', cfg, t, statsOn, { attached: true, segmented: true });
+                  if (heatModeRow) drawer.appendChild(heatModeRow);
+                }
+                cluster.appendChild(drawer);
+              }
+              body.appendChild(cluster);
+            } else {
+              expandedClusters.delete('turnBadges');
               if (mainRow) body.appendChild(mainRow);
             }
             continue;
@@ -1508,6 +1612,20 @@
             body.appendChild(box);
           }
         }
+        if (group.id === 'translation' && t.officialI18nNote) {
+          const note = document.createElement('div');
+          note.className = 'i18n-official-note';
+          note.setAttribute('data-role', 'official-i18n-note');
+          const icon = document.createElement('span');
+          icon.className = 'i18n-official-note-icon';
+          icon.setAttribute('aria-hidden', 'true');
+          icon.innerHTML =
+            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>';
+          const txt = document.createElement('span');
+          txt.textContent = t.officialI18nNote;
+          note.append(icon, txt);
+          body.appendChild(note);
+        }
         if (group.id === 'thought') {
           if (cfg.thoughtTranslate !== false) {
             body.appendChild(buildAiTranslateCard());
@@ -1534,6 +1652,7 @@
         } else if (focusTarget.kind === 'sub-seg') {
           restoreEl = container.querySelector?.(`button.sub-seg-btn[data-seg-key="${focusTarget.key}"][data-seg-val="${focusTarget.val}"]`)
             || container.querySelector?.(`[data-row-key="${focusTarget.key}"] button.sub-seg-btn`)
+            || (focusTarget.key === 'turnBadgeHeatMode' ? container.querySelector?.('[data-row-key="turnBadgeHeatBar"] input') : null)
             || (focusTarget.clusterParent
               ? (container.querySelector?.(`button.cluster-summary-btn[data-cluster-key="${focusTarget.clusterParent}"]`)
                 || container.querySelector?.(`[data-row-key="${focusTarget.clusterParent}"] input, [data-row-key="${focusTarget.clusterParent}"] select`))

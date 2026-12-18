@@ -1207,7 +1207,361 @@
       background: var(--brand-accent-hover);
       border-color: var(--brand-accent-hover);
     }
+    button.risk-modal-btn:focus-visible {
+      outline: 2px solid var(--brand-accent);
+      outline-offset: 1px;
+    }
+    button.risk-modal-btn:focus:not(:focus-visible) {
+      outline: none;
+    }
     button.risk-modal-btn:disabled {
       opacity: 0.42;
       cursor: not-allowed;
+    }
+
+    /* Native <dialog> Upgrade Notes Confirmation Modal */
+    dialog.upgrade-notes-dialog {
+      padding: 0;
+      border: none;
+      background: transparent;
+      color: var(--fg);
+      width: calc(100vw - 20px);
+      max-width: 360px;
+      max-height: min(520px, calc(100vh - 36px));
+      margin: auto;
+      overflow: visible;
+    }
+    dialog.upgrade-notes-dialog[open] {
+      display: flex;
+    }
+    dialog.upgrade-notes-dialog:modal {
+      overscroll-behavior: contain;
+    }
+    dialog.upgrade-notes-dialog::backdrop {
+      background: rgba(15, 15, 14, 0.42);
+      -webkit-backdrop-filter: blur(6px);
+      backdrop-filter: blur(6px);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+    .upgrade-notes-card {
+      width: 100%;
+      max-height: min(520px, calc(100vh - 36px));
+      display: flex;
+      flex-direction: column;
+      border-radius: 12px;
+      border: 1px solid var(--border-col);
+      background: var(--bg);
+      color: var(--fg);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+      padding: 13px 14px 12px;
+      box-sizing: border-box;
+      overflow: hidden;
+    }
+    .upgrade-notes-head {
+      flex-shrink: 0;
+      margin-bottom: 9px;
+    }
+    .upgrade-notes-head-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .upgrade-notes-badges {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .upgrade-notes-ver {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid color-mix(in srgb, var(--brand-accent) 34%, transparent);
+      background: var(--brand-accent-soft);
+      color: var(--brand-accent);
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1.3;
+      white-space: nowrap;
+    }
+    .upgrade-notes-beta {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 6px;
+      border-radius: 999px;
+      border: 1px solid color-mix(in srgb, var(--warn, #b45309) 34%, transparent);
+      background: color-mix(in srgb, var(--warn, #b45309) 10%, transparent);
+      color: var(--warn, #b45309);
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1.3;
+    }
+    .upgrade-notes-beta[hidden] {
+      display: none;
+    }
+    button.upgrade-notes-close {
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted-fg);
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    button.upgrade-notes-close:hover {
+      background: var(--control-hover);
+      color: var(--fg);
+    }
+    .upgrade-notes-title {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 650;
+      line-height: 1.3;
+      color: var(--fg);
+    }
+    .upgrade-notes-meta {
+      margin: 4px 0 0;
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--muted-fg);
+    }
+    .upgrade-notes-meta.is-warn {
+      color: var(--warn, #b45309);
+    }
+    .upgrade-notes-meta[hidden] {
+      display: none;
+    }
+    .upgrade-notes-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      border-top: 1px solid var(--divider-col);
+      border-bottom: 1px solid var(--divider-col);
+      margin: 0 -2px;
+      padding: 9px 6px 10px 2px;
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: var(--fg);
+      word-break: break-word;
+      scrollbar-width: thin;
+      scrollbar-color: color-mix(in srgb, var(--fg) 18%, transparent) transparent;
+    }
+    @media (max-height: 320px) {
+      .upgrade-notes-card {
+        overflow-y: auto;
+      }
+      .upgrade-notes-body {
+        flex: 0 0 auto;
+        overflow-y: visible;
+      }
+    }
+    .upgrade-notes-body::-webkit-scrollbar {
+      width: 5px;
+    }
+    .upgrade-notes-body::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .upgrade-notes-body::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--fg) 18%, transparent);
+      border-radius: 999px;
+    }
+    .upgrade-notes-body::-webkit-scrollbar-thumb:hover {
+      background: color-mix(in srgb, var(--fg) 32%, transparent);
+    }
+    .upgrade-notes-state {
+      padding: 16px 4px;
+      color: var(--muted-fg);
+      font-size: 11.5px;
+      line-height: 1.55;
+    }
+    .upgrade-notes-sec {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin: 11px 0 5px;
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: 0.02em;
+      line-height: 1.3;
+      color: color-mix(in srgb, var(--brand-accent) 88%, var(--fg));
+    }
+    .upgrade-notes-sec::after {
+      content: '';
+      flex: 1 1 auto;
+      height: 1px;
+      background: color-mix(in srgb, var(--brand-accent) 22%, var(--divider-col));
+    }
+    .upgrade-notes-sec:first-child {
+      margin-top: 1px;
+    }
+    .upgrade-notes-p {
+      margin: 0 0 7px;
+      color: color-mix(in srgb, var(--fg) 88%, var(--muted-fg));
+    }
+    .upgrade-notes-p:last-child {
+      margin-bottom: 0;
+    }
+    .upgrade-notes-quote {
+      margin: 0 0 7px;
+      padding-left: 8px;
+      border-left: 2px solid color-mix(in srgb, var(--brand-accent) 42%, var(--divider-col));
+      color: var(--muted-fg);
+      font-size: 11px;
+    }
+    .upgrade-notes-list {
+      margin: 0 0 8px;
+      padding-left: 15px;
+      list-style: disc;
+    }
+    .upgrade-notes-list:last-child {
+      margin-bottom: 0;
+    }
+    .upgrade-notes-list li {
+      margin: 4px 0;
+      padding-left: 1px;
+    }
+    .upgrade-notes-list li::marker {
+      color: color-mix(in srgb, var(--brand-accent) 72%, var(--muted-fg));
+    }
+    .upgrade-notes-list.is-compact {
+      padding-left: 0;
+      list-style: none;
+    }
+    .upgrade-notes-list.is-compact li {
+      margin: 2px 0;
+      padding-left: 0;
+    }
+    .upgrade-notes-item {
+      border-radius: 7px;
+      transition: background 120ms ease;
+    }
+    .upgrade-notes-item[open] {
+      background: color-mix(in srgb, var(--fg) 3%, transparent);
+    }
+    .upgrade-notes-summary {
+      list-style: none;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 5px;
+      border-radius: 7px;
+      cursor: pointer;
+      user-select: none;
+      transition: background 120ms ease;
+    }
+    .upgrade-notes-summary::-webkit-details-marker {
+      display: none;
+    }
+    .upgrade-notes-summary:hover {
+      background: color-mix(in srgb, var(--fg) 4.2%, transparent);
+    }
+    .upgrade-notes-item-title {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 11.5px;
+      font-weight: 560;
+      line-height: 1.4;
+      color: var(--fg);
+      position: relative;
+      padding-left: 11px;
+    }
+    .upgrade-notes-item-title::before {
+      content: '';
+      position: absolute;
+      left: 2px;
+      top: 6px;
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: color-mix(in srgb, var(--brand-accent) 78%, var(--muted-fg));
+    }
+    .upgrade-notes-item-chev {
+      flex-shrink: 0;
+      width: 14px;
+      height: 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--muted-fg);
+      font-size: 13px;
+      line-height: 1;
+      transition: transform 140ms ease, color 140ms ease;
+    }
+    .upgrade-notes-item[open] .upgrade-notes-item-chev {
+      transform: rotate(90deg);
+      color: var(--brand-accent);
+    }
+    .upgrade-notes-detail {
+      padding: 1px 8px 6px 16px;
+      font-size: 11px;
+      line-height: 1.5;
+      color: var(--muted-fg);
+    }
+    .upgrade-notes-body strong {
+      font-weight: 620;
+      color: var(--fg);
+    }
+    .upgrade-notes-body code {
+      padding: 0 4px;
+      border-radius: 4px;
+      background: var(--control-bg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10.5px;
+    }
+    .upgrade-notes-code {
+      margin: 6px 0;
+      padding: 7px 8px;
+      border-radius: 7px;
+      background: var(--control-bg);
+      overflow-x: auto;
+      font-size: 10.5px;
+      line-height: 1.45;
+    }
+    .upgrade-notes-code code {
+      padding: 0;
+      background: transparent;
+    }
+    .upgrade-notes-body a {
+      color: var(--brand-accent);
+      text-decoration: none;
+    }
+    .upgrade-notes-body a:hover {
+      text-decoration: underline;
+    }
+    .upgrade-notes-foot {
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      padding-top: 9px;
+    }
+    .upgrade-notes-ext {
+      align-self: flex-start;
+      font-size: 11px;
+      color: var(--muted-fg);
+      text-decoration: none;
+      transition: color 0.14s ease;
+    }
+    .upgrade-notes-ext:hover {
+      color: var(--brand-accent);
+      text-decoration: underline;
+    }
+    .upgrade-notes-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      flex-wrap: wrap;
     }

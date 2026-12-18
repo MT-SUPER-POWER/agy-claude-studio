@@ -727,11 +727,16 @@ test('performStudioSelfUpdate supports non-git release archive auto-upgrade whil
       pluginDir,
       pluginDataDir,
       targetTag: 'v2.2.0',
-      fetchFn: async () => ({
-        ok: true,
-        status: 200,
-        arrayBuffer: async () => tarBuf.buffer.slice(tarBuf.byteOffset, tarBuf.byteOffset + tarBuf.byteLength),
-      }),
+      fetchFn: async (url) => {
+        if (String(url).endsWith('.tar.gz')) {
+          return {
+            ok: true,
+            status: 200,
+            arrayBuffer: async () => tarBuf.buffer.slice(tarBuf.byteOffset, tarBuf.byteOffset + tarBuf.byteLength),
+          };
+        }
+        return { ok: false, status: 404 };
+      },
       reinjectFn: async () => {
         reinjected = true;
       },
@@ -1836,4 +1841,984 @@ test('custom scripts redact short tokens and secrets crossing the 16 KiB truncat
   assert.ok(!result.stdout.includes('123456789'), 'no partial fragment of boundary-crossing secret leaks');
   assert.ok(!result.stderr.includes('short:tok'), 'short host token is redacted');
   assert.ok(result.stderr.includes('short:[REDACTED]'));
+});
+
+test('cdp-bridge sideQuestionsCache honors short TTL, explicit invalidation, cacheVersion, and forceRefresh generation guard', async (t) => {
+  const {
+    SIDE_QUESTIONS_CACHE_TTL_MS,
+    invalidateSideQuestionsCache,
+    queryHostSideQuestions,
+  } = await import('../sidecars/studio/server/cdp-bridge.mjs');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 0, 0) });
+  t.after(() => invalidateSideQuestionsCache(''));
+
+  assert.ok(SIDE_QUESTIONS_CACHE_TTL_MS <= 2000, 'SIDE_QUESTIONS_CACHE_TTL_MS should stay <= 2s to avoid multi-second deletion lag');
+
+  const cid = 'conv-cache-test-1';
+  let probeCount = 0;
+  let hostSnap = { ok: true, conversationId: cid, items: [{ cascadeId: 'sq-1', question: 'Q1' }, { cascadeId: 'sq-2', question: 'Q2' }] };
+  let holdNextProbe = null;
+
+  const mockCdp = {
+    readActivePorts: () => [6772],
+    listPages: async () => [{ webSocketDebuggerUrl: 'ws://127.0.0.1:6772/devtools/page/1', url: `http://127.0.0.1/c/${cid}` }],
+    isAntigravityPageTarget: () => true,
+    CdpSession: {
+      connect: async () => ({
+        evaluate: async () => {
+          probeCount += 1;
+          if (holdNextProbe) {
+            const p = holdNextProbe;
+            holdNextProbe = null;
+            return p;
+          }
+          return hostSnap;
+        },
+        close() {},
+      }),
+    },
+  };
+
+  let cacheHits = 0;
+  const query = (opts = {}) =>
+    queryHostSideQuestions(cid, {
+      cdpClient: mockCdp,
+      useCache: true,
+      onCacheHit: () => {
+        cacheHits += 1;
+      },
+      ...opts,
+    });
+
+  // 1. Initial probe caches within SIDE_QUESTIONS_CACHE_TTL_MS
+  const first = await query({ cacheVersion: 'v1' });
+  assert.equal(first.items.length, 2);
+  assert.equal(probeCount, 1);
+  assert.equal(cacheHits, 0);
+
+  const cached = await query({ cacheVersion: 'v1' });
+  assert.equal(cached.items.length, 2);
+  assert.equal(probeCount, 1, 'second call within TTL hits cache');
+  assert.equal(cacheHits, 1);
+
+  // 2. cacheVersion mismatch bypasses stale cache immediately
+  hostSnap = { ok: true, conversationId: cid, items: [{ cascadeId: 'sq-1', question: 'Q1' }] };
+  const byVersion = await query({ cacheVersion: 'v2' });
+  assert.deepEqual(byVersion.items.map((x) => x.cascadeId), ['sq-1']);
+  assert.equal(probeCount, 2);
+
+  // 3. invalidateSideQuestionsCache drops entry immediately before TTL
+  hostSnap = { ok: true, conversationId: cid, items: [] };
+  invalidateSideQuestionsCache(cid);
+  const afterInvalidate = await query({ cacheVersion: 'v2' });
+  assert.deepEqual(afterInvalidate.items, []);
+  assert.equal(probeCount, 3);
+
+  // 4. forceRefresh prevents an older slower in-flight probe from backfilling stale items
+  t.mock.timers.tick(SIDE_QUESTIONS_CACHE_TTL_MS + 10);
+  let resolveSlow;
+  holdNextProbe = new Promise((r) => {
+    resolveSlow = r;
+  });
+  const slowPromise = query();
+  await Promise.resolve();
+  hostSnap = { ok: true, conversationId: cid, items: [{ cascadeId: 'sq-fresh', question: 'Fresh' }] };
+  const forced = await query({ forceRefresh: true });
+  assert.deepEqual(forced.items.map((x) => x.cascadeId), ['sq-fresh']);
+
+  resolveSlow({ ok: true, conversationId: cid, items: [{ cascadeId: 'sq-stale', question: 'Stale' }] });
+  await slowPromise;
+
+  const afterSlow = await query();
+  assert.deepEqual(
+    afterSlow.items.map((x) => x.cascadeId),
+    ['sq-fresh'],
+    'late pre-forceRefresh probe must never overwrite fresh cache entry'
+  );
+});
+
+test('getLiveTasksApi reconciles side-question deletion symmetrically across CDP cache and 3s summary cache', async (t) => {
+  const {
+    SIDE_QUESTIONS_CACHE_TTL_MS,
+    invalidateSideQuestionsCache,
+    queryHostSideQuestions,
+  } = await import('../sidecars/studio/server/cdp-bridge.mjs');
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-sq-del-')));
+  t.after(() => {
+    invalidateSideQuestionsCache('');
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 5, 0) });
+
+  const parentId = 'parent-sq-del-1';
+  const sq1 = 'sq-keep-1111';
+  const sq2 = 'sq-drop-2222';
+  const sqOpen = 'sq-unsaved-open-3333';
+
+  let persistedIds = [sq1, sq2];
+  let persistedTitles = { [sq1]: 'Keep Question', [sq2]: 'Deleted Question' };
+  let hostCdpItems = [
+    { cascadeId: sq1, tabId: `side_question__${sq1}`, question: 'Keep Question', minimized: true, isOpenTab: false, isRunning: false, index: null },
+    { cascadeId: sq2, tabId: `side_question__${sq2}`, question: 'Deleted Question', minimized: true, isOpenTab: false, isRunning: false, index: null },
+  ];
+  let cdpProbeCount = 0;
+  let sumCalls = 0;
+  let invalidatedIds = [];
+
+  const mockCdp = {
+    readActivePorts: () => [6772],
+    listPages: async () => [{ webSocketDebuggerUrl: 'ws://127.0.0.1:6772/devtools/page/1', url: `http://127.0.0.1/c/${parentId}` }],
+    isAntigravityPageTarget: () => true,
+    CdpSession: {
+      connect: async () => ({
+        evaluate: async () => {
+          cdpProbeCount += 1;
+          return { ok: true, conversationId: parentId, items: hostCdpItems.map((x) => ({ ...x })) };
+        },
+        close() {},
+      }),
+    },
+  };
+
+  const fetchFn = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(init.body) : {};
+    if (u.includes('GetAllCascadeTrajectories')) {
+      sumCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          trajectorySummaries: {
+            [parentId]: {
+              summary: 'Main Chat',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              stepCount: 20,
+              annotations: {
+                title: 'Main Chat',
+                sideQuestionCascadeIds: [...persistedIds],
+                sideQuestionTitles: { ...persistedTitles },
+              },
+            },
+          },
+        }),
+      };
+    }
+    if (u.includes('ListConversations')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          conversations: body.parentConversationId
+            ? []
+            : [{ id: parentId, annotations: { title: 'Main Chat' }, state: { runState: 'RUN_STATE_IDLE' } }],
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const callLive = (opts = {}) =>
+    studioMain.getLiveTasksApi({
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9455', ANTIGRAVITY_CSRF_TOKEN: 'sq-del-tok' },
+      fetchFn,
+      dataDir: tmpDir,
+      conversationId: parentId,
+      allowCdpFallback: true,
+      querySideQuestionsFn: (id, qOpts) => queryHostSideQuestions(id, { ...qOpts, cdpClient: mockCdp, useCache: true }),
+      invalidateSideQuestionsCacheFn: (id) => {
+        invalidatedIds.push(id);
+        invalidateSideQuestionsCache(id);
+      },
+      ...opts,
+    });
+
+  // 1. Baseline poll sees both side questions
+  const r1 = await callLive();
+  assert.deepEqual(r1.sideQuestions.map((q) => q.cascadeId).sort(), [sq1, sq2].sort());
+  assert.equal(cdpProbeCount, 1);
+  assert.equal(sumCalls, 1);
+
+  // 2. Direction 2: After 1.6s (> 1.5s CDP TTL, < 3s LS summary cache TTL), user deletes sq2.
+  // Fresh CDP drops sq2 while cached GetAllCascadeTrajectories still lists sq2.
+  // getLiveTasksApi must immediately verify with a fresh GetAllCascadeTrajectories and drop sq2.
+  t.mock.timers.tick(SIDE_QUESTIONS_CACHE_TTL_MS + 100);
+  persistedIds = [sq1];
+  persistedTitles = { [sq1]: 'Keep Question' };
+  hostCdpItems = [
+    { cascadeId: sq1, tabId: `side_question__${sq1}`, question: 'Keep Question', minimized: true, isOpenTab: false, isRunning: false, index: null },
+  ];
+  const r2 = await callLive({ fresh: false });
+  assert.deepEqual(r2.sideQuestions.map((q) => q.cascadeId), [sq1], 'fresh CDP drop must trigger fresh summary check instead of resurrecting deleted sq2');
+  assert.equal(sumCalls, 2, 'triggered fresh GetAllCascadeTrajectories despite 3s index cache');
+  assert.equal(cdpProbeCount, 2);
+
+  // 3. Direction 1: Within 500ms (< 1.5s CDP cache TTL), user deletes the last persisted sq1,
+  // AND host closedTabs leaves a stale tombstone while a new open unsaved /btw tab exists.
+  // Fresh summary drops sq1 -> invalidates stale CDP cache -> re-probes fresh CDP -> filters tombstone, keeps open tab.
+  t.mock.timers.tick(500);
+  persistedIds = [];
+  persistedTitles = {};
+  hostCdpItems = [
+    // Simulate a stale closedTab tombstone for sq1 plus a brand-new open /btw tab
+    { cascadeId: sq1, tabId: `side_question__${sq1}`, question: 'Keep Question', minimized: true, isOpenTab: false, isRunning: false, index: null },
+    { cascadeId: sqOpen, tabId: `side_question__${sqOpen}`, question: 'New Open Draft', minimized: false, isOpenTab: true, isRunning: false, index: 0 },
+  ];
+  // Force summaries past 3s cache OR read via fresh summary while CDP cache was still warm:
+  // Re-warm CDP cache right before deleting so sideQFromCache is true on the poll that sees fresh summaries.
+  await queryHostSideQuestions(parentId, { cdpClient: mockCdp, useCache: true, forceRefresh: true });
+  const cdpBeforeDeletePoll = cdpProbeCount;
+  invalidatedIds = [];
+  t.mock.timers.tick(100);
+  // Advance LS index past 3s while keeping CDP cache warm (100ms old < 1500ms TTL)
+  // First seed CDP cache again after advancing 3100ms
+  t.mock.timers.tick(3100);
+  // Temporarily seed stale pre-delete snapshot into CDP cache
+  hostCdpItems = [
+    { cascadeId: sq1, tabId: `side_question__${sq1}`, question: 'Keep Question', minimized: true, isOpenTab: false, isRunning: false, index: null },
+  ];
+  await queryHostSideQuestions(parentId, { cdpClient: mockCdp, useCache: true, forceRefresh: true });
+  const probesAfterSeed = cdpProbeCount;
+  // Now host has deleted sq1 (only tombstone + new open tab remain on fresh CDP)
+  hostCdpItems = [
+    { cascadeId: sq1, tabId: `side_question__${sq1}`, question: 'Keep Question', minimized: true, isOpenTab: false, isRunning: false, index: null },
+    { cascadeId: sqOpen, tabId: `side_question__${sqOpen}`, question: 'New Open Draft', minimized: false, isOpenTab: true, isRunning: false, index: 0 },
+  ];
+  t.mock.timers.tick(200);
+  const r3 = await callLive({ fresh: false });
+  assert.ok(invalidatedIds.includes(parentId), 'persisted deletion must invalidate sideQuestionsCache for parentId');
+  assert.equal(cdpProbeCount, probesAfterSeed + 1, 'cached CDP snapshot was invalidated and re-probed once immediately');
+  assert.ok(cdpProbeCount > cdpBeforeDeletePoll);
+  assert.deepEqual(
+    r3.sideQuestions.map((q) => q.cascadeId),
+    [sqOpen],
+    'deleted closed tombstone sq1 is dropped while active open /btw tab is preserved'
+  );
+});
+
+test('getLiveTasksApi({ fresh: true }) bypasses child ListConversations cache so deleted sub-conversations disappear immediately', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-sub-del-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 10, 0) });
+
+  const parentId = 'parent-sub-del-1';
+  let children = [
+    { id: 'sub-1', annotations: { title: 'Researcher' }, state: { runState: 'RUN_STATE_IDLE' }, metadata: { createTime: '2026-12-16T10:00:00Z' } },
+    { id: 'sub-2', annotations: { title: 'Reviewer' }, state: { runState: 'RUN_STATE_IDLE' }, metadata: { createTime: '2026-12-16T10:01:00Z' } },
+  ];
+  let childListCalls = 0;
+
+  const fetchFn = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(init.body) : {};
+    if (u.includes('GetAllCascadeTrajectories')) {
+      const summaries = {
+        [parentId]: { summary: 'Main Work', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 15 },
+      };
+      for (const ch of children) {
+        summaries[ch.id] = {
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          stepCount: 4,
+          trajectoryMetadata: { parentConversationId: parentId, subagentSpec: { role: ch.annotations.title } },
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ trajectorySummaries: summaries }) };
+    }
+    if (u.includes('ListConversations') && body.parentConversationId === parentId) {
+      childListCalls += 1;
+      return { ok: true, status: 200, json: async () => ({ conversations: children.map((c) => ({ ...c })) }) };
+    }
+    if (u.includes('ListConversations')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          conversations: [{ id: parentId, annotations: { title: 'Main Work' }, state: { runState: 'RUN_STATE_IDLE' } }],
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const opts = {
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9456', ANTIGRAVITY_CSRF_TOKEN: 'sub-del-tok' },
+    fetchFn,
+    dataDir: tmpDir,
+    conversationId: parentId,
+    allowCdpFallback: false,
+  };
+
+  const r1 = await studioMain.getLiveTasksApi(opts);
+  assert.equal(r1.recent[0].subagentCount, 2);
+  assert.deepEqual(r1.recent[0].subagents.map((s) => s.id), ['sub-1', 'sub-2']);
+  assert.equal(childListCalls, 1);
+
+  // User deletes sub-2 within 500ms (< 3s INDEX_TTL_MS): fresh poll must immediately drop sub-2
+  t.mock.timers.tick(500);
+  children = [children[0]];
+  const r2 = await studioMain.getLiveTasksApi({ ...opts, fresh: true });
+  assert.equal(r2.recent[0].subagentCount, 1);
+  assert.deepEqual(r2.recent[0].subagents.map((s) => s.id), ['sub-1']);
+  assert.equal(childListCalls, 2, 'fresh live-tasks poll must bypass child ListConversations cache');
+
+  // User deletes the last sub-conversation sub-1 within 500ms: immediately becomes 0
+  t.mock.timers.tick(500);
+  children = [];
+  const r3 = await studioMain.getLiveTasksApi({ ...opts, fresh: true });
+  assert.equal(r3.recent[0].subagentCount, 0);
+  assert.deepEqual(r3.recent[0].subagents, []);
+  assert.equal(childListCalls, 3);
+});
+
+test('Studio chat polling speeds up to 2s fresh when focused with side questions or subagents and preserves 20s/60s idle throttling when empty', async () => {
+  const liveTasksSrc = fs.readFileSync(new URL('../sidecars/studio/ui/scripts/live-tasks.js', import.meta.url), 'utf8');
+  const inspectorSrc = fs.readFileSync(new URL('../sidecars/studio/ui/scripts/inspector.js', import.meta.url), 'utf8');
+
+  let now = 50_000;
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+  const windowListeners = new Map();
+  const apiCalls = [];
+  let livePayload = {
+    ok: true,
+    available: true,
+    running: [],
+    recent: [{ id: 'conv-1', title: 'Main', subagentCount: 0, subagents: [] }],
+    sideQuestions: [{ cascadeId: 'sq-1', tabId: 'side_question__sq-1', question: 'Quick check', minimized: true }],
+    sideQuestionConvoId: 'conv-1',
+  };
+  let openSideQuestionResp = { ok: false, reason: 'side_question_not_found' };
+
+  const sandbox = {
+    Set, Map, Array, Object, Promise, Number, Boolean, String, JSON, Math,
+    Date: { now: () => now },
+    URLSearchParams,
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      activeTimers.set(id, { id, fn, delay });
+      return id;
+    },
+    clearTimeout(id) {
+      activeTimers.delete(id);
+    },
+    setInterval: () => 9999,
+    clearInterval: () => {},
+    activeTab: 'chat',
+    currentConfig: { language: 'en' },
+    document: {
+      visibilityState: 'visible',
+      hasFocus: () => true,
+      getElementById: () => null,
+      createElement: () => ({
+        className: '',
+        setAttribute() {},
+        append() {},
+        appendChild() {},
+        addEventListener() {},
+      }),
+      addEventListener() {},
+      querySelectorAll: () => [],
+    },
+    window: {
+      location: { search: '?conversationId=conv-1', origin: 'http://127.0.0.1:1234' },
+      innerWidth: 320,
+      innerHeight: 600,
+      addEventListener(type, fn) {
+        const list = windowListeners.get(type) || [];
+        list.push(fn);
+        windowListeners.set(type, list);
+      },
+    },
+    apiFetch(pathStr, opts) {
+      const body = JSON.parse(opts?.body || '{}');
+      apiCalls.push({ pathStr, body });
+      if (pathStr === '/api/side-question/open') {
+        return Promise.resolve({ ok: true, json: async () => openSideQuestionResp });
+      }
+      return Promise.resolve({ ok: true, json: async () => livePayload });
+    },
+    renderStaticChrome() {},
+    renderNotifySection() {},
+    renderScriptsCard() {},
+    refreshStatus() {},
+    checkUpdateSilently() {},
+    loadNotifyConfig() {},
+    loadAiTranslateConfig() {},
+    loadScripts() {},
+    toggleGroupCollapse() {},
+    openScriptForm() {},
+    closeScriptForm() {},
+    triggerSaveScript() {},
+    showToast() {},
+  };
+  sandbox.window.parent = {};
+
+  const ctx = vm.createContext(sandbox);
+  const inspectorInitStart = inspectorSrc.indexOf('    renderStaticChrome();');
+  const inspectorAfterInit = inspectorSrc.indexOf('    function isStudioFrameVisible()');
+  const inspectorRefreshCall = inspectorSrc.lastIndexOf('    refreshChatData();');
+
+  const combined = [
+    liveTasksSrc,
+    inspectorSrc.slice(0, inspectorInitStart),
+    inspectorSrc.slice(inspectorAfterInit, inspectorRefreshCall),
+  ].join('\n');
+  vm.runInContext(combined, ctx);
+
+  // 1. Focused + idle WITH side question -> 2000ms fresh watch poll
+  await ctx.loadLiveTasks();
+  let chatTimerId = vm.runInContext('chatPollTimer', ctx);
+  assert.equal(activeTimers.get(chatTimerId)?.delay, 2000, 'focused chat with side questions watches at 2s');
+  assert.equal(vm.runInContext('chatPollFresh', ctx), true, 'watch poll requests fresh data');
+
+  // 2. Blurred while idle with side question -> relaxes to 60000ms (no background CDP spam)
+  for (const fn of windowListeners.get('message') || []) {
+    fn({ source: sandbox.window.parent, origin: 'http://127.0.0.1:1234', data: { type: 'ag-cs:host-focus', focused: false } });
+  }
+  chatTimerId = vm.runInContext('chatPollTimer', ctx);
+  assert.equal(activeTimers.get(chatTimerId)?.delay, 60000, 'blurred idle chat relaxes to 60s even with side questions');
+  assert.equal(vm.runInContext('chatPollFresh', ctx), false);
+
+  // Refocus host -> immediate fresh refresh
+  apiCalls.length = 0;
+  for (const fn of windowListeners.get('message') || []) {
+    fn({ source: sandbox.window.parent, origin: 'http://127.0.0.1:1234', data: { type: 'ag-cs:host-focus', focused: true } });
+  }
+  await new Promise(setImmediate);
+  assert.ok(apiCalls.some((c) => c.pathStr === '/api/live-tasks' && c.body.fresh === true));
+
+  // 3. Same-focus iframe focus (clicking back from host window) triggers fresh live-tasks when side questions exist
+  apiCalls.length = 0;
+  now += 600;
+  for (const fn of windowListeners.get('focus') || []) fn();
+  await new Promise(setImmediate);
+  assert.ok(apiCalls.some((c) => c.pathStr === '/api/live-tasks' && c.body.fresh === true), 'iframe focus refreshes side questions');
+
+  // 4. Clicking a deleted side question (side_question_not_found) triggers immediate fresh reload
+  apiCalls.length = 0;
+  livePayload = {
+    ok: true,
+    available: true,
+    running: [],
+    recent: [{ id: 'conv-1', title: 'Main', subagentCount: 0, subagents: [] }],
+    sideQuestions: [],
+    sideQuestionConvoId: 'conv-1',
+  };
+  await ctx.triggerSideQuestionOpen({ conversationId: 'conv-1', cascadeId: 'sq-1' });
+  await new Promise(setImmediate);
+  assert.ok(apiCalls.some((c) => c.pathStr === '/api/live-tasks' && c.body.fresh === true), 'side_question_not_found refreshes live tasks');
+
+  // 5. After last side question disappears (no side questions, no subagents) -> immediately relaxes to 20s idle poll!
+  chatTimerId = vm.runInContext('chatPollTimer', ctx);
+  assert.equal(activeTimers.get(chatTimerId)?.delay, 20000, 'idle focused chat with no side questions/subagents restores 20s throttling');
+  assert.equal(vm.runInContext('chatPollFresh', ctx), false);
+
+  // Same-focus iframe focus does NOT spam /api/live-tasks when idle with no side questions or subagents
+  apiCalls.length = 0;
+  now += 1000;
+  for (const fn of windowListeners.get('focus') || []) fn();
+  await new Promise(setImmediate);
+  assert.equal(apiCalls.filter((c) => c.pathStr === '/api/live-tasks').length, 0, 'idle iframe focus does not spam live-tasks');
+
+  // 6. Idle chat WITH displayed subagent watches at 2s fresh, then relaxes to 20s once deleted
+  livePayload = {
+    ok: true,
+    available: true,
+    running: [],
+    recent: [{ id: 'conv-1', title: 'Main', subagentCount: 1, subagents: [{ id: 'sub-1', title: 'Helper', state: 'done' }] }],
+    sideQuestions: [],
+    sideQuestionConvoId: 'conv-1',
+  };
+  await ctx.loadLiveTasks();
+  chatTimerId = vm.runInContext('chatPollTimer', ctx);
+  assert.equal(activeTimers.get(chatTimerId)?.delay, 2000, 'focused chat with displayed subagents watches at 2s');
+  assert.equal(vm.runInContext('chatPollFresh', ctx), true);
+
+  livePayload = {
+    ok: true,
+    available: true,
+    running: [],
+    recent: [{ id: 'conv-1', title: 'Main', subagentCount: 0, subagents: [] }],
+    sideQuestions: [],
+    sideQuestionConvoId: 'conv-1',
+  };
+  await ctx.loadLiveTasks();
+  chatTimerId = vm.runInContext('chatPollTimer', ctx);
+  assert.equal(activeTimers.get(chatTimerId)?.delay, 20000, 'relax back to 20s once last sub-conversation is deleted');
+});
+
+test('deleted /btw with lingering CDP history index:0 stays hidden across 3 consecutive fresh refreshes while drafts and unpersisted minimized ephemeral forks remain preserved', async (t) => {
+  const { invalidateSideQuestionsCache, queryHostSideQuestions } = await import('../sidecars/studio/server/cdp-bridge.mjs');
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-sq-persist-del-')));
+  t.after(() => {
+    invalidateSideQuestionsCache('');
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 20, 0) });
+
+  const parentId = 'parent-lingering-idx-1';
+  const sqDeleted = 'sq-lingering-hist-1111';
+  const sqFork = 'sq-ephemeral-min-2222';
+  let persistedIds = [sqDeleted];
+  let persistedTitles = { [sqDeleted]: 'Old History Question' };
+  let hostCdpItems = [
+    { cascadeId: sqDeleted, tabId: `side_question__${sqDeleted}`, question: 'Old History Question', minimized: true, isOpenTab: false, isRunning: false, index: 0 },
+    // Unpersisted minimized ephemeral fork (index: null, never in persisted annotations)
+    { cascadeId: sqFork, tabId: `side_question__${sqFork}`, question: 'Minimized Ephemeral Fork', minimized: true, isOpenTab: false, isRunning: false, index: null },
+    // Unsaved draft without cascadeId
+    { cascadeId: '', tabId: 'side_question__draft', question: 'Draft Question', minimized: true, isOpenTab: false, isRunning: false, index: 1 },
+  ];
+
+  const mockCdp = {
+    readActivePorts: () => [6772],
+    listPages: async () => [{ webSocketDebuggerUrl: 'ws://127.0.0.1:6772/devtools/page/1', url: `http://127.0.0.1/c/${parentId}` }],
+    isAntigravityPageTarget: () => true,
+    CdpSession: {
+      connect: async () => ({
+        evaluate: async () => ({ ok: true, conversationId: parentId, items: hostCdpItems.map((x) => ({ ...x })) }),
+        close() {},
+      }),
+    },
+  };
+
+  const fetchFn = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(init.body) : {};
+    if (u.includes('GetAllCascadeTrajectories')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          trajectorySummaries: {
+            [parentId]: {
+              summary: 'Main Chat',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              stepCount: 10,
+              annotations: {
+                title: 'Main Chat',
+                sideQuestionCascadeIds: [...persistedIds],
+                sideQuestionTitles: { ...persistedTitles },
+              },
+            },
+          },
+        }),
+      };
+    }
+    if (u.includes('ListConversations')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          conversations: body.parentConversationId
+            ? []
+            : [{ id: parentId, annotations: { title: 'Main Chat' }, state: { runState: 'RUN_STATE_IDLE' } }],
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const callLive = (opts = {}) =>
+    studioMain.getLiveTasksApi({
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9457', ANTIGRAVITY_CSRF_TOKEN: 'sq-linger-tok' },
+      fetchFn,
+      dataDir: tmpDir,
+      conversationId: parentId,
+      allowCdpFallback: true,
+      querySideQuestionsFn: (id, qOpts) => queryHostSideQuestions(id, { ...qOpts, cdpClient: mockCdp, useCache: true }),
+      ...opts,
+    });
+
+  // Baseline sees persisted item, unpersisted minimized ephemeral fork, and draft
+  const r0 = await callLive({ fresh: true });
+  assert.deepEqual(
+    r0.sideQuestions.map((q) => q.cascadeId).sort(),
+    ['', sqDeleted, sqFork].sort(),
+    'baseline keeps persisted item, unpersisted minimized ephemeral fork, and draft'
+  );
+
+  // User deletes sqDeleted from persisted annotations, while host CDP history (index: 0) still lingers
+  persistedIds = [];
+  persistedTitles = {};
+
+  for (let i = 1; i <= 3; i += 1) {
+    t.mock.timers.tick(2000);
+    const res = await callLive({ fresh: true });
+    assert.deepEqual(
+      res.sideQuestions.map((q) => q.cascadeId).sort(),
+      ['', sqFork].sort(),
+      `fresh refresh #${i}: deleted sqDeleted (index:0) must stay hidden while unpersisted minimized ephemeral fork and draft stay visible`
+    );
+  }
+
+  // If host explicitly reopens sqDeleted (isOpenTab: true), deleted tracker clears it
+  hostCdpItems[0] = { ...hostCdpItems[0], isOpenTab: true, minimized: false };
+  t.mock.timers.tick(2000);
+  const reopened = await callLive({ fresh: true });
+  assert.ok(reopened.sideQuestions.some((q) => q.cascadeId === sqDeleted), 'explicitly reopened tab clears deleted suppression');
+});
+
+test('succeeded empty child ListConversations drops stale idle summaryChildren while keeping actively running summary children', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-sub-empty-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 25, 0) });
+
+  const parentId = 'parent-empty-child-1';
+  let childRpcFails = false;
+  let hasRunningWorker = false;
+
+  const fetchFn = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(init.body) : {};
+    if (u.includes('GetAllCascadeTrajectories')) {
+      const trajectorySummaries = {
+        [parentId]: { summary: 'Main Chat', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 20 },
+        'stale-idle-sub': {
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          stepCount: 5,
+          trajectoryMetadata: { parentConversationId: parentId, subagentSpec: { role: 'Deleted Idle Helper' } },
+        },
+      };
+      if (hasRunningWorker) {
+        trajectorySummaries['active-swarm-worker'] = {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          stepCount: 7,
+          trajectoryMetadata: {
+            parentConversationId: parentId,
+            subagentSpec: { typeName: 'worker', role: 'Swarm Worker (live)' },
+            agentScript: { name: 'live' },
+          },
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ trajectorySummaries }) };
+    }
+    if (u.includes('ListConversations') && body.parentConversationId === parentId) {
+      if (childRpcFails) return { ok: false, status: 503, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ conversations: [] }) };
+    }
+    if (u.includes('ListConversations')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          conversations: [{ id: parentId, annotations: { title: 'Main Chat' }, state: { runState: 'RUN_STATE_IDLE' } }],
+        }),
+      };
+    }
+    if (u.includes('GetCascadeTrajectorySteps')) {
+      return { ok: true, status: 200, json: async () => ({ steps: [] }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const opts = {
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9458', ANTIGRAVITY_CSRF_TOKEN: 'sub-empty-tok' },
+    fetchFn,
+    dataDir: tmpDir,
+    conversationId: parentId,
+    allowCdpFallback: false,
+    fresh: true,
+  };
+
+  // 1. Succeeded empty child ListConversations [] drops stale idle summary child
+  const r1 = await studioMain.getLiveTasksApi(opts);
+  assert.equal(r1.recent[0].subagentCount, 0, 'empty succeeded child ListConversations must not resurrect stale idle summaryChildren');
+  assert.deepEqual(r1.recent[0].subagents, []);
+
+  // 2. Succeeded empty child ListConversations [] still preserves actively running summary child (e.g. swarm worker)
+  hasRunningWorker = true;
+  const r2 = await studioMain.getLiveTasksApi(opts);
+  assert.equal(r2.running.length, 1);
+  assert.deepEqual(r2.running[0].subagents.map((s) => s.id), ['active-swarm-worker']);
+
+  // 3. When child ListConversations FAILS, falls back to all summaryChildren (both running and idle)
+  childRpcFails = true;
+  const r3 = await studioMain.getLiveTasksApi(opts);
+  assert.deepEqual(
+    r3.running[0].subagents.map((s) => s.id).sort(),
+    ['active-swarm-worker', 'stale-idle-sub'].sort(),
+    'failed child ListConversations still falls back to full summaryChildren'
+  );
+});
+
+test('host-services fresh reads update/invalidate 3s index cache, cancel non-2xx bodies, and respect child failure cooldown', async (t) => {
+  const { callConversationService, callLanguageServer } = await import('../sidecars/studio/server/host-services.mjs');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 30, 0) });
+
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9459', ANTIGRAVITY_CSRF_TOKEN: 'host-fresh-tok' };
+  let summariesPayload = {
+    parent: { annotations: { sideQuestionCascadeIds: ['sq-1', 'sq-2'] } },
+  };
+  let rootConvosPayload = [{ id: 'parent' }, { id: 'sub-old' }];
+  let failChild = false;
+  let childFailCalls = 0;
+  let cancelledBodies = 0;
+
+  const fetchFn = async (url, init) => {
+    const u = String(url);
+    const body = JSON.parse(init.body);
+    if (u.includes('GetAllCascadeTrajectories')) {
+      return { ok: true, status: 200, json: async () => ({ trajectorySummaries: { ...summariesPayload } }) };
+    }
+    if (u.includes('ListConversations') && body.parentConversationId === 'fail-parent') {
+      childFailCalls += 1;
+      if (failChild) {
+        return {
+          ok: false,
+          status: 503,
+          body: {
+            cancel: async () => {
+              cancelledBodies += 1;
+            },
+          },
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ conversations: [] }) };
+    }
+    if (u.includes('ListConversations')) {
+      return { ok: true, status: 200, json: async () => ({ conversations: [...rootConvosPayload] }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  // 1. Normal read populates 3s index cache for both GetAllCascadeTrajectories and ListConversations
+  const s1 = await callLanguageServer('GetAllCascadeTrajectories', {}, { env, fetchFn });
+  assert.deepEqual(s1.data.trajectorySummaries.parent.annotations.sideQuestionCascadeIds, ['sq-1', 'sq-2']);
+  const l1 = await callConversationService('ListConversations', { pageSize: 30, includeArchived: false }, { env, fetchFn });
+  assert.deepEqual(l1.data.conversations.map((c) => c.id), ['parent', 'sub-old']);
+
+  // 2. Delete happens, fresh read runs within 500ms, then a NORMAL read runs 500ms later (still inside original 3s TTL!)
+  t.mock.timers.tick(500);
+  summariesPayload = { parent: { annotations: { sideQuestionCascadeIds: ['sq-1'] } } };
+  rootConvosPayload = [{ id: 'parent' }];
+
+  const sFresh = await callLanguageServer('GetAllCascadeTrajectories', {}, { env, fetchFn, fresh: true });
+  assert.deepEqual(sFresh.data.trajectorySummaries.parent.annotations.sideQuestionCascadeIds, ['sq-1']);
+  const lFresh = await callConversationService('ListConversations', { pageSize: 30, includeArchived: false }, { env, fetchFn, fresh: true });
+  assert.deepEqual(lFresh.data.conversations.map((c) => c.id), ['parent']);
+
+  t.mock.timers.tick(500);
+  const sAfter = await callLanguageServer('GetAllCascadeTrajectories', {}, { env, fetchFn });
+  assert.deepEqual(
+    sAfter.data.trajectorySummaries.parent.annotations.sideQuestionCascadeIds,
+    ['sq-1'],
+    'normal read within 3s TTL after fresh read must NOT resurrect deleted sq-2'
+  );
+  const lAfter = await callConversationService('ListConversations', { pageSize: 30, includeArchived: false }, { env, fetchFn });
+  assert.deepEqual(
+    lAfter.data.conversations.map((c) => c.id),
+    ['parent'],
+    'normal ListConversations within 3s TTL after fresh read must NOT resurrect deleted conversation'
+  );
+
+  // 3. Repeated fresh:true child ListConversations failures cancel non-2xx body and respect 30s failure cooldown (1 RPC only)
+  failChild = true;
+  const f1 = await callConversationService(
+    'ListConversations',
+    { pageSize: 30, parentConversationId: 'fail-parent', includeArchived: false },
+    { env, fetchFn, fresh: true, respectFailureCooldown: true }
+  );
+  const f2 = await callConversationService(
+    'ListConversations',
+    { pageSize: 30, parentConversationId: 'fail-parent', includeArchived: false },
+    { env, fetchFn, fresh: true, respectFailureCooldown: true }
+  );
+  const f3 = await callConversationService(
+    'ListConversations',
+    { pageSize: 30, parentConversationId: 'fail-parent', includeArchived: false },
+    { env, fetchFn, fresh: true, respectFailureCooldown: true }
+  );
+  assert.equal(f1.ok, false);
+  assert.equal(f2.ok, false);
+  assert.equal(f3.ok, false);
+  assert.equal(childFailCalls, 1, 'repeated fresh:true child failures must respect 30s cooldown (1 RPC only)');
+  assert.equal(cancelledBodies, 1, 'non-2xx response body must be cancelled to prevent dangling sockets');
+});
+
+test('cdp-bridge guards out-of-order concurrent cacheVersion writes and isolates per-conversation generation bumps', async (t) => {
+  const { invalidateSideQuestionsCache, queryHostSideQuestions } = await import('../sidecars/studio/server/cdp-bridge.mjs');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 35, 0) });
+  t.after(() => invalidateSideQuestionsCache(''));
+
+  const convoA = 'conv-race-A';
+  const convoB = 'conv-race-B';
+  const deferredByKey = new Map();
+  let probesA = 0;
+  let probesB = 0;
+
+  const mockCdp = {
+    readActivePorts: () => [6772],
+    listPages: async () => [
+      { webSocketDebuggerUrl: `ws://127.0.0.1:6772/devtools/page/a`, url: `http://127.0.0.1/c/${convoA}` },
+      { webSocketDebuggerUrl: `ws://127.0.0.1:6772/devtools/page/b`, url: `http://127.0.0.1/c/${convoB}` },
+    ],
+    isAntigravityPageTarget: () => true,
+    CdpSession: {
+      connect: async (wsUrl) => ({
+        evaluate: async (expr) => {
+          if (expr.includes(convoA) && wsUrl.endsWith('/a')) {
+            probesA += 1;
+            const key = `A:${probesA}`;
+            return new Promise((resolve) => deferredByKey.set(key, resolve));
+          }
+          if (expr.includes(convoB) && wsUrl.endsWith('/b')) {
+            probesB += 1;
+            const key = `B:${probesB}`;
+            return new Promise((resolve) => deferredByKey.set(key, resolve));
+          }
+          return null;
+        },
+        close() {},
+      }),
+    },
+  };
+
+  // 1. Out-of-order cacheVersion 'v1' (slow) vs 'v2' (fast) on convoA -> 'v2' must win in cache
+  const pV1 = queryHostSideQuestions(convoA, { cdpClient: mockCdp, useCache: true, cacheVersion: 'v1' });
+  await new Promise(setImmediate);
+  const pV2 = queryHostSideQuestions(convoA, { cdpClient: mockCdp, useCache: true, cacheVersion: 'v2' });
+  await new Promise(setImmediate);
+
+  deferredByKey.get('A:2')({ ok: true, conversationId: convoA, items: [{ cascadeId: 'sq-v2' }] });
+  assert.deepEqual((await pV2).items.map((x) => x.cascadeId), ['sq-v2']);
+
+  deferredByKey.get('A:1')({ ok: true, conversationId: convoA, items: [{ cascadeId: 'sq-v1-stale' }] });
+  assert.deepEqual((await pV1).items.map((x) => x.cascadeId), ['sq-v1-stale']);
+
+  const cachedA = await queryHostSideQuestions(convoA, { cdpClient: mockCdp, useCache: true, cacheVersion: 'v2' });
+  assert.deepEqual(cachedA.items.map((x) => x.cascadeId), ['sq-v2'], 'slow v1 probe must not overwrite fast v2 in sideQuestionsCache');
+  assert.equal(probesA, 2);
+
+  // 2. Refreshing/invalidating convoA while convoB is in-flight must NOT cancel convoB's cache write
+  const pB = queryHostSideQuestions(convoB, { cdpClient: mockCdp, useCache: true, cacheVersion: 'b1' });
+  await new Promise(setImmediate);
+  invalidateSideQuestionsCache(convoA);
+  deferredByKey.get('B:1')({ ok: true, conversationId: convoB, items: [{ cascadeId: 'sq-b1' }] });
+  await pB;
+
+  let hitB = false;
+  const cachedB = await queryHostSideQuestions(convoB, {
+    cdpClient: mockCdp,
+    useCache: true,
+    cacheVersion: 'b1',
+    onCacheHit: () => {
+      hitB = true;
+    },
+  });
+  assert.equal(hitB, true, 'invalidating convoA must not abort convoB in-flight cache write');
+  assert.deepEqual(cachedB.items.map((x) => x.cascadeId), ['sq-b1']);
+  assert.equal(probesB, 1);
+});
+
+test('deleted /btw stays suppressed after initial open-tab deletion race and across transient GetAllCascadeTrajectories 503 failures', async (t) => {
+  const { invalidateSideQuestionsCache, queryHostSideQuestions } = await import('../sidecars/studio/server/cdp-bridge.mjs');
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-sq-race-503-')));
+  t.after(() => {
+    invalidateSideQuestionsCache('');
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 16, 10, 40, 0) });
+
+  const parentId = 'parent-open-race-1';
+  const sqOpenDeleted = 'sq-open-race-1111';
+  let persistedIds = [sqOpenDeleted];
+  let persistedTitles = { [sqOpenDeleted]: 'Open Tab Deleted' };
+  let failSummaries = false;
+  let hostCdpItems = [
+    { cascadeId: sqOpenDeleted, tabId: `side_question__${sqOpenDeleted}`, question: 'Open Tab Deleted', minimized: false, isOpenTab: true, isRunning: false, index: 0 },
+  ];
+
+  const mockCdp = {
+    readActivePorts: () => [6772],
+    listPages: async () => [{ webSocketDebuggerUrl: 'ws://127.0.0.1:6772/devtools/page/1', url: `http://127.0.0.1/c/${parentId}` }],
+    isAntigravityPageTarget: () => true,
+    CdpSession: {
+      connect: async () => ({
+        evaluate: async () => ({ ok: true, conversationId: parentId, items: hostCdpItems.map((x) => ({ ...x })) }),
+        close() {},
+      }),
+    },
+  };
+
+  const fetchFn = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(init.body) : {};
+    if (u.includes('GetAllCascadeTrajectories')) {
+      if (failSummaries) return { ok: false, status: 503, json: async () => ({}) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          trajectorySummaries: {
+            [parentId]: {
+              summary: 'Main Chat',
+              status: 'CASCADE_RUN_STATUS_IDLE',
+              stepCount: 12,
+              annotations: {
+                title: 'Main Chat',
+                sideQuestionCascadeIds: [...persistedIds],
+                sideQuestionTitles: { ...persistedTitles },
+              },
+            },
+          },
+        }),
+      };
+    }
+    if (u.includes('ListConversations')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          conversations: body.parentConversationId
+            ? []
+            : [{ id: parentId, annotations: { title: 'Main Chat' }, state: { runState: 'RUN_STATE_IDLE' } }],
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const callLive = (opts = {}) =>
+    studioMain.getLiveTasksApi({
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9460', ANTIGRAVITY_CSRF_TOKEN: 'sq-race-503-tok' },
+      fetchFn,
+      dataDir: tmpDir,
+      conversationId: parentId,
+      allowCdpFallback: true,
+      querySideQuestionsFn: (id, qOpts) => queryHostSideQuestions(id, { ...qOpts, cdpClient: mockCdp, useCache: true }),
+      ...opts,
+    });
+
+  // Baseline: open persisted side question
+  const r0 = await callLive({ fresh: true });
+  assert.deepEqual(r0.sideQuestions.map((q) => q.cascadeId), [sqOpenDeleted]);
+
+  // Poll 1 after delete: summary already dropped sqOpenDeleted while parallel CDP still momentarily reports isOpenTab: true
+  persistedIds = [];
+  persistedTitles = {};
+  const r1 = await callLive({ fresh: true });
+  assert.deepEqual(r1.sideQuestions.map((q) => q.cascadeId), [sqOpenDeleted], 'genuinely open tab remains displayed on parallel race poll');
+
+  // Polls 2 & 3: CDP converges to closed history (index: 0) -> deletion record must NOT have been wiped on poll 1!
+  hostCdpItems = [
+    { cascadeId: sqOpenDeleted, tabId: `side_question__${sqOpenDeleted}`, question: 'Open Tab Deleted', minimized: true, isOpenTab: false, isRunning: false, index: 0 },
+  ];
+  const r2 = await callLive({ fresh: true });
+  assert.deepEqual(r2.sideQuestions, [], 'poll 2: deleted item stays suppressed once CDP converges to closed history');
+  const r3 = await callLive({ fresh: true });
+  assert.deepEqual(r3.sideQuestions, [], 'poll 3: deleted item stays suppressed across subsequent fresh refreshes');
+
+  // Transient GetAllCascadeTrajectories HTTP 503 must NOT drop already-confirmed deletedSideQuestionIds
+  failSummaries = true;
+  const r4 = await callLive({ fresh: true });
+  assert.deepEqual(r4.sideQuestions, [], 'transient GetAllCascadeTrajectories 503 must keep previously confirmed deletion suppressed');
+
+  // Recovery after 503 still suppresses lingering history, and clears once host CDP drops it completely
+  failSummaries = false;
+  const r5 = await callLive({ fresh: true });
+  assert.deepEqual(r5.sideQuestions, [], 'after 503 recovery, lingering closed history stays suppressed');
+
+  hostCdpItems = [];
+  const r6 = await callLive({ fresh: true });
+  assert.deepEqual(r6.sideQuestions, []);
 });

@@ -32,6 +32,7 @@
 
     let lastHostThemeBg = '';
     let lastHostThemeHint = '';
+    let lastBridgedHostThemeHint = '';
 
     let cachedHostScheme = document.documentElement.getAttribute?.('data-initial-host-theme') || '';
 
@@ -78,11 +79,51 @@
       return palette === 'claude' || palette === 'obsidian';
     }
 
+    function resolveFollowedHostScheme(overrideBg) {
+      if (lastBridgedHostThemeHint === 'light' || lastBridgedHostThemeHint === 'dark') {
+        return { scheme: lastBridgedHostThemeHint, observed: true };
+      }
+      if (lastHostThemeHint === 'light' || lastHostThemeHint === 'dark') {
+        return { scheme: lastHostThemeHint, observed: true };
+      }
+      const injectedBg = readInjectedBackgroundVar();
+      for (const cand of [overrideBg, injectedBg, lastHostThemeBg]) {
+        const lum = parseColorLuminance(cand);
+        if (lum !== null) {
+          return { scheme: lum < 140 ? 'dark' : 'light', observed: true };
+        }
+      }
+      const bCls = document.body?.className || '';
+      const hCls = document.documentElement?.className || '';
+      if (/\btheme-light\b|\blight-theme\b/i.test(bCls + ' ' + hCls)) return { scheme: 'light', observed: true };
+      if (/\btheme-dark\b|\bdark-theme\b/i.test(bCls + ' ' + hCls)) return { scheme: 'dark', observed: true };
+      if (cachedHostScheme === 'light' || cachedHostScheme === 'dark') {
+        return { scheme: cachedHostScheme, observed: false };
+      }
+      if (typeof window.matchMedia === 'function') {
+        return {
+          scheme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+          observed: false,
+        };
+      }
+      return { scheme: 'dark', observed: false };
+    }
+
     function syncHostThemeAttr(overrideBg) {
       if (typeof overrideBg === 'string' && overrideBg.trim()) {
         lastHostThemeBg = overrideBg.trim();
       }
-      const palette = currentConfig?.palette || document.documentElement.getAttribute?.('data-initial-palette') || '';
+      let palette = currentConfig?.palette || document.documentElement.getAttribute?.('data-initial-palette') || '';
+      const follow = currentConfig?.palette
+        ? currentConfig.paletteFollowSystem === true
+        : document.documentElement.getAttribute?.('data-initial-follow-system') === '1';
+      if (follow && palette !== 'host') {
+        const resolved = resolveFollowedHostScheme(overrideBg);
+        if (resolved.observed) applyObservedHostScheme(resolved.scheme);
+        palette = palette.replace(/-dark$/, '') + (resolved.scheme === 'dark' ? '-dark' : '');
+      } else if (palette && palette !== 'host') {
+        lastBridgedHostThemeHint = '';
+      }
       try {
         if (isExplicitDarkPalette(palette)) {
           document.documentElement.setAttribute('data-palette', palette);
