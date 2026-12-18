@@ -127,13 +127,124 @@ const ID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const MARKER = new RegExp('^(?:internal-|auto-[0-9a-f]{32}-)' + ID + '$', 'i');
 const LOCK_FILE_RE = new RegExp('^([0-9a-f]{32}-' + ID + ')-(\\d+)$', 'i');
 const RELAY = new RegExp('^\\.notify-(?:stop-' + ID + '|deliver-\\d+-\\d+-[a-z0-9]+)\\.json$', 'i');
+const QUEUE_TTL_MS = 5 * 60_000;
+const QUEUE_BATCH_SIZE = 4;
+const QUEUE_SLOTS = Array.from({ length: 32 }, (_, i) => i + '.json');
+const QUEUE_TEMP = new RegExp('^' + ID + '\\.(?:tmp|running)$', 'i');
+const queueDir = dir => path.join(workDir(dir), 'pending');
+const hasLsEnv = env => env.ANTIGRAVITY_LS_ADDRESS?.trim() && env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+
+function validEvent(event, now = Date.now()) {
+  return core.validId(event?.conversationId) && ['turn1', 'turn2'].includes(event.autoMode) &&
+    Number.isSafeInteger(event.stopTime) && event.stopTime <= now && event.stopTime > now - QUEUE_TTL_MS &&
+    Object.keys(event).length === 3;
+}
+
+// Only the detached Stop worker publishes. Link a complete file into a free
+// slot so simultaneous workers cannot overwrite one another or exceed the cap.
+function enqueueRename(dataDir, event) {
+  const dir = queueDir(dataDir);
+  for (const folder of [dataDir, workDir(dataDir), dir]) {
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    if (!fs.lstatSync(folder).isDirectory()) throw new Error('Invalid queue directory');
+  }
+  const tmp = path.join(dir, randomUUID() + '.tmp');
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(event), { mode: 0o600, flag: 'wx' });
+    for (const name of QUEUE_SLOTS) {
+      try {
+        fs.linkSync(tmp, path.join(dir, name));
+        return true;
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+      }
+    }
+    return false;
+  } finally { discard(tmp); }
+}
+
+export async function runAutoRename({ conversationId, autoMode, stopTime }, {
+  env = process.env, dataDir = core.resolveDataDir(env), ...options
+} = {}) {
+  if (!core.validId(conversationId) || !['turn1', 'turn2'].includes(autoMode)) return;
+  let reason;
+  if (!hasLsEnv(env)) {
+    const event = { conversationId, autoMode, stopTime };
+    if (!validEvent(event) || core.isInternalConversation(dataDir, conversationId)) return;
+    try {
+      if (enqueueRename(dataDir, event)) return;
+      reason = 'queue_full';
+    } catch { reason = 'queue_unavailable'; }
+  } else {
+    const result = await renameConversation({ conversationId }, { ...options, env, dataDir, autoMode, stopTime });
+    reason = result.cleanupFailed ? 'cleanup_failed' : result.dedupeFailed ? 'dedupe_failed' : result.reason;
+  }
+  // Store only a diagnostic code, never conversation text or credentials.
+  if (['queue_full', 'queue_unavailable', 'cleanup_failed', 'dedupe_failed', 'no_ls_env', 'host_unavailable',
+    'timeout', 'unverified_temp', 'generation_failed'].includes(reason)) {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dataDir, 'smart-rename-last-error.json'),
+      JSON.stringify({ reason, time: Date.now() }), { mode: 0o600 });
+  }
+}
+
+async function readQueuedRename(file) {
+  const stat = await fs.promises.lstat(file);
+  if (!stat.isFile() || stat.size > 256 || stat.mtimeMs <= Date.now() - QUEUE_TTL_MS) return;
+  const handle = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    // A publisher may still be unlinking its temporary name.
+    if (stat.nlink > 1) await delay(50);
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.nlink !== 1 || opened.ino !== stat.ino || opened.dev !== stat.dev) return;
+    const buffer = Buffer.alloc(257);
+    const { bytesRead } = await handle.read(buffer);
+    if (bytesRead > 256) return;
+    return JSON.parse(buffer.toString('utf8', 0, bytesRead));
+  } finally { await handle.close(); }
+}
+
+const draining = new Set();
+export async function drainQueuedRenames({
+  env = process.env, dataDir = core.resolveDataDir(env), ready = () => true, ...options
+} = {}) {
+  if (!hasLsEnv(env) || draining.has(dataDir) || !ready()) return;
+  draining.add(dataDir);
+  try {
+    const dir = queueDir(dataDir);
+    for (const folder of [dataDir, workDir(dataDir), dir]) {
+      if (!(await fs.promises.lstat(folder)).isDirectory()) return;
+    }
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    let count = 0;
+    for (const entry of entries) {
+      if (!entry.isFile() || !QUEUE_SLOTS.includes(entry.name)) continue;
+      if (!ready() || count++ >= QUEUE_BATCH_SIZE) break;
+      // An atomic claim allows only one Sidecar to handle this Stop.
+      const file = path.join(dir, randomUUID() + '.running');
+      try { await fs.promises.rename(path.join(dir, entry.name), file); }
+      catch { continue; }
+      try {
+        const event = await readQueuedRename(file);
+        if (!validEvent(event) || core.isInternalConversation(dataDir, event.conversationId)) continue;
+        await runAutoRename(event, { ...options, env, dataDir });
+      } catch { /* Malformed entries cannot block later Stops. */ }
+      finally { await fs.promises.unlink(file).catch(() => {}); }
+    }
+  } catch { /* The queue is absent until the first Stop without LS credentials. */ }
+  finally { draining.delete(dataDir); }
+}
 
 // Limit metadata work even on long-lived installs. Rotate the sample across sweeps.
 export function pruneRenameFiles(dataDir, now = Date.now()) {
   for (const [dir, pattern, ttl] of [[dataDir, RELAY, 3600_000], [workDir(dataDir), MARKER, 30 * DAY],
-    [intentDir(dataDir), CREATE_INTENT_RE, DAY]]) {
+    [intentDir(dataDir), CREATE_INTENT_RE, DAY], [queueDir(dataDir), QUEUE_TEMP, QUEUE_TTL_MS]]) {
     let names;
-    try { names = fs.readdirSync(dir).filter(name => pattern.test(name)); } catch { continue; }
+    try {
+      const queue = dir === queueDir(dataDir);
+      if (queue && ![dataDir, workDir(dataDir), dir].every(folder => fs.lstatSync(folder).isDirectory())) continue;
+      names = fs.readdirSync(dir).filter(name => pattern.test(name) || (queue && QUEUE_SLOTS.includes(name)));
+    } catch { continue; }
     const offset = Math.floor(Math.random() * names.length);
     for (let i = 0; i < Math.min(names.length, 64); i++) {
       const file = path.join(dir, names[(offset + i) % names.length]);

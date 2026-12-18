@@ -501,11 +501,11 @@
     // ── Smart Conversation Rename ────────────────────────────────────────────
     smartRenameMenuLabel: ['AI 重命名', 'AI 重新命名', 'AI 改名', 'AI Rename', 'AI で名前を変更'],
     smartRenameRunning: [
-      '正在用 Hydrogen 生成标题…',
-      '正在用 Hydrogen 生成標題…',
-      '正喺度用 Hydrogen 生成標題…',
-      'Generating title with Hydrogen…',
-      'Hydrogen でタイトルを生成中…',
+      '正在用轻量模型生成标题…',
+      '正在用輕量模型產生標題…',
+      '正喺度用輕量模型生成標題…',
+      'Generating a title with a lightweight model…',
+      '軽量モデルでタイトルを生成中…',
     ],
     smartRenameDone: ['已重命名为：', '已重新命名為：', '已改名做：', 'Renamed to: ', '名前を変更しました: '],
     smartRenameOpen: ['请打开 Studio 面板后重试', '請開啟 Studio 面板後重試', '請打開 Studio 面板再試', 'Open Studio and try again', 'Studio を開いて再試行してください'],

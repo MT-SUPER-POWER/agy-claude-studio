@@ -36,15 +36,19 @@ The **Main conversations only** push setting (`suppressChildNotifications` in `n
 
 Use **Settings → Efficiency → Show AI Rename in chat menus** to configure the manual menu and auto-rename timing independently. Automatic runs only apply to main conversations without a custom title, after the selected substantive turn completes successfully.
 
+如果 Stop Hook 缺少宿主连接信息，请在 5 分钟内打开 Studio 面板，让后台处理待办事件。超时后该次自动整理会跳过。
+
+If the Stop hook lacks host connection details, open Studio within 5 minutes so the Sidecar can process the pending request. Expired requests are skipped.
+
 | `smart-rename.json` 字段 / Field | 可选值 / Values | 默认值 / Default |
 | --- | --- | --- |
 | `autoMode` | `'off'`（关闭 / Disabled）, `'turn1'`, `'turn2'` | `'off'` |
 | `promptPreset` | `'verb'`（动宾 / Verb-object）, `'topic'`, `'concise_en'`, `'custom'` | `'verb'` |
 | `customPrompt` | 自定义标题要求，最多 1200 个字符 / Custom title instructions, up to 1,200 characters | `''` |
 
-每次生成会把精简对话摘要与标题要求交给宿主的 Hydrogen（`flash_lite`）临时会话，结果检查通过后写入源对话标题。临时会话使用宿主的工具权限。
+每次生成会把精简对话摘要与标题要求交给宿主的轻量模型（`flash_lite`）临时会话，结果检查通过后写入源对话标题。临时会话使用宿主的工具权限。
 
-Each run sends a short conversation digest and title instructions to Hydrogen (`flash_lite`) in a temporary host conversation. The title is applied after the result passes validation. The temporary conversation uses the host's tool permissions.
+Each run sends a short conversation digest and title instructions to the lightweight model (`flash_lite`) in a temporary host conversation. The title is applied after the result passes validation. The temporary conversation uses the host's tool permissions.
 
 ---
 

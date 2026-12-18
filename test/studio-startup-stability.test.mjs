@@ -111,6 +111,8 @@ test('real sidecar startup releases install cwd and keeps assets, LS, CDP & WebS
   const { stdout } = await run(process.execPath, ['--input-type=module', '-e', `
     import assert from 'node:assert/strict';
     import fs from 'node:fs';
+    import { randomUUID } from 'node:crypto';
+    import { setTimeout as delay } from 'node:timers/promises';
     const before = [process.cwd(), process.env.NO_PROXY, process.env.no_proxy];
     const main = await import(${asImport('sidecars/studio/main.mjs')});
     assert.deepEqual([process.cwd(), process.env.NO_PROXY, process.env.no_proxy], before);
@@ -123,17 +125,30 @@ test('real sidecar startup releases install cwd and keeps assets, LS, CDP & WebS
     (await cdp.CdpSession.connect('ws://127.0.0.1:${port}/devtools')).close();
     const { callLanguageServer } = await import(${asImport('sidecars/studio/server/host-services.mjs')});
     assert.deepEqual(await callLanguageServer('Test', {}), { ok: true, data: {} });
+    // Publish after startup. The live timer must pick up the Stop using the
+    // Sidecar's transport. This fixture returns an empty conversation record.
+    const { default: core } = await import(${asImport('src/smart-rename-core.js')});
+    const { runAutoRename } = await import(${asImport('sidecars/studio/server/smart-rename.mjs')});
+    const dataDir = process.env.AGY_CLAUDE_STUDIO_NOTIFY_DATA_DIR;
+    assert.ok(core.saveConfig(dataDir, 'turn1').ok);
+    await runAutoRename({ conversationId: randomUUID(), autoMode: 'turn1', stopTime: Date.now() }, { env: {}, dataDir });
+    const error = dataDir + '/smart-rename-last-error.json';
+    const deadline = Date.now() + 6000;
+    while (!fs.existsSync(error) && Date.now() < deadline) await delay(25);
+    assert.equal(JSON.parse(fs.readFileSync(error)).reason, 'host_unavailable');
     console.log('direct');
   `], { cwd: studio, timeout: 15000, env: {
     ...process.env, NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, http_proxy: proxyUrl,
     HTTPS_PROXY: proxyUrl, https_proxy: proxyUrl, NO_PROXY: 'corp.invalid', no_proxy: 'corp.invalid',
     ANTIGRAVITY_SIDECAR_UI_TOKEN: 'fixture', AGY_CLAUDE_STUDIO_STATE_DIR: state,
+    AGY_CLAUDE_STUDIO_NOTIFY_DATA_DIR: state, AGY_CLAUDE_STUDIO_ANTIGRAVITY_CONFIG: path.join(tmp, 'host.json'),
     ANTIGRAVITY_CSRF_TOKEN: 'fixture', ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:' + port,
   } });
   assert.match(stdout, /direct/);
   assert.ok(direct.some(([route]) => route === '/json/list'));
   assert.ok(direct.some(([route]) => route === '/devtools'));
   assert.ok(direct.some(([route, csrf]) => route.endsWith('/Test') && csrf === 'fixture'));
+  assert.ok(direct.some(([route, csrf]) => route.endsWith('/GetConversation') && csrf === 'fixture'));
   assert.equal(proxyHits, 0);
 });
 
