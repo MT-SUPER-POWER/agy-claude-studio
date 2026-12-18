@@ -1106,10 +1106,15 @@
     const nextOfficialLocale =
       typeof runtime.detectOfficialHostLocale === 'function' ? runtime.detectOfficialHostLocale() : '';
     const currentYield = html?.getAttribute?.('data-ag-cs-i18n-yield') || '';
+    const lastTrackedOfficial =
+      typeof runtime.getLastOfficialHostLocale === 'function'
+        ? runtime.getLastOfficialHostLocale()
+        : currentYield;
     if (html && (
       html.getAttribute('data-ag-cs-host-theme') !== nextHostTheme ||
       html.getAttribute('data-ag-cs-palette') !== nextPalette ||
-      currentYield !== nextOfficialLocale
+      currentYield !== nextOfficialLocale ||
+      lastTrackedOfficial !== nextOfficialLocale
     )) {
       applyRootAttrs();
       return;

@@ -236,6 +236,13 @@
     let currentLang = normalize(base.language, 'zh-CN');
     let depth = base.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
     let lastOfficialHostLocale = '';
+    let officialLangObserver = null;
+
+    function detectOfficialLocale() {
+      return i18nCore && typeof i18nCore.detectOfficialHostLocale === 'function'
+        ? i18nCore.detectOfficialHostLocale(win)
+        : '';
+    }
 
     function applyConfig(nextBase, forceInitial = false) {
       if (domTranslator && typeof domTranslator.setExtraOptOut === 'function' && !forceInitial) {
@@ -252,10 +259,7 @@
 
       const nextLang = normalize(nextBase?.language, 'zh-CN');
       const nextDepth = nextBase?.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
-      const nextOfficialHostLocale =
-        i18nCore && typeof i18nCore.detectOfficialHostLocale === 'function'
-          ? i18nCore.detectOfficialHostLocale(win)
-          : '';
+      const nextOfficialHostLocale = detectOfficialLocale();
       const officialChanged = nextOfficialHostLocale !== lastOfficialHostLocale;
       const changed = forceInitial || nextLang !== currentLang || nextDepth !== depth || packChanged || officialChanged;
       currentLang = nextLang;
@@ -271,6 +275,26 @@
     }
 
     applyConfig(base, true);
+
+    const MO = typeof MutationObserver === 'function' ? MutationObserver : doc?.defaultView?.MutationObserver;
+    if (typeof MO === 'function' && doc?.documentElement) {
+      officialLangObserver = new MO(() => {
+        if (disposed) return;
+        const nextOfficial = detectOfficialLocale();
+        const currentYield = doc?.documentElement?.getAttribute?.('data-ag-cs-i18n-yield') || '';
+        if (nextOfficial !== lastOfficialHostLocale || nextOfficial !== currentYield) {
+          applyConfig(base);
+        }
+      });
+      try {
+        officialLangObserver.observe(doc.documentElement, {
+          attributes: true,
+          attributeFilter: ['lang'],
+        });
+      } catch {
+        officialLangObserver = null;
+      }
+    }
 
     const api = {
       version: VERSION,
@@ -302,6 +326,12 @@
       destroy() {
         if (disposed) return;
         disposed = true;
+        if (officialLangObserver) {
+          try {
+            officialLangObserver.disconnect();
+          } catch {}
+          officialLangObserver = null;
+        }
         if (domTranslator) {
           try {
             domTranslator.destroy();
@@ -310,6 +340,7 @@
         if (doc?.documentElement) {
           doc.documentElement.removeAttribute('data-ag-cs-lang');
           doc.documentElement.removeAttribute('data-ag-cs-cjk');
+          doc.documentElement.removeAttribute('data-ag-cs-i18n-yield');
         }
         if (win.__agCsI18n === domTranslator) {
           delete win.__agCsI18n;

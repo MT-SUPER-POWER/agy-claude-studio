@@ -723,9 +723,10 @@
     function revertDom() {
       stopObserver();
       for (const [n, r] of texts) {
-        if (n.nodeValue === r.t) n.nodeValue = r.o;
+        if (n.isConnected !== false && n.nodeValue === r.t) n.nodeValue = r.o;
       }
       for (const [el, recs] of attrs) {
+        if (el.isConnected === false) continue;
         for (const name in recs) {
           if (el.getAttribute(name) === recs[name].t) el.setAttribute(name, recs[name].o);
         }
@@ -780,16 +781,62 @@
       return detectOfficialHostLocale(win);
     }
 
+    function relinquishMutated(records) {
+      if (!Array.isArray(records) || !records.length) return;
+      for (let i = 0; i < records.length; i += 1) {
+        const r = records[i];
+        if (!r) continue;
+        if (r.type === 'characterData') {
+          if (r.target) texts.delete(r.target);
+        } else if (r.type === 'attributes') {
+          const recs = r.target ? attrs.get(r.target) : null;
+          if (recs && r.attributeName && hasOwn.call(recs, r.attributeName)) {
+            delete recs[r.attributeName];
+            if (Object.keys(recs).length === 0) attrs.delete(r.target);
+          }
+        }
+      }
+    }
+
+    function drainOfficialMutations() {
+      if (!observer || typeof observer.takeRecords !== 'function') return;
+      try {
+        relinquishMutated(observer.takeRecords());
+      } catch {}
+    }
+
+    function enterOfficialYield(officialLocale, targetDoc, depth = activeDepth) {
+      drainOfficialMutations();
+      if (bundle || observer || texts.size > 0 || attrs.size > 0) {
+        revertDom();
+        clearBundleState();
+      }
+      // Invalidate prior html[lang] baseline so exiting official yield recaptures the fresh host lang.
+      htmlLangCaptured = false;
+      origHtmlLang = null;
+      activeLang = 'en';
+      activeDepth = depth;
+      yieldedOfficialLocale = officialLocale;
+      const html = targetDoc?.documentElement;
+      if (html && html.getAttribute('data-ag-cs-i18n-yield') !== officialLocale) {
+        html.setAttribute('data-ag-cs-i18n-yield', officialLocale);
+      }
+    }
+
     function revert(doc = activeDoc) {
+      const targetDoc = doc || activeDoc;
+      const officialLocale = resolveHostOfficialLocale(targetDoc);
+      if (officialLocale) drainOfficialMutations();
       revertDom();
       clearBundleState();
-      const officialLocale = resolveHostOfficialLocale(doc);
       if (officialLocale) {
-        doc?.documentElement?.removeAttribute?.('data-ag-cs-cjk');
+        targetDoc?.documentElement?.removeAttribute?.('data-ag-cs-cjk');
+        htmlLangCaptured = false;
+        origHtmlLang = null;
       } else {
-        restoreHtmlLang(doc);
+        restoreHtmlLang(targetDoc);
       }
-      doc?.documentElement?.removeAttribute?.('data-ag-cs-i18n-yield');
+      targetDoc?.documentElement?.removeAttribute?.('data-ag-cs-i18n-yield');
       yieldedOfficialLocale = '';
       activeLang = 'en';
     }
@@ -803,16 +850,7 @@
       const officialLocale = resolveHostOfficialLocale(targetDoc);
 
       if (officialLocale) {
-        if (bundle || observer || texts.size > 0 || attrs.size > 0) {
-          revertDom();
-          clearBundleState();
-        }
-        activeLang = 'en';
-        activeDepth = depth;
-        yieldedOfficialLocale = officialLocale;
-        if (html && html.getAttribute('data-ag-cs-i18n-yield') !== officialLocale) {
-          html.setAttribute('data-ag-cs-i18n-yield', officialLocale);
-        }
+        enterOfficialYield(officialLocale, targetDoc, depth);
         return 'en';
       }
 
@@ -869,9 +907,16 @@
       const MO = typeof MutationObserver === 'function' ? MutationObserver : targetDoc.defaultView?.MutationObserver;
       if (typeof MO === 'function') {
         observer = new MO((records) => {
+          const liveOfficialLocale = resolveHostOfficialLocale(targetDoc);
+          if (liveOfficialLocale) {
+            relinquishMutated(records);
+            enterOfficialYield(liveOfficialLocale, targetDoc);
+            return;
+          }
           const added = new Set();
           for (let i = 0; i < records.length; i += 1) {
             const r = records[i];
+            if (r.type === 'attributes' && r.attributeName === 'lang') continue;
             const tgt = r.target && r.target.nodeType === 1 ? r.target : r.target?.parentElement;
             if (tgt && closestSel(tgt, optOutSel)) continue;
             if (r.type === 'characterData') {
@@ -908,7 +953,7 @@
           childList: true,
           characterData: true,
           attributes: true,
-          attributeFilter: ATTRS,
+          attributeFilter: [...ATTRS, 'lang'],
         });
       }
 

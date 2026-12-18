@@ -632,5 +632,9 @@
       color: var(--brand-accent);
       opacity: 0.85;
     }
+    .i18n-official-note > span:last-child {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
 
     .depth-control { grid-template-columns: repeat(2, minmax(0, 1fr)); }

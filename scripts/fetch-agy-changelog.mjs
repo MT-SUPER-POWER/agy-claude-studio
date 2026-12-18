@@ -122,32 +122,50 @@ const CATEGORY_HEADING_RE = /^(?:Improvements|Fixes|Features|Changes|Security|Pe
 const PARSED_ZH_CAT_RE = /^【(新功能|改进|修复|性能|安全|变更)(?:\s*\((\d+)\))?】\s*(.*)$/;
 const STANDALONE_EN_CAT_RE = /^(Improvements|Fixes|Features|Changes|Security|Performance)(?:\s*\((\d+)\))?:?$/i;
 
+const MAX_RELEASE_BULLETS = 1000;
+
 function isHtmlDocument(raw) {
   const s = String(raw || '').trimStart();
   if (/^<(?:!doctype|html|head|body)\b/i.test(s)) return true;
-  return /<(?:article|section|div|details)\b/i.test(s) && !/^##\s+Antigravity App\s*$/m.test(s);
+  return /<(?:article|section|div|details)\b/i.test(s) && !/^#{1,3}\s+Antigravity App\s*$/m.test(s);
 }
 
 function parseLatestReleases(text, limit = 5) {
-  const source = String(text || '');
-  const mdMatch = source.match(/^##\s+Antigravity App\s*$/m);
+  const source = String(text || '').replace(/\r\n?/g, '\n');
+  const mdMatch = source.match(/^#{1,3}\s+Antigravity App\s*$/m);
   const start = mdMatch && typeof mdMatch.index === 'number' ? mdMatch.index : source.indexOf('Antigravity App\nv');
   if (start < 0) return [];
-  const slice = source.slice(start, start + 120000);
-  const lines = slice.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const slice = source.slice(start, start + 240000);
+  const rawLines = slice.split('\n');
   const releases = [];
   let current = null;
   let seenCategory = false;
-  for (let i = 1; i < lines.length; i += 1) {
-    const rawLine = lines[i];
-    if (/^(?:##\s+)?(?:Antigravity (?:CLI|IDE|SDK)|IDE Extensions)\b/.test(rawLine)) break;
-    if (/^---+$/.test(rawLine)) continue;
+  let inBullet = false;
+
+  const finalizeCurrent = () => {
+    if (!current) return false;
+    releases.push(current);
+    current = null;
+    seenCategory = false;
+    inBullet = false;
+    return releases.length >= limit;
+  };
+
+  for (let i = 1; i < rawLines.length; i += 1) {
+    const origLine = rawLines[i];
+    const rawLine = origLine.trim();
+    if (!rawLine) continue;
+    if (/^(?:#{1,3}\s+)?(?:Antigravity (?:CLI|IDE|SDK)|IDE Extensions)\b/.test(rawLine)) break;
+    if (/^---+$/.test(rawLine)) {
+      if (finalizeCurrent()) break;
+      continue;
+    }
     const verMatch = rawLine.match(/^(?:#{1,6}\s+)?(?:\[(v\d+\.\d+\.\d+)\]\([^)]*\)|(v\d+\.\d+\.\d+))$/);
     if (verMatch) {
-      if (current) releases.push(current);
-      if (releases.length >= limit) break;
+      if (finalizeCurrent()) break;
       current = { version: verMatch[1] || verMatch[2], date: '', headline: '', bullets: [] };
       seenCategory = false;
+      inBullet = false;
       continue;
     }
     if (!current) continue;
@@ -156,15 +174,31 @@ function parseLatestReleases(text, limit = 5) {
       current.date = rawLine;
       continue;
     }
+
+    const isIndented = /^(?: {2,}|\t)/.test(origLine);
+    const isBulletLine = /^[*+-]\s+/.test(rawLine);
+
+    if (isIndented && inBullet && current.bullets.length > 0) {
+      const prevIdx = current.bullets.length - 1;
+      const contText = isBulletLine ? rawLine.replace(/^[*+-]\s+/, '').trim() : rawLine;
+      if (contText) {
+        current.bullets[prevIdx] = isBulletLine
+          ? `${current.bullets[prevIdx]} · ${contText}`
+          : `${current.bullets[prevIdx]} ${contText}`;
+      }
+      continue;
+    }
+
     const line = rawLine
       .replace(/^#{1,6}\s+/, '')
-      .replace(/^\*\*((?:Improvements|Fixes|Features|Changes|Security|Performance)(?:\s*\(\d+\))?):?\*\*$/i, '$1')
+      .replace(/^\*\*((?:Improvements|Fixes|Features|Changes|Security|Performance)(?:\s*\(\d+\))?):?\*\*:?$/i, '$1')
       .replace(/^[*+-]\s+/, '')
       .trim();
     if (!line) continue;
     if (CATEGORY_HEADING_RE.test(line)) {
       seenCategory = true;
-      if (current.bullets.length < 120) {
+      inBullet = false;
+      if (current.bullets.length < MAX_RELEASE_BULLETS) {
         current.bullets.push(cleanBulletLine(line));
       }
       continue;
@@ -173,8 +207,9 @@ function parseLatestReleases(text, limit = 5) {
       current.headline = line;
       continue;
     }
-    if (current.bullets.length < 120) {
+    if (current.bullets.length < MAX_RELEASE_BULLETS) {
       current.bullets.push(cleanBulletLine(line));
+      inBullet = isBulletLine;
     }
   }
   if (current && releases.length < limit) releases.push(current);
