@@ -392,7 +392,14 @@
   let lastAppliedLang = '';
   let lastAppliedI18nPackKey = 'none';
   let lastTranslationDepth = 'full';
+  let lastOfficialHostLocale = '';
   let lastHudPolishAttr = '';
+
+  function detectOfficialHostLocale() {
+    return i18nCore && typeof i18nCore.detectOfficialHostLocale === 'function'
+      ? i18nCore.detectOfficialHostLocale(typeof window !== 'undefined' ? window : globalThis)
+      : '';
+  }
 
   function computeI18nPackKey(pack, hash) {
     if (!pack) return 'none';
@@ -866,8 +873,11 @@
       refreshOpenContextPopover();
     }
     lastHudPolishAttr = nextHudPolishAttr;
+    const officialHostLocale = detectOfficialHostLocale();
     setHtmlAttr('data-ag-cs-lang', lang);
-    const isCjk = i18nCore && typeof i18nCore.isCjkLanguage === 'function' ? i18nCore.isCjkLanguage(lang) : isZh();
+    const isCjk =
+      (i18nCore && typeof i18nCore.isCjkLanguage === 'function' ? i18nCore.isCjkLanguage(lang) : isZh()) ||
+      /^(?:zh|ja|ko|yue)(?:[-_]|$)/i.test(officialHostLocale);
     if (isCjk) setHtmlAttr('data-ag-cs-cjk', '1');
     else removeHtmlAttr('data-ag-cs-cjk');
 
@@ -890,20 +900,26 @@
     const nextPackKey = computeI18nPackKey(nextPackOverride, nextPackHash);
     const prevLang = lastAppliedLang;
     const prevPackKey = lastAppliedI18nPackKey;
+    const prevOfficialHostLocale = lastOfficialHostLocale;
+    const translatorOfficialLocale = domTranslator?.officialHostLocale || '';
     const packChanged = nextPackKey !== prevPackKey;
+    const officialChanged =
+      officialHostLocale !== prevOfficialHostLocale ||
+      (Boolean(domTranslator) && officialHostLocale !== translatorOfficialLocale);
     activeI18nPackOverride = nextPackOverride;
     const depth = runtime.cfg.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
-    if (lang !== prevLang || packChanged || depth !== lastTranslationDepth) {
+    if (lang !== prevLang || packChanged || depth !== lastTranslationDepth || officialChanged) {
       lastTranslationDepth = depth;
       lastAppliedLang = lang;
       lastAppliedI18nPackKey = nextPackKey;
+      lastOfficialHostLocale = officialHostLocale;
       if (typeof window !== 'undefined' && window.__agI18n && typeof window.__agI18n.revert === 'function') {
         try {
           window.__agI18n.revert();
         } catch {}
       }
       if (domTranslator && typeof domTranslator.setLanguage === 'function') {
-        domTranslator.setLanguage(lang, document, packChanged, depth);
+        domTranslator.setLanguage(lang, document, packChanged || officialChanged, depth);
       }
       if (prevLang !== '') {
         refreshOpenUiForLanguage();
@@ -933,7 +949,8 @@
     domTranslator, STORAGE_USAGE_CACHE_KEY, rememberOrchestratorPlanner,
     readOrchestratorPrefHint, syncOrRestoreOrchestratorPlanner, rememberStandardModel,
     clockCleanups, setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame,
-    cancelAnimationFrame, snapshotWaiters, saveSetting, getLang, uiText, fmtBucketReset,
+    cancelAnimationFrame, snapshotWaiters, saveSetting, getLang, detectOfficialHostLocale,
+    getLastOfficialHostLocale: () => lastOfficialHostLocale, uiText, fmtBucketReset,
     detectHostTheme, isDarkTheme, cleanupLegacyAuroraArtifacts, effortCutCache,
     invalidateEffortCutCache, cancelPendingEffortBadgeRaf, isEffortSliderEnabled,
     syncWindowsTitleBarOverlay, onWindowFocusTitleBar, applyRootAttrs, syncSystemPaletteListener,
