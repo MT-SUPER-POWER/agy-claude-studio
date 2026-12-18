@@ -361,7 +361,47 @@
     let activeLang = 'en';
     let activeDepth = 'full';
     let yieldedOfficialLocale = '';
+    let ownTextWrites = new WeakMap();
+    let ownAttrWrites = new WeakMap();
     let bundle = null;
+
+    function recordOwnTextWrite(node) {
+      if (!observer || !node) return;
+      ownTextWrites.set(node, (ownTextWrites.get(node) || 0) + 1);
+    }
+
+    function consumeOwnTextWrite(node) {
+      if (!node) return false;
+      const n = ownTextWrites.get(node) || 0;
+      if (n <= 0) return false;
+      if (n === 1) ownTextWrites.delete(node);
+      else ownTextWrites.set(node, n - 1);
+      return true;
+    }
+
+    function recordOwnAttrWrite(el, name) {
+      if (!observer || !el || !name) return;
+      let map = ownAttrWrites.get(el);
+      if (!map) {
+        map = Object.create(null);
+        ownAttrWrites.set(el, map);
+      }
+      map[name] = (map[name] || 0) + 1;
+    }
+
+    function consumeOwnAttrWrite(el, name) {
+      if (!el || !name) return false;
+      const map = ownAttrWrites.get(el);
+      const n = map ? map[name] || 0 : 0;
+      if (n <= 0) return false;
+      if (n === 1) {
+        delete map[name];
+        if (Object.keys(map).length === 0) ownAttrWrites.delete(el);
+      } else {
+        map[name] = n - 1;
+      }
+      return true;
+    }
     let ciDict = null;
     let timeIndex = null;
     let zone2Index = null;
@@ -599,6 +639,7 @@
       }
       const next = cur.replace(trimmed, () => out);
       texts.set(node, { o: cur, t: next });
+      recordOwnTextWrite(node);
       node.nodeValue = next;
     }
 
@@ -628,6 +669,7 @@
         const next = i === 0 ? nextFirst : '';
         if (val === next) continue;
         texts.set(node, { o: val, t: next });
+        recordOwnTextWrite(node);
         node.nodeValue = next;
       }
       return true;
@@ -653,6 +695,7 @@
         }
         const next = cur.replace(trimmed, () => out);
         (recs || attrs.set(el, {}).get(el))[name] = { o: cur, t: next };
+        recordOwnAttrWrite(el, name);
         el.setAttribute(name, next);
       }
     }
@@ -733,6 +776,8 @@
       }
       texts.clear();
       attrs.clear();
+      ownTextWrites = new WeakMap();
+      ownAttrWrites = new WeakMap();
     }
 
     function restoreHtmlLang(doc) {
@@ -787,8 +832,9 @@
         const r = records[i];
         if (!r) continue;
         if (r.type === 'characterData') {
-          if (r.target) texts.delete(r.target);
+          if (r.target && !consumeOwnTextWrite(r.target)) texts.delete(r.target);
         } else if (r.type === 'attributes') {
+          if (r.target && r.attributeName && consumeOwnAttrWrite(r.target, r.attributeName)) continue;
           const recs = r.target ? attrs.get(r.target) : null;
           if (recs && r.attributeName && hasOwn.call(recs, r.attributeName)) {
             delete recs[r.attributeName];
@@ -904,6 +950,8 @@
         return norm;
       }
 
+      walk(targetDoc);
+
       const MO = typeof MutationObserver === 'function' ? MutationObserver : targetDoc.defaultView?.MutationObserver;
       if (typeof MO === 'function') {
         observer = new MO((records) => {
@@ -917,6 +965,8 @@
           for (let i = 0; i < records.length; i += 1) {
             const r = records[i];
             if (r.type === 'attributes' && r.attributeName === 'lang') continue;
+            if (r.type === 'characterData' && r.target && consumeOwnTextWrite(r.target)) continue;
+            if (r.type === 'attributes' && r.target && r.attributeName && consumeOwnAttrWrite(r.target, r.attributeName)) continue;
             const tgt = r.target && r.target.nodeType === 1 ? r.target : r.target?.parentElement;
             if (tgt && closestSel(tgt, optOutSel)) continue;
             if (r.type === 'characterData') {
@@ -957,7 +1007,6 @@
         });
       }
 
-      walk(targetDoc);
       return norm;
     }
 

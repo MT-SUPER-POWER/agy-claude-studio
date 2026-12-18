@@ -1110,11 +1110,13 @@
       typeof runtime.getLastOfficialHostLocale === 'function'
         ? runtime.getLastOfficialHostLocale()
         : currentYield;
+    const translatorOfficial = runtime.domTranslator?.officialHostLocale || '';
     if (html && (
       html.getAttribute('data-ag-cs-host-theme') !== nextHostTheme ||
       html.getAttribute('data-ag-cs-palette') !== nextPalette ||
       currentYield !== nextOfficialLocale ||
-      lastTrackedOfficial !== nextOfficialLocale
+      lastTrackedOfficial !== nextOfficialLocale ||
+      (Boolean(runtime.domTranslator) && nextOfficialLocale !== translatorOfficial)
     )) {
       applyRootAttrs();
       return;

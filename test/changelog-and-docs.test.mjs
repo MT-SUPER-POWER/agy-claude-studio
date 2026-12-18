@@ -947,4 +947,21 @@ test('parseLatestReleases preserves >120 items per release, ends releases at ---
   const parsedCrlf = parseLatestReleases(crlfPlain, 2);
   assert.equal(parsedCrlf.length, 1);
   assert.equal(parsedCrlf[0].version, 'v2.42.0');
+
+  // 4. Uniformly indented sibling lists stay distinct items while deeper sub-bullets merge into parent (P2-R2)
+  const indentedListMd = [
+    '## Antigravity App',
+    '### v2.42.0',
+    'December 17, 2026',
+    '### Title',
+    '**Improvements:**',
+    '  - one',
+    '  - two',
+    '    - nested',
+    '  - three',
+  ].join('\n');
+  const parsedIndented = parseLatestReleases(indentedListMd, 2);
+  const sIndented = structureRelease(parsedIndented[0], { useTranslated: false });
+  assert.deepEqual(sIndented.counts, { improvements: 3 });
+  assert.deepEqual(sIndented.sections[0].items, ['one', 'two · nested', 'three']);
 });

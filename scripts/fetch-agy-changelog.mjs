@@ -141,6 +141,7 @@ function parseLatestReleases(text, limit = 5) {
   let current = null;
   let seenCategory = false;
   let inBullet = false;
+  let bulletIndent = null;
 
   const finalizeCurrent = () => {
     if (!current) return false;
@@ -148,6 +149,7 @@ function parseLatestReleases(text, limit = 5) {
     current = null;
     seenCategory = false;
     inBullet = false;
+    bulletIndent = null;
     return releases.length >= limit;
   };
 
@@ -166,6 +168,7 @@ function parseLatestReleases(text, limit = 5) {
       current = { version: verMatch[1] || verMatch[2], date: '', headline: '', bullets: [] };
       seenCategory = false;
       inBullet = false;
+      bulletIndent = null;
       continue;
     }
     if (!current) continue;
@@ -175,10 +178,10 @@ function parseLatestReleases(text, limit = 5) {
       continue;
     }
 
-    const isIndented = /^(?: {2,}|\t)/.test(origLine);
+    const indentLen = origLine.match(/^[\t ]*/)[0].replace(/\t/g, '  ').length;
     const isBulletLine = /^[*+-]\s+/.test(rawLine);
 
-    if (isIndented && inBullet && current.bullets.length > 0) {
+    if (inBullet && bulletIndent !== null && indentLen > bulletIndent && current.bullets.length > 0) {
       const prevIdx = current.bullets.length - 1;
       const contText = isBulletLine ? rawLine.replace(/^[*+-]\s+/, '').trim() : rawLine;
       if (contText) {
@@ -198,6 +201,7 @@ function parseLatestReleases(text, limit = 5) {
     if (CATEGORY_HEADING_RE.test(line)) {
       seenCategory = true;
       inBullet = false;
+      bulletIndent = null;
       if (current.bullets.length < MAX_RELEASE_BULLETS) {
         current.bullets.push(cleanBulletLine(line));
       }
@@ -209,7 +213,13 @@ function parseLatestReleases(text, limit = 5) {
     }
     if (current.bullets.length < MAX_RELEASE_BULLETS) {
       current.bullets.push(cleanBulletLine(line));
-      inBullet = isBulletLine;
+      if (isBulletLine) {
+        inBullet = true;
+        bulletIndent = indentLen;
+      } else {
+        inBullet = false;
+        bulletIndent = null;
+      }
     }
   }
   if (current && releases.length < limit) releases.push(current);

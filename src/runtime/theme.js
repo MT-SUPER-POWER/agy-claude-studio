@@ -901,8 +901,11 @@
     const prevLang = lastAppliedLang;
     const prevPackKey = lastAppliedI18nPackKey;
     const prevOfficialHostLocale = lastOfficialHostLocale;
+    const translatorOfficialLocale = domTranslator?.officialHostLocale || '';
     const packChanged = nextPackKey !== prevPackKey;
-    const officialChanged = officialHostLocale !== prevOfficialHostLocale;
+    const officialChanged =
+      officialHostLocale !== prevOfficialHostLocale ||
+      (Boolean(domTranslator) && officialHostLocale !== translatorOfficialLocale);
     activeI18nPackOverride = nextPackOverride;
     const depth = runtime.cfg.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
     if (lang !== prevLang || packChanged || depth !== lastTranslationDepth || officialChanged) {

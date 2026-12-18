@@ -260,7 +260,10 @@
       const nextLang = normalize(nextBase?.language, 'zh-CN');
       const nextDepth = nextBase?.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
       const nextOfficialHostLocale = detectOfficialLocale();
-      const officialChanged = nextOfficialHostLocale !== lastOfficialHostLocale;
+      const translatorOfficialLocale = domTranslator?.officialHostLocale || '';
+      const officialChanged =
+        nextOfficialHostLocale !== lastOfficialHostLocale ||
+        (Boolean(domTranslator) && nextOfficialHostLocale !== translatorOfficialLocale);
       const changed = forceInitial || nextLang !== currentLang || nextDepth !== depth || packChanged || officialChanged;
       currentLang = nextLang;
       depth = nextDepth;
@@ -282,7 +285,12 @@
         if (disposed) return;
         const nextOfficial = detectOfficialLocale();
         const currentYield = doc?.documentElement?.getAttribute?.('data-ag-cs-i18n-yield') || '';
-        if (nextOfficial !== lastOfficialHostLocale || nextOfficial !== currentYield) {
+        const translatorOfficial = domTranslator?.officialHostLocale || '';
+        if (
+          nextOfficial !== lastOfficialHostLocale ||
+          nextOfficial !== currentYield ||
+          (Boolean(domTranslator) && nextOfficial !== translatorOfficial)
+        ) {
           applyConfig(base);
         }
       });

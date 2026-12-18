@@ -2318,3 +2318,137 @@ test('AGY v2.42.0 new UI strings translate across all 4 locales while protecting
     globalThis.MutationObserver = prevMO;
   }
 });
+
+test('P1-R1 & P2-R1: fast en -> ja -> en bounce self-heals in Swarm and main runtime, and own pending writes never masquerade as host takeover', () => {
+  const dom = createMiniDom();
+  const { doc, makeEl, NodeFilter } = dom;
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  const prevCore = globalThis.__agCsI18nCore;
+  const prevLocales = globalThis.__agCsLocales;
+
+  const allMos = [];
+  class MultiMO {
+    constructor(cb) {
+      this.cb = cb;
+      this.active = false;
+      this.target = null;
+      this.filter = null;
+      this.pending = [];
+      allMos.push(this);
+    }
+    observe(target, opts) {
+      this.active = true;
+      this.target = target;
+      this.filter = opts?.attributeFilter || null;
+    }
+    disconnect() {
+      this.active = false;
+      this.pending = [];
+    }
+    queue(rec) {
+      if (this.active) this.pending.push(rec);
+    }
+    takeRecords() {
+      const out = this.pending.slice();
+      this.pending = [];
+      return out;
+    }
+    trigger(recs = []) {
+      if (this.active) this.cb(recs);
+    }
+  }
+
+  let hostUiLang = 'en';
+  const mockWin = {
+    location: { href: 'plugin://swarm--board-2/' },
+    chrome: {
+      i18n: {
+        getUILanguage: () => hostUiLang,
+        getMessage: (id) => String(id || ''),
+      },
+    },
+  };
+  doc.defaultView = mockWin;
+  mockWin.MutationObserver = MultiMO;
+
+  globalThis.window = mockWin;
+  globalThis.document = doc;
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = MultiMO;
+  globalThis.__agCsI18nCore = i18nCore;
+  globalThis.__agCsLocales = i18nLocales;
+
+  try {
+    const btn = makeEl('button', { text: 'Preferences' });
+    doc.body.append(btn);
+
+    const api = sidecarCore.mountSidecar({ language: 'zh-CN', codeHash: 'h2' });
+    assert.equal(btn.textContent, '偏好设置');
+
+    // Find both observers: domTranslator's observer (target=doc) and sidecar's root lang observer (target=html)
+    const trObs = allMos.find((o) => o.active && o.target === doc);
+    const rootLangObs = allMos.find((o) => o.active && o.target === doc.documentElement);
+    assert.ok(trObs && rootLangObs);
+
+    // 1. P2-R1: plugin dynamically translates a newly added node (creates an unconsumed own write),
+    //    then host immediately switches to 'ja' WITHOUT touching that node -> must revert, NOT keep stale Chinese!
+    const dynBtn = makeEl('button', { text: 'Needs review', attrs: { title: 'Needs review' } });
+    doc.body.append(dynBtn);
+    trObs.trigger([{ type: 'childList', target: doc.body, addedNodes: [dynBtn] }]);
+    assert.equal(dynBtn.textContent, '待审核');
+    assert.equal(dynBtn.getAttribute('title'), '待审核');
+
+    // Now host switches to 'ja' while plugin's own characterData/attribute records are still in the batch
+    hostUiLang = 'ja';
+    doc.documentElement.setAttribute('lang', 'ja');
+    trObs.trigger([
+      { type: 'characterData', target: dynBtn.childNodes[0] },
+      { type: 'attributes', target: dynBtn, attributeName: 'title' },
+      { type: 'attributes', target: doc.documentElement, attributeName: 'lang' },
+    ]);
+    // Translator yielded early in microtask; dynBtn MUST revert to English because those records were plugin's own writes!
+    assert.equal(mockWin.__agCsI18n.officialHostLocale, 'ja');
+    assert.equal(dynBtn.textContent, 'Needs review', 'own pending write must not masquerade as host takeover');
+    assert.equal(dynBtn.getAttribute('title'), 'Needs review', 'own pending attr write must not masquerade as host takeover');
+    assert.equal(btn.textContent, 'Preferences');
+
+    // 2. P1-R1: BEFORE rootLangObs ever saw 'ja', host bounces straight back to 'en'!
+    //    lastOfficialHostLocale in mountSidecar is still '', while domTranslator.officialHostLocale is 'ja'.
+    //    Triggering rootLangObs (or refreshConfig) MUST self-heal and resume zh-CN translation!
+    hostUiLang = 'en';
+    doc.documentElement.setAttribute('lang', 'en');
+    rootLangObs.trigger([{ type: 'attributes', target: doc.documentElement, attributeName: 'lang' }]);
+    assert.equal(mockWin.__agCsI18n.officialHostLocale, '', 'must self-heal out of stale ja yield');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), null);
+    assert.equal(btn.textContent, '偏好设置', 'must resume translating after en -> ja -> en bounce');
+    assert.equal(dynBtn.textContent, '待审核');
+
+    // 3. Also verify host writing identical text AFTER plugin's own write IS preserved (2 records: own + host)
+    const trObs2 = allMos.filter((o) => o.active && o.target === doc).pop();
+    const sameBtn = makeEl('button', { text: 'Show tool arguments' });
+    doc.body.append(sameBtn);
+    trObs2.trigger([{ type: 'childList', target: doc.body, addedNodes: [sameBtn] }]);
+    assert.equal(sameBtn.textContent, '显示工具参数');
+    hostUiLang = 'zh-CN';
+    doc.documentElement.setAttribute('lang', 'zh-CN');
+    sameBtn.childNodes[0].nodeValue = '显示工具参数'; // host writes identical text
+    trObs2.trigger([
+      { type: 'characterData', target: sameBtn.childNodes[0] }, // plugin's own unconsumed record
+      { type: 'characterData', target: sameBtn.childNodes[0] }, // host's identical-text takeover record
+    ]);
+    assert.equal(sameBtn.textContent, '显示工具参数', 'host identical takeover after own write must be preserved');
+    assert.equal(btn.textContent, 'Preferences', 'untouched node reverts');
+
+    api.destroy();
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+    globalThis.__agCsI18nCore = prevCore;
+    globalThis.__agCsLocales = prevLocales;
+  }
+});
