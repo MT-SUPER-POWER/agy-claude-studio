@@ -61,6 +61,26 @@
     return normalizeLanguage(lang) !== 'en';
   }
 
+  /**
+   * Detect whether Antigravity's built-in official i18n runtime is actively rendering a non-English locale.
+   * Reads `window.chrome.i18n.getUILanguage()` (exposed by Antigravity 2.42+), never `document.documentElement.lang`
+   * (which Claude Studio itself manages). Returns the active non-English locale tag (e.g. 'zh-CN') or ''.
+   */
+  function detectOfficialHostLocale(win) {
+    try {
+      const g = win || (typeof window !== 'undefined' ? window : globalThis);
+      const i18nApi = g?.chrome?.i18n;
+      if (!i18nApi || typeof i18nApi.getUILanguage !== 'function' || typeof i18nApi.getMessage !== 'function') {
+        return '';
+      }
+      const raw = String(i18nApi.getUILanguage() || '').trim();
+      if (!raw || /^en(?:[-_]|$)/i.test(raw)) return '';
+      return raw;
+    } catch {
+      return '';
+    }
+  }
+
   function parsePackVersion(ver) {
     const s = String(ver || '').trim();
     if (!s) return null;
@@ -340,6 +360,7 @@
     let activeDoc = null;
     let activeLang = 'en';
     let activeDepth = 'full';
+    let yieldedOfficialLocale = '';
     let bundle = null;
     let ciDict = null;
     let timeIndex = null;
@@ -754,10 +775,22 @@
       walk(root);
     }
 
+    function resolveHostOfficialLocale(doc) {
+      const win = doc?.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+      return detectOfficialHostLocale(win);
+    }
+
     function revert(doc = activeDoc) {
       revertDom();
       clearBundleState();
-      restoreHtmlLang(doc);
+      const officialLocale = resolveHostOfficialLocale(doc);
+      if (officialLocale) {
+        doc?.documentElement?.removeAttribute?.('data-ag-cs-cjk');
+      } else {
+        restoreHtmlLang(doc);
+      }
+      doc?.documentElement?.removeAttribute?.('data-ag-cs-i18n-yield');
+      yieldedOfficialLocale = '';
       activeLang = 'en';
     }
 
@@ -767,6 +800,27 @@
       activeDoc = targetDoc;
       const norm = normalizeLanguage(lang);
       const html = targetDoc?.documentElement;
+      const officialLocale = resolveHostOfficialLocale(targetDoc);
+
+      if (officialLocale) {
+        if (bundle || observer || texts.size > 0 || attrs.size > 0) {
+          revertDom();
+          clearBundleState();
+        }
+        activeLang = 'en';
+        activeDepth = depth;
+        yieldedOfficialLocale = officialLocale;
+        if (html && html.getAttribute('data-ag-cs-i18n-yield') !== officialLocale) {
+          html.setAttribute('data-ag-cs-i18n-yield', officialLocale);
+        }
+        return 'en';
+      }
+
+      if (yieldedOfficialLocale) {
+        yieldedOfficialLocale = '';
+        html?.removeAttribute?.('data-ag-cs-i18n-yield');
+      }
+
       if (html && !htmlLangCaptured) {
         origHtmlLang = html.getAttribute('lang');
         htmlLangCaptured = true;
@@ -927,6 +981,8 @@
         return activeLang;
       },
       get translationDepth() { return activeDepth; },
+      get yieldedToOfficial() { return Boolean(yieldedOfficialLocale); },
+      get officialHostLocale() { return yieldedOfficialLocale; },
       isTranslationOptOut: el => excluded(el, optOutSel),
       setLanguage,
       setExtraOptOut,
@@ -935,7 +991,14 @@
       revert,
       destroy,
       missing,
-      stats: () => ({ lang: activeLang, texts: texts.size, attrs: attrs.size, extraOptOut: extraOptOut.length }),
+      stats: () => ({
+        lang: activeLang,
+        texts: texts.size,
+        attrs: attrs.size,
+        extraOptOut: extraOptOut.length,
+        yieldedToOfficial: Boolean(yieldedOfficialLocale),
+        officialHostLocale: yieldedOfficialLocale,
+      }),
       t: (text, el) => convert(String(text || '').trim(), 2, el || activeDoc?.body || null),
     };
   }
@@ -950,6 +1013,7 @@
     intlLocale,
     htmlLangAttr,
     isCjkLanguage,
+    detectOfficialHostLocale,
     comparePackFreshness,
     formatDuration,
     createDomTranslator,

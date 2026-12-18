@@ -1612,6 +1612,20 @@
             body.appendChild(box);
           }
         }
+        if (group.id === 'translation' && t.officialI18nNote) {
+          const note = document.createElement('div');
+          note.className = 'i18n-official-note';
+          note.setAttribute('data-role', 'official-i18n-note');
+          const icon = document.createElement('span');
+          icon.className = 'i18n-official-note-icon';
+          icon.setAttribute('aria-hidden', 'true');
+          icon.innerHTML =
+            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>';
+          const txt = document.createElement('span');
+          txt.textContent = t.officialI18nNote;
+          note.append(icon, txt);
+          body.appendChild(note);
+        }
         if (group.id === 'thought') {
           if (cfg.thoughtTranslate !== false) {
             body.appendChild(buildAiTranslateCard());

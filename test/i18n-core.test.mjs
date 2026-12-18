@@ -840,7 +840,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const cloudPack = {
       schemaVersion: 1,
       lang: 'zh-CN',
-      agyVersion: '2.41.1',
+      agyVersion: i18nLocales.LOCALE_PACK_VERSION,
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { s: '秒', m: '分钟', h: '小时', d: '天', day: '天', hour: '小时', joiner: '' },
@@ -856,7 +856,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const packSha = crypto.createHash('sha256').update(packText, 'utf8').digest('hex');
     const mockManifest = {
       schemaVersion: 1,
-      agyVersion: '2.41.1',
+      agyVersion: i18nLocales.LOCALE_PACK_VERSION,
       updatedAt: '2099-01-01',
       locales: { 'zh-CN': { file: 'zh-CN.json', sha256: packSha } },
     };
@@ -877,7 +877,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     });
     assert.equal(syncRes.ok, true);
     assert.equal(syncRes.source, 'cloud');
-    assert.equal(syncRes.agyVersion, '2.41.1');
+    assert.equal(syncRes.agyVersion, i18nLocales.LOCALE_PACK_VERSION);
     assert.equal(syncRes.dictCount, 2);
 
     const statusCloud = i18nSync.getLocalePackStatus('zh-CN', dataDir);
@@ -961,7 +961,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
       lang: 'zh-CN',
       label: '简体中文',
       bundled: true,
-      agyVersion: '2.41.1',
+      agyVersion: i18nLocales.LOCALE_PACK_VERSION,
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { sec: '秒' },
@@ -974,7 +974,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
     const newPackSha = crypto.createHash('sha256').update(newPackText, 'utf8').digest('hex');
     const newerManifest = {
       schemaVersion: 1,
-      agyVersion: '2.41.1',
+      agyVersion: i18nLocales.LOCALE_PACK_VERSION,
       updatedAt: '2099-01-01',
       locales: {
         ...bundledManifest.locales,
@@ -1956,4 +1956,86 @@ test('AGY v2.41.1 sweep translates manual plan refresh, upload limits, Reveal, e
     globalThis.NodeFilter = prevNF;
     globalThis.MutationObserver = prevMO;
   }
+});
+
+test('detectOfficialHostLocale and createDomTranslator yield automatically when Antigravity official i18n is active and resume on switch back to en', () => {
+  assert.equal(i18nCore.detectOfficialHostLocale({}), '');
+  assert.equal(i18nCore.detectOfficialHostLocale({ chrome: { i18n: { getUILanguage: () => 'en', getMessage: () => '' } } }), '');
+  assert.equal(i18nCore.detectOfficialHostLocale({ chrome: { i18n: { getUILanguage: () => 'en-US', getMessage: () => '' } } }), '');
+  assert.equal(i18nCore.detectOfficialHostLocale({ chrome: { i18n: { getUILanguage: () => 'zh-CN', getMessage: () => '' } } }), 'zh-CN');
+  assert.equal(i18nCore.detectOfficialHostLocale({ chrome: { i18n: { getUILanguage: () => 'ja', getMessage: () => '' } } }), 'ja');
+
+  const dom = createMiniDom();
+  const { doc, makeEl, NodeFilter, MockMutationObserver } = dom;
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = MockMutationObserver;
+
+  let hostUiLang = 'en';
+  doc.defaultView.chrome = {
+    i18n: {
+      getUILanguage: () => hostUiLang,
+      getMessage: (id) => String(id || ''),
+    },
+  };
+
+  try {
+    const btn = makeEl('button', { text: 'Preferences' });
+    const badge = makeEl('span', { text: 'Needs review' });
+    const toolBtn = makeEl('button', { text: 'Show tool arguments' });
+    doc.body.append(btn, badge, toolBtn);
+
+    const translator = i18nCore.createDomTranslator((lang) => i18nLocales.resolveLocaleBundle(lang));
+    // 1. Official i18n off ('en'): Claude Studio translates v2.42.0 strings normally
+    translator.setLanguage('zh-CN', doc);
+    assert.equal(btn.textContent, '偏好设置');
+    assert.equal(badge.textContent, '待审核');
+    assert.equal(toolBtn.textContent, '显示工具参数');
+    assert.equal(doc.documentElement.getAttribute('lang'), 'zh-CN');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), null);
+    assert.equal(translator.yieldedToOfficial, false);
+
+    // 2. Official i18n activates ('ja') and sets html[lang]="ja": Claude Studio yields immediately & preserves html[lang]
+    hostUiLang = 'ja';
+    doc.documentElement.setAttribute('lang', 'ja');
+    translator.setLanguage('zh-CN', doc, true);
+    assert.equal(btn.textContent, 'Preferences');
+    assert.equal(badge.textContent, 'Needs review');
+    assert.equal(toolBtn.textContent, 'Show tool arguments');
+    assert.equal(doc.documentElement.getAttribute('lang'), 'ja', 'must not clobber official host html[lang]');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), 'ja');
+    assert.equal(translator.yieldedToOfficial, true);
+    assert.equal(translator.officialHostLocale, 'ja');
+    assert.equal(translator.stats().yieldedToOfficial, true);
+
+    // 3. Reverting while official i18n is active must still preserve html[lang]
+    translator.revert(doc);
+    assert.equal(doc.documentElement.getAttribute('lang'), 'ja');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), null);
+
+    // 4. Official i18n switches back to 'en': Claude Studio resumes translating cleanly
+    hostUiLang = 'en';
+    doc.documentElement.setAttribute('lang', 'en');
+    translator.setLanguage('zh-CN', doc, true);
+    assert.equal(btn.textContent, '偏好设置');
+    assert.equal(badge.textContent, '待审核');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), null);
+    assert.equal(translator.yieldedToOfficial, false);
+
+    translator.destroy();
+  } finally {
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+  }
+});
+
+test('Sidecar Settings Language & Translation renders 5-locale official i18n note', () => {
+  const locPath = path.resolve(import.meta.dirname, '..', 'sidecars', 'studio', 'ui', 'scripts', 'localization.js');
+  const formPath = path.resolve(import.meta.dirname, '..', 'sidecars', 'studio', 'ui', 'scripts', 'settings-form.js');
+  const locSrc = fs.readFileSync(locPath, 'utf8');
+  const formSrc = fs.readFileSync(formPath, 'utf8');
+  const noteMatches = locSrc.match(/officialI18nNote:\s*'/g) || [];
+  assert.equal(noteMatches.length, 5, 'officialI18nNote must be localized in all 5 languages');
+  assert.match(formSrc, /data-role.*official-i18n-note/);
 });

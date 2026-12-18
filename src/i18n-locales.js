@@ -4704,6 +4704,42 @@
     ['Subagent cleared', '子智能体已清除', '子代理已清除', '已清除子代理', 'サブエージェントをクリアしました'],
     ['Parent conversation', '父级对话', '父對話', '上級對話', '親の会話'],
     ['Open the Swarm UI', '打开蜂群界面', '開啟蜂群介面', '打開蜂群畫面', 'Swarm UI を開く'],
+
+    // Antigravity v2.42.0: Sectioned Settings, Plugin Review & Hooks, MCP Tool Arguments, Automations & Voice Dictation
+    ['Preferences', '偏好设置', '偏好設定', '偏好設定', '環境設定'],
+    ['Open Preferences', '打开偏好设置', '開啟偏好設定', '打開偏好設定', '環境設定を開く'],
+    ['Configure voice mode and speech dictation preferences.', '配置语音模式与语音听写偏好。', '設定語音模式與語音聽寫偏好。', '設定語音模式同語音聽寫偏好。', '音声モードと音声入力の設定を行います。'],
+    ['System UI', '系统界面', '系統介面', '系統介面', 'システム UI'],
+    ['Operating system', '操作系统', '作業系統', '作業系統', 'オペレーティングシステム'],
+    ['System default app', '系统默认应用', '系統預設應用程式', '系統預設應用程式', 'システム既定のアプリ'],
+    ['Needs review', '待审核', '待審核', '待審核', '要確認'],
+    ['Hook commands could not be loaded for preview.', '无法加载 Hook 命令以供预览。', '無法載入 Hook 指令以供預覽。', '載入唔到 Hook 指令嚟預覽。', 'プレビュー用のフックコマンドを読み込めませんでした。'],
+    ['Show tool arguments', '显示工具参数', '顯示工具參數', '顯示工具參數', 'ツール引数を表示'],
+    ['Hide tool arguments', '隐藏工具参数', '隱藏工具參數', '隱藏工具參數', 'ツール引数を非表示'],
+    ['Switch to default text direction', '切换回默认文本方向', '切換回預設文字方向', '切返預設文字方向', '既定のテキスト方向に切り替える'],
+    ['Managed by an automation', '由自动化托管', '由自動化託管', '由自動化託管', 'オートメーションで管理'],
+    ['Open automation', '打开自动化', '開啟自動化', '打開自動化', 'オートメーションを開く'],
+    ['This project was created for an automation.', '此项目由自动化任务自动创建。', '此專案是為自動化任務建立的。', '呢個專案係專登為自動化建立嘅。', 'このプロジェクトはオートメーション用に作成されました。'],
+    ['This automation is currently stopped. Events and stdout streams will appear here once started.', '此自动化当前已停止。启动后将在此显示事件与标准输出流。', '此自動化目前已停止。啟動後事件與標準輸出串流將顯示於此。', '呢個自動化而家停咗。啟動之後事件同輸出流會喺度顯示。', 'このオートメーションは現在停止しています。開始するとイベントと標準出力がここに表示されます。'],
+    ['Creates a local automation that runs on this computer', '创建在此电脑上运行的本地自动化', '建立在此電腦上執行的本機自動化', '建立喺呢部電腦行嘅本地自動化', 'このコンピューターで実行されるローカルオートメーションを作成します'],
+    ['Each run continues this automation’s latest unarchived conversation, or starts one if there is none.', '每次运行会继续该自动化最近的未归档对话；若无则新建对话。', '每次執行都會延續此自動化最新的未封存對話；若無則建立新對話。', '每次運行都會接住呢個自動化最新嘅未封存對話；冇就開新對話。', '各実行ではこのオートメーションの最新の未アーカイブ会話を引き継ぎ、なければ新しく開始します。'],
+    ['Set up remote automation in chat', '在对话中配置远程自动化', '在對話中設定遠端自動化', '喺對話入面設定遠端自動化', 'チャットでリモートオートメーションを設定'],
+    ['Set up or change a remote automation in chat', '在对话中配置或修改远程自动化', '在對話中設定或變更遠端自動化', '喺對話入面設定或修改遠端自動化', 'チャットでリモートオートメーションを設定・変更'],
+    ['Voice dictation failed. Please try again.', '语音听写失败，请重试。', '語音聽寫失敗，請重試。', '語音聽寫失敗，請再試過。', '音声入力に失敗しました。もう一度お試しください。'],
+    ['Voice dictation timed out. Please try again.', '语音听写超时，请重试。', '語音聽寫逾時，請重試。', '語音聽寫逾時，請再試過。', '音声入力がタイムアウトしました。もう一度お試しください。'],
+    ['Voice dictation lost connection. Check your network and try again.', '语音听写连接中断，请检查网络后重试。', '語音聽寫連線中斷，請檢查網路後重試。', '語音聽寫斷咗線，檢查下網絡再試。', '音声入力の接続が切断されました。ネットワークを確認して再試行してください。'],
+    ['Voice dictation is busy right now. Try again in a few minutes.', '语音听写服务当前繁忙，请几分钟后重试。', '語音聽寫服務目前忙碌，請幾分鐘後重試。', '語音聽寫而家好忙，過幾分鐘再試。', '音声入力は現在混み合っています。数分後にもう一度お試しください。'],
+    ['Voice dictation is temporarily busy or another session is active. Close other dictation sessions or try again in a moment.', '语音听写暂时繁忙或已有其他会话在使用，请关闭其他听写会话或稍后重试。', '語音聽寫暫時忙碌或已有其他工作階段使用中，請關閉其他聽寫工作階段或稍後重試。', '語音聽寫暫時忙緊，或者有第二個對話用緊，閂咗佢或等陣再試。', '音声入力が一時的に混み合っているか、別のセッションが使用中です。他のセッションを閉じるか、しばらくしてから再試行してください。'],
+    ['Voice dictation is unavailable right now. Check your permissions or try again later.', '语音听写当前不可用，请检查权限或稍后重试。', '語音聽寫目前無法使用，請檢查權限或稍後重試。', '語音聽寫而家用唔到，檢查下權限或等陣再試。', '現在音声入力を利用できません。権限を確認するか、しばらくしてから再試行してください。'],
+    ['Daily voice dictation limit reached. Try again later.', '已达到每日语音听写上限，请稍后再试。', '已達每日語音聽寫上限，請稍後再試。', '今日語音聽寫額度用晒喇，遲啲再試。', '1日の音声入力上限に達しました。しばらくしてから再試行してください。'],
+    ['The voice dictation quota for this account is used up. Try again later.', '此账号的语音听写额度已用完，请稍后再试。', '此帳戶的語音聽寫額度已用盡，請稍後再試。', '呢個帳戶嘅語音聽寫額度用晒喇，遲啲再試。', 'このアカウントの音声入力クォータを使い切りました。しばらくしてから再試行してください。'],
+    ['Your network blocked voice dictation. Ask your admin to allow HTTP/2 to the voice dictation service and exempt it from TLS inspection.', '你的网络阻止了语音听写。请联系管理员放行语音听写服务的 HTTP/2 连接并豁免 TLS 检查。', '您的網路封鎖了語音聽寫。請聯絡管理員放行語音聽寫服務的 HTTP/2 連線並排除 TLS 檢查。', '你嘅網絡擋住咗語音聽寫，請搵管理員放行語音聽寫服務嘅 HTTP/2 並豁免 TLS 檢查。', 'ネットワークにより音声入力がブロックされました。管理者に音声入力サービスへの HTTP/2 許可と TLS インスペクションの除外を依頼してください。'],
+    ['Your sign-in session expired. Sign in again to use voice dictation.', '登录会话已过期，请重新登录后使用语音听写。', '登入工作階段已過期，請重新登入以使用語音聽寫。', '登入過咗期，重新登入先可以用語音聽寫。', 'サインインセッションの有効期限が切れました。再度サインインして音声入力を使用してください。'],
+    ['Dismiss voice dictation error', '关闭语音听写错误提示', '關閉語音聽寫錯誤提示', '閂咗語音聽寫錯誤提示', '音声入力エラーを閉じる'],
+    ['Using system default microphone', '使用系统默认麦克风', '使用系統預設麥克風', '用緊系統預設咪高峰', 'システム既定のマイクを使用中'],
+    ['Using system default microphone.', '正在使用系统默认麦克风。', '正在使用系統預設麥克風。', '用緊系統預設咪高峰。', 'システム既定のマイクを使用しています。'],
+    ['Microphone blocked in system settings.', '麦克风已在系统设置中被阻止。', '麥克風已在系統設定中遭到封鎖。', '系統設定擋住咗咪高峰權限。', 'システム設定でマイクがブロックされています。'],
+    ['Constrain voice dictation to selected languages in priority order. Leave empty to auto-detect.', '按优先级限制语音听写识别的语言；留空则自动检测。', '依優先順序限制語音聽寫辨識的語言；留空則自動偵測。', '按優先次序限定語音聽寫辨識嘅語言；留空就自動偵測。', '音声入力の認識言語を優先順で制限します。空欄にすると自動検出します。'],
   );
 
   // ── Part 4: Sentences, Duration Units, Dynamic Rules & Bundle Resolver ─
@@ -5142,8 +5178,8 @@
     ['^just now$', 'i', '刚刚', '剛剛', '啱啱', 'たった今'],
   ];
 
-  const LOCALE_PACK_VERSION = '2.41.1';
-  const LOCALE_PACK_UPDATED_AT = '2026-12-16';
+  const LOCALE_PACK_VERSION = '2.42.0';
+  const LOCALE_PACK_UPDATED_AT = '2026-12-18';
   const BUNDLE_CACHE = {};
   const BUNDLE_COLS = {
     'zh-CN': { dict: 1, rule: 2, sent: 0 },

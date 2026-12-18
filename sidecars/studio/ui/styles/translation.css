@@ -612,4 +612,25 @@
       color: var(--fg);
     }
 
+    .i18n-official-note {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      margin: 4px 0 2px;
+      padding: 8px 2px 2px;
+      border-top: 1px solid var(--divider-col);
+      color: var(--muted-fg);
+      font-size: 11px;
+      line-height: 1.5;
+    }
+    .i18n-official-note-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 2px;
+      color: var(--brand-accent);
+      opacity: 0.85;
+    }
+
     .depth-control { grid-template-columns: repeat(2, minmax(0, 1fr)); }

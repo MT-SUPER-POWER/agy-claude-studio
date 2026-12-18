@@ -235,6 +235,7 @@
 
     let currentLang = normalize(base.language, 'zh-CN');
     let depth = base.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
+    let lastOfficialHostLocale = '';
 
     function applyConfig(nextBase, forceInitial = false) {
       if (domTranslator && typeof domTranslator.setExtraOptOut === 'function' && !forceInitial) {
@@ -251,15 +252,21 @@
 
       const nextLang = normalize(nextBase?.language, 'zh-CN');
       const nextDepth = nextBase?.translationDepth === 'keep-terms' ? 'keep-terms' : 'full';
-      const changed = forceInitial || nextLang !== currentLang || nextDepth !== depth || packChanged;
+      const nextOfficialHostLocale =
+        i18nCore && typeof i18nCore.detectOfficialHostLocale === 'function'
+          ? i18nCore.detectOfficialHostLocale(win)
+          : '';
+      const officialChanged = nextOfficialHostLocale !== lastOfficialHostLocale;
+      const changed = forceInitial || nextLang !== currentLang || nextDepth !== depth || packChanged || officialChanged;
       currentLang = nextLang;
       depth = nextDepth;
+      lastOfficialHostLocale = nextOfficialHostLocale;
 
       if (doc?.documentElement) {
         doc.documentElement.setAttribute('data-ag-cs-lang', currentLang);
       }
       if (changed && domTranslator && doc) {
-        domTranslator.setLanguage(currentLang, doc, packChanged, depth);
+        domTranslator.setLanguage(currentLang, doc, packChanged || officialChanged, depth);
       }
     }
 
