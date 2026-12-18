@@ -47,6 +47,7 @@ import {
   saveSmartRenameConfigApi,
   createManualRunHandler,
   recoverSmartRenameTemps,
+  drainQueuedRenames,
 } from './server/smart-rename.mjs';
 import { readStudioHtml, createStudioHtmlSnapshot } from './server/html-bundle.mjs';
 import { createUpgradeState } from './server/upgrade-state.mjs';
@@ -327,6 +328,12 @@ async function startStudioSidecar() {
   void recoverSmartRenameTemps().catch(() => {});
 
   let shuttingDown = false;
+  const ready = () => !shuttingDown && upgradeState.isReady();
+  const pluginEnabled = cdp.createWatcherEnabledReader();
+  const renameTimer = setInterval(() => {
+    void drainQueuedRenames({ ready, enabled: () => ready() && pluginEnabled() }).catch(() => {});
+  }, 2000);
+  renameTimer.unref();
   let watchdog = null;
   let detachErrors = null;
   let logger = null;
@@ -334,6 +341,7 @@ async function startStudioSidecar() {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(renameTimer);
     const forceTimer = setTimeout(() => process.exit(0), 1500);
     forceTimer.unref?.();
     try {

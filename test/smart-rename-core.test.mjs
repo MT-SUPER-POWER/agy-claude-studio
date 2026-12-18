@@ -8,7 +8,8 @@ import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import core from '../src/smart-rename-core.js';
 import { getLiveTasksApi } from '../sidecars/studio/server/live-tasks.mjs';
-import { createManualRunHandler, isInternalStop, pruneRenameFiles, recoverSmartRenameTemps, renameConversation } from '../sidecars/studio/server/smart-rename.mjs';
+import { createManualRunHandler, drainQueuedRenames, isInternalStop, pruneRenameFiles, recoverSmartRenameTemps,
+  renameConversation, runAutoRename } from '../sidecars/studio/server/smart-rename.mjs';
 import { dispatchStop } from '../scripts/notify-stop.mjs';
 
 const user = text => ({ status: 'CORTEX_STEP_STATUS_DONE', metadata: { source: 'CORTEX_STEP_SOURCE_USER_EXPLICIT' },
@@ -273,14 +274,17 @@ test('unresolved Stops stay ineligible for automatic writes until the cleanup in
 
 test('the Stop process acknowledges before a detached worker resolves a pending create', async t => {
   const f = fixture(t);
+  const other = fixture(t);
   core.saveConfig(f.opts.dataDir, 'turn1');
-  await f.run({ callConv: (m, body, opts) => m === 'CreateConversation' ?
-    { ok: false, reason: 'timeout' } : f.opts.callConv(m, body, opts) });
+  await other.run({ dataDir: f.opts.dataDir, callConv: (m, body, opts) => m === 'CreateConversation' ?
+    { ok: false, reason: 'timeout' } : other.opts.callConv(m, body, opts) });
   const dir = path.join(f.opts.dataDir, 'smart-rename', 'creating');
   const [name] = fs.readdirSync(dir);
   const diagnostic = path.join(f.opts.dataDir, 'smart-rename-last-error.json');
+  const queued = path.join(f.opts.dataDir, 'smart-rename', 'pending', '0.json');
+  const started = Date.now();
   const foreground = spawnSync(process.execPath, ['scripts/notify-stop.mjs'], {
-    input: JSON.stringify({ ...f.stop, conversationId: randomUUID() }), encoding: 'utf8',
+    input: JSON.stringify({ ...f.stop, transcriptPath: 'private-transcript' }), encoding: 'utf8',
     env: { ...process.env, AGY_CLAUDE_STUDIO_NOTIFY_DATA_DIR: f.opts.dataDir,
       ANTIGRAVITY_LS_ADDRESS: '', ANTIGRAVITY_CSRF_TOKEN: '' },
     timeout: 5000,
@@ -288,10 +292,158 @@ test('the Stop process acknowledges before a detached worker resolves a pending 
   assert.equal(foreground.status, 0, foreground.stderr);
   assert.deepEqual(JSON.parse(foreground.stdout), {});
   assert.equal(fs.existsSync(diagnostic), false);
+  assert.equal(fs.existsSync(queued), false);
   fs.unlinkSync(path.join(dir, name));
   const deadline = Date.now() + 5000;
-  while (!fs.existsSync(diagnostic) && Date.now() < deadline) await delay(25);
-  assert.equal(JSON.parse(fs.readFileSync(diagnostic, 'utf8')).reason, 'no_ls_env');
+  while (!fs.existsSync(queued) && Date.now() < deadline) await delay(25);
+  const event = JSON.parse(fs.readFileSync(queued, 'utf8'));
+  assert.ok(event.stopTime >= started && event.stopTime <= Date.now());
+  assert.deepEqual(event, { conversationId: f.cid, autoMode: 'turn1', stopTime: event.stopTime });
+  assert.equal(fs.existsSync(diagnostic), false);
+  await drainQueuedRenames(f.opts);
+  assert.equal(f.conv.annotations.title, '修复登录');
+  assert.equal(fs.existsSync(queued), false);
+});
+
+test('rename worker queues only public metadata for either missing value and uses complete LS env directly', t => {
+  const { cid, opts: { dataDir } } = fixture(t);
+  core.saveConfig(dataDir, 'turn1');
+  const stopTime = Date.now();
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  const diagnostic = path.join(dataDir, 'smart-rename-last-error.json');
+  function worker(address, token) {
+    const result = spawnSync(process.execPath, ['scripts/notify-stop.mjs', '--rename', cid, 'turn1', String(stopTime)], {
+      env: { ...process.env, AGY_CLAUDE_STUDIO_NOTIFY_DATA_DIR: dataDir,
+        AGY_CLAUDE_STUDIO_ANTIGRAVITY_CONFIG: path.join(dataDir, 'host.json'),
+        ANTIGRAVITY_LS_ADDRESS: address, ANTIGRAVITY_CSRF_TOKEN: token },
+      encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout + result.stderr, '');
+  }
+  worker('', 'private-fixture-token');
+  worker('test.invalid', '');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['0.json', '1.json']);
+  for (const name of fs.readdirSync(dir)) {
+    const file = path.join(dir, name);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { conversationId: cid, autoMode: 'turn1', stopTime });
+    if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  }
+  assert.equal(fs.existsSync(diagnostic), false);
+  // The transport rejects test.invalid without contacting a real server.
+  worker('test.invalid', 'private-fixture-token');
+  assert.equal(JSON.parse(fs.readFileSync(diagnostic)).reason, 'host_unavailable');
+  assert.equal(fs.readdirSync(dir).length, 2);
+});
+
+test('queued Stops respect current settings, internal IDs, host dedupe and diagnostic filtering', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  const enqueue = () => runAutoRename({ conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() }, { dataDir, env: {} });
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  await enqueue();
+  await drainQueuedRenames({ dataDir, env: {} });
+  await drainQueuedRenames({ ...f.opts, ready: () => false });
+  assert.equal(fs.readdirSync(dir).length, 1);
+  core.saveConfig(dataDir, 'turn2');
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  core.saveConfig(dataDir, 'turn1');
+  await enqueue();
+  await drainQueuedRenames({ ...f.opts, enabled: () => false });
+  assert.deepEqual(fs.readdirSync(dir), []);
+  await enqueue();
+  const marker = core.internalIdentityFile(dataDir, f.cid);
+  fs.writeFileSync(marker, '');
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(f.calls, []);
+  fs.unlinkSync(marker);
+  await enqueue();
+  await drainQueuedRenames({ ...f.opts, callConv: async () => ({ ok: false, reason: 'timeout' }) });
+  const error = JSON.parse(fs.readFileSync(path.join(dataDir, 'smart-rename-last-error.json')));
+  assert.deepEqual(error, { reason: 'timeout', time: error.time });
+  assert.ok(Number.isSafeInteger(error.time));
+  await enqueue();
+  await enqueue();
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(f.calls.filter(([m]) => m === 'CreateConversation').length, 1);
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+  assert.equal(f.calls.at(-1)[0], 'DeleteConversation');
+});
+
+test('queue rejects bad IDs, modes and timestamps, drops invalid files, and prunes only owned stale entries', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  const event = { conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() };
+  const invalid = [{ conversationId: '../invalid' }, { autoMode: 'off' }, { autoMode: null },
+    { stopTime: '123' }, { stopTime: event.stopTime + 60_000 }, { stopTime: event.stopTime - 300_000 },
+    { stopTime: event.stopTime - 0.5 }].map(patch => ({ ...event, ...patch }));
+  for (const item of invalid) await runAutoRename(item, { dataDir, env: {} });
+  assert.equal(fs.existsSync(dir), false);
+  fs.mkdirSync(dir, { recursive: true });
+  const malformed = [...invalid, { ...event, extra: true }, null].map(item => JSON.stringify(item));
+  malformed.push('{', JSON.stringify(event) + ' '.repeat(256));
+  malformed.forEach((raw, i) => fs.writeFileSync(path.join(dir, i + '.json'), raw));
+  for (let i = 0; i < malformed.length; i += 4) await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.deepEqual(f.calls, []);
+  const old = new Date(Date.now() - 310_000);
+  for (const name of ['0.json', randomUUID() + '.running', randomUUID() + '.tmp', 'notes.json']) {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, old, old);
+  }
+  fs.writeFileSync(path.join(dir, '1.json'), JSON.stringify(event));
+  pruneRenameFiles(dataDir);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['1.json', 'notes.json']);
+});
+
+test('queue never consumes linked data or follows a redirected pending directory', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const event = { conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() };
+  const other = fixture(t).opts.dataDir;
+  const target = path.join(other, '0.json');
+  fs.writeFileSync(target, JSON.stringify(event));
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.linkSync(target, path.join(dir, '0.json'));
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  const redirected = fixture(t).opts.dataDir;
+  core.saveConfig(redirected, 'turn1');
+  fs.mkdirSync(path.join(redirected, 'smart-rename'));
+  fs.symlinkSync(other, path.join(redirected, 'smart-rename', 'pending'), 'junction');
+  await runAutoRename(event, { dataDir: redirected, env: {} });
+  await drainQueuedRenames({ ...f.opts, dataDir: redirected });
+  pruneRenameFiles(redirected, Date.now() + 600_000);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(fs.readdirSync(other), ['0.json']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(target)), event);
+});
+
+test('queue is bounded and a second poll cannot enter while a batch is awaiting the host', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  for (let i = 0; i < 33; i++) {
+    await runAutoRename({ conversationId: randomUUID(), autoMode: 'turn1', stopTime: Date.now() }, { dataDir, env: {} });
+  }
+  assert.equal(fs.readdirSync(dir).length, 32);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, 'smart-rename-last-error.json'))).reason, 'queue_full');
+  let calls = 0;
+  const opts = { ...f.opts, async callConv() {
+    if (++calls === 1) await drainQueuedRenames(opts);
+    return { ok: false, reason: 'timeout' };
+  } };
+  await drainQueuedRenames(opts);
+  assert.equal(calls, 4);
+  assert.equal(fs.readdirSync(dir).length, 28);
 });
 
 test('live tasks exclude proven temporary IDs across the list and summary sources', async t => {
