@@ -17,6 +17,7 @@ import {
 import { collectPluginPayloadFiles } from './build-installer.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
+const DEFAULT_DIST_DIR = path.join(ROOT_DIR, 'dist');
 
 const SWIFT_SOURCES = [
   'installer/macos/common/CdpClient.swift',
@@ -160,8 +161,8 @@ function buildMacosInstaller({
   const cleanVersion = normalizeVersion(version);
   const artifactNames = getArtifactNames(cleanVersion);
   const defaultOut = appOnly
-    ? path.join(ROOT_DIR, 'Claude Studio Installer.app')
-    : path.join(ROOT_DIR, artifactNames.macosInstaller);
+    ? path.join(DEFAULT_DIST_DIR, 'Claude Studio Installer.app')
+    : path.join(DEFAULT_DIST_DIR, artifactNames.macosInstaller);
   const resolvedOut = path.resolve(outputPath || defaultOut);
   const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-macos-build-'));
 

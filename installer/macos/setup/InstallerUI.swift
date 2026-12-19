@@ -168,7 +168,7 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
     private let envBannerLabel = NSTextField(labelWithString: "")
     private let shortcutCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let dockCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let dockHintLabel = NSTextField(wrappingLabelWithString: "说明：勾选后会重启一次 Dock；运行时 Antigravity 仍会在 Dock 右侧显示原版图标，卸载时自动原位还原。")
+    private let dockHintLabel = NSTextField(wrappingLabelWithString: "说明：勾选后会重启一次 Dock 并在末尾新增启动入口（不改动原版 Antigravity 图标）；运行时 Dock 右侧仍会出现原版图标，卸载时自动移除。")
 
     private let statusDot = NSView()
     private let statusHeadline = NSTextField(labelWithString: "")
@@ -381,13 +381,13 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
         card1.addSubview(envBanner)
 
         shortcutCheck.frame = NSRect(x: 14, y: 58, width: 566, height: 20)
-        shortcutCheck.attributedTitle = Self.makeCheckboxTitle("在「应用程序」与桌面创建「Antigravity (Claude Studio)」启动图标 (Gemini × Clawd)")
+        shortcutCheck.attributedTitle = Self.makeCheckboxTitle("在桌面创建「Antigravity (Claude Studio)」快捷方式（启动器本体始终安装于应用程序目录）")
         shortcutCheck.state = (opts.desktopShortcut && !opts.noDesktopShortcut) ? .on : .off
         card1.addSubview(shortcutCheck)
 
         dockCheck.frame = NSRect(x: 14, y: 35, width: 566, height: 20)
-        dockCheck.attributedTitle = Self.makeCheckboxTitle("将 Dock 栏中的 Antigravity 图标替换为 Claude Studio 启动入口（可选）")
-        dockCheck.state = (opts.replaceDockIcon && !opts.noDockReplace && !opts.noAutostart) ? .on : .off
+        dockCheck.attributedTitle = Self.makeCheckboxTitle("在 Dock 栏新增「Antigravity (Claude Studio)」启动入口（可选，不替换原版图标）")
+        dockCheck.state = (opts.addDockIcon && !opts.noDockAdd && !opts.noAutostart) ? .on : .off
         card1.addSubview(dockCheck)
 
         dockHintLabel.frame = NSRect(x: 34, y: 8, width: 546, height: 24)
@@ -583,8 +583,8 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
         }
         runOpts.desktopShortcut = (shortcutCheck.state == .on)
         runOpts.noDesktopShortcut = (shortcutCheck.state != .on)
-        runOpts.replaceDockIcon = (dockCheck.state == .on)
-        runOpts.noDockReplace = (dockCheck.state != .on)
+        runOpts.addDockIcon = (dockCheck.state == .on)
+        runOpts.noDockAdd = (dockCheck.state != .on)
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -638,7 +638,7 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
         guard !busy else { return }
         let alert = NSAlert()
         alert.messageText = "卸载 Claude Studio 原生插件？"
-        alert.informativeText = "将关闭宿主插件开关、删除插件目录并清理启动入口（如曾替换 Dock 栏图标将自动原位还原）。\n\n您的个人配置 (plugin_data) 与自定义脚本将完整保留。"
+        alert.informativeText = "将关闭宿主插件开关、删除插件目录并清理启动入口（如曾新增 Dock 栏图标将自动移除）。\n\n您的个人配置 (plugin_data) 与自定义脚本将完整保留。"
         alert.addButton(withTitle: "确认卸载")
         alert.addButton(withTitle: "取消")
         if alert.runModal() != .alertFirstButtonReturn { return }

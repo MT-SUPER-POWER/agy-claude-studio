@@ -22,12 +22,12 @@ func parseArgs(_ args: [String]) -> InstallerOptions {
         case "--desktop-shortcut":
             opts.desktopShortcut = true
             opts.noDesktopShortcut = false
-        case "--no-dock-replace":
-            opts.noDockReplace = true
-            opts.replaceDockIcon = false
-        case "--replace-dock-icon":
-            opts.replaceDockIcon = true
-            opts.noDockReplace = false
+        case "--no-add-to-dock", "--no-dock-replace":
+            opts.noDockAdd = true
+            opts.addDockIcon = false
+        case "--add-to-dock", "--replace-dock-icon":
+            opts.addDockIcon = true
+            opts.noDockAdd = false
         case "--install-dir":
             if i + 1 < args.count {
                 i += 1
@@ -85,9 +85,9 @@ func printUsage() {
       --antigravity-app <path>  Override Antigravity.app path
       --cdp-port <port>         Override CDP port for live teardown/probe
       --no-autostart            Skip creating Antigravity (Claude Studio).app launchers
-      --no-desktop-shortcut     Skip creating Desktop launcher bundle
-      --replace-dock-icon       Opt in to replacing the Antigravity Dock tile with the launcher (restarts Dock once)
-      --no-dock-replace         Keep the macOS Dock untouched (default)
+      --no-desktop-shortcut     Skip creating Desktop shortcut symlink (launcher bundle still installs to Applications)
+      --add-to-dock             Pin Antigravity (Claude Studio).app as a new Dock entry (opt-in; never replaces stock Antigravity)
+      --no-add-to-dock          Keep the macOS Dock untouched (default)
       --no-kill-legacy          Skip legacy LaunchAgent cleanup
       --out <path>              Also write JSON result to file
       -h, --help                Show help
