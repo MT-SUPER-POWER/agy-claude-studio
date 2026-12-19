@@ -246,12 +246,24 @@ export async function startNotification(payload, dataDir, nowMs, {
   if (!cfg.enabled || !notifyCore.isChannelConfigured(cfg)) return;
 
   const conversationId = String(payload.conversationId ?? payload.conversation_id ?? '').trim();
-  const summaryInfo = notifyCore.readTranscriptTailSummary(payload.transcriptPath ?? payload.transcript_path, {
-    nowMs, conversationId,
-  });
   const state = notifyCore.readNotifyState(dataDir);
+  const priorIdle = conversationId ? notifyCore.getConvIdleBoundary(state, conversationId) : null;
+  const summaryInfo = notifyCore.readTranscriptTailSummary(payload.transcriptPath ?? payload.transcript_path, {
+    nowMs,
+    conversationId,
+    lastIdleAt: priorIdle,
+  });
+
+  const isFullyIdle = payload.fullyIdle === true || payload.fully_idle === true;
+  const recordIdleIfNeeded = () => {
+    if (isFullyIdle && conversationId && !summaryInfo.noNewActivity) {
+      notifyCore.recordNotifyIdle(dataDir, conversationId, nowMs, summaryInfo.latestStepIndex);
+    }
+  };
 
   // Skip Host RPC when non-hierarchy filters already suppress this stop event.
+  // When local duration is unknown (null), preCheck passes it through so any
+  // opportunistic Host RPC metadata can still refine timing before final decision.
   const preCheck = notifyCore.shouldSendNotification(
     payload,
     { ...cfg, suppressChildNotifications: false },
@@ -260,7 +272,16 @@ export async function startNotification(payload, dataDir, nowMs, {
     summaryInfo.durationSec,
     summaryInfo
   );
-  if (!preCheck.send) return;
+  if (!preCheck.send) {
+    // Still record confirmed idle boundaries for non-child sessions muted by
+    // minDurationSec / cooldown / user_canceled / error_muted, while avoiding
+    // unnecessary disk writes & lock contention for suppressed child sessions.
+    const localKind = notifyCore.classifyNotificationSession(payload, summaryInfo, null);
+    if (cfg.suppressChildNotifications === false || localKind === 'main') {
+      recordIdleIfNeeded();
+    }
+    return;
+  }
 
   const payloadKind = notifyCore.sessionKindFromMetadata(payload, conversationId);
   const transcriptKind = summaryInfo.sessionKind;
@@ -280,17 +301,35 @@ export async function startNotification(payload, dataDir, nowMs, {
     });
   }
 
+  const resolvedSummary = notifyCore.resolveStopTiming(summaryInfo, {
+    nowMs,
+    lastIdleAt: priorIdle,
+    hostUserMs: hostMetadata?.trajectorySummary?.lastUserInputTime ?? null,
+  });
+
   // Re-read cooldown state after async Host RPC to close overlapping Stop races.
   const latestState = hostMetadata ? notifyCore.readNotifyState(dataDir) : state;
   const decision = notifyCore.evaluateStopNotification(payload, cfg, latestState, {
     nowMs,
-    summaryInfo,
+    summaryInfo: resolvedSummary,
     hostMetadata,
   });
+  if (decision.reason !== 'child_session') {
+    recordIdleIfNeeded();
+  }
   if (!decision.send) return;
 
-  const msg = notifyCore.buildNotificationMessage(payload, summaryInfo, cfg, hostMetadata);
-  notifyCore.recordNotifySent(dataDir, conversationId, nowMs);
+  // Atomically check cooldown and claim send slot under the state lock so
+  // concurrent Stop workers cannot both deliver notifications.
+  const claim = notifyCore.tryClaimNotification(dataDir, {
+    conversationId,
+    nowMs,
+    cooldownSec: cfg.cooldownSec,
+    isError: decision.isError,
+  });
+  if (!claim?.claimed) return;
+
+  const msg = notifyCore.buildNotificationMessage(payload, resolvedSummary, cfg, hostMetadata);
 
   if (typeof deliver === 'function') {
     await deliver({ dataDir, msg, decision, hostMetadata });
