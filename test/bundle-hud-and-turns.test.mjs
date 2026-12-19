@@ -431,7 +431,7 @@ test('new conversation renders bottom-right ring and inline tokens info on home 
 
   try {
     const res = vm.runInNewContext(
-      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, ringMode: 'quota', hudTopBar: true }),
+      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, ringMode: 'quota', hudTopBar: true, hudPolish: false }),
       sandbox
     );
     assert.equal(res.status, 'ok');
@@ -474,7 +474,7 @@ test('new conversation renders bottom-right ring and inline tokens info on home 
     };
     convView.appendChild(inputBox);
     body.appendChild(convView);
-    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, ringMode: 'quota' });
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, ringMode: 'quota', hudPolish: false });
     await new Promise((r) => setTimeout(r, 60));
 
     assert.ok(footer.querySelector('.ag-cs-inline-stats'), 'Expected inline stats during Turn 1 before generatorMetadata');
@@ -505,7 +505,7 @@ test('new conversation renders bottom-right ring and inline tokens info on home 
       },
     };
     doc.hidden = true;
-    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, ringMode: 'quota' });
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, ringMode: 'quota', hudPolish: false });
     await new Promise((r) => setTimeout(r, 60));
     doc.hidden = false;
 

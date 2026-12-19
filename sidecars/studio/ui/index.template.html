@@ -469,7 +469,14 @@
     </div>
 
     <div class="footer-actions">
-      <button type="button" class="ghost-reset" id="btn-reset" aria-controls="reset-prompt" aria-expanded="false">恢复默认设置</button>
+      <div class="footer-actions-row" id="footer-actions-row">
+        <button type="button" class="ghost-reset ghost-fine-tune" id="btn-fine-tune">
+          <span id="btn-fine-tune-lbl">细节微调清单</span>
+          <span class="fine-tune-badge" id="btn-fine-tune-count">12</span>
+        </button>
+        <span class="footer-actions-sep" id="footer-actions-sep" aria-hidden="true">·</span>
+        <button type="button" class="ghost-reset" id="btn-reset" aria-controls="reset-prompt" aria-expanded="false">恢复默认设置</button>
+      </div>
       <div id="reset-prompt" role="group" aria-labelledby="reset-description" hidden>
         <p id="reset-description"></p>
         <button type="button" class="ghost-reset" id="btn-reset-cancel"></button>

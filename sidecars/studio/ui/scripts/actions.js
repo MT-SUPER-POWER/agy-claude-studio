@@ -702,15 +702,24 @@
     document.getElementById('btn-reset-i18n-pack').addEventListener('click', () => triggerResetI18nPack());
     document.getElementById('btn-reinject').addEventListener('click', () => postAction('/api/reinject', 'btnReinject'));
     document.getElementById('btn-remove').addEventListener('click', () => postAction('/api/remove', 'btnRemove'));
+    const footerActionsRow = document.getElementById('footer-actions-row');
+    const fineTuneButton = document.getElementById('btn-fine-tune');
     const resetButton = document.getElementById('btn-reset');
     const resetPrompt = document.getElementById('reset-prompt');
     const resetCancel = document.getElementById('btn-reset-cancel');
     const resetConfirm = document.getElementById('btn-reset-confirm');
     let resetPending = false;
 
+    if (fineTuneButton) {
+      fineTuneButton.addEventListener('click', () => {
+        if (typeof openFineTuneView === 'function') openFineTuneView();
+      });
+    }
+
     function setResetPrompt(open, focus = true) {
       if (resetPending) return;
       resetPrompt.hidden = !open;
+      if (footerActionsRow) footerActionsRow.hidden = open;
       resetButton.hidden = open;
       resetButton.setAttribute('aria-expanded', String(open));
       if (focus) (open ? resetCancel : resetButton).focus();
@@ -748,6 +757,7 @@
       syncHostThemeAttr();
       renderStaticChrome();
       renderForm(currentConfig, { force: true });
+      syncSettingsAccordionDom();
       document.getElementById('tab-btn-chat').focus();
       showToast(cleared ? t.actionOk(t.btnReset) : t.resetPrefsUnavailable, cleared ? 'ok' : 'err');
     });
