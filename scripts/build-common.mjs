@@ -1,4 +1,4 @@
-// Shared build helpers for Claude Studio (agy-claude-studio) Windows installer and cross-platform plugin ZIP.
+// Shared build helpers for Claude Studio (agy-claude-studio) Windows/macOS installers and cross-platform plugin ZIP.
 // Zero external npm dependencies: uses built-in Node zlib only.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -25,6 +25,7 @@ function getArtifactNames(version = cdp.PLUGIN_VERSION) {
   return {
     version: cleanVersion,
     windowsInstaller: `Claude-Studio-v${cleanVersion}-Windows-x64.exe`,
+    macosInstaller: `Claude-Studio-v${cleanVersion}-macOS-Universal.dmg`,
     pluginZip: `Claude-Studio-v${cleanVersion}-plugin.zip`,
   };
 }

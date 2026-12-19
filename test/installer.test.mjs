@@ -290,12 +290,14 @@ test('unified artifact naming, native plugin payload, and version parity stay co
   assert.deepEqual(getArtifactNames('v2.1.0'), {
     version: '2.1.0',
     windowsInstaller: 'Claude-Studio-v2.1.0-Windows-x64.exe',
+    macosInstaller: 'Claude-Studio-v2.1.0-macOS-Universal.dmg',
     pluginZip: 'Claude-Studio-v2.1.0-plugin.zip',
   });
   assert.equal(createManifest('v2.1.0').version, '2.1.0');
   assert.deepEqual(getArtifactNames('v2.3.2-beta.1'), {
     version: '2.3.2-beta.1',
     windowsInstaller: 'Claude-Studio-v2.3.2-beta.1-Windows-x64.exe',
+    macosInstaller: 'Claude-Studio-v2.3.2-beta.1-macOS-Universal.dmg',
     pluginZip: 'Claude-Studio-v2.3.2-beta.1-plugin.zip',
   });
   assert.equal(createManifest('v2.3.2-beta.1').version, '2.3.2-beta.1');

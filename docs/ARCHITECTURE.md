@@ -13,7 +13,7 @@ Claude Studio 采用**零构建、零外部 npm 运行时依赖**架构（Node.j
 1. **宿主守护与 CDP 注入链路**：Antigravity 原生 MCP 宿主（`plugin/mcp-host.js`）维持单实例守护，由 `src/cdp.js` 按清单实时拼接渲染层 JS / CSS 并通过本地 CDP 注入 Antigravity 渲染进程。守护进程按进程生命周期固定后端模块并经代际漂移守卫检测磁盘版本或后端文件变更，检测到跨代升级后冻结旧守护的配置写入与自动重注入，避免覆盖新版子进程注入结果；同时在 `src/cdp.js` 保留未知配置键并拒绝写入高于当前 `configSchemaVersion` 的配置。
 2. **Sidecar 三栏控制室链路**：`sidecars/studio/main.mjs` 注册 HTTP API，在进程启动时通过 `sidecars/studio/server/html-bundle.mjs` 预构建基础 HTML 快照（保留 `data-initial-palette="host"` 占位，每次请求仅替换白名单配色；开发模式可通过 `AGY_STUDIO_DEV_RELOAD=1` 启用已有分片实时刷新），并通过 `sidecars/studio/server/shared.mjs` 固定单代后端模块引用。首帧只注入经过白名单验证的配色名和系统明暗跟随标志，原生主题由窗口桥接同步；对话检查器绑定可确认的前台会话，不以后台运行状态代替选择。配置变更写入 `plugin_data` 后经 `cdp-bridge.mjs` 触发渲染进程热刷新。
 3. **升级状态机与过渡链路**：`sidecars/studio/server/upgrade-state.mjs` 维护进程级升级状态机（`ready` → `updating` → `restart_required`），在后端文件落盘后、等待子进程重注入前即进入 `restart_required` 并对写盘、重置、重注入、同步及重复升级接口统一返回机器可读错误码；待重启状态下 `GET /` 直接返回启动时快照的零 JS 静态双语过渡页 `sidecars/studio/index.html`（不触碰新版磁盘分片或配置迁移），已打开页面展示持续待重启横幅与一键重启入口；兼容的纯 UI 更新仅在候选快照完整校验通过后原子切换内存快照。
-4. **外围扩展链路**：Stop Hook 手机推送与自动整理（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与 Windows C# 5 安装器（`installer/`）。
+4. **外围扩展链路**：Stop Hook 手机推送与自动整理（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与桌面图形安装器（`installer/`：Windows C# 5 与社区维护的 macOS Swift + AppKit 安装器）。
 
 ```mermaid
 flowchart TD
@@ -55,7 +55,7 @@ flowchart TD
         Rename["renameConversation"]
         Skills["skills/studio-* (内置技能)"]
         Locales["locales/*.json (多语种词库)"]
-        Installer["installer/ (Windows C# 5 安装器)"]
+        Installer["installer/ (Windows C# 5 / macOS Swift 安装器)"]
     end
 
     MCP --> Watcher --> CDP
@@ -108,11 +108,11 @@ flowchart TD
 - **新文档注册启动顺序**：`src/inject.js` 的 `writePageScripts()` 为所有注册到 `Page.addScriptToEvaluateOnNewDocument` 的 bootstrap（含超限回退期）统一注入词法标志 `__agCsWaitForConfig`，在 DOM 已就绪的新文档上将首次 `mount()` 延迟到下一任务（登记到 `__agCsPendingReady`，可被重注入与 `REMOVE_EXPRESSION` 取消），待紧随执行的配置脚本写入 `__agCsOverrideConfig` 后再读取最新配置；当前页面主动 `evaluate(expr)` 仍同步执行并返回 `{ status: 'ok', ... }`。配置脚本执行异常时清除旧 `__agCsOverrideConfig` 并以最新完整配置回退（或明确报错，不返回假 `ok`）；一次性注入 `injectOnce` 同样在执行前清除遗留 override。
 - **跨代与 C# 安装器边界**：Windows C# 注入器（`installer/common/CdpClient.cs`）第一阶段维持完整普通配置 `refreshConfig()` 协议；因 Node 端在 `readRuntimeBundle()` 注入默认基线，两者 bundle hash 有意分离，跨代或交接时安全回退到完整重注入。
 
-### Windows 离线安装器与发布版本
+### 离线图形安装器（Windows & macOS）与发布版本
 
-发布标签校验三处版本声明：`package.json`、`plugin.json` 和 `src/cdp.js` 的 `PLUGIN_VERSION`。构建时，`scripts/build-installer.mjs` 把选定版本写入 ZIP 根目录的 `manifest.json`，再以资源名 `AGY_PAYLOAD.zip` 嵌入安装器；与通用插件 ZIP 不同，该资源内没有插件目录前缀。
+发布标签校验三处版本声明：`package.json`、`plugin.json` 和 `src/cdp.js` 的 `PLUGIN_VERSION`。构建时，`scripts/build-installer.mjs`（Windows）与 `scripts/build-macos-installer.mjs`（社区维护的 macOS Universal `.dmg`）复用 `scripts/build-common.mjs`，把选定版本写入 ZIP 根目录的 `manifest.json`，以资源名 `AGY_PAYLOAD.zip` 嵌入安装器；与通用插件 ZIP 不同，该资源内没有插件目录前缀。
 
-`installer/setup/Program.cs` 在解包前即可读取内嵌版本，供安装界面、状态查询和卸载注册项使用；`installer/common/CdpClient.cs` 使用同一规则读取清单中的版本。C# 外壳不随插件版本修改。安装器只部署插件并清理旧版守护进程，运行时守护由 `plugin/mcp-host.js` 管理。
+Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`）与 macOS 原生 Swift + AppKit 外壳（`installer/macos/CdpClient.swift`、`installer/macos/InstallerCore.swift`、`installer/macos/InstallerUI.swift`、`installer/macos/main.swift`）均在解包前动态读取内嵌 `manifest.json` 版本，源码本身不写死版本号；安装器仅部署插件、清理旧版守护/LaunchAgent 并创建携带 `--remote-debugging-port=0` 的启动入口，运行时守护由 `plugin/mcp-host.js` 托管。
 
 ### 零构建拼接清单（权威加载顺序）
 
@@ -121,7 +121,7 @@ flowchart TD
 - 渲染层 JS 清单：`src/cdp.js` → `RUNTIME_PARTS`
 - 渲染层 CSS 清单：`src/cdp.js` → `STYLE_PARTS`
 - Studio 模板与前端清单：`sidecars/studio/server/html-bundle.mjs` → `STUDIO_TEMPLATE_PATH`、`STUDIO_STYLE_PARTS`、`STUDIO_SCRIPT_PARTS`
-- 构建与热同步白名单：`scripts/build-installer.mjs`（自动复用 `RUNTIME_PARTS`、`STYLE_PARTS` 并递归收集 `sidecars/studio/`）
+- 构建与热同步白名单：`scripts/build-installer.mjs`、`scripts/build-macos-installer.mjs`、`scripts/build-common.mjs`（自动复用 `RUNTIME_PARTS`、`STYLE_PARTS` 并递归收集 `sidecars/studio/`）
 - 维护者离线词条检查：`scripts/extract-ui-strings.mjs --bundle <本地包.js>` 只读扫描明确指定的 React JS 包，与简体中文词库及现有匹配规则比较；不执行包代码、不联网，输出待人工核对的 JSON 或 Markdown。它不是安装包运行时资源。
 
 ---
