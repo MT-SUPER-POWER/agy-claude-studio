@@ -204,10 +204,10 @@ function buildInstaller({ outputPath, version = cdp.PLUGIN_VERSION } = {}) {
     const payloadZip = path.join(stageDir, 'payload.zip');
     fs.writeFileSync(payloadZip, buildZip(payloadFiles));
 
-    const commonMiniJson = path.join(ROOT_DIR, 'installer', 'common', 'MiniJson.cs');
-    const commonCdpClient = path.join(ROOT_DIR, 'installer', 'common', 'CdpClient.cs');
-    const setupManifest = path.join(ROOT_DIR, 'installer', 'setup', 'app.manifest');
-    const setupMain = path.join(ROOT_DIR, 'installer', 'setup', 'Program.cs');
+    const commonMiniJson = path.join(ROOT_DIR, 'installer', 'windows', 'common', 'MiniJson.cs');
+    const commonCdpClient = path.join(ROOT_DIR, 'installer', 'windows', 'common', 'CdpClient.cs');
+    const setupManifest = path.join(ROOT_DIR, 'installer', 'windows', 'setup', 'app.manifest');
+    const setupMain = path.join(ROOT_DIR, 'installer', 'windows', 'setup', 'Program.cs');
     const tempOut = path.join(stageDir, 'installer.exe');
 
     execFileSync(csc, [

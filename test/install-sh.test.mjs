@@ -67,10 +67,13 @@ test('install.sh uses LF endings, strict bash mode, SHA-256 verification, and sa
   assert.doesNotMatch(raw, /killall\s+Dock/);
   assert.doesNotMatch(raw, /pkill\s+-KILL|kill\s+-KILL|kill\s+-9|SIGKILL/);
 
-  // Ensure retired legacy standalone-watcher macOS installer artifacts stay removed
-  assert.equal(fs.existsSync(path.join(ROOT_DIR, 'installer', 'macos', 'Watcher')), false);
-  assert.equal(fs.existsSync(path.join(ROOT_DIR, 'installer', 'macos', 'Common')), false);
-  assert.equal(fs.existsSync(path.join(ROOT_DIR, 'installer', 'macos', 'Setup')), false);
+  // Ensure retired legacy standalone-watcher macOS installer artifacts stay removed (case-sensitive check)
+  const macosInstallerEntries = fs.existsSync(path.join(ROOT_DIR, 'installer', 'macos'))
+    ? fs.readdirSync(path.join(ROOT_DIR, 'installer', 'macos'))
+    : [];
+  assert.equal(macosInstallerEntries.includes('Watcher'), false);
+  assert.equal(macosInstallerEntries.includes('Common'), false);
+  assert.equal(macosInstallerEntries.includes('Setup'), false);
   assert.equal(fs.existsSync(path.join(ROOT_DIR, 'scripts', 'build-macos.mjs')), false);
 });
 

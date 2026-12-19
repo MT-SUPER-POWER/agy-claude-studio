@@ -124,12 +124,12 @@ test('package, plugin and runtime agree on the release version', () => {
   // The offline shell can use a neutral fallback, but must never need a release bump.
   // Match whole version strings, not IP addresses or historical migration messages.
   for (const file of [
-    'installer/common/CdpClient.cs',
-    'installer/setup/Program.cs',
-    'installer/macos/CdpClient.swift',
-    'installer/macos/InstallerCore.swift',
-    'installer/macos/InstallerUI.swift',
-    'installer/macos/main.swift',
+    'installer/windows/common/CdpClient.cs',
+    'installer/windows/setup/Program.cs',
+    'installer/macos/common/CdpClient.swift',
+    'installer/macos/setup/InstallerCore.swift',
+    'installer/macos/setup/InstallerUI.swift',
+    'installer/macos/setup/main.swift',
   ]) {
     const src = read(file);
     assert.doesNotMatch(src, /\bv?2\.4\.\d+\b/, file + ' contains a frozen release number');
