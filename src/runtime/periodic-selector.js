@@ -260,7 +260,7 @@
   const ORCH_MENU_EXCLUDE_RE =
     /(?:settings|设置|設定|설정|model selection|模型选择|模型選取|揀模型|モデル選択|own planner|自带规划器|內建規劃器|自帶規劃器|内蔵プランナー)/i;
   const KNOWN_MODEL_ROW_RE =
-    /^(?:gemini\s+\d+(?:\.\d+)?(?:\s+(?:pro|flash|ultra|lite|nano|mini|neon|carbon|argon|hydrogen|helium|oxygen|nitrogen|silicon|preview|exp|thinking|fast|low|medium|med|high|xhigh|extra\s+high|max|new|beta|新|低|中|高|极高|極高|最高|\([^()（）]{1,24}\)|（[^()（）]{1,24}）)){0,6}|claude\s+(?:opus|sonnet|haiku)(?:\s+[\d.]+)?(?:\s+(?:thinking|fast|low|medium|med|high|xhigh|extra\s+high|max|new|beta|新|低|中|高|极高|極高|最高|\([^()（）]{1,24}\)|（[^()（）]{1,24}）)){0,5}|gpt-\d+[a-z0-9.-]*(?:\s+(?:mini|nano|pro|turbo|codex|thinking|fast|low|medium|med|high|xhigh|extra\s+high|max|new|beta|新|低|中|高|极高|極高|最高|\([^()（）]{1,24}\)|（[^()（）]{1,24}）)){0,5})$/i;
+    /^(?:gemini\s+(?:\d+(?:\.\d+)?(?:\s+(?:pro|flash|ultra|lite|nano|mini|neon|carbon|argon|hydrogen|helium|oxygen|nitrogen|silicon|preview|exp|thinking|fast|low|medium|med|high|xhigh|extra\s+high|max|new|beta|新|低|中|高|极高|極高|最高|\([^()（）]{1,24}\)|（[^()（）]{1,24}）)){0,6}|(?:neon|carbon|argon|hydrogen|helium|lithium|beryllium|boron|nitrogen|oxygen|fluorine|sodium|magnesium|aluminum|silicon|phosphorus|sulfur|chlorine|titanium)(?:\s+(?:preview|exp|thinking|fast|low|medium|med|high|xhigh|extra\s+high|max|new|beta|新|低|中|高|极高|極高|最高|\([^()（）]{1,24}\)|（[^()（）]{1,24}）)){0,5})|claude\s+(?:opus|sonnet|haiku)(?:\s+[\d.]+)?(?:\s+(?:thinking|fast|low|medium|med|high|xhigh|extra\s+high|max|new|beta|新|低|中|高|极高|極高|最高|\([^()（）]{1,24}\)|（[^()（）]{1,24}）)){0,5}|gpt-\d+[a-z0-9.-]*(?:\s+(?:mini|nano|pro|turbo|codex|thinking|fast|low|medium|med|high|xhigh|extra\s+high|max|new|beta|新|低|中|高|极高|極高|最高|\([^()（）]{1,24}\)|（[^()（）]{1,24}）)){0,5})$/i;
   const VIEW_USAGE_ROW_RE = /^(?:view usage|查看用量|檢視用量|睇用量|使用量を表示)$/i;
   const CLOSED_OR_HIDDEN_SEL = '[hidden], [aria-hidden="true"], [data-state="closed"]';
   const NON_MODEL_MENU_SEL =
@@ -1342,8 +1342,15 @@
       const lockBase = ui.psSubscriptionLocked || 'Unavailable on current plan';
       const lockTag = tile.disabledInfo?.tagTitle ? `${lockBase} · ${tile.disabledInfo.tagTitle}` : lockBase;
       head.appendChild(createEl('span', 'ag-cs-ps-badge is-locked', lockTag));
-    } else if (tile.isPreviewOnly) {
-      head.appendChild(createEl('span', 'ag-cs-ps-badge is-preview', ui.psPreviewOnly || 'Not available on current account'));
+    } else if (tile.isPreviewOnly && !tile.isRetired) {
+      let noteTxt = spec?.accessNote || ui.psPreviewOnly || 'Not available on current account';
+      if (/^only available for cyber defenders$/i.test(noteTxt)) {
+        const curLang = getLang();
+        if (curLang === 'zh-CN') noteTxt = '仅限网络防御者';
+        else if (curLang === 'zh-TW' || curLang === 'yue') noteTxt = '僅限網路防禦者';
+        else if (curLang === 'ja') noteTxt = 'サイバー防御者限定';
+      }
+      head.appendChild(createEl('span', 'ag-cs-ps-badge is-preview', noteTxt));
     }
     details.appendChild(head);
 
@@ -1361,6 +1368,22 @@
     if (spec?.context) chipsRow.appendChild(createEl('span', 'ag-cs-ps-meta-chip', spec.context));
     if (spec?.pricing) chipsRow.appendChild(createEl('span', 'ag-cs-ps-meta-chip', spec.pricing));
     if (spec?.released) chipsRow.appendChild(createEl('span', 'ag-cs-ps-meta-chip', spec.released));
+    if (tile.isRetired || spec?.deprecated) {
+      const retiredChip = createEl('span', 'ag-cs-ps-meta-chip is-retired', 'Retired');
+      if (spec?.retiredAt) retiredChip.title = `Retired ${spec.retiredAt}`;
+      chipsRow.appendChild(retiredChip);
+    }
+    if (spec?.externalUrl && /^https:\/\//i.test(spec.externalUrl)) {
+      const curLang = getLang();
+      const linkLabel =
+        curLang === 'zh-CN' ? '了解详情 ↗' : (curLang === 'zh-TW' || curLang === 'yue') ? '了解詳情 ↗' : curLang === 'ja' ? '詳細を見る ↗' : 'Learn more ↗';
+      const linkChip = createEl('a', 'ag-cs-ps-meta-chip is-link', linkLabel);
+      linkChip.href = spec.externalUrl;
+      linkChip.target = '_blank';
+      linkChip.rel = 'noopener noreferrer';
+      linkChip.addEventListener('click', (ev) => ev.stopPropagation());
+      chipsRow.appendChild(linkChip);
+    }
     const quotaTxt = fam ? resolveQuotaBadgeText(fam.baseName, ui) : '';
     if (quotaTxt) chipsRow.appendChild(createEl('span', 'ag-cs-ps-meta-chip', quotaTxt));
     if (chipsRow.childElementCount > 0) drawerInner.appendChild(chipsRow);
@@ -1481,7 +1504,9 @@
       const defaultTile =
         (psPinnedSymbol && grouped.tiles.find((t) => t.symbol === psPinnedSymbol && t.isLaunched)) ||
         grouped.tiles.find((t) => t.isSelected) ||
-        grouped.tiles.find((t) => t.symbol === 'Ne' && t.isLaunched) ||
+        grouped.tiles.find((t) => t.symbol === 'He' && t.isLaunched && !t.isRetired) ||
+        grouped.tiles.find((t) => t.symbol === 'Ne' && t.isLaunched && !t.isRetired) ||
+        grouped.tiles.find((t) => t.isLaunched && !t.isRetired) ||
         grouped.tiles.find((t) => t.isLaunched) ||
         null;
 
@@ -1500,7 +1525,8 @@
           if (tile.isHero) cls.push('is-neon');
           if (tile.isSelected) cls.push('is-selected');
           if (psPinnedSymbol && psPinnedSymbol === tile.symbol) cls.push('is-pinned');
-          if (tile.isPreviewOnly) cls.push('is-preview-only');
+          if (tile.isRetired) cls.push('is-retired');
+          else if (tile.isPreviewOnly) cls.push('is-preview-only');
         } else {
           cls.push('is-dormant');
           if (tile.faded) cls.push('is-faded-row');
