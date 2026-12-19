@@ -228,6 +228,75 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
         ])
     }
 
+    private static func compareSemver(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        func parse(_ raw: String) -> (core: [Int], prerelease: [String]) {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.hasPrefix("v") || s.hasPrefix("V") {
+                s.removeFirst()
+            }
+            if let plusIdx = s.firstIndex(of: "+") {
+                s = String(s[..<plusIdx])
+            }
+            let coreStr: String
+            let preParts: [String]
+            if let dashIdx = s.firstIndex(of: "-") {
+                coreStr = String(s[..<dashIdx])
+                let preStr = String(s[s.index(after: dashIdx)...])
+                preParts = preStr.isEmpty ? [] : preStr.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+            } else {
+                coreStr = s
+                preParts = []
+            }
+            let coreNums = coreStr.split(separator: ".").map { Int($0) ?? 0 }
+            let major = coreNums.count > 0 ? coreNums[0] : 0
+            let minor = coreNums.count > 1 ? coreNums[1] : 0
+            let patch = coreNums.count > 2 ? coreNums[2] : 0
+            return ([major, minor, patch], preParts)
+        }
+
+        let a = parse(lhs)
+        let b = parse(rhs)
+
+        for i in 0 ..< 3 {
+            if a.core[i] != b.core[i] {
+                return a.core[i] < b.core[i] ? .orderedAscending : .orderedDescending
+            }
+        }
+
+        if a.prerelease.isEmpty && b.prerelease.isEmpty {
+            return .orderedSame
+        }
+        if a.prerelease.isEmpty {
+            return .orderedDescending
+        }
+        if b.prerelease.isEmpty {
+            return .orderedAscending
+        }
+
+        let sharedCount = min(a.prerelease.count, b.prerelease.count)
+        for i in 0 ..< sharedCount {
+            let idA = a.prerelease[i]
+            let idB = b.prerelease[i]
+            if idA == idB { continue }
+            let numA = idA.allSatisfy({ $0.isASCII && $0.isNumber }) ? Int(idA) : nil
+            let numB = idB.allSatisfy({ $0.isASCII && $0.isNumber }) ? Int(idB) : nil
+            if let nA = numA, let nB = numB {
+                return nA < nB ? .orderedAscending : .orderedDescending
+            }
+            return idA < idB ? .orderedAscending : .orderedDescending
+        }
+
+        if a.prerelease.count == b.prerelease.count {
+            return .orderedSame
+        }
+        return a.prerelease.count < b.prerelease.count ? .orderedAscending : .orderedDescending
+    }
+
+    private func setInstallButtonTitle(_ title: String) {
+        installBtn.title = title
+        installBtn.needsDisplay = true
+    }
+
     private func buildLayout(window: NSWindow) {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 658))
         root.wantsLayer = true
@@ -415,14 +484,36 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
 
         if installed {
             let ver = PluginManifest.load(fromDir: activeInstallDir).version
-            setStatus(
-                color: ClaudePalette.progressSuccess,
-                headline: "已安装 Claude Studio 原生插件 (v\(ver))",
-                detail: "安装路径正常且个人配置保留完整。点击下方按钮即可覆盖升级至 v\(InstallerCore.embeddedVersion) 或干净卸载。",
-                pct: 0,
-                success: false
-            )
-            installBtn.title = "重新安装 / 更新"
+            let cmp = Self.compareSemver(ver, InstallerCore.embeddedVersion)
+            switch cmp {
+            case .orderedAscending:
+                setStatus(
+                    color: ClaudePalette.progressSuccess,
+                    headline: "已安装 Claude Studio 原生插件 (v\(ver))",
+                    detail: "当前已安装 v\(ver)，点击下方「更新插件」即可无损升级至 v\(InstallerCore.embeddedVersion)（完整保留个人配置），或点击「卸载插件」干净移除。",
+                    pct: 0,
+                    success: false
+                )
+                setInstallButtonTitle("更新插件")
+            case .orderedSame:
+                setStatus(
+                    color: ClaudePalette.progressSuccess,
+                    headline: "已安装 Claude Studio 原生插件 (v\(ver))",
+                    detail: "当前已是与本安装包相同的 v\(ver)，个人配置保留完整。如需修复或覆盖文件可点击「重新安装」，或点击「卸载插件」干净移除。",
+                    pct: 0,
+                    success: false
+                )
+                setInstallButtonTitle("重新安装")
+            case .orderedDescending:
+                setStatus(
+                    color: ClaudePalette.progressSuccess,
+                    headline: "已安装更高版本的 Claude Studio 原生插件 (v\(ver))",
+                    detail: "本安装包为 v\(InstallerCore.embeddedVersion)。点击「重新安装」将覆盖为 v\(InstallerCore.embeddedVersion)（完整保留个人配置），或点击「卸载插件」干净移除。",
+                    pct: 0,
+                    success: false
+                )
+                setInstallButtonTitle("重新安装")
+            }
         } else {
             setStatus(
                 color: ClaudePalette.terracotta,
@@ -431,7 +522,7 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
                 pct: 0,
                 success: false
             )
-            installBtn.title = "一键安装"
+            setInstallButtonTitle("一键安装")
         }
         metaLabel.stringValue = "插件目录: \(activeInstallDir)"
         uninstallBtn.isEnabled = installed
@@ -514,7 +605,7 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
                             pct: 100,
                             success: true
                         )
-                        self.installBtn.title = "重新安装 / 更新"
+                        self.setInstallButtonTitle("重新安装")
                         self.uninstallBtn.isEnabled = true
                         self.launchBtn.isEnabled = !(res.antigravityApp ?? self.detectedAntigravityApp).isEmpty
                     } else {
@@ -574,7 +665,7 @@ final class InstallerWindowController: NSWindowController, NSApplicationDelegate
                         pct: 100,
                         success: true
                     )
-                    self.installBtn.title = "一键安装"
+                    self.setInstallButtonTitle("一键安装")
                     self.uninstallBtn.isEnabled = false
                 }
             } catch {
