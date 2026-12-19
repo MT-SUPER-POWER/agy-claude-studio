@@ -1,51 +1,51 @@
 {
   "schemaVersion": 1,
-  "agyVersion": "2.41.1",
-  "updatedAt": "2026-12-16",
+  "agyVersion": "2.42.0",
+  "updatedAt": "2026-12-18",
   "locales": {
     "zh-CN": {
       "file": "zh-CN.json",
       "label": "简体中文",
       "bundled": true,
-      "dictCount": 2806,
+      "dictCount": 2840,
       "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 204462,
-      "sha256": "9b3ff13c925349f1eee1f267b0cc13c7685af05b9e91cdb4951598998c2cd030"
+      "bytes": 207926,
+      "sha256": "1fed3f41c8feee67300b6eaf8648a1dda07c36d33931dd117547fad50c50a292"
     },
     "zh-TW": {
       "file": "zh-TW.json",
       "label": "繁體中文",
       "bundled": false,
-      "dictCount": 2806,
+      "dictCount": 2840,
       "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 206176,
-      "sha256": "37eec8308d72550759fca78fb508746e0b2092a549accd52a053d2fbef064eab"
+      "bytes": 209679,
+      "sha256": "5f5936961a621266f3ee8a5eedd678bce0bd75fcbc6bb9386f11ddd78e74811c"
     },
     "yue": {
       "file": "yue.json",
       "label": "粵語",
       "bundled": false,
-      "dictCount": 2806,
+      "dictCount": 2840,
       "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 203065,
-      "sha256": "6c867deae211bcedc3be922d5f2e4c8a1694f4799ace5755640901962aa550fb"
+      "bytes": 206487,
+      "sha256": "d3a9eea86084e1b52b7af3bdf2d86439689fbaec4cbd37c94eca03259b8637e8"
     },
     "ja": {
       "file": "ja.json",
       "label": "日本語",
       "bundled": false,
-      "dictCount": 2806,
+      "dictCount": 2840,
       "ruleCount": 229,
       "timeRuleCount": 9,
       "sentenceCount": 6,
-      "bytes": 247226,
-      "sha256": "7807481d1aa13ba6bf15248f60dfba27dd24cf2fdf8e2fda4a848a3902c3d84c"
+      "bytes": 251807,
+      "sha256": "c5546c35945bd90cc2e18da8997a3c0654e8bf7d33146072c55da51e8597af4f"
     }
   }
 }

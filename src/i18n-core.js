@@ -61,6 +61,26 @@
     return normalizeLanguage(lang) !== 'en';
   }
 
+  /**
+   * Detect whether Antigravity's built-in official i18n runtime is actively rendering a non-English locale.
+   * Reads `window.chrome.i18n.getUILanguage()` (exposed by Antigravity 2.42+), never `document.documentElement.lang`
+   * (which Claude Studio itself manages). Returns the active non-English locale tag (e.g. 'zh-CN') or ''.
+   */
+  function detectOfficialHostLocale(win) {
+    try {
+      const g = win || (typeof window !== 'undefined' ? window : globalThis);
+      const i18nApi = g?.chrome?.i18n;
+      if (!i18nApi || typeof i18nApi.getUILanguage !== 'function' || typeof i18nApi.getMessage !== 'function') {
+        return '';
+      }
+      const raw = String(i18nApi.getUILanguage() || '').trim();
+      if (!raw || /^en(?:[-_]|$)/i.test(raw)) return '';
+      return raw;
+    } catch {
+      return '';
+    }
+  }
+
   function parsePackVersion(ver) {
     const s = String(ver || '').trim();
     if (!s) return null;
@@ -340,7 +360,48 @@
     let activeDoc = null;
     let activeLang = 'en';
     let activeDepth = 'full';
+    let yieldedOfficialLocale = '';
+    let ownTextWrites = new WeakMap();
+    let ownAttrWrites = new WeakMap();
     let bundle = null;
+
+    function recordOwnTextWrite(node) {
+      if (!observer || !node) return;
+      ownTextWrites.set(node, (ownTextWrites.get(node) || 0) + 1);
+    }
+
+    function consumeOwnTextWrite(node) {
+      if (!node) return false;
+      const n = ownTextWrites.get(node) || 0;
+      if (n <= 0) return false;
+      if (n === 1) ownTextWrites.delete(node);
+      else ownTextWrites.set(node, n - 1);
+      return true;
+    }
+
+    function recordOwnAttrWrite(el, name) {
+      if (!observer || !el || !name) return;
+      let map = ownAttrWrites.get(el);
+      if (!map) {
+        map = Object.create(null);
+        ownAttrWrites.set(el, map);
+      }
+      map[name] = (map[name] || 0) + 1;
+    }
+
+    function consumeOwnAttrWrite(el, name) {
+      if (!el || !name) return false;
+      const map = ownAttrWrites.get(el);
+      const n = map ? map[name] || 0 : 0;
+      if (n <= 0) return false;
+      if (n === 1) {
+        delete map[name];
+        if (Object.keys(map).length === 0) ownAttrWrites.delete(el);
+      } else {
+        map[name] = n - 1;
+      }
+      return true;
+    }
     let ciDict = null;
     let timeIndex = null;
     let zone2Index = null;
@@ -578,6 +639,7 @@
       }
       const next = cur.replace(trimmed, () => out);
       texts.set(node, { o: cur, t: next });
+      recordOwnTextWrite(node);
       node.nodeValue = next;
     }
 
@@ -607,6 +669,7 @@
         const next = i === 0 ? nextFirst : '';
         if (val === next) continue;
         texts.set(node, { o: val, t: next });
+        recordOwnTextWrite(node);
         node.nodeValue = next;
       }
       return true;
@@ -632,6 +695,7 @@
         }
         const next = cur.replace(trimmed, () => out);
         (recs || attrs.set(el, {}).get(el))[name] = { o: cur, t: next };
+        recordOwnAttrWrite(el, name);
         el.setAttribute(name, next);
       }
     }
@@ -702,15 +766,18 @@
     function revertDom() {
       stopObserver();
       for (const [n, r] of texts) {
-        if (n.nodeValue === r.t) n.nodeValue = r.o;
+        if (n.isConnected !== false && n.nodeValue === r.t) n.nodeValue = r.o;
       }
       for (const [el, recs] of attrs) {
+        if (el.isConnected === false) continue;
         for (const name in recs) {
           if (el.getAttribute(name) === recs[name].t) el.setAttribute(name, recs[name].o);
         }
       }
       texts.clear();
       attrs.clear();
+      ownTextWrites = new WeakMap();
+      ownAttrWrites = new WeakMap();
     }
 
     function restoreHtmlLang(doc) {
@@ -754,10 +821,69 @@
       walk(root);
     }
 
+    function resolveHostOfficialLocale(doc) {
+      const win = doc?.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+      return detectOfficialHostLocale(win);
+    }
+
+    function relinquishMutated(records) {
+      if (!Array.isArray(records) || !records.length) return;
+      for (let i = 0; i < records.length; i += 1) {
+        const r = records[i];
+        if (!r) continue;
+        if (r.type === 'characterData') {
+          if (r.target && !consumeOwnTextWrite(r.target)) texts.delete(r.target);
+        } else if (r.type === 'attributes') {
+          if (r.target && r.attributeName && consumeOwnAttrWrite(r.target, r.attributeName)) continue;
+          const recs = r.target ? attrs.get(r.target) : null;
+          if (recs && r.attributeName && hasOwn.call(recs, r.attributeName)) {
+            delete recs[r.attributeName];
+            if (Object.keys(recs).length === 0) attrs.delete(r.target);
+          }
+        }
+      }
+    }
+
+    function drainOfficialMutations() {
+      if (!observer || typeof observer.takeRecords !== 'function') return;
+      try {
+        relinquishMutated(observer.takeRecords());
+      } catch {}
+    }
+
+    function enterOfficialYield(officialLocale, targetDoc, depth = activeDepth) {
+      drainOfficialMutations();
+      if (bundle || observer || texts.size > 0 || attrs.size > 0) {
+        revertDom();
+        clearBundleState();
+      }
+      // Invalidate prior html[lang] baseline so exiting official yield recaptures the fresh host lang.
+      htmlLangCaptured = false;
+      origHtmlLang = null;
+      activeLang = 'en';
+      activeDepth = depth;
+      yieldedOfficialLocale = officialLocale;
+      const html = targetDoc?.documentElement;
+      if (html && html.getAttribute('data-ag-cs-i18n-yield') !== officialLocale) {
+        html.setAttribute('data-ag-cs-i18n-yield', officialLocale);
+      }
+    }
+
     function revert(doc = activeDoc) {
+      const targetDoc = doc || activeDoc;
+      const officialLocale = resolveHostOfficialLocale(targetDoc);
+      if (officialLocale) drainOfficialMutations();
       revertDom();
       clearBundleState();
-      restoreHtmlLang(doc);
+      if (officialLocale) {
+        targetDoc?.documentElement?.removeAttribute?.('data-ag-cs-cjk');
+        htmlLangCaptured = false;
+        origHtmlLang = null;
+      } else {
+        restoreHtmlLang(targetDoc);
+      }
+      targetDoc?.documentElement?.removeAttribute?.('data-ag-cs-i18n-yield');
+      yieldedOfficialLocale = '';
       activeLang = 'en';
     }
 
@@ -767,6 +893,18 @@
       activeDoc = targetDoc;
       const norm = normalizeLanguage(lang);
       const html = targetDoc?.documentElement;
+      const officialLocale = resolveHostOfficialLocale(targetDoc);
+
+      if (officialLocale) {
+        enterOfficialYield(officialLocale, targetDoc, depth);
+        return 'en';
+      }
+
+      if (yieldedOfficialLocale) {
+        yieldedOfficialLocale = '';
+        html?.removeAttribute?.('data-ag-cs-i18n-yield');
+      }
+
       if (html && !htmlLangCaptured) {
         origHtmlLang = html.getAttribute('lang');
         htmlLangCaptured = true;
@@ -812,12 +950,23 @@
         return norm;
       }
 
+      walk(targetDoc);
+
       const MO = typeof MutationObserver === 'function' ? MutationObserver : targetDoc.defaultView?.MutationObserver;
       if (typeof MO === 'function') {
         observer = new MO((records) => {
+          const liveOfficialLocale = resolveHostOfficialLocale(targetDoc);
+          if (liveOfficialLocale) {
+            relinquishMutated(records);
+            enterOfficialYield(liveOfficialLocale, targetDoc);
+            return;
+          }
           const added = new Set();
           for (let i = 0; i < records.length; i += 1) {
             const r = records[i];
+            if (r.type === 'attributes' && r.attributeName === 'lang') continue;
+            if (r.type === 'characterData' && r.target && consumeOwnTextWrite(r.target)) continue;
+            if (r.type === 'attributes' && r.target && r.attributeName && consumeOwnAttrWrite(r.target, r.attributeName)) continue;
             const tgt = r.target && r.target.nodeType === 1 ? r.target : r.target?.parentElement;
             if (tgt && closestSel(tgt, optOutSel)) continue;
             if (r.type === 'characterData') {
@@ -854,11 +1003,10 @@
           childList: true,
           characterData: true,
           attributes: true,
-          attributeFilter: ATTRS,
+          attributeFilter: [...ATTRS, 'lang'],
         });
       }
 
-      walk(targetDoc);
       return norm;
     }
 
@@ -927,6 +1075,8 @@
         return activeLang;
       },
       get translationDepth() { return activeDepth; },
+      get yieldedToOfficial() { return Boolean(yieldedOfficialLocale); },
+      get officialHostLocale() { return yieldedOfficialLocale; },
       isTranslationOptOut: el => excluded(el, optOutSel),
       setLanguage,
       setExtraOptOut,
@@ -935,7 +1085,14 @@
       revert,
       destroy,
       missing,
-      stats: () => ({ lang: activeLang, texts: texts.size, attrs: attrs.size, extraOptOut: extraOptOut.length }),
+      stats: () => ({
+        lang: activeLang,
+        texts: texts.size,
+        attrs: attrs.size,
+        extraOptOut: extraOptOut.length,
+        yieldedToOfficial: Boolean(yieldedOfficialLocale),
+        officialHostLocale: yieldedOfficialLocale,
+      }),
       t: (text, el) => convert(String(text || '').trim(), 2, el || activeDoc?.body || null),
     };
   }
@@ -950,6 +1107,7 @@
     intlLocale,
     htmlLangAttr,
     isCjkLanguage,
+    detectOfficialHostLocale,
     comparePackFreshness,
     formatDuration,
     createDomTranslator,

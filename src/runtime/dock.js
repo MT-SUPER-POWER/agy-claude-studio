@@ -1103,9 +1103,20 @@
     const html = document.documentElement;
     const nextHostTheme = detectHostTheme();
     const nextPalette = getEffectivePalette();
+    const nextOfficialLocale =
+      typeof runtime.detectOfficialHostLocale === 'function' ? runtime.detectOfficialHostLocale() : '';
+    const currentYield = html?.getAttribute?.('data-ag-cs-i18n-yield') || '';
+    const lastTrackedOfficial =
+      typeof runtime.getLastOfficialHostLocale === 'function'
+        ? runtime.getLastOfficialHostLocale()
+        : currentYield;
+    const translatorOfficial = runtime.domTranslator?.officialHostLocale || '';
     if (html && (
       html.getAttribute('data-ag-cs-host-theme') !== nextHostTheme ||
-      html.getAttribute('data-ag-cs-palette') !== nextPalette
+      html.getAttribute('data-ag-cs-palette') !== nextPalette ||
+      currentYield !== nextOfficialLocale ||
+      lastTrackedOfficial !== nextOfficialLocale ||
+      (Boolean(runtime.domTranslator) && nextOfficialLocale !== translatorOfficial)
     )) {
       applyRootAttrs();
       return;
@@ -1152,7 +1163,7 @@
     try {
       hostThemeObserver.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ['style', 'class', 'data-theme'],
+        attributeFilter: ['style', 'class', 'data-theme', 'lang'],
       });
       hostThemeRootObserved = true;
       ensureHostThemeBodyObserved();

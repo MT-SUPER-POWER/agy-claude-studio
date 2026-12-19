@@ -398,10 +398,22 @@
     }
   }
 
-  function watchAgentStateProvider(cascadeId, provider) {
+  function unwatchDotOnlyAgentStateProviders(keepCascadeIds = null) {
+    for (const [id, rec] of Array.from(watchedAgentProviders.entries())) {
+      if (!rec?.dotOnly) continue;
+      if (keepCascadeIds && keepCascadeIds.has(id)) continue;
+      unwatchAgentStateProvider(id);
+    }
+  }
+
+  function watchAgentStateProvider(cascadeId, provider, opts = null) {
     if (runtime.destroyed || !cascadeId || !provider || typeof provider.onDidChange !== 'function') return;
+    const dotOnly = Boolean(opts?.dotOnly);
     const existing = watchedAgentProviders.get(cascadeId);
-    if (existing && existing.provider === provider) return;
+    if (existing && existing.provider === provider) {
+      if (!dotOnly && existing.dotOnly) existing.dotOnly = false;
+      return;
+    }
     if (existing) unwatchAgentStateProvider(cascadeId);
     if (watchedAgentProviders.size >= 4) {
       for (const oldId of watchedAgentProviders.keys()) {
@@ -411,7 +423,7 @@
         }
       }
     }
-    const rec = { provider, disposable: null, timer: null };
+    const rec = { provider, disposable: null, timer: null, dotOnly };
     try {
       rec.disposable = provider.onDidChange(() => {
         if (runtime.destroyed || rec.timer) return;
@@ -687,8 +699,12 @@
     const isCloud = Boolean(sum?.cloud === true || cloudOnlyCascadeIds.has(cascadeId));
     const liveProv = findCascadeAgentStateProvider(cascadeId, opts.scopeEl, opts.fastProviderOnly ? { fastOnly: true } : null);
     const liveState = readProviderState(liveProv);
-    if (liveProv && isCloud) {
-      watchAgentStateProvider(cascadeId, liveProv);
+    const resolveWatchOpts = () => {
+      const isDot = typeof opts.isDotOnly === 'function' ? opts.isDotOnly() : Boolean(opts.dotOnly);
+      return isDot ? { dotOnly: true } : null;
+    };
+    if (liveProv && isCloud && !isCancelled()) {
+      watchAgentStateProvider(cascadeId, liveProv, resolveWatchOpts());
     }
 
     if (isCloud) {
@@ -698,6 +714,7 @@
       if (!liveProv || opts.allowTempStream) {
         if (isCancelled()) return null;
         const snap = await fetchAgentStateSnapshot(cascadeId, h, opts.timeoutMs || 3500);
+        if (isCancelled()) return null;
         if (hasUsableAgentState(snap)) return normalizeAgentStatePayload(snap, cascadeId);
         if (snap) return normalizeAgentStatePayload(snap, cascadeId);
       }
@@ -706,13 +723,14 @@
 
     const complete = completeLocalPayload(liveState, freshLocalSteps(liveState, cascadeId, sum), cascadeId, true);
     if (complete) {
-      if (opts.watchLive) watchAgentStateProvider(cascadeId, liveProv);
+      if (opts.watchLive && !isCancelled()) watchAgentStateProvider(cascadeId, liveProv, resolveWatchOpts());
       return complete;
     }
 
     if (typeof h?.svc?.getCascadeTrajectory === 'function') {
       try {
         const res = await readFullTrajectory(h.svc, cascadeId, opts.shouldContinue, opts.fullTimeoutMs || 0);
+        if (isCancelled()) return null;
         const traj = res?.response?.trajectory || res?.trajectory || res;
         if (
           res &&
@@ -725,23 +743,25 @@
       } catch (err) {
         if (isCloudOnlyTrajectoryError(err)) {
           cloudOnlyCascadeIds.add(cascadeId);
-          if (liveProv) watchAgentStateProvider(cascadeId, liveProv);
+          if (liveProv && !isCancelled()) watchAgentStateProvider(cascadeId, liveProv, resolveWatchOpts());
         }
       }
     }
 
+    if (isCancelled()) return null;
     // Local slices are not authoritative on RPC failure either. Keep any previous HUD
     // data instead of publishing a truncated replacement. Unknown-cloud discovery above
     // retains its original provider/snapshot fallback.
     if (!cloudOnlyCascadeIds.has(cascadeId) && (typeof h?.svc?.getCascadeTrajectory === 'function' || sum?.cloud === false)) {
       if (!liveProv && opts.allowTempStream !== false && !isCancelled()) {
         const snap = await fetchAgentStateSnapshot(cascadeId, h, opts.timeoutMs || 3500);
+        if (isCancelled()) return null;
         return completeLocalPayload(snap, freshLocalSteps(snap, cascadeId, sum), cascadeId, true);
       }
       return null;
     }
     if (hasUsableAgentState(liveState)) {
-      if (liveProv) watchAgentStateProvider(cascadeId, liveProv);
+      if (liveProv && !isCancelled()) watchAgentStateProvider(cascadeId, liveProv, resolveWatchOpts());
       return normalizeAgentStatePayload(liveState, cascadeId);
     }
     if (opts.allowTempStream !== false && !isCancelled()) {
@@ -853,14 +873,20 @@
         const id = normalizeCascadeId(obj.trajectory.cascadeId);
         if (id) return id;
       }
-      const provCid =
-        obj.cascadeContext?.state?.agentStateProvider?.getState?.()?.conversationId ||
-        obj.agentStateProvider?.getState?.()?.conversationId ||
-        '';
-      if (typeof provCid === 'string') {
-        const id = normalizeCascadeId(provCid);
-        if (id) return id;
-      }
+      try {
+        const ctxProvCid = obj.cascadeContext?.state?.agentStateProvider?.getState?.()?.conversationId;
+        if (typeof ctxProvCid === 'string') {
+          const id = normalizeCascadeId(ctxProvCid);
+          if (id) return id;
+        }
+      } catch {}
+      try {
+        const directProvCid = obj.agentStateProvider?.getState?.()?.conversationId;
+        if (typeof directProvCid === 'string') {
+          const id = normalizeCascadeId(directProvCid);
+          if (id) return id;
+        }
+      } catch {}
       return '';
     };
     const readCascadeFromFiber = (el, maxDepth) => {
@@ -2944,7 +2970,7 @@
     syncWindowUnreadConfig, teardownWindowUnreadBadge, pollUnreadStore,
     onUsageCacheResult, teardownUsageCacheBridge, cancelHomeUsageWork, ensurePersistentUsageCacheLoaded, refreshLocalConversationFiles,
     cloudOnlyCascadeIds, MAX_HOME_FULL_STEPS, sameCascadeId, ensureHooks, findCascadeAgentStateProvider,
-    unwatchAllAgentStateProviders, watchAgentStateProvider, resolveTrajectoryPayload,
+    unwatchAllAgentStateProviders, unwatchDotOnlyAgentStateProviders, watchAgentStateProvider, resolveTrajectoryPayload,
     findHomeRoot, findHomeGreeting, isHomeComposer, isHostViewHidden, pickPrimaryComposer,
     normalizeCascadeId, resolveCascadeId, usageRecords, recordActiveUsage, refreshUsageRollup,
     syncGreeting, restoreGreetings, unmountPanelSeat, renderHomePanel, motionReduced,

@@ -248,7 +248,7 @@
       data-ag-cs-glass-search data-ag-cs-has-effort data-ag-cs-has-glyph data-ag-cs-has-hud-widgets
       data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-orch-compact data-ag-cs-orch-trigger-icon data-ag-cs-orch-menu-icon data-ag-cs-orch-menu-item data-ag-cs-orch-icon data-ag-cs-effort-docked data-ag-cs-effort-dock-hidden data-ag-cs-effort-tier data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
       data-ag-cs-home-ripple data-ag-cs-home-sheet data-ag-cs-host-theme data-ag-cs-hud-compact data-ag-cs-hud-polish data-ag-cs-turn-heat
-      data-ag-cs-i18n-ignore data-ag-cs-in-home data-ag-cs-inline-model-wrap data-ag-cs-lang
+      data-ag-cs-i18n-ignore data-ag-cs-i18n-yield data-ag-cs-in-home data-ag-cs-inline-model-wrap data-ag-cs-lang
       data-ag-cs-logo-ink data-ag-cs-native-quiet data-ag-cs-native-ctx-pct data-ag-cs-native-ctx-level data-ag-cs-native-ctx-ring data-ag-cs-quota-ring-style data-ag-cs-palette data-ag-cs-periodic
       data-ag-cs-periodic-open data-ag-cs-pin-sidecar data-ag-cs-placeholder data-ag-cs-pt-key
       data-ag-cs-queued data-ag-cs-quota-actions data-ag-cs-quota-banner data-ag-cs-quota-body
@@ -541,7 +541,7 @@
     syncCompactPlanCards, teardownCompactPlanCards,
     renderContextPopoverContent, positionPopoverAboveAnchor, openContextPopover, stepCrab,
     clearCrabPress, syncCrabVisibility, unmountCrab, syncWorkingDotsVisibility, unmountWorkingDots,
-    hasMountedWorkingDots, isInsideWorkingDotsHost, clearTurnBadges, hideQuotaTip,
+    hasMountedWorkingDots, isWorkingDotsScopeNode, isInsideWorkingDotsHost, clearTurnBadges, hideQuotaTip,
     closeDetachedHudOverlays, closeEffortPopover, refreshOpenEffortPopover,
     positionEffortPopover, openEffortPopover, closePeriodicSelector,
     refreshOpenPeriodicSelector, isModelButtonLocked, openPeriodicSelector,
@@ -1325,6 +1325,20 @@
     }, 180);
   }
 
+  const SECONDARY_DOTS_PANE_SEL =
+    '[data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="side-panel-v2"]';
+  const SECONDARY_DOTS_TEXT_SEL =
+    '[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="agent-input-box"]';
+  const SIDEBAR_CASCADE_EXCLUDE_SEL =
+    '[data-testid="conversation-row-sidebar"], [data-testid="conversations-sidebar"]';
+
+  function isEligibleGenericCascadeScope(el) {
+    if (!el || typeof el.hasAttribute !== 'function' || !el.hasAttribute('data-cascade-id')) return false;
+    if (el.matches?.('[data-testid="agent-input-box"], a, button, ' + SIDEBAR_CASCADE_EXCLUDE_SEL)) return false;
+    if (typeof el.closest === 'function' && el.closest(SIDEBAR_CASCADE_EXCLUDE_SEL)) return false;
+    return true;
+  }
+
   function isDockStateAttrMutation(m) {
     if (!m || m.type !== 'attributes') return false;
     const attr = m.attributeName;
@@ -1360,10 +1374,21 @@
       );
     }
     if (attr === 'data-cascade-id') {
-      return Boolean(
+      if (
         targetEl.matches?.('[data-testid="conversation-view"], [data-testid="agent-input-box"]') ||
-          targetEl.closest('[data-testid="conversation-view"]')
-      );
+        targetEl.closest('[data-testid="conversation-view"]')
+      ) {
+        return true;
+      }
+      if (cfg.workingDots !== false && !targetEl.closest(SIDEBAR_CASCADE_EXCLUDE_SEL)) {
+        return Boolean(
+          targetEl.matches?.(SECONDARY_DOTS_PANE_SEL) ||
+            targetEl.closest(SECONDARY_DOTS_PANE_SEL) ||
+            isWorkingDotsScopeNode?.(targetEl) ||
+            isEligibleGenericCascadeScope(targetEl)
+        );
+      }
+      return false;
     }
     if (attr === 'data-visible') {
       return Boolean(
@@ -1390,8 +1415,18 @@
 
   const VIEW_MARKERS = '.agy-sheet, .agy-home, [data-testid="home-greeting"], [data-testid="conversation-view"], [data-testid="agent-input-box"]';
   function isViewVisibilityMutation(m) {
-    return (m.attributeName === 'hidden' || m.attributeName === 'aria-hidden' || m.attributeName === 'data-visible') &&
-      m.target?.matches?.(VIEW_MARKERS);
+    if (m.attributeName !== 'hidden' && m.attributeName !== 'aria-hidden' && m.attributeName !== 'data-visible') {
+      return false;
+    }
+    if (m.target?.matches?.(VIEW_MARKERS)) return true;
+    if (cfg.workingDots !== false) {
+      return Boolean(
+        m.target?.matches?.(SECONDARY_DOTS_PANE_SEL) ||
+          isWorkingDotsScopeNode?.(m.target) ||
+          isEligibleGenericCascadeScope(m.target)
+      );
+    }
+    return false;
   }
 
   function isTrackedHostClassMutation(m, targetEl) {
@@ -1463,7 +1498,10 @@
     if (m.type === 'characterData') {
       if (cfg.workingDots !== false && isInsideWorkingDotsHost(targetEl)) return false;
       if (!targetEl || typeof targetEl.closest !== 'function') return true;
-      return !targetEl.closest('[data-testid="conversation-view"], [data-testid="side-question-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="subagent-tab-conversation"], [data-testid="agent-input-box"]');
+      if (cfg.workingDots !== false) {
+        return !targetEl.closest(SECONDARY_DOTS_TEXT_SEL);
+      }
+      return !targetEl.closest('[data-testid="conversation-view"], [data-testid="agent-input-box"]');
     }
     if (m.type === 'childList') {
       if (

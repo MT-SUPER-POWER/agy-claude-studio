@@ -840,7 +840,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const cloudPack = {
       schemaVersion: 1,
       lang: 'zh-CN',
-      agyVersion: '2.41.1',
+      agyVersion: i18nLocales.LOCALE_PACK_VERSION,
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { s: '秒', m: '分钟', h: '小时', d: '天', day: '天', hour: '小时', joiner: '' },
@@ -856,7 +856,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     const packSha = crypto.createHash('sha256').update(packText, 'utf8').digest('hex');
     const mockManifest = {
       schemaVersion: 1,
-      agyVersion: '2.41.1',
+      agyVersion: i18nLocales.LOCALE_PACK_VERSION,
       updatedAt: '2099-01-01',
       locales: { 'zh-CN': { file: 'zh-CN.json', sha256: packSha } },
     };
@@ -877,7 +877,7 @@ test('i18n-sync validates, syncs, checksums, falls back to bundled offline packs
     });
     assert.equal(syncRes.ok, true);
     assert.equal(syncRes.source, 'cloud');
-    assert.equal(syncRes.agyVersion, '2.41.1');
+    assert.equal(syncRes.agyVersion, i18nLocales.LOCALE_PACK_VERSION);
     assert.equal(syncRes.dictCount, 2);
 
     const statusCloud = i18nSync.getLocalePackStatus('zh-CN', dataDir);
@@ -961,7 +961,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
       lang: 'zh-CN',
       label: '简体中文',
       bundled: true,
-      agyVersion: '2.41.1',
+      agyVersion: i18nLocales.LOCALE_PACK_VERSION,
       updatedAt: '2099-01-01',
       cjkLatinSpacing: true,
       units: { sec: '秒' },
@@ -974,7 +974,7 @@ test('i18n-sync distinguishes active cloud override from remote manifest updates
     const newPackSha = crypto.createHash('sha256').update(newPackText, 'utf8').digest('hex');
     const newerManifest = {
       schemaVersion: 1,
-      agyVersion: '2.41.1',
+      agyVersion: i18nLocales.LOCALE_PACK_VERSION,
       updatedAt: '2099-01-01',
       locales: {
         ...bundledManifest.locales,
@@ -1955,5 +1955,500 @@ test('AGY v2.41.1 sweep translates manual plan refresh, upload limits, Reveal, e
   } finally {
     globalThis.NodeFilter = prevNF;
     globalThis.MutationObserver = prevMO;
+  }
+});
+
+test('detectOfficialHostLocale and createDomTranslator yield automatically when Antigravity official i18n is active and resume on switch back to en', () => {
+  assert.equal(i18nCore.detectOfficialHostLocale({}), '');
+  assert.equal(i18nCore.detectOfficialHostLocale({ chrome: { i18n: { getUILanguage: () => 'en', getMessage: () => '' } } }), '');
+  assert.equal(i18nCore.detectOfficialHostLocale({ chrome: { i18n: { getUILanguage: () => 'en-US', getMessage: () => '' } } }), '');
+  assert.equal(i18nCore.detectOfficialHostLocale({ chrome: { i18n: { getUILanguage: () => 'zh-CN', getMessage: () => '' } } }), 'zh-CN');
+  assert.equal(i18nCore.detectOfficialHostLocale({ chrome: { i18n: { getUILanguage: () => 'ja', getMessage: () => '' } } }), 'ja');
+
+  const dom = createMiniDom();
+  const { doc, makeEl, NodeFilter, MockMutationObserver } = dom;
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = MockMutationObserver;
+
+  let hostUiLang = 'en';
+  doc.defaultView.chrome = {
+    i18n: {
+      getUILanguage: () => hostUiLang,
+      getMessage: (id) => String(id || ''),
+    },
+  };
+
+  try {
+    const btn = makeEl('button', { text: 'Preferences' });
+    const badge = makeEl('span', { text: 'Needs review' });
+    const toolBtn = makeEl('button', { text: 'Show tool arguments' });
+    doc.body.append(btn, badge, toolBtn);
+
+    const translator = i18nCore.createDomTranslator((lang) => i18nLocales.resolveLocaleBundle(lang));
+    // 1. Official i18n off ('en'): Claude Studio translates v2.42.0 strings normally
+    translator.setLanguage('zh-CN', doc);
+    assert.equal(btn.textContent, '偏好设置');
+    assert.equal(badge.textContent, '待审核');
+    assert.equal(toolBtn.textContent, '显示工具参数');
+    assert.equal(doc.documentElement.getAttribute('lang'), 'zh-CN');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), null);
+    assert.equal(translator.yieldedToOfficial, false);
+
+    // 2. Official i18n activates ('ja') and sets html[lang]="ja": Claude Studio yields immediately & preserves html[lang]
+    hostUiLang = 'ja';
+    doc.documentElement.setAttribute('lang', 'ja');
+    translator.setLanguage('zh-CN', doc, true);
+    assert.equal(btn.textContent, 'Preferences');
+    assert.equal(badge.textContent, 'Needs review');
+    assert.equal(toolBtn.textContent, 'Show tool arguments');
+    assert.equal(doc.documentElement.getAttribute('lang'), 'ja', 'must not clobber official host html[lang]');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), 'ja');
+    assert.equal(translator.yieldedToOfficial, true);
+    assert.equal(translator.officialHostLocale, 'ja');
+    assert.equal(translator.stats().yieldedToOfficial, true);
+
+    // 3. Reverting while official i18n is active must still preserve html[lang]
+    translator.revert(doc);
+    assert.equal(doc.documentElement.getAttribute('lang'), 'ja');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), null);
+
+    // 4. Official i18n switches back to 'en': Claude Studio resumes translating cleanly
+    hostUiLang = 'en';
+    doc.documentElement.setAttribute('lang', 'en');
+    translator.setLanguage('zh-CN', doc, true);
+    assert.equal(btn.textContent, '偏好设置');
+    assert.equal(badge.textContent, '待审核');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), null);
+    assert.equal(translator.yieldedToOfficial, false);
+
+    translator.destroy();
+  } finally {
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+  }
+});
+
+test('Sidecar Settings Language & Translation renders 5-locale official i18n note with full parity', () => {
+  const locPath = path.resolve(import.meta.dirname, '..', 'sidecars', 'studio', 'ui', 'scripts', 'localization.js');
+  const formPath = path.resolve(import.meta.dirname, '..', 'sidecars', 'studio', 'ui', 'scripts', 'settings-form.js');
+  const cssPath = path.resolve(import.meta.dirname, '..', 'sidecars', 'studio', 'ui', 'styles', 'translation.css');
+  const locSrc = fs.readFileSync(locPath, 'utf8');
+  const formSrc = fs.readFileSync(formPath, 'utf8');
+  const cssSrc = fs.readFileSync(cssPath, 'utf8');
+  const noteLines = locSrc.match(/officialI18nNote:\s*'[^']+'/g) || [];
+  assert.equal(noteLines.length, 5, 'officialI18nNote must be localized in all 5 languages');
+  for (const line of noteLines) {
+    assert.match(line, /(?:自身面板|on-demand translation|オンデマンド翻訳)/, `missing panel/on-demand note in ${line}`);
+  }
+  assert.match(formSrc, /data-role.*official-i18n-note/);
+  assert.match(cssSrc, /overflow-wrap:\s*anywhere/);
+});
+
+test('P1-1 & P2-1: official yield preserves identical host-mutated text/attrs, reverts untouched stale nodes, and re-baselines origHtmlLang', () => {
+  const dom = createMiniDom();
+  const { doc, makeEl, NodeFilter } = dom;
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  const observers = [];
+
+  class TrackingMO {
+    constructor(cb) {
+      this.cb = cb;
+      this.pending = [];
+      this.active = false;
+      observers.push(this);
+    }
+    observe() {
+      this.active = true;
+    }
+    disconnect() {
+      this.active = false;
+      this.pending = [];
+    }
+    queue(rec) {
+      if (this.active) this.pending.push(rec);
+    }
+    takeRecords() {
+      const out = this.pending.slice();
+      this.pending = [];
+      return out;
+    }
+    flush() {
+      const recs = this.takeRecords();
+      if (recs.length && this.active) this.cb(recs);
+    }
+  }
+
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = TrackingMO;
+  doc.defaultView.MutationObserver = TrackingMO;
+  // Start with NO lang attribute on <html> to test P2-1 re-baselining
+  doc.documentElement.removeAttribute('lang');
+
+  let hostUiLang = 'en';
+  doc.defaultView.chrome = {
+    i18n: {
+      getUILanguage: () => hostUiLang,
+      getMessage: (id) => String(id || ''),
+    },
+  };
+
+  try {
+    const sameBtn = makeEl('button', { text: 'Preferences', attrs: { title: 'Preferences' } });
+    const diffBtn = makeEl('button', { text: 'Needs review', attrs: { 'aria-label': 'Needs review' } });
+    const untouchedBtn = makeEl('button', { text: 'Show tool arguments' });
+    doc.body.append(sameBtn, diffBtn, untouchedBtn);
+
+    const translator = i18nCore.createDomTranslator((lang) => i18nLocales.resolveLocaleBundle(lang));
+    translator.setLanguage('zh-CN', doc);
+    assert.equal(sameBtn.textContent, '偏好设置');
+    assert.equal(sameBtn.getAttribute('title'), '偏好设置');
+    assert.equal(diffBtn.textContent, '待审核');
+    assert.equal(untouchedBtn.textContent, '显示工具参数');
+
+    // Host activates official zh-CN and mutates sameBtn with IDENTICAL text/attr and diffBtn with DIFFERENT text/attr
+    const activeMo = observers.find((o) => o.active);
+    assert.ok(activeMo);
+    hostUiLang = 'zh-CN';
+    doc.documentElement.setAttribute('lang', 'zh-CN');
+    sameBtn.childNodes[0].nodeValue = '偏好设置';
+    activeMo.queue({ type: 'characterData', target: sameBtn.childNodes[0] });
+    sameBtn.setAttribute('title', '偏好设置');
+    activeMo.queue({ type: 'attributes', target: sameBtn, attributeName: 'title' });
+    diffBtn.childNodes[0].nodeValue = '需要审核';
+    activeMo.queue({ type: 'characterData', target: diffBtn.childNodes[0] });
+    diffBtn.setAttribute('aria-label', '需要审核');
+    activeMo.queue({ type: 'attributes', target: diffBtn, attributeName: 'aria-label' });
+    // untouchedBtn was NOT re-rendered by host
+
+    // Triggering yield via setLanguage drains takeRecords() so sameBtn keeps official "偏好设置",
+    // diffBtn keeps official "需要审核", and untouchedBtn reverts stale plugin text back to English!
+    translator.setLanguage('zh-CN', doc, true);
+    assert.equal(sameBtn.textContent, '偏好设置', 'identical official text must NOT be reverted to English');
+    assert.equal(sameBtn.getAttribute('title'), '偏好设置', 'identical official attr must NOT be reverted to English');
+    assert.equal(diffBtn.textContent, '需要审核');
+    assert.equal(diffBtn.getAttribute('aria-label'), '需要审核');
+    assert.equal(untouchedBtn.textContent, 'Show tool arguments', 'untouched stale node must revert');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), 'zh-CN');
+
+    // Switch official zh-CN -> ja -> en-US (P2-1: fresh baseline must be en-US, not original null!)
+    hostUiLang = 'ja';
+    doc.documentElement.setAttribute('lang', 'ja');
+    translator.setLanguage('zh-CN', doc, true);
+    assert.equal(doc.documentElement.getAttribute('lang'), 'ja');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), 'ja');
+
+    hostUiLang = 'en-US';
+    doc.documentElement.setAttribute('lang', 'en-US');
+    sameBtn.childNodes[0].nodeValue = 'Preferences';
+    translator.setLanguage('zh-CN', doc, true);
+    assert.equal(sameBtn.textContent, '偏好设置');
+    assert.equal(doc.documentElement.getAttribute('lang'), 'zh-CN');
+
+    // Destroy must restore fresh host baseline 'en-US', NOT delete lang attribute
+    translator.destroy();
+    assert.equal(doc.documentElement.getAttribute('lang'), 'en-US');
+  } finally {
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+  }
+});
+
+test('P1-2: Swarm mountSidecar observes html[lang] for runtime official i18n yield and resume without refreshConfig', () => {
+  const dom = createMiniDom();
+  const { doc, makeEl, NodeFilter } = dom;
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  const prevCore = globalThis.__agCsI18nCore;
+  const prevLocales = globalThis.__agCsLocales;
+
+  const langObservers = [];
+  class SidecarMO {
+    constructor(cb) {
+      this.cb = cb;
+      this.active = false;
+      this.target = null;
+      this.filter = null;
+      langObservers.push(this);
+    }
+    observe(target, opts) {
+      this.active = true;
+      this.target = target;
+      this.filter = opts?.attributeFilter || null;
+    }
+    disconnect() {
+      this.active = false;
+    }
+    takeRecords() {
+      return [];
+    }
+    trigger(recs = []) {
+      if (this.active) this.cb(recs);
+    }
+  }
+
+  let hostUiLang = 'en';
+  const mockWin = {
+    location: { href: 'plugin://swarm--board-1/' },
+    chrome: {
+      i18n: {
+        getUILanguage: () => hostUiLang,
+        getMessage: (id) => String(id || ''),
+      },
+    },
+  };
+  doc.defaultView = mockWin;
+  mockWin.MutationObserver = SidecarMO;
+
+  globalThis.window = mockWin;
+  globalThis.document = doc;
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = SidecarMO;
+  globalThis.__agCsI18nCore = i18nCore;
+  globalThis.__agCsLocales = i18nLocales;
+
+  try {
+    const btn = makeEl('button', { text: 'Preferences' });
+    doc.body.append(btn);
+
+    const api = sidecarCore.mountSidecar({ language: 'zh-CN', codeHash: 'h1' });
+    assert.equal(btn.textContent, '偏好设置');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), null);
+
+    const rootLangObs = langObservers.find((o) => o.active && o.target === doc.documentElement && o.filter?.includes('lang'));
+    assert.ok(rootLangObs, 'mountSidecar must attach a lang MutationObserver on documentElement');
+
+    // Switch official locale to zh-CN and notify ONLY the lang observer (NO refreshConfig call!)
+    hostUiLang = 'zh-CN';
+    doc.documentElement.setAttribute('lang', 'zh-CN');
+    rootLangObs.trigger([{ type: 'attributes', target: doc.documentElement, attributeName: 'lang' }]);
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), 'zh-CN');
+    assert.equal(mockWin.__agCsI18n.yieldedToOfficial, true);
+
+    // Switch back to en via lang observer only -> automatically resumes translating
+    hostUiLang = 'en';
+    doc.documentElement.setAttribute('lang', 'en');
+    rootLangObs.trigger([{ type: 'attributes', target: doc.documentElement, attributeName: 'lang' }]);
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), null);
+    assert.equal(mockWin.__agCsI18n.yieldedToOfficial, false);
+    assert.equal(btn.textContent, '偏好设置');
+
+    api.destroy();
+    assert.equal(rootLangObs.active, false, 'destroy must disconnect officialLangObserver');
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+    globalThis.__agCsI18nCore = prevCore;
+    globalThis.__agCsLocales = prevLocales;
+  }
+});
+
+test('AGY v2.42.0 new UI strings translate across all 4 locales while protecting code/editor/user-message/project-name zones', () => {
+  const dom = createMiniDom();
+  const { doc, makeEl, NodeFilter, MockMutationObserver } = dom;
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = MockMutationObserver;
+
+  try {
+    // Positive UI chrome controls
+    const prefs = makeEl('button', { text: 'Preferences' });
+    const review = makeEl('button', { text: 'Needs review' });
+    const showArgs = makeEl('button', { text: 'Show tool arguments' });
+    const hideArgs = makeEl('button', { text: 'Hide tool arguments' });
+    const autoBadge = makeEl('span', { text: 'Managed by an automation' });
+    const voiceErr = makeEl('div', { text: 'Voice dictation failed. Please try again.' });
+
+    // Negative protected containers
+    const codeEl = makeEl('code', { text: 'Preferences' });
+    const preEl = makeEl('pre', { text: 'System UI' });
+    const monaco = makeEl('div', { className: 'monaco-editor' });
+    const monacoSpan = makeEl('span', { text: 'Needs review' });
+    monaco.append(monacoSpan);
+    const userMsg = makeEl('div', { attrs: { 'data-testid': 'user-message-content' } });
+    const userP = makeEl('p', { text: 'Preferences' });
+    userMsg.append(userP);
+    const projHdr = makeEl('div', { attrs: { 'data-testid': 'project-header' } });
+    const projSpan = makeEl('span', { text: 'System UI' });
+    projHdr.append(projSpan);
+
+    doc.body.append(prefs, review, showArgs, hideArgs, autoBadge, voiceErr, codeEl, preEl, monaco, userMsg, projHdr);
+
+    const assertProtectedUntouched = () => {
+      assert.equal(codeEl.textContent, 'Preferences');
+      assert.equal(preEl.textContent, 'System UI');
+      assert.equal(monacoSpan.textContent, 'Needs review');
+      assert.equal(userP.textContent, 'Preferences');
+      assert.equal(projSpan.textContent, 'System UI');
+    };
+
+    const translator = i18nCore.createDomTranslator((lang) => i18nLocales.resolveLocaleBundle(lang));
+    const expectedByLang = {
+      'zh-CN': ['偏好设置', '待审核', '显示工具参数', '隐藏工具参数', '由自动化托管', '语音听写失败，请重试。'],
+      'zh-TW': ['偏好設定', '待審核', '顯示工具參數', '隱藏工具參數', '由自動化託管', '語音聽寫失敗，請重試。'],
+      yue: ['偏好設定', '待審核', '顯示工具參數', '隱藏工具參數', '由自動化託管', '語音聽寫失敗，請再試過。'],
+      ja: ['環境設定', '要確認', 'ツール引数を表示', 'ツール引数を非表示', 'オートメーションで管理', '音声入力に失敗しました。もう一度お試しください。'],
+    };
+
+    for (const [lang, expected] of Object.entries(expectedByLang)) {
+      translator.setLanguage(lang, doc);
+      assert.deepEqual(
+        [prefs.textContent, review.textContent, showArgs.textContent, hideArgs.textContent, autoBadge.textContent, voiceErr.textContent],
+        expected,
+        `${lang} v2.42.0 translations mismatch`
+      );
+      assertProtectedUntouched();
+    }
+
+    translator.setLanguage('en', doc);
+    assert.equal(prefs.textContent, 'Preferences');
+    assert.equal(review.textContent, 'Needs review');
+    assert.equal(showArgs.textContent, 'Show tool arguments');
+    assertProtectedUntouched();
+    translator.destroy();
+  } finally {
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+  }
+});
+
+test('P1-R1 & P2-R1: fast en -> ja -> en bounce self-heals in Swarm and main runtime, and own pending writes never masquerade as host takeover', () => {
+  const dom = createMiniDom();
+  const { doc, makeEl, NodeFilter } = dom;
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevNF = globalThis.NodeFilter;
+  const prevMO = globalThis.MutationObserver;
+  const prevCore = globalThis.__agCsI18nCore;
+  const prevLocales = globalThis.__agCsLocales;
+
+  const allMos = [];
+  class MultiMO {
+    constructor(cb) {
+      this.cb = cb;
+      this.active = false;
+      this.target = null;
+      this.filter = null;
+      this.pending = [];
+      allMos.push(this);
+    }
+    observe(target, opts) {
+      this.active = true;
+      this.target = target;
+      this.filter = opts?.attributeFilter || null;
+    }
+    disconnect() {
+      this.active = false;
+      this.pending = [];
+    }
+    queue(rec) {
+      if (this.active) this.pending.push(rec);
+    }
+    takeRecords() {
+      const out = this.pending.slice();
+      this.pending = [];
+      return out;
+    }
+    trigger(recs = []) {
+      if (this.active) this.cb(recs);
+    }
+  }
+
+  let hostUiLang = 'en';
+  const mockWin = {
+    location: { href: 'plugin://swarm--board-2/' },
+    chrome: {
+      i18n: {
+        getUILanguage: () => hostUiLang,
+        getMessage: (id) => String(id || ''),
+      },
+    },
+  };
+  doc.defaultView = mockWin;
+  mockWin.MutationObserver = MultiMO;
+
+  globalThis.window = mockWin;
+  globalThis.document = doc;
+  globalThis.NodeFilter = NodeFilter;
+  globalThis.MutationObserver = MultiMO;
+  globalThis.__agCsI18nCore = i18nCore;
+  globalThis.__agCsLocales = i18nLocales;
+
+  try {
+    const btn = makeEl('button', { text: 'Preferences' });
+    doc.body.append(btn);
+
+    const api = sidecarCore.mountSidecar({ language: 'zh-CN', codeHash: 'h2' });
+    assert.equal(btn.textContent, '偏好设置');
+
+    // Find both observers: domTranslator's observer (target=doc) and sidecar's root lang observer (target=html)
+    const trObs = allMos.find((o) => o.active && o.target === doc);
+    const rootLangObs = allMos.find((o) => o.active && o.target === doc.documentElement);
+    assert.ok(trObs && rootLangObs);
+
+    // 1. P2-R1: plugin dynamically translates a newly added node (creates an unconsumed own write),
+    //    then host immediately switches to 'ja' WITHOUT touching that node -> must revert, NOT keep stale Chinese!
+    const dynBtn = makeEl('button', { text: 'Needs review', attrs: { title: 'Needs review' } });
+    doc.body.append(dynBtn);
+    trObs.trigger([{ type: 'childList', target: doc.body, addedNodes: [dynBtn] }]);
+    assert.equal(dynBtn.textContent, '待审核');
+    assert.equal(dynBtn.getAttribute('title'), '待审核');
+
+    // Now host switches to 'ja' while plugin's own characterData/attribute records are still in the batch
+    hostUiLang = 'ja';
+    doc.documentElement.setAttribute('lang', 'ja');
+    trObs.trigger([
+      { type: 'characterData', target: dynBtn.childNodes[0] },
+      { type: 'attributes', target: dynBtn, attributeName: 'title' },
+      { type: 'attributes', target: doc.documentElement, attributeName: 'lang' },
+    ]);
+    // Translator yielded early in microtask; dynBtn MUST revert to English because those records were plugin's own writes!
+    assert.equal(mockWin.__agCsI18n.officialHostLocale, 'ja');
+    assert.equal(dynBtn.textContent, 'Needs review', 'own pending write must not masquerade as host takeover');
+    assert.equal(dynBtn.getAttribute('title'), 'Needs review', 'own pending attr write must not masquerade as host takeover');
+    assert.equal(btn.textContent, 'Preferences');
+
+    // 2. P1-R1: BEFORE rootLangObs ever saw 'ja', host bounces straight back to 'en'!
+    //    lastOfficialHostLocale in mountSidecar is still '', while domTranslator.officialHostLocale is 'ja'.
+    //    Triggering rootLangObs (or refreshConfig) MUST self-heal and resume zh-CN translation!
+    hostUiLang = 'en';
+    doc.documentElement.setAttribute('lang', 'en');
+    rootLangObs.trigger([{ type: 'attributes', target: doc.documentElement, attributeName: 'lang' }]);
+    assert.equal(mockWin.__agCsI18n.officialHostLocale, '', 'must self-heal out of stale ja yield');
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-i18n-yield'), null);
+    assert.equal(btn.textContent, '偏好设置', 'must resume translating after en -> ja -> en bounce');
+    assert.equal(dynBtn.textContent, '待审核');
+
+    // 3. Also verify host writing identical text AFTER plugin's own write IS preserved (2 records: own + host)
+    const trObs2 = allMos.filter((o) => o.active && o.target === doc).pop();
+    const sameBtn = makeEl('button', { text: 'Show tool arguments' });
+    doc.body.append(sameBtn);
+    trObs2.trigger([{ type: 'childList', target: doc.body, addedNodes: [sameBtn] }]);
+    assert.equal(sameBtn.textContent, '显示工具参数');
+    hostUiLang = 'zh-CN';
+    doc.documentElement.setAttribute('lang', 'zh-CN');
+    sameBtn.childNodes[0].nodeValue = '显示工具参数'; // host writes identical text
+    trObs2.trigger([
+      { type: 'characterData', target: sameBtn.childNodes[0] }, // plugin's own unconsumed record
+      { type: 'characterData', target: sameBtn.childNodes[0] }, // host's identical-text takeover record
+    ]);
+    assert.equal(sameBtn.textContent, '显示工具参数', 'host identical takeover after own write must be preserved');
+    assert.equal(btn.textContent, 'Preferences', 'untouched node reverts');
+
+    api.destroy();
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    globalThis.NodeFilter = prevNF;
+    globalThis.MutationObserver = prevMO;
+    globalThis.__agCsI18nCore = prevCore;
+    globalThis.__agCsLocales = prevLocales;
   }
 });

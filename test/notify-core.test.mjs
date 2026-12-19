@@ -149,11 +149,24 @@ test('notifyCore.readTranscriptTailSummary computes turn duration, strips code b
     fs.writeFileSync(largeFile, largeLines.join('\n') + '\n', 'utf8');
 
     const largeRes = notifyCore.readTranscriptTailSummary(largeFile, { maxBytes: 4096, nowMs, maxSummaryLen: 120 });
-    assert.equal(largeRes.durationSec, 650); // Whole-log span, not just the visible tail.
+    assert.equal(largeRes.durationSec, 660); // Bounded backward scan finds the real USER_INPUT beyond maxBytes.
+    assert.equal(largeRes.durationSource, 'user_input');
     assert.equal(largeRes.truncatedBeforeUserInput, true);
+    assert.equal(largeRes.lastUserInputFromTranscript, '长任务开始');
     assert.ok(largeRes.summary.includes('第一段总览说明'));
     assert.ok(largeRes.summary.includes('最后结论'));
     assert.ok(largeRes.summary.length <= 122);
+
+    // Explicitly exhausting maxScanBytes must return null instead of falling back to head[0]
+    const exhaustedRes = notifyCore.readTranscriptTailSummary(largeFile, {
+      maxBytes: 4096,
+      maxScanBytes: 4096,
+      nowMs,
+      maxSummaryLen: 120,
+    });
+    assert.equal(exhaustedRes.durationSec, null);
+    assert.equal(exhaustedRes.durationSource, 'unknown');
+    assert.equal(exhaustedRes.scanTruncated, true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -253,8 +266,9 @@ test('bounded head/tail classification and duration do not mistake a short tail 
   assert.equal(short.durationSec, 14);
   assert.equal(notifyCore.shouldSendNotification({}, allow, {}, opts.nowMs, short.durationSec, short.sessionKind).reason, 'below_min_duration');
   assert.equal(summary([header, { ...reply, created_at: stamp(0) }]).durationSec, 0);
-  // The first row is oversized and the old reply predates the file birth time.
-  assert.equal(summary([{ ...header, content: 'x'.repeat(20_000) }, reply]).durationSec, null);
+  // When the first row exceeds maxScanBytes and the old reply predates file birth time, never fabricate duration.
+  fs.writeFileSync(log, [{ ...header, content: 'x'.repeat(20_000) }, reply].map((e) => JSON.stringify(e)).join('\n'));
+  assert.equal(notifyCore.readTranscriptTailSummary(log, { ...opts, maxScanBytes: 4096 }).durationSec, null);
   const noTimes = [{ type: 'SYSTEM_MESSAGE' }, { type: 'PLANNER_RESPONSE', content: 'done' }];
   summary(noTimes);
   const created = fs.statSync(log).birthtimeMs;
@@ -1800,4 +1814,695 @@ test('P2-3: real localhost slow Host RPC aborts within bounded timeout and falls
   );
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].msg.conversationId, mainId);
+});
+
+test('formatDuration formats >= 1h as XhYm while keeping < 1h as XmYs / Xs and null omitted', () => {
+  assert.equal(notifyCore.formatDuration(0), '0s');
+  assert.equal(notifyCore.formatDuration(59), '59s');
+  assert.equal(notifyCore.formatDuration(60), '1m0s');
+  assert.equal(notifyCore.formatDuration(3599), '59m59s');
+  assert.equal(notifyCore.formatDuration(3600), '1h0m');
+  assert.equal(notifyCore.formatDuration(3659), '1h0m');
+  assert.equal(notifyCore.formatDuration(3900), '1h5m');
+  assert.equal(notifyCore.formatDuration(18059), '5h0m');
+  assert.equal(notifyCore.formatDuration(null), '');
+  assert.equal(notifyCore.formatDuration(-5), '');
+  assert.equal(notifyCore.formatDuration(Number.NaN), '');
+
+  const msgHour = notifyCore.buildNotificationMessage(
+    { workspacePaths: ['/tmp/demo'], terminationReason: 'NO_TOOL_CALL' },
+    { durationSec: 3900, summary: 'done' },
+    notifyCore.DEFAULT_NOTIFY_CONFIG
+  );
+  assert.equal(msgHour.title, '✅ [demo] 任务完成 (1h5m)');
+  assert.equal(msgHour.durationSec, 3900);
+
+  const msgErrHour = notifyCore.buildNotificationMessage(
+    { workspacePaths: ['/tmp/demo'], terminationReason: 'ERROR', error: 'fail' },
+    { durationSec: 3900 },
+    notifyCore.DEFAULT_NOTIFY_CONFIG
+  );
+  assert.equal(msgErrHour.title, '❌ [demo] 执行异常 (1h5m)');
+
+  const msgNull = notifyCore.buildNotificationMessage(
+    { workspacePaths: ['/tmp/demo'], terminationReason: 'NO_TOOL_CALL' },
+    { durationSec: null, summary: 'done' },
+    notifyCore.DEFAULT_NOTIFY_CONFIG
+  );
+  assert.equal(msgNull.title, '✅ [demo] 任务完成');
+  assert.equal(msgNull.durationSec, null);
+});
+
+test('bounded backward scan recovers current turn USER_INPUT in multi-turn >64KB logs and handles chunk/UTF-8/invalid boundaries', (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'notify-bscan-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const base = Date.UTC(2026, 10, 1, 0, 0, 0);
+  const stamp = (sec) => new Date(base + sec * 1000).toISOString();
+
+  // A2: Old session created 5 hours ago; current turn ran 60s with 90KB of tool output
+  const multiTurnLog = path.join(dir, 'multi-turn.jsonl');
+  const rows = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: stamp(0), content: '五小时前的第一轮' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: stamp(30), content: '第一轮完成' },
+    { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: stamp(18000), content: '续聊：修复推送计时' },
+    { step_index: 3, type: 'TOOL_RESULT', created_at: stamp(18020), content: '中'.repeat(30000) },
+    { step_index: 4, type: 'PLANNER_RESPONSE', created_at: stamp(18059), content: '已修复完成' },
+  ];
+  // Use CRLF and omit trailing newline (A14)
+  fs.writeFileSync(multiTurnLog, rows.map((r) => JSON.stringify(r)).join('\r\n'), 'utf8');
+  const multiRes = notifyCore.readTranscriptTailSummary(multiTurnLog, { nowMs: base + 18060 * 1000 });
+  assert.equal(multiRes.durationSec, 60);
+  assert.equal(multiRes.durationSource, 'user_input');
+  assert.equal(multiRes.lastUserInputFromTranscript, '续聊：修复推送计时');
+  assert.equal(multiRes.summary, '已修复完成');
+
+  // A5/A6: UTF-8 multi-byte Chinese USER_INPUT crossing the exact 64KiB chunk boundary
+  const crossLog = path.join(dir, 'cross-chunk.jsonl');
+  const fillerTool = JSON.stringify({ step_index: 2, type: 'TOOL_RESULT', created_at: stamp(18030), content: 'a'.repeat(65490) });
+  const crossRows = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: stamp(0), content: '远古消息' }),
+    JSON.stringify({ step_index: 1, type: 'USER_INPUT', created_at: stamp(18010), content: '跨块中文测试😀边界字符验证' }),
+    fillerTool,
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', created_at: stamp(18058), content: '跨块回复' }),
+  ];
+  fs.writeFileSync(crossLog, crossRows.join('\n') + '\n', 'utf8');
+  const crossRes = notifyCore.readTranscriptTailSummary(crossLog, { nowMs: base + 18060 * 1000 });
+  assert.equal(crossRes.durationSec, 50);
+  assert.equal(crossRes.lastUserInputFromTranscript, '跨块中文测试😀边界字符验证');
+
+  // A8: Tool output exceeding maxScanBytes returns null instead of head[0] (5 hours)
+  const hugeRes = notifyCore.readTranscriptTailSummary(multiTurnLog, {
+    nowMs: base + 18060 * 1000,
+    maxBytes: 4096,
+    maxScanBytes: 8192,
+  });
+  assert.equal(hugeRes.durationSec, null);
+  assert.equal(hugeRes.scanTruncated, true);
+  assert.equal(hugeRes.allowHostFallback, true);
+
+  // A9: Latest USER_INPUT exists but lacks created_at -> must NOT fall back to previous turn or head[0]
+  const missingTsLog = path.join(dir, 'missing-ts.jsonl');
+  fs.writeFileSync(
+    missingTsLog,
+    [
+      { step_index: 0, type: 'USER_INPUT', created_at: stamp(0), content: '5h ago' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: stamp(10), content: 'old reply' },
+      { step_index: 2, type: 'USER_INPUT', content: 'new input without timestamp' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: stamp(18059), content: 'new reply' },
+    ].map((r) => JSON.stringify(r)).join('\n'),
+    'utf8'
+  );
+  const missingTsRes = notifyCore.readTranscriptTailSummary(missingTsLog, { nowMs: base + 18060 * 1000 });
+  assert.equal(missingTsRes.durationSec, null);
+  assert.equal(missingTsRes.lastUserInputFromTranscript, 'new input without timestamp');
+  assert.equal(missingTsRes.summary, 'new reply');
+
+  // A10: Future entries written after stopTime are excluded so async dispatch recovers its own turn cleanly
+  const futureLog = path.join(dir, 'future.jsonl');
+  fs.writeFileSync(
+    futureLog,
+    [
+      { step_index: 0, type: 'USER_INPUT', created_at: stamp(100), content: 'turn 1 prompt' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: stamp(155), content: 'turn 1 reply' },
+      { step_index: 2, type: 'USER_INPUT', created_at: stamp(162), content: 'turn 2 future prompt' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: stamp(165), content: 'turn 2 future reply' },
+    ].map((r) => JSON.stringify(r)).join('\n'),
+    'utf8'
+  );
+  const futureRes = notifyCore.readTranscriptTailSummary(futureLog, { nowMs: base + 160 * 1000 });
+  assert.equal(futureRes.durationSec, 60);
+  assert.equal(futureRes.lastUserInputFromTranscript, 'turn 1 prompt');
+  assert.equal(futureRes.summary, 'turn 1 reply');
+
+  // A12: Case-insensitive conversationId ownership matching
+  const caseLog = path.join(dir, 'case.jsonl');
+  fs.writeFileSync(
+    caseLog,
+    [
+      { step_index: 0, conversationId: 'CONV-AA-11', type: 'USER_INPUT', created_at: stamp(100), content: 'mine' },
+      { step_index: 1, conversationId: 'conv-other', type: 'USER_INPUT', created_at: stamp(159), content: 'other' },
+      { step_index: 2, conversationId: 'conv-aa-11', type: 'PLANNER_RESPONSE', created_at: stamp(158), content: 'my reply' },
+    ].map((r) => JSON.stringify(r)).join('\n'),
+    'utf8'
+  );
+  const caseRes = notifyCore.readTranscriptTailSummary(caseLog, {
+    conversationId: 'conv-aa-11',
+    nowMs: base + 160 * 1000,
+  });
+  assert.equal(caseRes.durationSec, 60);
+  assert.equal(caseRes.lastUserInputFromTranscript, 'mine');
+  assert.equal(caseRes.summary, 'my reply');
+
+  // B5: Full file without USER_INPUT but containing two separated SYSTEM_MESSAGE -> PLANNER_RESPONSE activities
+  // Without priorIdle, conservatively returns null (neither whole-file 5h nor heuristic cut)
+  const noUserMultiLog = path.join(dir, 'no-user-multi.jsonl');
+  fs.writeFileSync(
+    noUserMultiLog,
+    [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', created_at: stamp(0), content: 'first run' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: stamp(60), content: 'first done' },
+      { step_index: 2, type: 'SYSTEM_MESSAGE', created_at: stamp(18000), content: 'second wake' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: stamp(18045), content: 'second done' },
+    ].map((r) => JSON.stringify(r)).join('\n'),
+    'utf8'
+  );
+  const noUserMultiRes = notifyCore.readTranscriptTailSummary(noUserMultiLog, { nowMs: base + 18060 * 1000 });
+  assert.equal(noUserMultiRes.durationSec, null);
+  assert.equal(noUserMultiRes.durationSource, 'unknown');
+
+  // P2-1: Single-run without USER_INPUT having a mid-run progress reply + TOOL_RESULT + MESSAGE must NOT be cut to 2s
+  const singleRunProgressLog = path.join(dir, 'single-run-progress.jsonl');
+  fs.writeFileSync(
+    singleRunProgressLog,
+    [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', created_at: stamp(0), content: 'start task' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: stamp(45), content: 'working on it' },
+      { step_index: 2, type: 'TOOL_RESULT', created_at: stamp(80), content: 'tool done' },
+      { step_index: 3, type: 'MESSAGE', created_at: stamp(98), content: 'internal note' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: stamp(99), content: 'final result' },
+    ].map((r) => JSON.stringify(r)).join('\n'),
+    'utf8'
+  );
+  const progressRes = notifyCore.readTranscriptTailSummary(singleRunProgressLog, { nowMs: base + 100 * 1000 });
+  assert.equal(progressRes.durationSec, 99);
+  assert.equal(progressRes.durationSource, 'single_run');
+
+  // P1-4: Future USER_INPUT sitting between an older turn and a valid current reply must NOT splice old prompt/duration
+  const futureConflictLog = path.join(dir, 'future-conflict.jsonl');
+  fs.writeFileSync(
+    futureConflictLog,
+    [
+      { step_index: 0, type: 'USER_INPUT', created_at: stamp(1), content: 'old prompt' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: stamp(5), content: 'past reply' },
+      { step_index: 2, type: 'USER_INPUT', created_at: stamp(101), content: 'skewed future prompt' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: stamp(99), content: 'current reply' },
+    ].map((r) => JSON.stringify(r)).join('\n'),
+    'utf8'
+  );
+  const futureConflictRes = notifyCore.readTranscriptTailSummary(futureConflictLog, { nowMs: base + 100 * 1000 });
+  assert.equal(futureConflictRes.durationSec, null);
+  assert.equal(futureConflictRes.allowHostFallback, false);
+  assert.equal(futureConflictRes.summary, 'current reply');
+  assert.equal(futureConflictRes.lastUserInputFromTranscript, '');
+
+  // P2-5: Complete USER_INPUT line landing cleanly on the exact maxScanBytes boundary is recovered via 1-byte newline probe
+  const exactBoundaryLog = path.join(dir, 'exact-boundary.jsonl');
+  const exactPrefix = '{}\n';
+  const baseObj = { step_index: 1, type: 'USER_INPUT', created_at: stamp(18000), content: '' };
+  const overhead = Buffer.byteLength(JSON.stringify(baseObj), 'utf8');
+  baseObj.content = 'x'.repeat(65536 - overhead);
+  const exactLine = JSON.stringify(baseObj);
+  assert.equal(Buffer.byteLength(exactLine, 'utf8'), 65536);
+  fs.writeFileSync(exactBoundaryLog, exactPrefix + exactLine, 'utf8');
+  const exactRes = notifyCore.readTranscriptTailSummary(exactBoundaryLog, {
+    nowMs: base + 18060 * 1000,
+    maxBytes: 65536,
+    maxScanBytes: 65536,
+  });
+  assert.equal(exactRes.durationSec, 60);
+  assert.equal(exactRes.scanTruncated, false);
+});
+
+test('independent lastIdleByConv isolates secondary wakes even after muted short turns and preserves continuous non-idle runs', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'notify-idle-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const base = Date.UTC(2026, 10, 1, 8, 0, 0);
+  const stamp = (sec) => new Date(base + sec * 1000).toISOString();
+
+  notifyCore.writeNotifyConfig(
+    tmpDir,
+    {
+      enabled: true,
+      channel: 'webhook',
+      minDurationSec: 30,
+      cooldownSec: 0,
+      onlyFullyIdle: true,
+      suppressChildNotifications: true,
+      channels: { webhook: { webhookUrl: 'http://127.0.0.1/hook' } },
+    },
+    false
+  );
+
+  const convId = '11111111-2222-4333-8444-555555555555';
+  const transcript = path.join(tmpDir, 'conv.jsonl');
+  const delivered = [];
+  const deliver = async (item) => delivered.push(item);
+
+  // C2 (3d): Turn 1 ran 5s -> muted by minDurationSec=30, but fullyIdle=true MUST still record lastIdleByConv
+  const turn1Rows = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: stamp(0), content: 'quick check' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: stamp(5), content: 'quick done' },
+  ];
+  fs.writeFileSync(transcript, turn1Rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  await startNotification(
+    { conversationId: convId, transcriptPath: transcript, workspacePaths: ['/tmp/app'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    tmpDir,
+    base + 6000,
+    { env: {}, deliver }
+  );
+  assert.equal(delivered.length, 0, 'Short 6s turn is muted by minDurationSec');
+  const stateAfterTurn1 = notifyCore.readNotifyState(tmpDir);
+  assert.equal(stateAfterTurn1.lastSentByConv[convId], undefined, 'Muted turn does not touch lastSentByConv');
+  assert.deepEqual(stateAfterTurn1.lastIdleByConv[convId], { idleAt: base + 6000, lastStepIndex: 1 });
+
+  // 5 hours later: secondary SYSTEM_MESSAGE wake runs 45s -> MUST compute 46s, NOT 5h0m
+  const wakeRows = [
+    ...turn1Rows,
+    { step_index: 2, type: 'SYSTEM_MESSAGE', created_at: stamp(18000), content: 'background timer wake' },
+    { step_index: 3, type: 'PLANNER_RESPONSE', created_at: stamp(18045), content: 'wake summary' },
+  ];
+  fs.writeFileSync(transcript, wakeRows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  await startNotification(
+    { conversationId: convId, transcriptPath: transcript, workspacePaths: ['/tmp/app'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    tmpDir,
+    base + 18046 * 1000,
+    { env: {}, deliver }
+  );
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].msg.durationSec, 46);
+  assert.equal(delivered[0].msg.title, '✅ [app] 任务完成 (46s)');
+  assert.ok(delivered[0].msg.body.includes('wake summary'));
+  assert.ok(!delivered[0].msg.body.includes('quick check'));
+
+  // C9 & C10: Wake after idle with only a lone PLANNER_RESPONSE -> null duration (not 0s muted), and stale log -> no old reply
+  const staleRes = notifyCore.readTranscriptTailSummary(transcript, {
+    conversationId: convId,
+    nowMs: base + 25000 * 1000,
+    lastIdleAt: notifyCore.getConvIdleBoundary(notifyCore.readNotifyState(tmpDir), convId),
+  });
+  assert.equal(staleRes.durationSec, null);
+  assert.equal(staleRes.summary, '');
+  assert.equal(staleRes.lastUserInputFromTranscript, '');
+
+  const loneReplyLog = path.join(tmpDir, 'lone-reply.jsonl');
+  fs.writeFileSync(
+    loneReplyLog,
+    [
+      ...wakeRows,
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: stamp(25000), content: 'late lone reply' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8'
+  );
+  const loneRes = notifyCore.readTranscriptTailSummary(loneReplyLog, {
+    conversationId: convId,
+    nowMs: base + 25001 * 1000,
+    lastIdleAt: notifyCore.getConvIdleBoundary(notifyCore.readNotifyState(tmpDir), convId),
+  });
+  assert.equal(loneRes.durationSec, null);
+  assert.equal(loneRes.summary, 'late lone reply');
+  assert.equal(
+    notifyCore.shouldSendNotification(
+      { conversationId: convId, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+      notifyCore.readNotifyConfig(tmpDir),
+      {},
+      base + 25001 * 1000,
+      loneRes.durationSec,
+      loneRes
+    ).send,
+    true
+  );
+
+  // Same-second follow-up USER_INPUT with step_index > priorIdle.lastStepIndex is recognized cleanly
+  const sameSecLog = path.join(tmpDir, 'same-sec.jsonl');
+  fs.writeFileSync(
+    sameSecLog,
+    [
+      ...wakeRows,
+      { step_index: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: stamp(18046), content: 'instant follow-up' },
+      { step_index: 5, type: 'PLANNER_RESPONSE', created_at: stamp(18106), content: 'follow-up done' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8'
+  );
+  const sameSecRes = notifyCore.readTranscriptTailSummary(sameSecLog, {
+    conversationId: convId,
+    nowMs: base + 18106 * 1000,
+    lastIdleAt: { idleAt: base + 18046 * 1000 + 600, lastStepIndex: 3 },
+  });
+  assert.equal(sameSecRes.durationSec, 60);
+  assert.equal(sameSecRes.lastUserInputFromTranscript, 'instant follow-up');
+
+  // C12: Same-second USER_INPUT without step_index is treated conservatively (null, never older turn)
+  const ambigLog = path.join(tmpDir, 'ambig.jsonl');
+  fs.writeFileSync(
+    ambigLog,
+    [
+      { type: 'USER_INPUT', created_at: stamp(0), content: 'old' },
+      { type: 'USER_INPUT', created_at: stamp(18046), content: 'same-second' },
+      { type: 'PLANNER_RESPONSE', created_at: stamp(18106), content: 'reply' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8'
+  );
+  const ambigRes = notifyCore.readTranscriptTailSummary(ambigLog, {
+    nowMs: base + 18106 * 1000,
+    lastIdleAt: { idleAt: base + 18046 * 1000 + 400, lastStepIndex: null },
+  });
+  assert.equal(ambigRes.durationSec, null);
+
+  // C4: onlyFullyIdle=false mid-run notification (fullyIdle=false) must NOT set lastIdleByConv or cut continuous run
+  notifyCore.writeNotifyConfig(tmpDir, { onlyFullyIdle: false, minDurationSec: 30 });
+  const contId = '22222222-3333-4444-8555-666666666666';
+  const contLog = path.join(tmpDir, 'continuous.jsonl');
+  const contPart1 = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: stamp(0), content: 'long background task' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: stamp(300), content: 'subagent still running' },
+  ];
+  fs.writeFileSync(contLog, contPart1.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  await startNotification(
+    { conversationId: contId, transcriptPath: contLog, workspacePaths: ['/tmp/app'], terminationReason: 'NO_TOOL_CALL', fullyIdle: false },
+    tmpDir,
+    base + 300 * 1000,
+    { env: {}, deliver }
+  );
+  assert.equal(delivered.length, 2);
+  assert.equal(delivered[1].msg.durationSec, 300);
+  assert.equal(notifyCore.readNotifyState(tmpDir).lastIdleByConv[contId], undefined, 'Non-idle stop must not record idle boundary');
+
+  const contPart2 = [
+    ...contPart1,
+    { step_index: 2, type: 'SYSTEM_MESSAGE', created_at: stamp(1800), content: 'subagent done' },
+    { step_index: 3, type: 'PLANNER_RESPONSE', created_at: stamp(1860), content: 'all done' },
+  ];
+  fs.writeFileSync(contLog, contPart2.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  await startNotification(
+    { conversationId: contId, transcriptPath: contLog, workspacePaths: ['/tmp/app'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    tmpDir,
+    base + 1860 * 1000,
+    { env: {}, deliver }
+  );
+  assert.equal(delivered.length, 3);
+  assert.equal(delivered[2].msg.durationSec, 1860, 'Continuous task preserves full 31m duration');
+  assert.equal(delivered[2].msg.title, '✅ [app] 任务完成 (31m0s)');
+});
+
+test('opportunistic Host RPC lastUserInputTime fallback aligns decision & title, rejects stale/future values, and state updates stay monotonic', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'notify-host-time-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const base = Date.UTC(2026, 10, 1, 10, 0, 0);
+  const stamp = (sec) => new Date(base + sec * 1000).toISOString();
+
+  // D1-D4: resolveStopTiming pure checks (ISO, unix seconds, protobuf, stale <= priorIdle, future)
+  const unknownSummary = { durationSec: null, durationSource: 'unknown', allowHostFallback: true };
+  assert.equal(
+    notifyCore.resolveStopTiming(unknownSummary, { nowMs: base + 120_000, hostUserMs: stamp(20) }).durationSec,
+    100
+  );
+  assert.equal(
+    notifyCore.resolveStopTiming(unknownSummary, { nowMs: base + 120_000, hostUserMs: Math.floor((base + 20_000) / 1000) }).durationSec,
+    100
+  );
+  assert.equal(
+    notifyCore.resolveStopTiming(unknownSummary, {
+      nowMs: base + 120_000,
+      hostUserMs: { seconds: String(Math.floor((base + 20_000) / 1000)), nanos: 0 },
+    }).durationSec,
+    100
+  );
+  // Stale host time <= priorIdleAt must be rejected
+  assert.equal(
+    notifyCore.resolveStopTiming(unknownSummary, {
+      nowMs: base + 120_000,
+      lastIdleAt: { idleAt: base + 50_000, lastStepIndex: 2 },
+      hostUserMs: stamp(20),
+    }).durationSec,
+    null
+  );
+  // Future / invalid host time must be rejected
+  assert.equal(
+    notifyCore.resolveStopTiming(unknownSummary, { nowMs: base + 120_000, hostUserMs: stamp(200) }).durationSec,
+    null
+  );
+  assert.equal(
+    notifyCore.resolveStopTiming({ ...unknownSummary, allowHostFallback: false }, { nowMs: base + 120_000, hostUserMs: stamp(20) }).durationSec,
+    null
+  );
+
+  // D5 & D9: startNotification uses resolved host duration consistently when transcript scan budget is exhausted
+  // (missing-timestamp USER_INPUT stays allowHostFallback=false per P2-3 so stale host cache cannot revive old turns)
+  notifyCore.writeNotifyConfig(
+    tmpDir,
+    {
+      enabled: true,
+      channel: 'webhook',
+      minDurationSec: 60,
+      cooldownSec: 0,
+      onlyFullyIdle: true,
+      suppressChildNotifications: true,
+      channels: { webhook: { webhookUrl: 'http://127.0.0.1/hook' } },
+    },
+    false
+  );
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42000', ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+  const convShort = '33333333-4444-4555-8666-777777777777';
+  const convLong = '44444444-5555-4666-8777-888888888888';
+  // Missing-timestamp USER_INPUT must NOT allow host fallback (P2-3)
+  const missingTsTranscript = path.join(tmpDir, 'missing-ts-host.jsonl');
+  fs.writeFileSync(
+    missingTsTranscript,
+    [
+      { step_index: 0, type: 'USER_INPUT', created_at: stamp(1), content: 'old' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: stamp(5), content: 'past' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'new without timestamp' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: stamp(119), content: 'done' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8'
+  );
+  const missingInfo = notifyCore.readTranscriptTailSummary(missingTsTranscript, { nowMs: base + 120_000 });
+  assert.equal(missingInfo.allowHostFallback, false);
+  assert.equal(
+    notifyCore.resolveStopTiming(missingInfo, { nowMs: base + 120_000, hostUserMs: stamp(1) }).durationSec,
+    null
+  );
+
+  // Oversized transcript exceeding 4 MiB default scan budget triggers opportunistic host lastUserInputTime fallback
+  const hugeTranscript = path.join(tmpDir, 'huge-host-fallback.jsonl');
+  const hugeFiller = 'z'.repeat(4 * 1024 * 1024 + 4096);
+  fs.writeFileSync(
+    hugeTranscript,
+    [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: stamp(1), content: 'very old' }),
+      JSON.stringify({ step_index: 1, type: 'TOOL_RESULT', created_at: stamp(110), content: hugeFiller }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: stamp(119), content: 'done' }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  const delivered = [];
+  const deliver = async (item) => delivered.push(item);
+  // Host reports short 20s turn -> filtered out by minDurationSec=60
+  await startNotification(
+    { conversationId: convShort, transcriptPath: hugeTranscript, workspacePaths: ['/tmp/app'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    tmpDir,
+    base + 120_000,
+    {
+      env,
+      deliver,
+      callConv: async () => ({ ok: true, data: { conversation: { id: convShort, metadata: {} } } }),
+      callLs: async () => ({
+        ok: true,
+        data: { trajectorySummaries: { [convShort]: { status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputTime: stamp(100) } } },
+      }),
+    }
+  );
+  assert.equal(delivered.length, 0, 'Host-recovered 20s turn must be filtered by minDurationSec=60');
+
+  // Host reports 90s turn -> passes filter AND renders (1m30s) in title + 90 in msg.durationSec
+  await startNotification(
+    { conversationId: convLong, transcriptPath: hugeTranscript, workspacePaths: ['/tmp/app'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    tmpDir,
+    base + 120_000,
+    {
+      env,
+      deliver,
+      callConv: async () => ({ ok: true, data: { conversation: { id: convLong, metadata: {} } } }),
+      callLs: async () => ({
+        ok: true,
+        data: { trajectorySummaries: { [convLong]: { status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputTime: stamp(30) } } },
+      }),
+    }
+  );
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].decision.durationSec, 90);
+  assert.equal(delivered[0].msg.durationSec, 90);
+  assert.equal(delivered[0].msg.title, '✅ [app] 任务完成 (1m30s)');
+
+  // E: State preserves both maps across updates, upgrades legacy state files, and never regresses timestamps on out-of-order writes
+  const stateDir = path.join(tmpDir, 'state-checks');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(
+    notifyCore.getNotifyStatePath(stateDir),
+    JSON.stringify({ lastSentAt: 1000, lastSentByConv: { 'legacy-conv': 1000 } }),
+    'utf8'
+  );
+  const legacyRead = notifyCore.readNotifyState(stateDir);
+  assert.equal(legacyRead.lastSentByConv['legacy-conv'], 1000);
+  assert.deepEqual(legacyRead.lastIdleByConv, {});
+
+  notifyCore.recordNotifyIdle(stateDir, 'conv-x', 5000, 8);
+  notifyCore.recordNotifySent(stateDir, 'conv-x', 5000);
+  // Out-of-order older writes must not overwrite newer timestamps
+  notifyCore.recordNotifyIdle(stateDir, 'conv-x', 3000, 2);
+  notifyCore.recordNotifySent(stateDir, 'conv-x', 3000);
+  const finalState = notifyCore.readNotifyState(stateDir);
+  assert.equal(finalState.lastSentByConv['legacy-conv'], 1000);
+  assert.equal(finalState.lastSentByConv['conv-x'], 5000);
+  assert.deepEqual(finalState.lastIdleByConv['conv-x'], { idleAt: 5000, lastStepIndex: 8 });
+});
+
+test('P1/P2 hardening: duplicate Stop suppression, step/time consistency, rotated logs, unknown-owner rows, lock failure refusal, and multi-process atomic claim', async (t) => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'notify-hardening-')));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const base = Date.UTC(2026, 10, 1, 9, 0, 0);
+  const stamp = (sec) => new Date(base + sec * 1000).toISOString();
+
+  // P1-1: Duplicate Stop on an already-muted 5s turn with identical transcript must NOT bypass minDurationSec or advance idleAt
+  const dupDir = path.join(tmpDir, 'dup-stop');
+  fs.mkdirSync(dupDir, { recursive: true });
+  notifyCore.writeNotifyConfig(
+    dupDir,
+    {
+      enabled: true,
+      channel: 'webhook',
+      minDurationSec: 30,
+      cooldownSec: 20,
+      onlyFullyIdle: true,
+      suppressChildNotifications: true,
+      channels: { webhook: { webhookUrl: 'http://127.0.0.1/hook' } },
+    },
+    false
+  );
+  const dupConv = '55555555-6666-4777-8888-999999999999';
+  const dupLog = path.join(dupDir, 'short.jsonl');
+  fs.writeFileSync(
+    dupLog,
+    [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: stamp(0), content: 'short' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: stamp(4), content: 'done' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8'
+  );
+  const dupDelivered = [];
+  await startNotification(
+    { conversationId: dupConv, transcriptPath: dupLog, workspacePaths: ['/tmp/app'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    dupDir,
+    base + 5000,
+    { env: {}, deliver: async (item) => dupDelivered.push(item) }
+  );
+  await startNotification(
+    { conversationId: dupConv, transcriptPath: dupLog, workspacePaths: ['/tmp/app'], terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+    dupDir,
+    base + 6000,
+    { env: {}, deliver: async (item) => dupDelivered.push(item) }
+  );
+  assert.equal(dupDelivered.length, 0, 'Duplicate Stop with zero new activity must remain suppressed');
+  assert.equal(notifyCore.readNotifyState(dupDir).lastIdleByConv[dupConv].idleAt, base + 5000, 'Duplicate Stop must not advance idleAt');
+
+  // P2-2: Delayed log flush (step_index > priorIdleStepIndex, but timestamp < priorIdleSecMs) must NOT resurrect old turn
+  const lagLog = path.join(tmpDir, 'lag.jsonl');
+  fs.writeFileSync(
+    lagLog,
+    [
+      { step_index: 3, type: 'USER_INPUT', created_at: stamp(1), content: 'delayed old input' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: stamp(2), content: 'delayed old reply' },
+      { step_index: 5, type: 'SYSTEM_MESSAGE', created_at: stamp(95), content: 'new wake' },
+      { step_index: 6, type: 'PLANNER_RESPONSE', created_at: stamp(99), content: 'new done' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8'
+  );
+  const lagRes = notifyCore.readTranscriptTailSummary(lagLog, {
+    nowMs: base + 100_000,
+    lastIdleAt: { idleAt: base + 5000, lastStepIndex: 2 },
+  });
+  assert.equal(lagRes.durationSec, 5);
+  assert.equal(lagRes.durationSource, 'wake');
+  assert.equal(lagRes.lastUserInputFromTranscript, '');
+
+  // P2-2 & P2-7: Rotated log containing only new wake segment (with reset step_index <= priorIdleStepIndex but newer ts)
+  const rotatedLog = path.join(tmpDir, 'rotated.jsonl');
+  fs.writeFileSync(
+    rotatedLog,
+    [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', created_at: stamp(95), content: 'rotated wake' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: stamp(99), content: 'rotated done' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8'
+  );
+  const rotatedRes = notifyCore.readTranscriptTailSummary(rotatedLog, {
+    nowMs: base + 100_000,
+    lastIdleAt: { idleAt: base + 5000, lastStepIndex: 11 },
+  });
+  assert.equal(rotatedRes.durationSec, 5);
+  assert.equal(rotatedRes.durationSource, 'wake');
+
+  // P2-8: Rows lacking both timestamp and step_index behind priorIdle must NOT leak old reply/prompt
+  const unknownOldLog = path.join(tmpDir, 'unknown-old.jsonl');
+  fs.writeFileSync(
+    unknownOldLog,
+    [
+      { type: 'USER_INPUT', content: 'unlabeled old input' },
+      { type: 'PLANNER_RESPONSE', content: 'unlabeled old reply' },
+      { type: 'SYSTEM_MESSAGE', created_at: stamp(95), content: 'new wake' },
+    ].map((r) => JSON.stringify(r)).join('\n') + '\n',
+    'utf8'
+  );
+  const unknownOldRes = notifyCore.readTranscriptTailSummary(unknownOldLog, {
+    nowMs: base + 100_000,
+    lastIdleAt: { idleAt: base + 5000, lastStepIndex: null },
+  });
+  assert.equal(unknownOldRes.summary, '');
+  assert.equal(unknownOldRes.lastUserInputFromTranscript, '');
+  assert.equal(unknownOldRes.durationSec, 5);
+
+  // P1-2: Lock held by active process prevents unlocked overwrite and returns lock_unavailable
+  const lockDir = path.join(tmpDir, 'lock-held');
+  fs.mkdirSync(lockDir, { recursive: true });
+  notifyCore.recordNotifyIdle(lockDir, 'conv-keep', 1000, 1);
+  const lockPath = path.join(lockDir, '.notify-state.lock');
+  fs.writeFileSync(lockPath, `${process.pid}:external-holder\n`, 'utf8');
+  const blockedRes = notifyCore.recordNotifySent(lockDir, 'conv-blocked', 9999);
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.reason, 'lock_unavailable');
+  assert.equal(notifyCore.readNotifyState(lockDir).lastSentByConv['conv-blocked'], undefined, 'Must not overwrite without lock');
+  assert.equal(notifyCore.readNotifyState(lockDir).lastIdleByConv['conv-keep'].idleAt, 1000);
+  fs.unlinkSync(lockPath);
+
+  // P1-3: Real concurrent multi-process tryClaimNotification allows only ONE winner within cooldown
+  const raceDir = path.join(tmpDir, 'race-claim');
+  fs.mkdirSync(raceDir, { recursive: true });
+  const workerScript = path.join(tmpDir, 'claim-worker.cjs');
+  const notifyCorePath = path.join(ROOT_DIR, 'src', 'notify-core.js');
+  fs.writeFileSync(
+    workerScript,
+    `
+    const notifyCore = require(${JSON.stringify(notifyCorePath)});
+    const [dir, cid, nowStr] = process.argv.slice(2);
+    const res = notifyCore.tryClaimNotification(dir, {
+      conversationId: cid,
+      nowMs: Number(nowStr),
+      cooldownSec: 60,
+      isError: false,
+    });
+    process.stdout.write(JSON.stringify(res));
+    `,
+    'utf8'
+  );
+  const { spawn } = await import('node:child_process');
+  const runClaimChild = (ts) =>
+    new Promise((resolveChild, rejectChild) => {
+      const child = spawn(process.execPath, [workerScript, raceDir, 'race-conv', String(ts)], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.on('error', rejectChild);
+      child.on('close', () => {
+        try { resolveChild(JSON.parse(out)); } catch (e) { rejectChild(e); }
+      });
+    });
+  const [r1, r2, r3] = await Promise.all([
+    runClaimChild(base + 10_000),
+    runClaimChild(base + 10_005),
+    runClaimChild(base + 10_010),
+  ]);
+  const winners = [r1, r2, r3].filter((r) => r.claimed === true);
+  assert.equal(winners.length, 1, `Exactly one concurrent process may claim cooldown slot, got ${JSON.stringify([r1, r2, r3])}`);
 });
