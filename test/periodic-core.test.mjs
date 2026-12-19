@@ -456,3 +456,38 @@ test('v2.42.0 unversioned Gemini element labels (Neon/Carbon/Helium/Hydrogen) ac
   assert.equal(toggleOff.available, true);
   assert.equal(toggleOff.targetOption.modelId, 'gemini-4-neon-high');
 });
+
+test('built-in Carbon/Neon descriptions align with AI Studio docs/models and Titanium activates automatically when enabled for authorized users', () => {
+  assert.equal(
+    periodicCore.GEMINI4_SPECS.C.desc,
+    'Our strongest reasoning model for complex software engineering, multimodal knowledge work, science, and cybersecurity defense.'
+  );
+  assert.equal(
+    periodicCore.GEMINI4_SPECS.Ne.desc,
+    'Frontier-level intelligence with fast task completion across complex software engineering, knowledge work, and science workflows.'
+  );
+
+  const authorizedOptions = [
+    ...SAMPLE_OPTIONS,
+    { label: 'Gemini Titanium (Medium)', value: 1801, disabled: false, tagTitle: 'New', modelId: 'gemini-titanium-medium' },
+    { label: 'Gemini Titanium (High)', value: 1802, disabled: false, tagTitle: 'New', modelId: 'gemini-titanium-high' },
+  ];
+  const grouped = periodicCore.groupModelOptions(authorizedOptions, authorizedOptions[authorizedOptions.length - 1]);
+  const tiTile = grouped.tiles.find((t) => t.symbol === 'Ti');
+  assert.ok(tiTile);
+  assert.equal(tiTile.isLaunched, true);
+  assert.equal(tiTile.isAvailableInHost, true);
+  assert.equal(tiTile.isPreviewOnly, false);
+  assert.equal(tiTile.isSubscriptionLocked, false);
+  assert.equal(tiTile.isSelected, true);
+  assert.equal(tiTile.family.baseName, 'Gemini Titanium');
+  assert.equal(tiTile.family.modelIdBase, 'gemini-titanium');
+  assert.deepEqual(tiTile.family.variants.map((v) => v.effortId), ['medium', 'high']);
+  assert.equal(periodicCore.pickPreferredVariant(tiTile.family, 'medium').option.value, 1802);
+
+  const groupedOtherSelected = periodicCore.groupModelOptions(authorizedOptions, SAMPLE_OPTIONS[7]);
+  const tiTileOther = groupedOtherSelected.tiles.find((t) => t.symbol === 'Ti');
+  assert.equal(tiTileOther.isAvailableInHost, true);
+  assert.equal(tiTileOther.isSelected, false);
+  assert.equal(periodicCore.pickPreferredVariant(tiTileOther.family, 'medium').option.value, 1801);
+});

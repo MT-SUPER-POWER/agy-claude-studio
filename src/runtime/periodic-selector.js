@@ -1089,7 +1089,7 @@
       );
       if (planner) {
         const pParsed = periodicCore.parseOptionEffort(planner.label || planner.modelId || '');
-        const pEl = periodicCore.matchGemini4Element(pParsed.base || planner.label || '');
+        const pEl = periodicCore.matchGemini4Element(pParsed.base || planner.label || '', planner.modelId || '');
         if (pEl?.symbol) targetSym = pEl.symbol;
       }
     }
