@@ -94,7 +94,7 @@ flowchart LR
 | 宿主文件安全 | 全程内存注入，不修改 Antigravity 安装目录；关闭所有开关或停用插件即刻无损恢复原生界面 |
 | 系统原生菜单 | 左侧会话列表右键菜单由操作系统原生 API 绘制，不在网页 DOM 树中，无法通过无损注入汉化 |
 | 隐私与联网 | 推送密钥与 API Key 仅存在本地 `plugin_data`，不注入页面；思考与市场翻译默认按需触发，无后台遥测 |
-| 跨平台支持 | Windows 提供 `.exe` 一键图形安装器；macOS 提供 Universal `.dmg` 原生图形安装器（Apple Silicon + Intel）与 `install.sh`；Linux 提供一键脚本与通用插件包 |
+| 跨平台支持 | Windows 提供 `.exe` 一键图形安装器；macOS / Linux 主力推荐一键脚本 `install.sh` 与通用插件包，同时提供社区维护 / 实验性的 macOS Universal `.dmg` 图形安装器 |
 
 ## 快速开始
 
@@ -114,25 +114,22 @@ flowchart LR
 
 在 [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) 下载 `Claude-Studio-v<version>-Windows-x64.exe` 双击运行：自动部署并启用原生插件、清理旧版遗留守护、生成带 `--remote-debugging-port=0` 的快捷方式，并支持在 Windows「设置 → 应用」干净卸载。
 
-### macOS 一键安装器（Universal `.dmg` / Homebrew）
-
-- **Homebrew Cask（一行命令部署至「应用程序」）**：
-  ```bash
-  brew install --cask mt-super-power/tap/claude-studio       # 正式版
-  brew install --cask mt-super-power/tap/claude-studio@beta  # 测试版通道
-  ```
-- **下载 `.dmg` 手动打开**：在 [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) 下载 `Claude-Studio-v<version>-macOS-Universal.dmg`（支持 Apple Silicon 与 Intel），挂载后将 `Claude Studio Installer.app` 拖入「应用程序」运行。
-  > **首次打开说明**：开源构建仅附带 ad-hoc 签名（未向 Apple 付费公证）。若浏览器下载后弹出 Gatekeeper 提示，请点 **Done（完成）** → **系统设置 → 隐私与安全性** 点击 **仍要打开（Open Anyway）**，或执行 `xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"`。
-
-安装器会自动部署并启用原生插件、清理旧版 LaunchAgent、保留 `plugin_data` 个人配置，并在「应用程序」与桌面生成带 `--remote-debugging-port=0` 参数的启动入口。
-
-### macOS / Linux 一键脚本（CLI）
+### macOS / Linux 一键脚本（推荐 macOS / Linux）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/install.sh | bash
 ```
 
 自动下载并校验 `SHA256SUMS.txt`、无损保留 `plugin_data` 个人配置并启用插件；支持 `--status`、`--uninstall` 与 `--zip <本地包>`。
+
+### macOS Universal `.dmg` 图形安装器（社区维护 / 实验性安装方式）
+
+如更偏好 macOS 原生 Swift + AppKit 图形安装器（Apple Silicon + Intel 通用包），可在 [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases) 下载 `Claude-Studio-v<version>-macOS-Universal.dmg`（校验和见同页 `SHA256SUMS-macOS.txt`），将 `Claude Studio Installer.app` 拖入「应用程序」后打开。
+
+> [!NOTE]
+> **macOS 15+ Gatekeeper 首次启动说明**：开源构建采用本地 ad-hoc 签名（未经过 Apple 公证）。首次打开若系统提示无法验证开发者，请先点击 **完成**，随后打开 **系统设置 → 隐私与安全性**，在页面下方点击 **仍要打开** 即可正常启动 `Claude Studio Installer.app`。如希望免弹窗安装，建议直接使用上方推荐的 `install.sh` 一键脚本或通用插件包。
+
+安装器会自动部署并启用原生插件、清理旧版遗留 LaunchAgent、保留个人 `plugin_data` 配置并创建带 `--remote-debugging-port=0` 的 `Antigravity (Claude Studio).app` 启动入口；默认不修改系统 Dock 栏（Dock 图标替换需手动勾选启用）。
 
 ### 升级与旧版迁移
 
@@ -183,11 +180,11 @@ curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/ins
 ## 开发与测试
 
 ```bash
-npm test                 # 运行全部单元测试与门禁（Node.js >= 22，零依赖）
-npm run test:gates       # 运行仓库卫生、链接与架构门禁
+npm test                       # 运行全部单元测试与门禁（Node.js >= 22，零依赖）
+npm run test:gates             # 运行仓库卫生、链接与架构门禁
 npm run watch                  # 本地热重载守护（修改代码/配置自动生效）
 npm run build:installer        # 构建 Windows 单文件安装器
-npm run build:installer:macos  # 构建 macOS Universal (.dmg) 图形安装器
+npm run build:installer:macos  # 构建社区维护的 macOS Universal (.dmg) 安装器
 ```
 
 欢迎参与贡献！提交 PR 请基于并提向 `dev` 分支，规范见 [贡献指南](CONTRIBUTING.md) 与 [AGENTS.md](AGENTS.md)。

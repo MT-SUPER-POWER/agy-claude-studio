@@ -9,7 +9,7 @@ struct InstallerOptions {
     var noKillLegacy = false
     var desktopShortcut = true
     var noDesktopShortcut = false
-    var replaceDockIcon = true
+    var replaceDockIcon = false
     var noDockReplace = false
     var installDir: String?
     var antigravityApp: String?
@@ -484,7 +484,7 @@ enum InstallerCore {
         let rawTarget = (dir as NSString).standardizingPath
         let myPid = getpid()
         let parentPid = getppid()
-        let res = runProcess("/bin/ps", ["-axo", "pid=,args="], captureData: true)
+        let res = runProcess("/bin/ps", ["-ww", "-axo", "pid=,args="], captureData: true)
         guard res.exitCode == 0,
               let data = res.stdoutData,
               let output = String(data: data, encoding: .utf8)
@@ -630,8 +630,32 @@ enum InstallerCore {
         if [ ! -d "$APP_PATH" ]; then
           APP_PATH="/Applications/Antigravity.app"
         fi
+        APP_PATH="${APP_PATH%/}"
+        EXEC_DIR="$APP_PATH/Contents/MacOS/"
+        BUNDLE_EXEC=""
+        if [ -f "$APP_PATH/Contents/Info.plist" ]; then
+          BUNDLE_EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
+        fi
+        TARGET_EXEC=""
+        if [ -n "$BUNDLE_EXEC" ]; then
+          TARGET_EXEC="$EXEC_DIR$BUNDLE_EXEC"
+        fi
+        find_target_pids() {
+          /bin/ps -ww -axo pid=,args= | /usr/bin/awk -v exec_path="$TARGET_EXEC" -v exec_dir="$EXEC_DIR" '
+            {
+              pid = $1
+              sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+              if (exec_path != "") {
+                if ($0 == exec_path || index($0, exec_path " ") == 1) print pid
+              } else {
+                if (index($0, exec_dir) == 1) print pid
+              }
+            }
+          '
+        }
         PORT_FILE="$HOME/Library/Application Support/Antigravity/DevToolsActivePort"
-        if pgrep -ax "Antigravity" >/dev/null 2>&1; then
+        PIDS="$(find_target_pids)"
+        if [ -n "$PIDS" ]; then
           NEED_RESTART=1
           if [ -f "$PORT_FILE" ]; then
             PORT="$(head -n 1 "$PORT_FILE" | tr -d '[:space:]')"
@@ -640,19 +664,18 @@ enum InstallerCore {
             fi
           fi
           if [ "$NEED_RESTART" -eq 1 ]; then
-            pkill -TERM -ax "Antigravity" >/dev/null 2>&1 || true
+            for pid in $PIDS; do
+              kill -TERM "$pid" >/dev/null 2>&1 || true
+            done
             i=0
-            while [ $i -lt 30 ] && pgrep -ax "Antigravity" >/dev/null 2>&1; do
+            while [ $i -lt 30 ] && [ -n "$(find_target_pids)" ]; do
               sleep 0.2
               i=$((i + 1))
             done
-            if pgrep -ax "Antigravity" >/dev/null 2>&1; then
-              pkill -KILL -ax "Antigravity" >/dev/null 2>&1 || true
-              i=0
-              while [ $i -lt 10 ] && pgrep -ax "Antigravity" >/dev/null 2>&1; do
-                sleep 0.2
-                i=$((i + 1))
-              done
+            if [ -n "$(find_target_pids)" ]; then
+              /usr/bin/osascript -e 'display dialog "Antigravity 未能在超时时间内自动退出（可能存在未保存的内容或确认弹窗）。请先手动退出 Antigravity（⌘Q），再重新点击「Antigravity (Claude Studio)」启动。" buttons {"确定"} default button 1 with icon caution with title "Antigravity (Claude Studio)"' >/dev/null 2>&1 || true
+              echo "Antigravity did not exit gracefully within timeout. Please quit Antigravity manually and relaunch." >&2
+              exit 1
             fi
             rm -f "$PORT_FILE"
             sleep 0.25
@@ -894,6 +917,9 @@ enum InstallerCore {
             )
             plist["persistent-apps"] = apps
             if writeDockPlist(plist) {
+                if loadDockRestoreState() == nil {
+                    saveDockRestoreState(DockRestoreState(originalAppPath: antigravityApp, replacedInPlace: false))
+                }
                 log("已更新 Dock 栏 Claude Studio 启动入口")
                 return (true, "updated")
             }
@@ -903,7 +929,6 @@ enum InstallerCore {
         if let stockIdx = apps.firstIndex(where: { isStockAntigravityDockEntry($0, targetAppPath: antigravityApp) }) {
             let origPath = dockEntryPath(apps[stockIdx])
             let savedOriginal = origPath.isEmpty ? antigravityApp : origPath
-            saveDockRestoreState(DockRestoreState(originalAppPath: savedOriginal, replacedInPlace: true))
             apps[stockIdx] = makeDockAppTile(
                 appPath: launcherPath,
                 bundleId: launcherBundleId,
@@ -912,13 +937,13 @@ enum InstallerCore {
             )
             plist["persistent-apps"] = apps
             if writeDockPlist(plist) {
-                log("已将 Dock 栏原版 Antigravity 图标替换为 Claude Studio 启动入口（卸载时可原位还原）")
+                saveDockRestoreState(DockRestoreState(originalAppPath: savedOriginal, replacedInPlace: true))
+                log("已将 Dock 栏原版 Antigravity 图标替换为 Claude Studio 启动入口（已重启 Dock，卸载时可原位还原）")
                 return (true, "replaced")
             }
             return (false, "unchanged")
         }
 
-        saveDockRestoreState(DockRestoreState(originalAppPath: antigravityApp, replacedInPlace: false))
         apps.append(
             makeDockAppTile(
                 appPath: launcherPath,
@@ -929,7 +954,8 @@ enum InstallerCore {
         )
         plist["persistent-apps"] = apps
         if writeDockPlist(plist) {
-            log("已将 Claude Studio 启动入口固定至 Dock 栏（零重启直接启用）")
+            saveDockRestoreState(DockRestoreState(originalAppPath: antigravityApp, replacedInPlace: false))
+            log("已将 Claude Studio 启动入口固定至 Dock 栏（已重启 Dock，卸载时自动移除）")
             return (true, "added")
         }
         return (false, "unchanged")
@@ -937,7 +963,9 @@ enum InstallerCore {
 
     static func restoreDockLauncherOnUninstall(log: (String) -> Void) -> (Bool, String) {
         let launcherPath = applicationsLauncherPath()
-        let restoreState = loadDockRestoreState()
+        guard let restoreState = loadDockRestoreState() else {
+            return (false, "unchanged")
+        }
         guard var plist = readDockPlist() else {
             removeDockRestoreState()
             return (false, "unchanged")
@@ -949,11 +977,11 @@ enum InstallerCore {
             return (false, "unchanged")
         }
 
-        let candidatePath = restoreState?.originalAppPath.isEmpty == false
-            ? restoreState!.originalAppPath
+        let candidatePath = !restoreState.originalAppPath.isEmpty
+            ? restoreState.originalAppPath
             : "/Applications/Antigravity.app"
         let hasStockElsewhere = apps.contains { isStockAntigravityDockEntry($0, targetAppPath: candidatePath) }
-        let shouldRestoreInPlace = (restoreState?.replacedInPlace == true)
+        let shouldRestoreInPlace = restoreState.replacedInPlace
             && !hasStockElsewhere
             && FileManager.default.fileExists(atPath: candidatePath)
 
@@ -989,25 +1017,41 @@ enum InstallerCore {
         return (false, "unchanged")
     }
 
-    static func launchAntigravityWithCdp(appPath: String, overrideCdpPort: Int? = nil) {
+    @discardableResult
+    static func launchAntigravityWithCdp(appPath: String, overrideCdpPort: Int? = nil) -> Bool {
         let home = userHomeDir()
         let activePort = CdpHelper.readPort(overridePort: overrideCdpPort, homeDir: home)
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: antigravityBundleId)
-        if !running.isEmpty && activePort == nil {
-            for app in running {
+        let normalizedTarget = ((appPath as NSString).standardizingPath as NSString).resolvingSymlinksInPath
+        let matchingApps = NSRunningApplication.runningApplications(withBundleIdentifier: antigravityBundleId).filter { app in
+            guard let bundlePath = app.bundleURL?.standardizedFileURL.path else { return true }
+            return ((bundlePath as NSString).standardizingPath as NSString).resolvingSymlinksInPath == normalizedTarget
+        }
+        if !matchingApps.isEmpty && activePort == nil {
+            for app in matchingApps {
                 app.terminate()
             }
             let deadline = Date().addingTimeInterval(5.0)
-            while !NSRunningApplication.runningApplications(withBundleIdentifier: antigravityBundleId).isEmpty
-                && Date() < deadline
-            {
+            while Date() < deadline {
+                let stillRunning = NSRunningApplication.runningApplications(withBundleIdentifier: antigravityBundleId).filter { app in
+                    guard let bundlePath = app.bundleURL?.standardizedFileURL.path else { return true }
+                    return ((bundlePath as NSString).standardizingPath as NSString).resolvingSymlinksInPath == normalizedTarget
+                }
+                if stillRunning.isEmpty { break }
                 usleep(150_000)
+            }
+            let remaining = NSRunningApplication.runningApplications(withBundleIdentifier: antigravityBundleId).filter { app in
+                guard let bundlePath = app.bundleURL?.standardizedFileURL.path else { return true }
+                return ((bundlePath as NSString).standardizingPath as NSString).resolvingSymlinksInPath == normalizedTarget
+            }
+            if !remaining.isEmpty {
+                return false
             }
             for portFile in CdpHelper.portFileCandidates(homeDir: home) {
                 try? FileManager.default.removeItem(atPath: portFile)
             }
         }
         _ = runProcess("/usr/bin/open", ["-a", appPath, "--args", "--remote-debugging-port=0"], captureData: false)
+        return true
     }
 
     static func runStatus(opts: InstallerOptions) -> OperationResult {
@@ -1122,7 +1166,9 @@ enum InstallerCore {
                     result.dockUpdated = dockOk
                     result.dockAction = dockAct
                 } else {
-                    report(96, "已按参数跳过 Dock 图标替换 (--no-dock-replace)")
+                    result.dockUpdated = false
+                    result.dockAction = "unchanged"
+                    report(96, "保持系统 Dock 栏不变（默认不替换；如需替换请勾选或传入 --replace-dock-icon）")
                 }
             } else if opts.noAutostart {
                 report(88, "已按参数跳过启动器创建 (--no-autostart)")

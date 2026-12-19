@@ -93,7 +93,7 @@ See [Architecture & Module Map](docs/ARCHITECTURE.md) for the complete zero-buil
 | Host integrity | Pure in-memory injection; installation files are never modified, and disabling all switches or the plugin restores stock Antigravity immediately |
 | Native OS menus | The sidebar conversation right-click menu is drawn by native OS APIs (Win32 / NSMenu) outside the DOM and cannot be localized via CDP |
 | Privacy & network | Push tokens and API keys stay locally in `plugin_data` and are never injected into web views; thought & marketplace translation run on demand with zero telemetry |
-| Cross-platform | Windows ships a 1-click `.exe` GUI installer; macOS ships a Universal `.dmg` GUI installer (`arm64` + `x86_64`) plus `install.sh`; Linux uses `install.sh` and universal plugin ZIP |
+| Cross-platform | Windows ships a 1-click `.exe` GUI installer; macOS / Linux recommend `install.sh` and the universal plugin ZIP (an optional community-maintained / experimental macOS Universal `.dmg` GUI installer is also available) |
 
 ## Quick start
 
@@ -113,25 +113,22 @@ Once enabled, ask Gemini *"Walk me through 30s Claude Studio setup"*, *"Help me 
 
 Download and run `Claude-Studio-v<version>-Windows-x64.exe` from [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases). It installs and enables the native plugin, cleans up legacy watchers, creates shortcuts with `--remote-debugging-port=0`, and integrates cleanly with Windows Settings → Installed Apps.
 
-### macOS 1-Click Installer (Universal `.dmg` / Homebrew)
-
-- **Homebrew Cask (installs directly into `/Applications`)**:
-  ```bash
-  brew install --cask mt-super-power/tap/claude-studio       # stable
-  brew install --cask mt-super-power/tap/claude-studio@beta  # beta channel
-  ```
-- **Direct `.dmg` download**: Download `Claude-Studio-v<version>-macOS-Universal.dmg` (Apple Silicon + Intel) from [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases), drag `Claude Studio Installer.app` into `/Applications`, and open it.
-  > **First launch note**: Open-source builds are ad-hoc signed (not Apple-notarized). If macOS Gatekeeper warns on first launch, click **Done** -> **System Settings -> Privacy & Security -> Open Anyway**, or run `xattr -dr com.apple.quarantine "/Applications/Claude Studio Installer.app"`.
-
-The installer deploys and enables the native plugin, cleans up legacy LaunchAgents, preserves `plugin_data`, and creates an `Antigravity (Claude Studio).app` launcher with `--remote-debugging-port=0`.
-
-### macOS / Linux One-Line Script (CLI)
+### macOS / Linux One-Line Script (Recommended for macOS & Linux)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/install.sh | bash
 ```
 
 Downloads and verifies `SHA256SUMS.txt`, preserves `plugin_data` preferences, and enables the plugin automatically. Supports `--status`, `--uninstall`, and offline `--zip <path>`.
+
+### macOS Universal `.dmg` Installer (Community-Maintained / Experimental)
+
+For macOS users who prefer a native Swift + AppKit GUI installer (`arm64` + `x86_64`), download `Claude-Studio-v<version>-macOS-Universal.dmg` (and optional `SHA256SUMS-macOS.txt`) from [GitHub Releases](https://github.com/eosglyph/agy-claude-studio/releases), drag `Claude Studio Installer.app` into `/Applications`, and open it.
+
+> [!NOTE]
+> **macOS 15+ Gatekeeper first-launch note**: Open-source builds are ad-hoc signed rather than Apple-notarized. On first launch, if macOS blocks the app, click **Done**, then open **System Settings → Privacy & Security** and click **Open Anyway** to allow `Claude Studio Installer.app`. If you prefer a zero-prompt workflow, use the recommended `install.sh` one-line script or universal plugin ZIP above.
+
+The installer deploys and enables the native plugin, cleans up legacy LaunchAgents, preserves `plugin_data`, creates an `Antigravity (Claude Studio).app` launcher with `--remote-debugging-port=0`, and leaves the macOS Dock untouched by default (Dock icon replacement is strictly opt-in).
 
 ### Upgrading & Legacy Migration
 
@@ -182,11 +179,11 @@ The full list of configuration keys, local data isolation details, and Clawd int
 ## Development
 
 ```bash
-npm test                 # Run full unit & gate test suite (Node.js >= 22, zero deps)
-npm run test:gates       # Run repository hygiene, link, and architecture gates
+npm test                       # Run full unit & gate test suite (Node.js >= 22, zero deps)
+npm run test:gates             # Run repository hygiene, link, and architecture gates
 npm run watch                  # Hot-reloading watcher for local development
 npm run build:installer        # Build the Windows single-file installer
-npm run build:installer:macos  # Build the macOS Universal (.dmg) GUI installer
+npm run build:installer:macos  # Build the community-maintained macOS Universal (.dmg) installer
 ```
 
 Contributions are welcome — please base and target pull requests against `dev`. See [Contributing](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).

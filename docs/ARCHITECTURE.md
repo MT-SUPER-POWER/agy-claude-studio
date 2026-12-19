@@ -13,7 +13,7 @@ Claude Studio 采用**零构建、零外部 npm 运行时依赖**架构（Node.j
 1. **宿主守护与 CDP 注入链路**：Antigravity 原生 MCP 宿主（`plugin/mcp-host.js`）维持单实例守护，由 `src/cdp.js` 按清单实时拼接渲染层 JS / CSS 并通过本地 CDP 注入 Antigravity 渲染进程。守护进程按进程生命周期固定后端模块并经代际漂移守卫检测磁盘版本或后端文件变更，检测到跨代升级后冻结旧守护的配置写入与自动重注入，避免覆盖新版子进程注入结果；同时在 `src/cdp.js` 保留未知配置键并拒绝写入高于当前 `configSchemaVersion` 的配置。
 2. **Sidecar 三栏控制室链路**：`sidecars/studio/main.mjs` 注册 HTTP API，在进程启动时通过 `sidecars/studio/server/html-bundle.mjs` 预构建基础 HTML 快照（保留 `data-initial-palette="host"` 占位，每次请求仅替换白名单配色；开发模式可通过 `AGY_STUDIO_DEV_RELOAD=1` 启用已有分片实时刷新），并通过 `sidecars/studio/server/shared.mjs` 固定单代后端模块引用。首帧只注入经过白名单验证的配色名和系统明暗跟随标志，原生主题由窗口桥接同步；对话检查器绑定可确认的前台会话，不以后台运行状态代替选择。配置变更写入 `plugin_data` 后经 `cdp-bridge.mjs` 触发渲染进程热刷新。
 3. **升级状态机与过渡链路**：`sidecars/studio/server/upgrade-state.mjs` 维护进程级升级状态机（`ready` → `updating` → `restart_required`），在后端文件落盘后、等待子进程重注入前即进入 `restart_required` 并对写盘、重置、重注入、同步及重复升级接口统一返回机器可读错误码；待重启状态下 `GET /` 直接返回启动时快照的零 JS 静态双语过渡页 `sidecars/studio/index.html`（不触碰新版磁盘分片或配置迁移），已打开页面展示持续待重启横幅与一键重启入口；兼容的纯 UI 更新仅在候选快照完整校验通过后原子切换内存快照。
-4. **外围扩展链路**：Stop Hook 手机推送与自动整理（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与桌面图形安装器（`installer/`：Windows C# 5 与 macOS Swift + AppKit）。
+4. **外围扩展链路**：Stop Hook 手机推送与自动整理（`hooks.json` → `scripts/notify-stop.mjs`）、内置技能（`skills/studio-*`）、多语种词库（`locales/`）与桌面图形安装器（`installer/`：Windows C# 5 与社区维护的 macOS Swift + AppKit 安装器）。
 
 ```mermaid
 flowchart TD
@@ -112,7 +112,7 @@ flowchart TD
 
 ### 离线图形安装器（Windows & macOS）与发布版本
 
-发布标签校验三处版本声明：`package.json`、`plugin.json` 和 `src/cdp.js` 的 `PLUGIN_VERSION`。构建时，`scripts/build-installer.mjs`（Windows）与 `scripts/build-macos-installer.mjs`（macOS Universal `.dmg`）复用 `scripts/build-common.mjs`，把选定版本写入 ZIP 根目录的 `manifest.json`，以 `AGY_PAYLOAD.zip` 嵌入安装器；与通用插件 ZIP 不同，该资源内没有插件目录前缀。
+发布标签校验三处版本声明：`package.json`、`plugin.json` 和 `src/cdp.js` 的 `PLUGIN_VERSION`。构建时，`scripts/build-installer.mjs`（Windows）与 `scripts/build-macos-installer.mjs`（社区维护的 macOS Universal `.dmg`）复用 `scripts/build-common.mjs`，把选定版本写入 ZIP 根目录的 `manifest.json`，以资源名 `AGY_PAYLOAD.zip` 嵌入安装器；与通用插件 ZIP 不同，该资源内没有插件目录前缀。
 
 Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`）与 macOS 原生 Swift + AppKit 外壳（`installer/macos/CdpClient.swift`、`installer/macos/InstallerCore.swift`、`installer/macos/InstallerUI.swift`、`installer/macos/main.swift`）均在解包前动态读取内嵌 `manifest.json` 版本，源码本身不写死版本号；安装器仅部署插件、清理旧版守护/LaunchAgent 并创建携带 `--remote-debugging-port=0` 的启动入口，运行时守护由 `plugin/mcp-host.js` 托管。
 

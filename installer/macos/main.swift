@@ -86,7 +86,8 @@ func printUsage() {
       --cdp-port <port>         Override CDP port for live teardown/probe
       --no-autostart            Skip creating Antigravity (Claude Studio).app launchers
       --no-desktop-shortcut     Skip creating Desktop launcher bundle
-      --no-dock-replace         Skip replacing the Antigravity Dock tile with the launcher
+      --replace-dock-icon       Opt in to replacing the Antigravity Dock tile with the launcher (restarts Dock once)
+      --no-dock-replace         Keep the macOS Dock untouched (default)
       --no-kill-legacy          Skip legacy LaunchAgent cleanup
       --out <path>              Also write JSON result to file
       -h, --help                Show help

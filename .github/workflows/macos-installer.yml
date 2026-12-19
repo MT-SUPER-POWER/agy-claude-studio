@@ -1,0 +1,178 @@
+name: macOS Installer
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.7.1). Leave empty to use v<package.json version>.'
+        required: false
+        type: string
+      upload_to_release:
+        description: 'Upload Universal .dmg and SHA256SUMS-macOS.txt to the matching GitHub Release'
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    branches:
+      - dev
+      - main
+    paths:
+      - 'installer/macos/**'
+      - 'scripts/build-macos-installer.mjs'
+      - 'scripts/build-common.mjs'
+      - 'scripts/build-installer.mjs'
+      - 'test/macos-installer.test.mjs'
+      - '.github/workflows/macos-installer.yml'
+
+concurrency:
+  group: macos-installer-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Test & Build macOS Universal DMG
+    if: ${{ github.event_name != 'release' || !github.event.release.prerelease }}
+    runs-on: macos-latest
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      dmg_file: ${{ steps.build.outputs.dmg_file }}
+      should_upload: ${{ steps.meta.outputs.should_upload }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || '') }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Resolve version and release upload mode
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_UPLOAD: ${{ inputs.upload_to_release }}
+        run: |
+          set -euo pipefail
+          PKG_VER=$(node -p "require('./package.json').version")
+
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$RELEASE_TAG"
+            SHOULD_UPLOAD="true"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "$INPUT_TAG" ]; then
+              TAG="$INPUT_TAG"
+            else
+              TAG="v${PKG_VER}"
+            fi
+            if [ "${INPUT_UPLOAD:-false}" = "true" ]; then
+              SHOULD_UPLOAD="true"
+            else
+              SHOULD_UPLOAD="false"
+            fi
+          else
+            TAG="v${PKG_VER}"
+            SHOULD_UPLOAD="false"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid release tag '$TAG'. Expected a tag starting with 'v' (e.g. v2.7.1)."
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          if [ "$SHOULD_UPLOAD" = "true" ]; then
+            node --input-type=module - "$VERSION" <<'EOF'
+          import fs from 'node:fs';
+
+          const tagVer = process.argv[2];
+          const checks = [
+            ['package.json', JSON.parse(fs.readFileSync('package.json', 'utf8')).version],
+            ['plugin.json', JSON.parse(fs.readFileSync('plugin.json', 'utf8')).version],
+            ['src/cdp.js', fs.readFileSync('src/cdp.js', 'utf8').match(/const PLUGIN_VERSION = '([^']+)'/)?.[1]],
+          ];
+
+          const mismatches = checks.filter(([, ver]) => ver !== tagVer);
+          if (mismatches.length > 0) {
+            for (const [file, ver] of mismatches) {
+              console.error(`::error::Release version (${tagVer}) does not match ${file} (${ver ?? 'missing'}).`);
+            }
+            process.exit(1);
+          }
+          EOF
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "should_upload=$SHOULD_UPLOAD" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=$TAG version=$VERSION should_upload=$SHOULD_UPLOAD"
+
+      - name: Run full test suite on macOS
+        run: npm test
+
+      - name: Build macOS Universal (.dmg) installer and separate SHA256SUMS-macOS.txt
+        id: build
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          DMG_FILE=$(node --input-type=module -e "import { getArtifactNames } from './scripts/build-common.mjs'; console.log(getArtifactNames(process.argv[1]).macosInstaller);" "$VERSION")
+          mkdir -p dist/macos
+          node scripts/build-macos-installer.mjs --version "$VERSION" --arch universal --out "dist/macos/$DMG_FILE"
+
+          cd dist/macos
+          test -f "$DMG_FILE" || { echo "::error::Missing macOS DMG artifact: $DMG_FILE"; exit 1; }
+          ls -lh "$DMG_FILE"
+          shasum -a 256 "$DMG_FILE" > SHA256SUMS-macOS.txt
+          cat SHA256SUMS-macOS.txt
+
+          echo "dmg_file=$DMG_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal-dmg
+          path: |
+            dist/macos/${{ steps.build.outputs.dmg_file }}
+            dist/macos/SHA256SUMS-macOS.txt
+          retention-days: 14
+
+  upload-release:
+    name: Attach macOS DMG to GitHub Release
+    needs: build-and-test
+    if: ${{ needs.build-and-test.outputs.should_upload == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS DMG artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-universal-dmg
+          path: release-assets
+
+      - name: Verify checksum and upload macOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-and-test.outputs.tag }}
+          DMG_FILE: ${{ needs.build-and-test.outputs.dmg_file }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          test -f "$DMG_FILE" || { echo "::error::Missing macOS DMG artifact: $DMG_FILE"; exit 1; }
+          test -f SHA256SUMS-macOS.txt || { echo "::error::Missing SHA256SUMS-macOS.txt"; exit 1; }
+          sha256sum -c SHA256SUMS-macOS.txt
+
+          gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" "$DMG_FILE" SHA256SUMS-macOS.txt --clobber

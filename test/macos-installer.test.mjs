@@ -175,14 +175,20 @@ function createMockCdpServer() {
   };
 }
 
-test('macOS Swift installer sources exist and define expected CLI & safety contract', () => {
+test('macOS Swift installer sources, UI Dark Mode contract, and standalone workflow satisfy upstream boundaries', () => {
   assert.equal(getArtifactNames('v2.5.2').macosInstaller, 'Claude-Studio-v2.5.2-macOS-Universal.dmg');
   for (const rel of SWIFT_SOURCES) {
     const abs = path.join(ROOT_DIR, rel);
     assert.ok(fs.existsSync(abs), `Missing ${rel}`);
   }
   const coreSrc = fs.readFileSync(path.join(ROOT_DIR, 'installer/macos/InstallerCore.swift'), 'utf8');
+  const uiSrc = fs.readFileSync(path.join(ROOT_DIR, 'installer/macos/InstallerUI.swift'), 'utf8');
   const mainSrc = fs.readFileSync(path.join(ROOT_DIR, 'installer/macos/main.swift'), 'utf8');
+  const workflowSrc = fs.readFileSync(path.join(ROOT_DIR, '.github/workflows/macos-installer.yml'), 'utf8');
+
+  // Core safety & opt-in Dock default
+  assert.match(coreSrc, /var replaceDockIcon = false/);
+  assert.doesNotMatch(coreSrc, /pkill\s+-KILL/);
   assert.match(coreSrc, /AGY_CS_TEST_SYSTEM_ROOT/);
   assert.match(coreSrc, /validateStudioInstallTarget/);
   assert.match(coreSrc, /validateStudioUninstallTarget/);
@@ -191,14 +197,43 @@ test('macOS Swift installer sources exist and define expected CLI & safety contr
   assert.match(coreSrc, /syncDockLauncherOnInstall/);
   assert.match(coreSrc, /restoreDockLauncherOnUninstall/);
   assert.match(coreSrc, /--remote-debugging-port=0/);
+
+  // CLI options
   assert.match(mainSrc, /--status/);
   assert.match(mainSrc, /--silent/);
   assert.match(mainSrc, /--uninstall/);
+  assert.match(mainSrc, /--replace-dock-icon/);
   assert.match(mainSrc, /--no-dock-replace/);
+
+  // UI Dark Mode contrast & honest Dock copy
+  assert.match(uiSrc, /window\.appearance\s*=\s*NSAppearance\(named:\s*\.aqua\)/);
+  assert.match(uiSrc, /shortcutCheck\.attributedTitle/);
+  assert.match(uiSrc, /dockCheck\.attributedTitle/);
+  assert.match(uiSrc, /ClaudePalette\.inkPrimary/);
+  assert.doesNotMatch(uiSrc, /零重启/);
+  assert.match(uiSrc, /重启一次 Dock/);
+  assert.match(uiSrc, /原版图标/);
+
+  // Standalone decoupled macOS workflow (separate SHA256SUMS-macOS.txt, no Homebrew tap)
+  assert.match(workflowSrc, /!github\.event\.release\.prerelease/);
+  assert.match(workflowSrc, /upload_to_release:/);
+  assert.match(workflowSrc, /SHA256SUMS-macOS\.txt/);
+  assert.match(workflowSrc, /gh release upload "\$TAG" "\$DMG_FILE" SHA256SUMS-macOS\.txt --clobber/);
+  assert.doesNotMatch(workflowSrc, />\s*SHA256SUMS\.txt\b/);
+  assert.doesNotMatch(workflowSrc, /HOMEBREW_TAP_TOKEN|mt-super-power\/tap/i);
+
+  // README Gatekeeper & no Homebrew tap / no xattr workaround
+  for (const docFile of ['README.md', 'README.zh-CN.md']) {
+    const doc = fs.readFileSync(path.join(ROOT_DIR, docFile), 'utf8');
+    assert.doesNotMatch(doc, /mt-super-power\/tap/i, `${docFile} must not reference third-party Homebrew tap`);
+    assert.doesNotMatch(doc, /\bxattr\s+-[cd]r\b/, `${docFile} must not recommend xattr quarantine removal`);
+  }
+  assert.match(fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8'), /Open Anyway/);
+  assert.match(fs.readFileSync(path.join(ROOT_DIR, 'README.zh-CN.md'), 'utf8'), /仍要打开/);
 });
 
 test(
-  'macOS native plugin installer builds Universal binary, migrates config, enables plugin, creates launcher, and cleanly uninstalls',
+  'macOS native plugin installer builds Universal DMG, defaults Dock untouched, supports opt-in localized Dock restore, and safely generates launcher',
   { skip: process.platform !== 'darwin' ? 'macOS-only native plugin installer E2E test' : false },
   async () => {
     const workDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-mac-e2e-')));
@@ -231,12 +266,13 @@ test(
       const sandboxRoot = path.join(workDir, 'sandbox');
       const homeDir = path.join(sandboxRoot, 'Home');
       const mockAgApp = path.join(workDir, 'Antigravity.app');
-      fs.mkdirSync(path.join(mockAgApp, 'Contents'), { recursive: true });
+      fs.mkdirSync(path.join(mockAgApp, 'Contents', 'MacOS'), { recursive: true });
       fs.writeFileSync(
         path.join(mockAgApp, 'Contents', 'Info.plist'),
         `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Antigravity</string>
 <key>CFBundleShortVersionString</key><string>2.40.0</string>
 <key>CFBundleIdentifier</key><string>com.google.antigravity</string>
 </dict></plist>`
@@ -296,6 +332,11 @@ ${dicts}
   </array>
 </dict></plist>`;
       };
+      const writeDockTiles = (items) => {
+        fs.mkdirSync(path.dirname(dockPlistPath), { recursive: true });
+        fs.writeFileSync(dockPlistPath, makeDockXml(items), 'utf8');
+        execFileSync('/usr/bin/plutil', ['-convert', 'binary1', dockPlistPath]);
+      };
       const readDockTiles = () => {
         const xml = execFileSync('/usr/bin/plutil', ['-convert', 'xml1', '-o', '-', dockPlistPath], { encoding: 'utf8' });
         const arrMatch = xml.match(/<key>persistent-apps<\/key>\s*<array>([\s\S]*?)<\/array>/);
@@ -321,17 +362,14 @@ ${dicts}
           url: block.match(/<key>_CFURLString<\/key>\s*<string>([^<]*)<\/string>/)?.[1] || '',
         }));
       };
-      fs.mkdirSync(path.dirname(dockPlistPath), { recursive: true });
+
       const mockAgUrl = `file://${encodeURI(mockAgApp)}/`;
-      fs.writeFileSync(
-        dockPlistPath,
-        makeDockXml([
-          { guid: 101, bundleId: 'com.google.antigravity-ide', label: 'Antigravity IDE', url: 'file:///Applications/Antigravity%20IDE.app/' },
-          { guid: 102, bundleId: 'com.google.antigravity', label: 'Antigravity', url: mockAgUrl },
-        ]),
-        'utf8'
-      );
-      execFileSync('/usr/bin/plutil', ['-convert', 'binary1', dockPlistPath]);
+      const normFileUrl = (u) => u.replace(/^file:\/\/\/private(\/var\/)/, 'file://$1');
+      writeDockTiles([
+        { guid: 101, bundleId: 'com.google.antigravity-ide', label: 'Antigravity IDE', url: 'file:///Applications/Antigravity%20IDE.app/' },
+        { guid: 102, bundleId: 'com.google.antigravity', label: 'Antigravity', url: mockAgUrl },
+      ]);
+      const dockBytesBeforeDefault = fs.readFileSync(dockPlistPath);
 
       const env = { AGY_CS_TEST_SYSTEM_ROOT: sandboxRoot };
 
@@ -342,7 +380,7 @@ ${dicts}
       assert.equal(statusBeforeJson.installerVersion, '8.7.6-beta.5');
       assert.equal(statusBeforeJson.installed, false);
 
-      // 4) Run --silent install
+      // 4) Default --silent install (WITHOUT --replace-dock-icon) MUST leave com.apple.dock.plist completely untouched
       const installRes = await runBinary(
         binPath,
         ['--silent', '--antigravity-app', mockAgApp],
@@ -355,18 +393,11 @@ ${dicts}
       assert.equal(inst.installed, true);
       assert.equal(inst.installedVersion, '8.7.6-beta.5');
       assert.equal(inst.hostPluginEnabled, true);
-      assert.equal(inst.dockUpdated, true);
-      assert.equal(inst.dockAction, 'replaced');
+      assert.equal(inst.dockUpdated, false, 'Default install must not touch macOS Dock');
+      assert.equal(inst.dockAction, 'unchanged');
+      assert.deepEqual(fs.readFileSync(dockPlistPath), dockBytesBeforeDefault, 'com.apple.dock.plist bytes must be unchanged by default');
+      assert.equal(fs.existsSync(dockRestorePath), false, 'dock-restore.json must not be created when Dock is untouched');
       assert.equal(fs.existsSync(legacyPlist), false, 'Legacy LaunchAgent plist must be removed');
-
-      // Dock slot replaced in-place while Antigravity IDE slot stayed intact
-      const dockAfterInstall = readDockTiles();
-      assert.equal(dockAfterInstall.length, 2);
-      assert.equal(dockAfterInstall[0].bundleId, 'com.google.antigravity-ide');
-      assert.equal(dockAfterInstall[1].bundleId, 'dev.agy.claude-studio.launcher');
-      assert.match(dockAfterInstall[1].url, /Antigravity%20\(Claude%20Studio\)\.app/);
-      assert.ok(fs.existsSync(dockRestorePath), 'dock-restore.json must record original Dock state');
-      assert.equal(JSON.parse(fs.readFileSync(dockRestorePath, 'utf8')).replacedInPlace, true);
 
       // Custom user script preserved
       assert.equal(fs.readFileSync(path.join(installDir, 'scripts/ops/user-custom.mjs'), 'utf8'), '// keep-me\n');
@@ -383,15 +414,24 @@ ${dicts}
       assert.equal(hostCfgAfter.plugins['agy-claude-studio'].enabled, true);
       assert.equal(hostCfgAfter.plugins['agy-claude-style'].enabled, false);
 
-      // Launcher .app bundles created in Applications and Desktop
+      // Launcher .app bundles created in Applications and Desktop, with safe non-SIGKILL launch script
       const appsLauncher = path.join(homeDir, 'Applications', 'Antigravity (Claude Studio).app');
       const deskLauncher = path.join(homeDir, 'Desktop', 'Antigravity (Claude Studio).app');
+      const launchScriptPath = path.join(appsLauncher, 'Contents/MacOS/launch');
       assert.ok(fs.existsSync(path.join(appsLauncher, 'Contents/Info.plist')));
       assert.ok(fs.existsSync(path.join(appsLauncher, 'Contents/Resources/AppIcon.icns')));
-      assert.ok(fs.existsSync(path.join(appsLauncher, 'Contents/MacOS/launch')));
+      assert.ok(fs.existsSync(launchScriptPath));
       assert.ok(fs.existsSync(path.join(deskLauncher, 'Contents/Info.plist')));
-      const launchScript = fs.readFileSync(path.join(appsLauncher, 'Contents/MacOS/launch'), 'utf8');
+
+      const launchScript = fs.readFileSync(launchScriptPath, 'utf8');
+      execFileSync('/bin/sh', ['-n', launchScriptPath]);
       assert.match(launchScript, /--remote-debugging-port=0/);
+      assert.match(launchScript, /CFBundleExecutable/);
+      assert.match(launchScript, /Contents\/MacOS\//);
+      assert.match(launchScript, /osascript/);
+      assert.doesNotMatch(launchScript, /pkill\s+-KILL/i, 'Launcher script must not use pkill -KILL');
+      assert.doesNotMatch(launchScript, /-KILL\b|SIGKILL/i, 'Launcher script must not force-kill with SIGKILL');
+      assert.doesNotMatch(launchScript, /pgrep\s+-ax\s+"Antigravity"/, 'Launcher script must match target .app bundle path, not bare process name');
 
       // 5) Safety checks: refuse symlink target and refuse foreign plugin directory
       const symTarget = path.join(workDir, 'symlink-target');
@@ -407,7 +447,7 @@ ${dicts}
       assert.equal(foreignRes.code, 1);
       assert.match(foreignRes.stdout, /非 Claude Studio/);
 
-      // 6) Mock CDP server + DevToolsActivePort -> --uninstall --silent executes REMOVE_EXPRESSION and preserves plugin_data
+      // 6) Mock CDP server + DevToolsActivePort -> --uninstall --silent executes REMOVE_EXPRESSION, preserves plugin_data, leaves Dock untouched
       const port = await cdpServer.start();
       const portDir = path.join(homeDir, 'Library/Application Support/Antigravity');
       fs.mkdirSync(portDir, { recursive: true });
@@ -419,48 +459,91 @@ ${dicts}
       assert.equal(uninst.ok, true);
       assert.equal(uninst.installed, false);
       assert.equal(uninst.hostPluginEnabled, false);
-      assert.equal(uninst.dockUpdated, true);
-      assert.equal(uninst.dockAction, 'restored');
+      assert.equal(uninst.dockUpdated, false);
+      assert.equal(uninst.dockAction, 'unchanged');
+      assert.deepEqual(fs.readFileSync(dockPlistPath), dockBytesBeforeDefault);
       assert.equal(uninst.preservedExistingConfig, true);
       assert.deepEqual(uninst.cleanedPages, ['PAGE_1']);
       assert.equal(cdpServer.getLastEvaluatedExpr(), cdp.REMOVE_EXPRESSION);
       assert.equal(fs.existsSync(installDir), false);
       assert.equal(fs.existsSync(appsLauncher), false);
       assert.equal(fs.existsSync(deskLauncher), false);
-      assert.equal(fs.existsSync(dockRestorePath), false);
       assert.ok(fs.existsSync(activeCfgPath), 'plugin_data config must be preserved on uninstall');
 
-      const dockAfterUninstall = readDockTiles();
-      const normFileUrl = (u) => u.replace(/^file:\/\/\/private(\/var\/)/, 'file://$1');
-      assert.equal(dockAfterUninstall.length, 2);
-      assert.equal(dockAfterUninstall[0].bundleId, 'com.google.antigravity-ide');
-      assert.equal(dockAfterUninstall[1].bundleId, 'com.google.antigravity');
-      assert.equal(normFileUrl(dockAfterUninstall[1].url), normFileUrl(mockAgUrl));
-
-      // 7) Verify --no-dock-replace skips Dock changes, and adding when stock tile is absent removes cleanly on uninstall
-      fs.writeFileSync(
-        dockPlistPath,
-        makeDockXml([
-          { guid: 201, bundleId: 'com.google.antigravity-ide', label: 'Antigravity IDE', url: 'file:///Applications/Antigravity%20IDE.app/' },
-        ]),
-        'utf8'
-      );
-      execFileSync('/usr/bin/plutil', ['-convert', 'binary1', dockPlistPath]);
-
-      const noDockRes = await runBinary(
+      // 7) Explicit --replace-dock-icon replaces stock entry in-place; subsequent user Dock additions & reorderings are preserved on uninstall
+      const optInRes = await runBinary(
         binPath,
-        ['--silent', '--antigravity-app', mockAgApp, '--no-dock-replace'],
+        ['--silent', '--antigravity-app', mockAgApp, '--replace-dock-icon'],
         25000,
         env
       );
-      assert.equal(noDockRes.code, 0, noDockRes.stderr || noDockRes.stdout);
-      const noDockJson = JSON.parse(noDockRes.stdout);
-      assert.equal(noDockJson.dockUpdated, false);
-      assert.equal(readDockTiles().length, 1);
+      assert.equal(optInRes.code, 0, optInRes.stderr || optInRes.stdout);
+      const optIn = JSON.parse(optInRes.stdout);
+      assert.equal(optIn.dockUpdated, true);
+      assert.equal(optIn.dockAction, 'replaced');
 
+      const dockAfterOptIn = readDockTiles();
+      assert.equal(dockAfterOptIn.length, 2);
+      assert.equal(dockAfterOptIn[0].bundleId, 'com.google.antigravity-ide');
+      assert.equal(dockAfterOptIn[1].bundleId, 'dev.agy.claude-studio.launcher');
+      assert.match(dockAfterOptIn[1].url, /Antigravity%20\(Claude%20Studio\)\.app/);
+      assert.ok(fs.existsSync(dockRestorePath), 'dock-restore.json must record original Dock state');
+      assert.equal(JSON.parse(fs.readFileSync(dockRestorePath, 'utf8')).replacedInPlace, true);
+
+      // Simulate user adding Notes and reordering launcher ahead of Antigravity IDE after install
+      const launcherUrl = dockAfterOptIn[1].url;
+      writeDockTiles([
+        { guid: 301, bundleId: 'com.apple.Notes', label: 'Notes', url: 'file:///System/Applications/Notes.app/' },
+        { guid: 102, bundleId: 'dev.agy.claude-studio.launcher', label: 'Antigravity (Claude Studio)', url: launcherUrl },
+        { guid: 101, bundleId: 'com.google.antigravity-ide', label: 'Antigravity IDE', url: 'file:///Applications/Antigravity%20IDE.app/' },
+      ]);
+
+      const restoreRes = await runBinary(binPath, ['--uninstall', '--silent'], 20000, env);
+      assert.equal(restoreRes.code, 0, restoreRes.stderr || restoreRes.stdout);
+      const restoreJson = JSON.parse(restoreRes.stdout);
+      assert.equal(restoreJson.dockUpdated, true);
+      assert.equal(restoreJson.dockAction, 'restored');
+      assert.equal(fs.existsSync(dockRestorePath), false);
+
+      const dockAfterPartialRestore = readDockTiles();
+      assert.deepEqual(
+        dockAfterPartialRestore.map((t) => t.bundleId),
+        ['com.apple.Notes', 'com.google.antigravity', 'com.google.antigravity-ide'],
+        'Uninstall must restore ONLY the replaced entry while preserving user-added apps and order'
+      );
+      assert.equal(normFileUrl(dockAfterPartialRestore[1].url), normFileUrl(mockAgUrl));
+
+      // 8) If user already manually removed the launcher from Dock, --uninstall respects that (dockAction === 'unchanged')
+      const optInAgainRes = await runBinary(
+        binPath,
+        ['--silent', '--antigravity-app', mockAgApp, '--replace-dock-icon'],
+        25000,
+        env
+      );
+      assert.equal(optInAgainRes.code, 0, optInAgainRes.stderr || optInAgainRes.stdout);
+      assert.equal(JSON.parse(optInAgainRes.stdout).dockAction, 'replaced');
+
+      writeDockTiles([
+        { guid: 301, bundleId: 'com.apple.Notes', label: 'Notes', url: 'file:///System/Applications/Notes.app/' },
+        { guid: 101, bundleId: 'com.google.antigravity-ide', label: 'Antigravity IDE', url: 'file:///Applications/Antigravity%20IDE.app/' },
+      ]);
+      const dockBytesAfterManualRemoval = fs.readFileSync(dockPlistPath);
+
+      const respectRemovalRes = await runBinary(binPath, ['--uninstall', '--silent'], 20000, env);
+      assert.equal(respectRemovalRes.code, 0, respectRemovalRes.stderr || respectRemovalRes.stdout);
+      const respectRemovalJson = JSON.parse(respectRemovalRes.stdout);
+      assert.equal(respectRemovalJson.dockUpdated, false);
+      assert.equal(respectRemovalJson.dockAction, 'unchanged');
+      assert.deepEqual(fs.readFileSync(dockPlistPath), dockBytesAfterManualRemoval);
+      assert.equal(fs.existsSync(dockRestorePath), false);
+
+      // 9) Explicit --replace-dock-icon when stock tile is absent appends launcher and removes cleanly on uninstall
+      writeDockTiles([
+        { guid: 201, bundleId: 'com.google.antigravity-ide', label: 'Antigravity IDE', url: 'file:///Applications/Antigravity%20IDE.app/' },
+      ]);
       const addedRes = await runBinary(
         binPath,
-        ['--silent', '--antigravity-app', mockAgApp],
+        ['--silent', '--antigravity-app', mockAgApp, '--replace-dock-icon'],
         25000,
         env
       );
