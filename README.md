@@ -182,8 +182,9 @@ The full list of configuration keys, local data isolation details, and Clawd int
 npm test                       # Run full unit & gate test suite (Node.js >= 22, zero deps)
 npm run test:gates             # Run repository hygiene, link, and architecture gates
 npm run watch                  # Hot-reloading watcher for local development
-npm run build:installer        # Build the Windows single-file installer
+npm run build:installer:win    # Build the Windows single-file (.exe) installer (alias: build:installer)
 npm run build:installer:macos  # Build the community-maintained macOS Universal (.dmg) installer
+npm run build:installer:all    # Build plugin ZIP + all native installers supported on the current OS
 ```
 
 Contributions are welcome — please base and target pull requests against `dev`. See [Contributing](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).

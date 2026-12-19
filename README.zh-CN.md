@@ -183,8 +183,9 @@ curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/ins
 npm test                       # 运行全部单元测试与门禁（Node.js >= 22，零依赖）
 npm run test:gates             # 运行仓库卫生、链接与架构门禁
 npm run watch                  # 本地热重载守护（修改代码/配置自动生效）
-npm run build:installer        # 构建 Windows 单文件安装器
+npm run build:installer:win    # 构建 Windows 单文件 (.exe) 安装器（兼容别名：build:installer）
 npm run build:installer:macos  # 构建社区维护的 macOS Universal (.dmg) 安装器
+npm run build:installer:all    # 构建通用插件 ZIP 及当前操作系统支持的全部原生安装器
 ```
 
 欢迎参与贡献！提交 PR 请基于并提向 `dev` 分支，规范见 [贡献指南](CONTRIBUTING.md) 与 [AGENTS.md](AGENTS.md)。
