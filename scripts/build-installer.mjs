@@ -18,6 +18,7 @@ import {
 } from './build-common.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
+const DEFAULT_DIST_DIR = path.join(ROOT_DIR, 'dist');
 
 const PLUGIN_ROOT_FILES = [
   'plugin.json',
@@ -172,7 +173,7 @@ function collectPluginPayloadFiles(version = cdp.PLUGIN_VERSION) {
 
 function buildPluginZip({ outputPath, version = cdp.PLUGIN_VERSION, prefix = 'agy-claude-studio/' } = {}) {
   const cleanVersion = normalizeVersion(version);
-  const resolvedOut = outputPath || path.join(ROOT_DIR, getArtifactNames(cleanVersion).pluginZip);
+  const resolvedOut = outputPath || path.join(DEFAULT_DIST_DIR, getArtifactNames(cleanVersion).pluginZip);
   const { entries } = collectPluginPayloadFiles(cleanVersion);
   const normalizedPrefix = prefix ? prefix.replace(/\\/g, '/').replace(/\/?$/, '/') : '';
   const zipEntries = entries.map((e) => ({
@@ -192,7 +193,7 @@ function buildPluginZip({ outputPath, version = cdp.PLUGIN_VERSION, prefix = 'ag
 
 function buildInstaller({ outputPath, version = cdp.PLUGIN_VERSION } = {}) {
   const cleanVersion = normalizeVersion(version);
-  const resolvedOut = outputPath || path.join(ROOT_DIR, getArtifactNames(cleanVersion).windowsInstaller);
+  const resolvedOut = outputPath || path.join(DEFAULT_DIST_DIR, getArtifactNames(cleanVersion).windowsInstaller);
   const csc = findCsc();
   const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-build-'));
 
@@ -312,6 +313,7 @@ function resolveTargetPlan(parsedArgs, platform = process.platform) {
   } = parsedArgs || {};
   const cleanVersion = normalizeVersion(version);
   const names = getArtifactNames(cleanVersion);
+  const baseDir = outDir || DEFAULT_DIST_DIR;
   const skipped = [];
 
   if (pluginZipOnly) {
@@ -324,7 +326,7 @@ function resolveTargetPlan(parsedArgs, platform = process.platform) {
       buildMacos: false,
       skipped,
       outputs: {
-        pluginZip: pluginZipOut || (outDir ? path.join(outDir, names.pluginZip) : undefined),
+        pluginZip: pluginZipOut || path.join(baseDir, names.pluginZip),
         windows: undefined,
         macos: undefined,
       },
@@ -344,7 +346,7 @@ function resolveTargetPlan(parsedArgs, platform = process.platform) {
       outputs: {
         pluginZip: pluginZipOut,
         windows: undefined,
-        macos: outputPath || (outDir ? path.join(outDir, macosName) : undefined),
+        macos: outputPath || path.join(baseDir, macosName),
       },
     };
   }
@@ -374,9 +376,9 @@ function resolveTargetPlan(parsedArgs, platform = process.platform) {
       buildMacos,
       skipped,
       outputs: {
-        pluginZip: pluginZipOut || (outDir ? path.join(outDir, names.pluginZip) : undefined),
-        windows: outDir ? path.join(outDir, names.windowsInstaller) : undefined,
-        macos: outDir ? path.join(outDir, macosName) : undefined,
+        pluginZip: pluginZipOut || path.join(baseDir, names.pluginZip),
+        windows: buildWindows ? path.join(baseDir, names.windowsInstaller) : undefined,
+        macos: buildMacos ? path.join(baseDir, macosName) : undefined,
       },
     };
   }
@@ -392,7 +394,7 @@ function resolveTargetPlan(parsedArgs, platform = process.platform) {
     skipped,
     outputs: {
       pluginZip: pluginZipOut,
-      windows: outputPath || (outDir ? path.join(outDir, names.windowsInstaller) : undefined),
+      windows: outputPath || path.join(baseDir, names.windowsInstaller),
       macos: undefined,
     },
   };

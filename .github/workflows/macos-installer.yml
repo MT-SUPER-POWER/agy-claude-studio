@@ -127,10 +127,9 @@ jobs:
         run: |
           set -euo pipefail
           DMG_FILE=$(node --input-type=module -e "import { getArtifactNames } from './scripts/build-common.mjs'; console.log(getArtifactNames(process.argv[1]).macosInstaller);" "$VERSION")
-          mkdir -p dist/macos
-          node scripts/build-macos-installer.mjs --version "$VERSION" --arch universal --out "dist/macos/$DMG_FILE"
+          npm run build:installer:macos -- --version "$VERSION" --arch universal
 
-          cd dist/macos
+          cd dist
           test -f "$DMG_FILE" || { echo "::error::Missing macOS DMG artifact: $DMG_FILE"; exit 1; }
           ls -lh "$DMG_FILE"
           shasum -a 256 "$DMG_FILE" > SHA256SUMS-macOS.txt
@@ -143,8 +142,8 @@ jobs:
         with:
           name: macos-universal-dmg
           path: |
-            dist/macos/${{ steps.build.outputs.dmg_file }}
-            dist/macos/SHA256SUMS-macOS.txt
+            dist/${{ steps.build.outputs.dmg_file }}
+            dist/SHA256SUMS-macOS.txt
           retention-days: 14
 
   upload-release:

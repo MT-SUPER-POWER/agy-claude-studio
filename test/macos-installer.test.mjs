@@ -248,12 +248,28 @@ test('package.json installer scripts and build-installer --target win|macos|all 
   assert.equal(pkg.scripts['build:installer:all'], 'node scripts/build-installer.mjs --target all');
 
   const outDir = path.resolve(os.tmpdir(), 'agy-plan-out');
+  const defaultDistDir = path.join(ROOT_DIR, 'dist');
 
-  // Default omitted --target preserves upstream Windows CLI behavior
+  // Default omitted --target preserves upstream Windows CLI behavior and writes into dist/
   const defaultPlan = resolveTargetPlan(parseBuildInstallerArgs(['--version', '2.7.1']), 'win32');
   assert.equal(defaultPlan.buildWindows, true);
   assert.equal(defaultPlan.buildMacos, false);
   assert.equal(defaultPlan.buildPluginZip, false);
+  assert.equal(defaultPlan.outputs.windows, path.join(defaultDistDir, 'Claude-Studio-v2.7.1-Windows-x64.exe'));
+
+  // Omitted --out/--out-dir defaults to dist/ across all targets
+  assert.equal(
+    resolveTargetPlan(parseBuildInstallerArgs(['--plugin-zip-only', '--version', '2.7.1']), 'linux').outputs.pluginZip,
+    path.join(defaultDistDir, 'Claude-Studio-v2.7.1-plugin.zip')
+  );
+  assert.equal(
+    resolveTargetPlan(parseBuildInstallerArgs(['--target', 'macos', '--version', '2.7.1']), 'darwin').outputs.macos,
+    path.join(defaultDistDir, 'Claude-Studio-v2.7.1-macOS-Universal.dmg')
+  );
+  const allDarwinDefault = resolveTargetPlan(parseBuildInstallerArgs(['--target', 'all', '--version', '2.7.1']), 'darwin');
+  assert.equal(allDarwinDefault.outputs.pluginZip, path.join(defaultDistDir, 'Claude-Studio-v2.7.1-plugin.zip'));
+  assert.equal(allDarwinDefault.outputs.macos, path.join(defaultDistDir, 'Claude-Studio-v2.7.1-macOS-Universal.dmg'));
+  assert.equal(allDarwinDefault.outputs.windows, undefined);
 
   // --plugin-zip-only builds only plugin ZIP regardless of platform
   const zipOnlyPlan = resolveTargetPlan(parseBuildInstallerArgs(['--plugin-zip-only', '--out-dir', outDir, '--version', '2.7.1']), 'linux');
