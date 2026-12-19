@@ -59,6 +59,9 @@ test('install.sh uses LF endings, strict bash mode, SHA-256 verification, and sa
   assert.match(raw, /--no-launcher/);
   assert.match(raw, /--antigravity-app/);
   assert.match(raw, /AGY_CLAUDE_STUDIO_LAUNCHER_DIR/);
+  assert.match(raw, /resolve_default_launcher_dir/);
+  assert.match(raw, /\[ -w "\/Applications" \]/);
+  assert.match(raw, /"\$HOME\/Applications"/);
   assert.match(raw, /AGY_CLAUDE_STUDIO_SKIP_CODESIGN/);
   assert.match(raw, /dev\.agy\.claude-studio\.launcher/);
 
@@ -83,7 +86,8 @@ test('install.sh --help documents macOS launcher options and path', { skip: !bas
   const helpOut = execFileSync(bashBin, [toBashPath(INSTALL_SH), '--help'], { encoding: 'utf8' });
   assert.match(helpOut, /--antigravity-app <path>/);
   assert.match(helpOut, /--no-launcher/);
-  assert.match(helpOut, /~\/Applications\/Antigravity \(Claude Studio\)\.app/);
+  assert.match(helpOut, /\/Applications\/Antigravity \(Claude Studio\)\.app/);
+  assert.match(helpOut, /~\/Applications/);
 });
 
 test('install.sh end-to-end local ZIP install, upgrade preservation, status, uninstall, and zip-slip protection', { skip: !bashBin }, () => {
@@ -132,6 +136,7 @@ test('install.sh end-to-end local ZIP install, upgrade preservation, status, uni
       AGY_CLAUDE_STUDIO_DATA_DIR: toBashPath(dataDir),
       AGY_CLAUDE_STUDIO_ANTIGRAVITY_CONFIG: toBashPath(hostCfgPath),
       AGY_CLAUDE_STUDIO_LAUNCH_AGENTS_DIR: toBashPath(launchAgentsDir),
+      AGY_CLAUDE_STUDIO_LAUNCHER_DIR: toBashPath(path.join(fakeHome, 'Applications')),
       AGY_CLAUDE_STUDIO_SKIP_CODESIGN: '1',
     };
 
@@ -305,27 +310,26 @@ test('install.sh macOS .app CDP launcher creation, safety, --no-launcher, --stat
     const statusAbsent = execFileSync(bashBin, [INSTALL_SH, '--status'], { env: baseEnv, encoding: 'utf8' });
     assert.match(statusAbsent, /Launcher app\s*:.*\(not installed\)/);
 
-    // 4. Auto-detect $HOME/Applications/Antigravity.app into default $HOME/Applications
+    // 4. Auto-detect $HOME/Applications/Antigravity.app (sandboxed via AGY_CLAUDE_STUDIO_LAUNCHER_DIR so real /Applications is never touched)
     const homeAppsDir = path.join(fakeHome, 'Applications');
     const homeAgApp = path.join(homeAppsDir, 'Antigravity.app');
-    const defaultLauncherApp = path.join(homeAppsDir, launcherAppName);
+    const sandboxLauncherApp = path.join(homeAppsDir, launcherAppName);
     fs.mkdirSync(path.join(homeAgApp, 'Contents', 'MacOS'), { recursive: true });
-    const defaultDirEnv = { ...baseEnv };
-    delete defaultDirEnv.AGY_CLAUDE_STUDIO_LAUNCHER_DIR;
+    const homeAppsEnv = { ...baseEnv, AGY_CLAUDE_STUDIO_LAUNCHER_DIR: homeAppsDir };
 
     const autoInstallOut = execFileSync(
       bashBin,
       [INSTALL_SH, '--zip', zipFile, '--no-inject'],
-      { env: defaultDirEnv, encoding: 'utf8' }
+      { env: homeAppsEnv, encoding: 'utf8' }
     );
-    assert.ok(fs.existsSync(path.join(defaultLauncherApp, 'Contents', 'MacOS', 'launch')));
+    assert.ok(fs.existsSync(path.join(sandboxLauncherApp, 'Contents', 'MacOS', 'launch')));
     assert.match(autoInstallOut, /~\/Applications\/Antigravity \(Claude Studio\)\.app/);
-    const autoLaunchSrc = fs.readFileSync(path.join(defaultLauncherApp, 'Contents', 'MacOS', 'launch'), 'utf8');
+    const autoLaunchSrc = fs.readFileSync(path.join(sandboxLauncherApp, 'Contents', 'MacOS', 'launch'), 'utf8');
     assert.ok(autoLaunchSrc.includes(homeAgApp), 'Auto-detection must prefer ~/Applications/Antigravity.app');
 
-    // Clean up default launcher before testing --no-launcher
-    execFileSync(bashBin, [INSTALL_SH, '--uninstall', '--no-inject'], { env: defaultDirEnv, encoding: 'utf8' });
-    assert.equal(fs.existsSync(defaultLauncherApp), false);
+    // Clean up sandboxed launcher before testing --no-launcher
+    execFileSync(bashBin, [INSTALL_SH, '--uninstall', '--no-inject'], { env: homeAppsEnv, encoding: 'utf8' });
+    assert.equal(fs.existsSync(sandboxLauncherApp), false);
 
     // 5. --no-launcher skips launcher creation while still installing plugin
     const noLauncherOut = execFileSync(
