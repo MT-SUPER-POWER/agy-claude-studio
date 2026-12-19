@@ -1431,6 +1431,7 @@ function resolveDesktopHostExecutable({
   env = process.env,
   platform = process.platform,
   homeDir = os.homedir(),
+  hostKind = '',
   existsFn = fs.existsSync,
 } = {}) {
   const safeExists = (p) => {
@@ -1440,6 +1441,7 @@ function resolveDesktopHostExecutable({
       return false;
     }
   };
+  const requestedKind = String(hostKind || '').trim().toLowerCase();
 
   const hintPaths = [
     String(env?.AGY_CLAUDE_STUDIO_HOST_EXE || env?.AGY_CLAUDE_STYLE_HOST_EXE || '').trim(),
@@ -1458,10 +1460,12 @@ function resolveDesktopHostExecutable({
             : '';
       if (bundleCand && safeExists(bundleCand)) {
         const isIde = /antigravity\s*ide\.app$/i.test(bundleCand);
+        const kind = isIde ? 'ide' : 'desktop';
+        if (requestedKind && requestedKind !== kind) continue;
         const macBin = path.join(bundleCand, 'Contents', 'MacOS', isIde ? 'Antigravity IDE' : 'Antigravity');
         return {
           found: true,
-          kind: isIde ? 'ide' : 'desktop',
+          kind,
           executablePath: safeExists(macBin) ? macBin : bundleCand,
           appBundlePath: bundleCand,
         };
@@ -1522,16 +1526,19 @@ function resolveDesktopHostExecutable({
       }
     }
   } else if (platform === 'darwin') {
+    const isIde = requestedKind === 'ide';
+    const appDirName = isIde ? 'Antigravity IDE.app' : 'Antigravity.app';
+    const binName = isIde ? 'Antigravity IDE' : 'Antigravity';
     const macBundles = [
-      path.join(homeDir, 'Applications', 'Antigravity.app'),
-      '/Applications/Antigravity.app',
+      path.join(homeDir, 'Applications', appDirName),
+      path.join('/Applications', appDirName),
     ];
     for (const bundlePath of macBundles) {
       if (safeExists(bundlePath)) {
-        const macBin = path.join(bundlePath, 'Contents', 'MacOS', 'Antigravity');
+        const macBin = path.join(bundlePath, 'Contents', 'MacOS', binName);
         return {
           found: true,
-          kind: 'desktop',
+          kind: isIde ? 'ide' : 'desktop',
           executablePath: safeExists(macBin) ? macBin : bundlePath,
           appBundlePath: bundlePath,
         };
@@ -1589,8 +1596,9 @@ function spawnDetachedRelaunch(file, args, options = {}) {
   return Promise.resolve({ pid: Number(child?.pid || 0) });
 }
 
-async function discoverRunningHostExecutable({ platform = process.platform, execFileFn = null } = {}) {
+async function discoverRunningHostExecutable({ platform = process.platform, hostKind = '', execFileFn = null } = {}) {
   const runner = execFileFn || runLauncherExecFile;
+  const requestedKind = String(hostKind || '').trim().toLowerCase();
   if (platform === 'win32') {
     try {
       const ps =
@@ -1617,14 +1625,15 @@ async function discoverRunningHostExecutable({ platform = process.platform, exec
     } catch {}
   } else if (platform === 'darwin') {
     try {
-      const out = await runner('osascript', ['-e', 'POSIX path of (path to application "Antigravity")'], {
+      const appName = requestedKind === 'ide' ? 'Antigravity IDE' : 'Antigravity';
+      const out = await runner('osascript', ['-e', `POSIX path of (path to application "${appName}")`], {
         timeoutMs: 3000,
       });
       const bundlePath = String(out || '').trim().replace(/\/+$/, '');
       if (bundlePath && /\.app$/i.test(bundlePath)) {
         return {
           found: true,
-          kind: 'desktop',
+          kind: requestedKind === 'ide' ? 'ide' : 'desktop',
           executablePath: bundlePath,
           appBundlePath: bundlePath,
         };
@@ -1958,6 +1967,64 @@ try {
 }
 `.trim();
 
+const DARWIN_RELAUNCH_SH = `
+find_target_pids() {
+  /bin/ps -ww -ax -o pid=,comm= 2>/dev/null | /usr/bin/awk '
+    BEGIN {
+      p1 = ENVIRON["AGY_RELAUNCH_MATCH_PREFIX"]; l1 = length(p1);
+      p2 = ENVIRON["AGY_RELAUNCH_MATCH_PREFIX_REAL"]; l2 = length(p2);
+      exact = ENVIRON["AGY_RELAUNCH_MATCH_EXACT"];
+    }
+    {
+      pid = $1;
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "");
+      if (pid ~ /^[0-9]+$/) {
+        if (l1 > 0 && substr($0, 1, l1) == p1) {
+          rest = substr($0, l1 + 1);
+          if (length(rest) > 0 && index(rest, "/") == 0) { print pid; next; }
+        }
+        if (l2 > 0 && substr($0, 1, l2) == p2) {
+          rest = substr($0, l2 + 1);
+          if (length(rest) > 0 && index(rest, "/") == 0) { print pid; next; }
+        }
+        if (length(exact) > 0 && $0 == exact) { print pid; next; }
+      }
+    }
+  '
+}
+sleep 0.45
+pids="$(find_target_pids)"
+if [ -n "$pids" ]; then
+  for p in $pids; do
+    kill -TERM "$p" >/dev/null 2>&1 || true
+  done
+  i=0
+  while [ $i -lt 50 ] && [ -n "$(find_target_pids)" ]; do
+    sleep 0.2
+    i=$((i + 1))
+  done
+  if [ -n "$(find_target_pids)" ]; then
+    printf '%s\\n' "$AGY_RELAUNCH_ABORT_MSG" >&2
+    /usr/bin/osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Claude Studio"' -e 'end run' "$AGY_RELAUNCH_ABORT_MSG" >/dev/null 2>&1 || true
+    exit 1
+  fi
+fi
+OLD_IFS="$IFS"
+IFS=":"
+set -f
+for f in $AGY_STALE_PORT_FILES; do
+  [ -n "$f" ] && rm -f "$f"
+done
+set +f
+IFS="$OLD_IFS"
+sleep 0.25
+/usr/bin/open -a "$AGY_RELAUNCH_APP" --args --remote-debugging-port=0 >/dev/null 2>&1
+`.trim();
+
+function buildDarwinRelaunchScript() {
+  return DARWIN_RELAUNCH_SH;
+}
+
 async function triggerDesktopHostRelaunch({
   env = process.env,
   platform = process.platform,
@@ -1970,6 +2037,7 @@ async function triggerDesktopHostRelaunch({
   execFileFn = null,
   spawnFn = null,
   existsFn = fs.existsSync,
+  realpathFn = fs.realpathSync,
   writeFileFn = fs.writeFileSync,
   mkdirFn = fs.mkdirSync,
   unlinkFn = fs.unlinkSync,
@@ -1984,17 +2052,31 @@ async function triggerDesktopHostRelaunch({
   }
 
   let hostInfo;
-  if (appBundlePath && existsFn(appBundlePath)) {
+  const normalizedBundle = String(appBundlePath || '').trim().replace(/\/+$/, '');
+  if (normalizedBundle && existsFn(normalizedBundle)) {
+    const inferredKind =
+      hostKind === 'desktop' || hostKind === 'ide'
+        ? hostKind
+        : /antigravity\s*ide\.app$/i.test(normalizedBundle)
+        ? 'ide'
+        : 'desktop';
+    const defaultMacBin = path.join(
+      normalizedBundle,
+      'Contents',
+      'MacOS',
+      inferredKind === 'ide' ? 'Antigravity IDE' : 'Antigravity'
+    );
+    const resolvedExe = executablePath || (existsFn(defaultMacBin) ? defaultMacBin : normalizedBundle);
     hostInfo = {
       found: true,
-      kind: hostKind || 'desktop',
-      executablePath: executablePath || appBundlePath,
-      appBundlePath,
+      kind: inferredKind,
+      executablePath: resolvedExe,
+      appBundlePath: normalizedBundle,
     };
   } else {
-    hostInfo = resolveDesktopHostExecutable({ env, platform, homeDir, existsFn });
+    hostInfo = resolveDesktopHostExecutable({ env, platform, homeDir, hostKind, existsFn });
     if (!hostInfo.found) {
-      hostInfo = await discoverRunningHostExecutable({ platform, execFileFn });
+      hostInfo = await discoverRunningHostExecutable({ platform, hostKind, execFileFn });
     }
   }
   if (!hostInfo.found) {
@@ -2088,21 +2170,30 @@ async function triggerDesktopHostRelaunch({
   const spawner = spawnFn || spawnDetachedRelaunch;
 
   if (platform === 'darwin') {
-    const appTarget = hostInfo.appBundlePath || hostInfo.executablePath;
-    const appName = hostInfo.kind === 'ide' ? 'Antigravity IDE' : 'Antigravity';
-    const shScript = [
-      'sleep 0.45',
-      `pkill -TERM -ax "${appName}" >/dev/null 2>&1 || true`,
-      `i=0; while [ $i -lt 30 ] && pgrep -ax "${appName}" >/dev/null 2>&1; do sleep 0.2; i=$((i+1)); done`,
-      `if pgrep -ax "${appName}" >/dev/null 2>&1; then pkill -KILL -ax "${appName}" >/dev/null 2>&1 || true; i=0; while [ $i -lt 10 ] && pgrep -ax "${appName}" >/dev/null 2>&1; do sleep 0.2; i=$((i+1)); done; fi`,
-      'IFS=":"; for f in $AGY_STALE_PORT_FILES; do [ -n "$f" ] && rm -f "$f"; done',
-      'sleep 0.25',
-      'open -a "$AGY_RELAUNCH_APP" --args --remote-debugging-port=0 >/dev/null 2>&1',
-    ].join('; ');
-    await spawner('/bin/sh', ['-c', shScript], {
+    const appTarget = String(hostInfo.appBundlePath || hostInfo.executablePath || '').trim().replace(/\/+$/, '');
+    const bundleMatch = appTarget.match(/^(.+\.app)(?:\/.*)?$/i);
+    const bundlePath = bundleMatch && bundleMatch[1] ? bundleMatch[1] : '';
+    const matchPrefix = bundlePath ? `${bundlePath}/Contents/MacOS/` : '';
+    let matchPrefixReal = '';
+    if (bundlePath && typeof realpathFn === 'function') {
+      try {
+        const realBundle = String(realpathFn(bundlePath) || '').trim().replace(/\/+$/, '');
+        if (realBundle && realBundle !== bundlePath && /\.app$/i.test(realBundle)) {
+          matchPrefixReal = `${realBundle}/Contents/MacOS/`;
+        }
+      } catch {}
+    }
+    const matchExact = bundlePath ? '' : appTarget;
+    const appLabel = hostInfo.kind === 'ide' ? 'Antigravity IDE' : 'Antigravity';
+    const abortMessage = `${appLabel} did not exit in time; relaunch aborted safely. Please quit ${appLabel} manually and reopen it.`;
+    await spawner('/bin/sh', ['-c', buildDarwinRelaunchScript()], {
       env: {
         ...cleanEnv,
-        AGY_RELAUNCH_APP: appTarget,
+        AGY_RELAUNCH_APP: bundlePath || appTarget,
+        AGY_RELAUNCH_MATCH_PREFIX: matchPrefix,
+        AGY_RELAUNCH_MATCH_PREFIX_REAL: matchPrefixReal,
+        AGY_RELAUNCH_MATCH_EXACT: matchExact,
+        AGY_RELAUNCH_ABORT_MSG: abortMessage,
         AGY_STALE_PORT_FILES: cleanStaleFiles.join(':'),
       },
     });
@@ -2110,7 +2201,7 @@ async function triggerDesktopHostRelaunch({
       ok: true,
       relaunching: true,
       platform,
-      executablePath: appTarget,
+      executablePath: bundlePath || appTarget,
     };
   }
 
@@ -2338,24 +2429,6 @@ function cleanupLegacyFlatRootFiles(rootDir) {
   };
 }
 
-const AUTO_RELAUNCH_COOLDOWN_MS = 90000;
-const AUTO_RELAUNCH_STATE_FILE = '.desktop-relaunch.json';
-
-function writeLifecycleTextAtomic(filePath, content) {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  try {
-    fs.writeFileSync(tmpPath, content, 'utf8');
-    fs.renameSync(tmpPath, filePath);
-  } catch {
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {}
-    fs.writeFileSync(filePath, content, 'utf8');
-  }
-}
-
 function inspectProcessWithParent(pid) {
   if (!Number.isInteger(pid) || pid <= 0) {
     return { alive: false, ppid: 0, exeName: '', commandLine: '' };
@@ -2468,15 +2541,16 @@ function detectCurrentHostContext({
       const info = inspectWithParent(curPid);
       if (!info || !info.alive) break;
       const cmd = String(info.commandLine || '');
+      const exePart = cmd.split(/\s+--/)[0] || cmd;
       const isIdeCmd =
         /antigravity\s*ide\.app/i.test(cmd) ||
         /--override_ide_name\s+antigravity-ide(?:\s|$)/i.test(cmd) ||
-        /(?:^|[\\/])antigravity ide(?:[\\/\s]|$)/i.test(cmd);
+        /(?:^|[\\/])antigravity ide(?:[\\/\s]|$)/i.test(exePart);
       if (isIdeCmd) {
         kind = 'ide';
-        const bundle = extractMacAppBundlePath(cmd, /(.*?Antigravity\s*IDE\.app)(?:[\\/\s]|$)/i);
+        const bundle = extractMacAppBundlePath(exePart, /(.*?Antigravity\s*IDE\.app)(?:[\\/\s]|$)/i);
         if (bundle && !appBundlePath) appBundlePath = bundle;
-        if (!/helper|language_server/i.test(cmd)) {
+        if (!/helper|language_server/i.test(exePart)) {
           hostPid = curPid;
           hostCmd = cmd;
           hasRemoteDebuggingArg = REMOTE_DEBUG_ANY_RE.test(cmd);
@@ -2487,30 +2561,30 @@ function detectCurrentHostContext({
       }
 
       const macDesktopMain =
-        /(?:^|[\\/])Antigravity\.app\/Contents\/MacOS\/Antigravity(?:\s|$)/i.test(cmd) &&
-        !/helper/i.test(cmd);
+        /(?:^|[\\/])Antigravity\.app\/Contents\/MacOS\/Antigravity(?:\s|$)/i.test(exePart) &&
+        !/helper/i.test(exePart);
       const linuxDesktopMain =
         platform === 'linux' &&
-        /(?:^|[\\/])antigravity(?:\s|$)/i.test(cmd) &&
-        !/language_server|antigravity-ide/i.test(cmd);
+        /(?:^|[\\/])antigravity(?:\s|$)/i.test(exePart) &&
+        !/language_server|antigravity-ide/i.test(exePart);
       if (macDesktopMain || linuxDesktopMain) {
         kind = 'desktop';
         hostPid = curPid;
         hostCmd = cmd;
         hasRemoteDebuggingArg = REMOTE_DEBUG_ANY_RE.test(cmd);
         if (macDesktopMain) {
-          const bundle = extractMacAppBundlePath(cmd, /(.*?Antigravity\.app)\/Contents\/MacOS\/Antigravity(?:\s|$)/i);
+          const bundle = extractMacAppBundlePath(exePart, /(.*?Antigravity\.app)\/Contents\/MacOS\/Antigravity(?:\s|$)/i);
           if (bundle) appBundlePath = bundle;
         }
         break;
       }
 
       const isDesktopLsOrChild =
-        /\/Antigravity\.app\/Contents\/Resources\/bin\/language_server/i.test(cmd) ||
+        /\/Antigravity\.app\/Contents\/Resources\/bin\/language_server/i.test(exePart) ||
         /--override_ide_name\s+antigravity(?:\s|$)/i.test(cmd);
       if (isDesktopLsOrChild) {
         kind = 'desktop';
-        const bundle = extractMacAppBundlePath(cmd, /(.*?Antigravity\.app)\//i);
+        const bundle = extractMacAppBundlePath(exePart, /(.*?Antigravity\.app)\//i);
         if (bundle && !appBundlePath) appBundlePath = bundle;
       }
 
@@ -2542,143 +2616,6 @@ function detectCurrentHostContext({
 
 function detectCurrentHostKind(options = {}) {
   return detectCurrentHostContext(options).kind;
-}
-
-async function defaultProbeDesktopCdpPort(port) {
-  if (!Number.isInteger(port) || port <= 0) return false;
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
-      signal: AbortSignal.timeout(800),
-      redirect: 'manual',
-    });
-    if (!res || !res.ok) return false;
-    const info = await res.json().catch(() => null);
-    return Boolean(info && typeof info === 'object');
-  } catch {
-    return false;
-  }
-}
-
-async function maybeAutoRelaunchDesktopWithCdp({
-  stateDir = '',
-  env = process.env,
-  platform = process.platform,
-  config = null,
-  isAllFeaturesDisabledFn = null,
-  detectHostContextFn = detectCurrentHostContext,
-  readDesktopPortsFn = () => [],
-  probePortFn = defaultProbeDesktopCdpPort,
-  resolveDesktopPortFilesFn = () => [],
-  triggerRelaunchFn = triggerDesktopHostRelaunch,
-  nowFn = Date.now,
-  sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  log = () => {},
-  cooldownMs = AUTO_RELAUNCH_COOLDOWN_MS,
-  graceAttempts = 3,
-  graceIntervalMs = 800,
-  allowInTest = false,
-} = {}) {
-  if (
-    !allowInTest &&
-    (String(env?.AGY_CLAUDE_STUDIO_SKIP_AUTO_RELAUNCH || '') === '1' ||
-      String(env?.AGY_CLAUDE_STUDIO_SKIP_LAUNCHER_PROVISION || env?.AGY_CLAUDE_STYLE_SKIP_LAUNCHER_PROVISION || '') === '1' ||
-      String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim() === 'test.invalid' ||
-      Boolean(String(env?.AG_CDP_PORT || '').trim()))
-  ) {
-    return { triggered: false, reason: 'skipped' };
-  }
-
-  if (config?.autoRelaunchWithCdp !== true) {
-    return { triggered: false, reason: 'disabled_in_config' };
-  }
-
-  if (typeof isAllFeaturesDisabledFn === 'function' && isAllFeaturesDisabledFn(config)) {
-    return { triggered: false, reason: 'all_features_disabled' };
-  }
-
-  const hostCtx = detectHostContextFn({ env, platform });
-  if (!hostCtx || hostCtx.kind !== 'desktop') {
-    return {
-      triggered: false,
-      reason: 'non_desktop_host',
-      hostKind: hostCtx?.kind || 'unknown',
-    };
-  }
-
-  if (hostCtx.hasRemoteDebuggingArg === true) {
-    return { triggered: false, reason: 'already_has_cdp_flag' };
-  }
-
-  const maxAttempts = hostCtx.hasRemoteDebuggingArg === false
-    ? 1
-    : Math.max(1, Number(graceAttempts) || 1);
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    if (attempt > 0) {
-      await sleepFn(Math.max(50, Number(graceIntervalMs) || 800));
-    }
-    const ports = Array.isArray(readDesktopPortsFn()) ? readDesktopPortsFn() : [];
-    for (const port of ports) {
-      try {
-        if (await probePortFn(port)) {
-          return { triggered: false, reason: 'cdp_reachable', port };
-        }
-      } catch {}
-    }
-  }
-
-  const now = Number(nowFn());
-  const cooldownFile = stateDir ? path.join(stateDir, AUTO_RELAUNCH_STATE_FILE) : '';
-  if (cooldownFile) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(cooldownFile, 'utf8'));
-      if (
-        parsed &&
-        typeof parsed === 'object' &&
-        Number.isFinite(parsed.lastAttemptAt) &&
-        now - parsed.lastAttemptAt < cooldownMs
-      ) {
-        return { triggered: false, reason: 'cooldown_active' };
-      }
-      if (parsed && hostCtx.hostPid > 0 && parsed.hostPid === hostCtx.hostPid) {
-        return { triggered: false, reason: 'already_attempted_for_pid' };
-      }
-    } catch {}
-  }
-
-  if (cooldownFile) {
-    try {
-      writeLifecycleTextAtomic(
-        cooldownFile,
-        JSON.stringify({
-          lastAttemptAt: now,
-          hostPid: hostCtx.hostPid || 0,
-          pid: process.pid,
-          platform,
-        })
-      );
-    } catch {}
-  }
-
-  try {
-    log('[↻] 检测到 Antigravity 桌面端未开启调试端口，正在自动温和重启并附加 --remote-debugging-port=0 ...');
-  } catch {}
-
-  const stalePortFiles = Array.isArray(resolveDesktopPortFilesFn()) ? resolveDesktopPortFilesFn() : [];
-  const res = await triggerRelaunchFn({
-    env,
-    platform,
-    stalePortFiles,
-    tempDir: stateDir,
-    hostKind: 'desktop',
-    appBundlePath: hostCtx.appBundlePath || '',
-    allowInTest,
-  });
-
-  return {
-    triggered: Boolean(res?.ok),
-    reason: res?.ok ? 'relaunched' : (res?.error || 'relaunch_failed'),
-    result: res,
-  };
 }
 
 function exitProcessCleanly(code = 0, settleMs = 50) {
@@ -2732,12 +2669,11 @@ module.exports = {
   buildWindowsRelaunchPayload,
   buildWindowsRelaunchEnv,
   buildWindowsRelaunchInnerScript,
+  buildDarwinRelaunchScript,
   triggerDesktopHostRelaunch,
-  AUTO_RELAUNCH_COOLDOWN_MS,
   inspectProcessWithParent,
   detectCurrentHostContext,
   detectCurrentHostKind,
-  maybeAutoRelaunchDesktopWithCdp,
   LEGACY_FLAT_ROOT_SHA256,
   LEGACY_FLAT_ROOT_FILES,
   cleanupLegacyFlatRootFiles,

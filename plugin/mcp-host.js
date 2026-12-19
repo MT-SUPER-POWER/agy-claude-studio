@@ -5,18 +5,7 @@
 //   and host shutdown (LS /healthz unreachable or parent exit -> immediate clean exit with zero orphans).
 const fs = require('fs');
 const path = require('path');
-const {
-  STATE_DIR: CDP_STATE_DIR,
-  parseJsonText,
-  isAntigravityCliHost,
-  createWatcherEnabledReader,
-  resolveHostPluginConfigPath,
-  createBackendGenerationGuard,
-  readConfig,
-  isAllFeaturesDisabled,
-  readActivePorts,
-  resolvePortCandidates,
-} = require('../src/cdp');
+const { STATE_DIR: CDP_STATE_DIR, parseJsonText, isAntigravityCliHost, createWatcherEnabledReader, resolveHostPluginConfigPath, createBackendGenerationGuard } = require('../src/cdp');
 const {
   isBrokenPipeError,
   isPidAlive,
@@ -29,8 +18,6 @@ const {
   readAntigravityPluginEnabledState,
   ensureIdeRemoteDebuggingArgv,
   ensureDesktopRemoteDebuggingLaunchers,
-  maybeAutoRelaunchDesktopWithCdp,
-  triggerDesktopHostRelaunch,
   cleanupLegacyFlatRootFiles,
   exitProcessCleanly,
 } = require('../src/lifecycle');
@@ -257,8 +244,6 @@ function startDesktopLifecycle() {
 
   let controller = null;
   let provisionedLaunchers = false;
-  let launcherProvisionPromise = null;
-  let autoRelaunchChecked = false;
   let reconcileInFlight = null;
   let reconcileQueued = false;
   let reconcileDebounceTimer = null;
@@ -286,40 +271,6 @@ function startDesktopLifecycle() {
       return;
     }
 
-    if (!provisionedLaunchers) {
-      provisionedLaunchers = true;
-      try {
-        ensureIdeRemoteDebuggingArgv();
-      } catch {}
-      launcherProvisionPromise = ensureDesktopRemoteDebuggingLaunchers({ enabled: true }).catch(() => null);
-    }
-
-    if (!autoRelaunchChecked) {
-      autoRelaunchChecked = true;
-      void (async () => {
-        try {
-          if (launcherProvisionPromise) {
-            await launcherProvisionPromise;
-          }
-          if (shuttingDown || !watcherEnabled() || generationGuard.isDrifted()) return;
-          const res = await maybeAutoRelaunchDesktopWithCdp({
-            stateDir,
-            config: readConfig(),
-            isAllFeaturesDisabledFn: isAllFeaturesDisabled,
-            readDesktopPortsFn: () => readActivePorts({ hostKind: 'desktop' }),
-            resolveDesktopPortFilesFn: () => resolvePortCandidates({ hostKind: 'desktop' }),
-            triggerRelaunchFn: triggerDesktopHostRelaunch,
-            log: appendSafeLog,
-          });
-          if (res && !res.triggered && res.reason === 'relaunch_failed' && res.result?.error) {
-            appendSafeLog(`[!] 自动重启 Antigravity 失败: ${res.result.error}`);
-          }
-        } catch (err) {
-          appendSafeLog(`[!] 自动检查桌面端调试端口异常: ${err && err.message ? err.message : String(err)}`);
-        }
-      })();
-    }
-
     if (controller && !controller.isStopped()) {
       return;
     }
@@ -333,6 +284,14 @@ function startDesktopLifecycle() {
       existing.mode === 'mcp-plugin'
     ) {
       return;
+    }
+
+    if (!provisionedLaunchers) {
+      provisionedLaunchers = true;
+      try {
+        ensureIdeRemoteDebuggingArgv();
+      } catch {}
+      void ensureDesktopRemoteDebuggingLaunchers({ enabled: true }).catch(() => {});
     }
 
     try {

@@ -12,8 +12,6 @@ const {
   readCss,
   readRuntimeBundle,
   computeHash,
-  readActivePorts,
-  listPages,
   CdpSession,
   buildInjectExpression,
   buildConfigScriptExpression,
@@ -45,12 +43,12 @@ function shortTitle(page) {
 
 async function resolveReachableTargets(options = {}) {
   const hostKind = options && typeof options.hostKind === 'string' ? options.hostKind.trim() : '';
-  const ports = readActivePorts(hostKind && hostKind !== 'all' ? { hostKind } : undefined);
+  const ports = cdpMod.readActivePorts(hostKind && hostKind !== 'all' ? { hostKind } : undefined);
   if (!ports.length) return { targets: [], ports: [], pages: [] };
   const results = await Promise.all(
     ports.map(async (port) => {
       try {
-        const pages = await listPages(port);
+        const pages = await cdpMod.listPages(port);
         return {
           port,
           pages: Array.isArray(pages) ? pages : [],
@@ -82,7 +80,7 @@ async function resolveReachableTarget(options = {}) {
   const { targets } = await resolveReachableTargets(options);
   if (targets.length === 0) {
     const hostKind = options && typeof options.hostKind === 'string' ? options.hostKind.trim() : '';
-    const ports = readActivePorts(hostKind && hostKind !== 'all' ? { hostKind } : undefined);
+    const ports = cdpMod.readActivePorts(hostKind && hostKind !== 'all' ? { hostKind } : undefined);
     return { port: ports.length > 0 ? ports[0] : null, pages: null };
   }
   const withPages = targets.find((t) => t.pages.length > 0);
