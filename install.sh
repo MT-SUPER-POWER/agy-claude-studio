@@ -15,12 +15,18 @@ PLUGIN_DATA_DIR="${AGY_CLAUDE_STUDIO_DATA_DIR:-$HOME/.gemini/antigravity/plugin_
 LEGACY_DATA_DIR="${AGY_CLAUDE_STUDIO_LEGACY_DATA_DIR:-$HOME/.gemini/antigravity/plugin_data/$LEGACY_PLUGIN_ID}"
 HOST_CONFIG_PATH="${AGY_CLAUDE_STUDIO_ANTIGRAVITY_CONFIG:-$HOME/.gemini/config/config.json}"
 LAUNCH_AGENTS_DIR="${AGY_CLAUDE_STUDIO_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
+LAUNCHER_DIR="${AGY_CLAUDE_STUDIO_LAUNCHER_DIR:-$HOME/Applications}"
+LAUNCHER_APP_NAME="Antigravity (Claude Studio).app"
+LAUNCHER_BUNDLE_ID="dev.agy.claude-studio.launcher"
 
 MODE="install"
 REQUESTED_VERSION=""
 LOCAL_ZIP=""
+ANTIGRAVITY_APP_OVERRIDE="${AGY_CLAUDE_STUDIO_ANTIGRAVITY_APP:-}"
 ENABLE_PLUGIN=1
 TRY_INJECT=1
+CREATE_LAUNCHER=1
+LAUNCHER_CREATED=0
 PURGE_DATA=0
 
 TMP_DIR=""
@@ -43,15 +49,17 @@ Usage:
   install.sh [options]
 
 Options:
-  --version <ver>   Install a specific release version (e.g. 2.3.1 or v2.3.1)
-  --zip <path>      Install offline from a local Claude-Studio-v*-plugin.zip archive
-  --dir <path>      Override target plugin directory (default: ~/.gemini/config/plugins/agy-claude-studio)
-  --status          Show current installation status without modifying files
-  --uninstall       Disable plugin and remove installed plugin files (preserves personal data by default)
-  --purge-data      With --uninstall, also delete ~/.gemini/antigravity/plugin_data/agy-claude-studio
-  --no-enable       Do not modify ~/.gemini/config/config.json
-  --no-inject       Skip optional post-install hot-refresh against running Antigravity CDP
-  -h, --help        Show this help message
+  --version <ver>           Install a specific release version (e.g. 2.3.1 or v2.3.1)
+  --zip <path>              Install offline from a local Claude-Studio-v*-plugin.zip archive
+  --dir <path>              Override target plugin directory (default: ~/.gemini/config/plugins/agy-claude-studio)
+  --antigravity-app <path>  Override Antigravity.app path for the macOS CDP launcher
+  --no-launcher             Skip creating ~/Applications/Antigravity (Claude Studio).app on macOS
+  --status                  Show current installation status without modifying files
+  --uninstall               Disable plugin and remove installed plugin files (preserves personal data by default)
+  --purge-data              With --uninstall, also delete ~/.gemini/antigravity/plugin_data/agy-claude-studio
+  --no-enable               Do not modify ~/.gemini/config/config.json
+  --no-inject               Skip optional post-install hot-refresh against running Antigravity CDP
+  -h, --help                Show this help message
 EOF
 }
 
@@ -71,6 +79,15 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || fail "Missing argument for $1"
       PLUGIN_DIR="$2"
       shift 2
+      ;;
+    --antigravity-app)
+      [ $# -ge 2 ] || fail "Missing argument for $1"
+      ANTIGRAVITY_APP_OVERRIDE="$2"
+      shift 2
+      ;;
+    --no-launcher)
+      CREATE_LAUNCHER=0
+      shift
       ;;
     --status)
       MODE="status"
@@ -101,6 +118,354 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+strip_trailing_slashes() {
+  local p="$1"
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s' "$p"
+}
+
+LAUNCHER_DIR="$(strip_trailing_slashes "$LAUNCHER_DIR")"
+if [ "$LAUNCHER_DIR" = "/" ]; then
+  LAUNCHER_APP_PATH="/$LAUNCHER_APP_NAME"
+else
+  LAUNCHER_APP_PATH="$LAUNCHER_DIR/$LAUNCHER_APP_NAME"
+fi
+
+xml_escape() {
+  printf '%s\n' "$1" | sed \
+    -e 's/&/\&amp;/g' \
+    -e 's/</\&lt;/g' \
+    -e 's/>/\&gt;/g' \
+    -e 's/"/\&quot;/g' \
+    -e "s/'/\&apos;/g"
+}
+
+sh_single_quote_escape() {
+  printf '%s\n' "$1" | sed "s/'/'\\\\''/g"
+}
+
+resolve_dir_abs_path() {
+  (cd "$1" 2>/dev/null && pwd) || printf '%s' "$1"
+}
+
+detect_antigravity_app() {
+  if [ -n "$ANTIGRAVITY_APP_OVERRIDE" ]; then
+    local custom
+    custom="$(strip_trailing_slashes "$ANTIGRAVITY_APP_OVERRIDE")"
+    if [ -d "$custom" ]; then
+      printf '%s' "$custom"
+      return 0
+    fi
+    return 1
+  fi
+
+  local candidate
+  for candidate in \
+    "$HOME/Applications/Antigravity.app" \
+    "/Applications/Antigravity.app"; do
+    if [ -d "$candidate" ]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+validate_launcher_paths_no_symlink() {
+  local action="$1"
+  if [ -L "$LAUNCHER_DIR" ]; then
+    warn "Refusing to $action macOS launcher: parent directory is a symlink ($LAUNCHER_DIR)."
+    return 1
+  fi
+  if [ -e "$LAUNCHER_DIR" ] && [ ! -d "$LAUNCHER_DIR" ]; then
+    warn "Refusing to $action macOS launcher: parent path is not a directory ($LAUNCHER_DIR)."
+    return 1
+  fi
+  if [ -L "$LAUNCHER_APP_PATH" ]; then
+    warn "Refusing to $action macOS launcher: target path is a symlink ($LAUNCHER_APP_PATH)."
+    return 1
+  fi
+  if [ -e "$LAUNCHER_APP_PATH" ] && [ ! -d "$LAUNCHER_APP_PATH" ]; then
+    warn "Refusing to $action macOS launcher: target path is not a directory ($LAUNCHER_APP_PATH)."
+    return 1
+  fi
+  return 0
+}
+
+is_our_launcher_bundle() {
+  local bundle="$1"
+  [ -d "$bundle" ] && [ ! -L "$bundle" ] || return 1
+  local plist="$bundle/Contents/Info.plist"
+  if [ -L "$plist" ]; then
+    return 1
+  fi
+  if [ -f "$plist" ]; then
+    grep -Fq "<string>$LAUNCHER_BUNDLE_ID</string>" "$plist" 2>/dev/null
+    return $?
+  fi
+  [ "$(basename "$bundle")" = "$LAUNCHER_APP_NAME" ]
+}
+
+generate_launcher_icns() {
+  local out_icns="$1"
+  [ -x /usr/bin/sips ] && [ -x /usr/bin/iconutil ] || return 0
+
+  local icon_src=""
+  if [ -f "$PLUGIN_DIR/assets/agy-gemini-clawd.png" ]; then
+    icon_src="$PLUGIN_DIR/assets/agy-gemini-clawd.png"
+  elif [ -f "$PLUGIN_DIR/assets/agy-gemini-clawd.ico" ]; then
+    icon_src="$PLUGIN_DIR/assets/agy-gemini-clawd.ico"
+  else
+    return 0
+  fi
+
+  local icon_work="$TMP_DIR/icon-build"
+  local iconset_dir="$icon_work/AppIcon.iconset"
+  local tmp_icns="$icon_work/AppIcon.icns"
+  rm -rf "$icon_work"
+  mkdir -p "$iconset_dir"
+
+  local sz sz2
+  for sz in 16 32 128 256 512; do
+    sz2=$((sz * 2))
+    /usr/bin/sips -s format png -z "$sz" "$sz" "$icon_src" --out "$iconset_dir/icon_${sz}x${sz}.png" >/dev/null 2>&1 || { rm -rf "$icon_work"; return 0; }
+    /usr/bin/sips -s format png -z "$sz2" "$sz2" "$icon_src" --out "$iconset_dir/icon_${sz}x${sz}@2x.png" >/dev/null 2>&1 || { rm -rf "$icon_work"; return 0; }
+  done
+
+  if /usr/bin/iconutil -c icns "$iconset_dir" -o "$tmp_icns" >/dev/null 2>&1 && [ -s "$tmp_icns" ]; then
+    cp "$tmp_icns" "$out_icns" 2>/dev/null || true
+  fi
+  rm -rf "$icon_work"
+}
+
+create_macos_launcher() {
+  local installed_ver="${1:-}"
+  [ "$(uname -s)" = "Darwin" ] || return 0
+
+  if [ "$CREATE_LAUNCHER" -ne 1 ]; then
+    info "Skipped macOS launcher creation (--no-launcher)."
+    return 0
+  fi
+
+  local antigravity_app=""
+  if ! antigravity_app="$(detect_antigravity_app)"; then
+    if [ -n "$ANTIGRAVITY_APP_OVERRIDE" ]; then
+      warn "Specified Antigravity.app not found ($ANTIGRAVITY_APP_OVERRIDE); skipping macOS launcher creation."
+    else
+      warn "Antigravity.app not found in ~/Applications or /Applications; skipping macOS launcher creation."
+    fi
+    return 0
+  fi
+  antigravity_app="$(resolve_dir_abs_path "$antigravity_app")"
+
+  if ! validate_launcher_paths_no_symlink "create"; then
+    return 0
+  fi
+
+  if [ -e "$LAUNCHER_APP_PATH" ] && ! is_our_launcher_bundle "$LAUNCHER_APP_PATH"; then
+    warn "Refusing to overwrite $LAUNCHER_APP_PATH (existing bundle does not belong to Claude Studio)."
+    return 0
+  fi
+
+  local stage_root="$TMP_DIR/launcher-stage"
+  local stage_app="$stage_root/$LAUNCHER_APP_NAME"
+  rm -rf "$stage_root"
+  mkdir -p "$stage_app/Contents/MacOS" "$stage_app/Contents/Resources"
+
+  local escaped_app_path
+  escaped_app_path="$(sh_single_quote_escape "$antigravity_app")"
+  local launch_script="$stage_app/Contents/MacOS/launch"
+  {
+    printf '#!/bin/sh\n'
+    printf "APP_PATH='%s'\n" "$escaped_app_path"
+    cat <<'LAUNCH_EOF'
+if [ ! -d "$APP_PATH" ]; then
+  if [ -d "$HOME/Applications/Antigravity.app" ]; then
+    APP_PATH="$HOME/Applications/Antigravity.app"
+  elif [ -d "/Applications/Antigravity.app" ]; then
+    APP_PATH="/Applications/Antigravity.app"
+  else
+    MSG="Antigravity.app was not found. Please install Antigravity or re-run the Claude Studio installer."
+    printf '[Claude Studio] %s\n' "$MSG" >&2
+    if [ -x /usr/bin/osascript ]; then
+      /usr/bin/osascript -e 'on run argv' -e 'display dialog (item 1 of argv) with title "Antigravity (Claude Studio)" buttons {"OK"} default button "OK" with icon caution' -e 'end run' "$MSG" >/dev/null 2>&1 || true
+    fi
+    exit 1
+  fi
+fi
+
+APP_PATH="${APP_PATH%/}"
+APP_REAL="$(cd "$APP_PATH" 2>/dev/null && pwd -P || printf '%s' "$APP_PATH")"
+APP_REAL="${APP_REAL%/}"
+APP_CONTENTS_PREFIX="${APP_PATH}/Contents/"
+APP_REAL_CONTENTS_PREFIX="${APP_REAL}/Contents/"
+APP_MACOS_PREFIX="${APP_PATH}/Contents/MacOS/"
+APP_REAL_MACOS_PREFIX="${APP_REAL}/Contents/MacOS/"
+
+find_bundle_pids() {
+  /bin/ps -axo pid=,comm= 2>/dev/null | AGY_P1="$1" AGY_P2="$2" /usr/bin/awk '
+    BEGIN {
+      p1 = ENVIRON["AGY_P1"]
+      p2 = ENVIRON["AGY_P2"]
+    }
+    {
+      pid = $1
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+      if ((p1 != "" && index($0, p1) == 1) || (p2 != "" && index($0, p2) == 1)) {
+        print pid
+      }
+    }
+  ' || true
+}
+
+PORT_FILE="$HOME/Library/Application Support/Antigravity/DevToolsActivePort"
+RUNNING_PIDS="$(find_bundle_pids "$APP_CONTENTS_PREFIX" "$APP_REAL_CONTENTS_PREFIX")"
+if [ -n "$RUNNING_PIDS" ]; then
+  NEED_RESTART=1
+  if [ -f "$PORT_FILE" ]; then
+    PORT="$(/usr/bin/head -n 1 "$PORT_FILE" 2>/dev/null | /usr/bin/tr -d '[:space:]' || true)"
+    case "$PORT" in
+      ''|*[!0-9]*) PORT="" ;;
+    esac
+    if [ -n "$PORT" ] && /usr/bin/curl -fsS --max-time 1 "http://127.0.0.1:${PORT}/json/version" >/dev/null 2>&1; then
+      NEED_RESTART=0
+    fi
+  fi
+
+  if [ "$NEED_RESTART" -eq 1 ]; then
+    MAIN_PIDS="$(find_bundle_pids "$APP_MACOS_PREFIX" "$APP_REAL_MACOS_PREFIX")"
+    TARGET_PIDS="${MAIN_PIDS:-$RUNNING_PIDS}"
+    for pid in $TARGET_PIDS; do
+      /bin/kill -TERM "$pid" >/dev/null 2>&1 || true
+    done
+
+    i=0
+    while [ "$i" -lt 30 ]; do
+      STILL_RUNNING="$(find_bundle_pids "$APP_CONTENTS_PREFIX" "$APP_REAL_CONTENTS_PREFIX")"
+      [ -n "$STILL_RUNNING" ] || break
+      /bin/sleep 0.2
+      i=$((i + 1))
+    done
+
+    STILL_RUNNING="$(find_bundle_pids "$APP_CONTENTS_PREFIX" "$APP_REAL_CONTENTS_PREFIX")"
+    if [ -n "$STILL_RUNNING" ]; then
+      MSG="Antigravity is already running without CDP enabled and did not exit automatically. Please quit Antigravity manually, then open Antigravity (Claude Studio).app again."
+      printf '[Claude Studio] %s\n' "$MSG" >&2
+      if [ -x /usr/bin/osascript ]; then
+        /usr/bin/osascript -e 'on run argv' -e 'display dialog (item 1 of argv) with title "Antigravity (Claude Studio)" buttons {"OK"} default button "OK" with icon caution' -e 'end run' "$MSG" >/dev/null 2>&1 || true
+      fi
+      exit 1
+    fi
+
+    /bin/rm -f "$PORT_FILE"
+    /bin/sleep 0.25
+  fi
+fi
+
+exec /usr/bin/open -a "$APP_PATH" --args --remote-debugging-port=0 "$@"
+LAUNCH_EOF
+  } > "$launch_script"
+  chmod 755 "$launch_script"
+
+  local plist_ver="${installed_ver:-0.0.0}"
+  local escaped_ver escaped_bundle_id escaped_display_name
+  escaped_ver="$(xml_escape "$plist_ver")"
+  escaped_bundle_id="$(xml_escape "$LAUNCHER_BUNDLE_ID")"
+  escaped_display_name="$(xml_escape "Antigravity (Claude Studio)")"
+  cat > "$stage_app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>${escaped_display_name}</string>
+  <key>CFBundleExecutable</key>
+  <string>launch</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>${escaped_bundle_id}</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>${escaped_display_name}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${escaped_ver}</string>
+  <key>CFBundleVersion</key>
+  <string>${escaped_ver}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+EOF
+
+  generate_launcher_icns "$stage_app/Contents/Resources/AppIcon.icns" || true
+
+  if [ "${AGY_CLAUDE_STUDIO_SKIP_CODESIGN:-0}" != "1" ]; then
+    if [ -x /usr/bin/codesign ]; then
+      /usr/bin/codesign --force --deep --sign - "$stage_app" >/dev/null 2>&1 || true
+    elif command -v codesign >/dev/null 2>&1; then
+      codesign --force --deep --sign - "$stage_app" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  mkdir -p "$LAUNCHER_DIR"
+  if ! validate_launcher_paths_no_symlink "create"; then
+    rm -rf "$stage_root"
+    return 0
+  fi
+
+  local backup_app=""
+  if [ -d "$LAUNCHER_APP_PATH" ]; then
+    backup_app="${LAUNCHER_APP_PATH}.bak.$$"
+    rm -rf "$backup_app"
+    mv "$LAUNCHER_APP_PATH" "$backup_app"
+  fi
+
+  if ! mv "$stage_app" "$LAUNCHER_APP_PATH"; then
+    rm -rf "$LAUNCHER_APP_PATH" || true
+    if [ -n "$backup_app" ] && [ -d "$backup_app" ]; then
+      mv "$backup_app" "$LAUNCHER_APP_PATH" || true
+    fi
+    rm -rf "$stage_root"
+    warn "Failed to install macOS launcher into $LAUNCHER_APP_PATH."
+    return 0
+  fi
+
+  if [ -n "$backup_app" ] && [ -d "$backup_app" ]; then
+    rm -rf "$backup_app"
+  fi
+  rm -rf "$stage_root"
+  LAUNCHER_CREATED=1
+  info "Created macOS CDP launcher: $LAUNCHER_APP_PATH -> $antigravity_app"
+}
+
+remove_macos_launcher() {
+  [ "$(uname -s)" = "Darwin" ] || return 0
+  if ! validate_launcher_paths_no_symlink "remove"; then
+    return 0
+  fi
+  if [ ! -e "$LAUNCHER_APP_PATH" ]; then
+    return 0
+  fi
+  if ! is_our_launcher_bundle "$LAUNCHER_APP_PATH"; then
+    warn "Refusing to remove $LAUNCHER_APP_PATH (does not appear to be a Claude Studio launcher)."
+    return 0
+  fi
+  rm -rf "$LAUNCHER_APP_PATH"
+  info "Removed macOS launcher: $LAUNCHER_APP_PATH"
+}
 
 normalize_version() {
   local raw="${1#v}"
@@ -434,6 +799,19 @@ cmd_status() {
   else
     info "Personal data: $PLUGIN_DATA_DIR (not created yet)"
   fi
+  if [ "$(uname -s)" = "Darwin" ]; then
+    if [ -L "$LAUNCHER_DIR" ] || [ -L "$LAUNCHER_APP_PATH" ]; then
+      info "Launcher app : $LAUNCHER_APP_PATH (symlink - ignored)"
+    elif [ -d "$LAUNCHER_APP_PATH" ] && is_our_launcher_bundle "$LAUNCHER_APP_PATH" && [ -x "$LAUNCHER_APP_PATH/Contents/MacOS/launch" ]; then
+      info "Launcher app : $LAUNCHER_APP_PATH (present)"
+    elif [ -d "$LAUNCHER_APP_PATH" ] && ! is_our_launcher_bundle "$LAUNCHER_APP_PATH"; then
+      info "Launcher app : $LAUNCHER_APP_PATH (other app - ignored)"
+    elif [ -d "$LAUNCHER_APP_PATH" ]; then
+      info "Launcher app : $LAUNCHER_APP_PATH (partial)"
+    else
+      info "Launcher app : $LAUNCHER_APP_PATH (not installed)"
+    fi
+  fi
   local legacy_found=0
   for plist in \
     "$LAUNCH_AGENTS_DIR/com.agy.claude-style.plist" \
@@ -455,6 +833,7 @@ cmd_uninstall() {
 
   update_host_plugin_config "false" "false"
   cleanup_legacy_launch_agents
+  remove_macos_launcher
 
   if [ -d "$PLUGIN_DIR" ]; then
     rm -rf "$PLUGIN_DIR"
@@ -565,6 +944,8 @@ cmd_install() {
   installed_ver="$(read_installed_version)"
   info "Installed Claude Studio${installed_ver:+ v$installed_ver} -> $PLUGIN_DIR"
 
+  create_macos_launcher "$installed_ver"
+
   # Optional non-blocking hot-refresh if Node >= 22 is available and Antigravity already has CDP open
   if [ "$TRY_INJECT" -eq 1 ] && [ -f "$PLUGIN_DIR/src/inject.js" ] && command -v node >/dev/null 2>&1; then
     local node_major
@@ -582,9 +963,21 @@ Next steps:
   1. Launch (or restart) Antigravity with local CDP debugging enabled:
 EOF
   if [ "$(uname -s)" = "Darwin" ]; then
-    cat <<'EOF'
-       open -a "Antigravity" --args --remote-debugging-port=0
+    if [ "$LAUNCHER_CREATED" -eq 1 ]; then
+      local display_launcher="$LAUNCHER_APP_PATH"
+      if [ "$display_launcher" = "$HOME/Applications/$LAUNCHER_APP_NAME" ]; then
+        display_launcher="~/Applications/$LAUNCHER_APP_NAME"
+      fi
+      printf '       Open "%s"\n' "$display_launcher"
+      cat <<'EOF'
+       or from Terminal: open -a "Antigravity" --args --remote-debugging-port=0
 EOF
+    else
+      cat <<'EOF'
+       open -a "Antigravity" --args --remote-debugging-port=0
+       (or re-run install.sh with Antigravity.app installed to create ~/Applications/Antigravity (Claude Studio).app)
+EOF
+    fi
   else
     cat <<'EOF'
        antigravity --remote-debugging-port=0
