@@ -154,7 +154,7 @@
     const parsed = periodicCore.parseOptionEffort(label);
     const el =
       typeof periodicCore.matchGemini4Element === 'function'
-        ? periodicCore.matchGemini4Element(parsed.base || label)
+        ? periodicCore.matchGemini4Element(parsed.base || label, opt.modelId || '')
         : null;
     const next = {
       value: opt.value,
