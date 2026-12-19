@@ -2,6 +2,36 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.7.1] - 2026-12-19
+
+> [中文](#v271-更新亮点) · [English](#whats-new-in-v271)
+
+### v2.7.1 更新亮点
+
+`v2.7.1` 是一个聚焦日常体验的修复版本：适配 Gemini 元素周期表新模型命名与新增元素（Helium / Titanium）及退役 Argon 展示样式（[#53](https://github.com/eosglyph/agy-claude-studio/issues/53)），并彻底修复长对话续聊与闲置唤醒场景下手机推送任务耗时飙升至几百分钟的统计异常。
+
+#### 问题修复
+
+- **修复 Gemini 元素周期表适配新模型命名与新增元素（[#53](https://github.com/eosglyph/agy-claude-studio/issues/53)）**：支持不带主版本号的 Gemini 模型命名，新增 Helium 与 Titanium 元素卡片，为已退役的 Argon 补充柔和退役样式与标识，并同步更新 AI Studio 模型元数据抓取。
+- **修复手机推送任务耗时显示几百分钟与重复推送异常**：长单轮对话中改用有界倒序回扫精准定位本轮用户输入，不再因日志截断回退到整段会话总时长；独立记录会话空闲边界以隔离闲置数小时后的异步唤醒，并加固多进程并发去重与重复事件过滤。
+- **优化超 1 小时任务耗时展示格式**：手机推送标题中达到或超过 1 小时的任务耗时改以 `XhYm`（如 `1h5m`）简洁展示，不足 1 小时保持 `XmYs` / `Xs`。
+
+---
+
+### What's New in v2.7.1
+
+`v2.7.1` is a focused bug-fix release adapting the Gemini periodic model selector to unversioned model names, new Helium and Titanium elements, and retired Argon styling ([#53](https://github.com/eosglyph/agy-claude-studio/issues/53)), while fixing inflated multi-hundred-minute durations and duplicate stops in mobile push notifications.
+
+#### Bug Fixes
+
+- **Adapt Periodic Table to Unversioned Gemini Models & New Elements ([#53](https://github.com/eosglyph/agy-claude-studio/issues/53))**: Supports unversioned Gemini element names, adds Helium and Titanium tiles, applies retired styling for deprecated Argon, and updates AI Studio spec syncing.
+- **Fix Inflated Multi-Hundred-Minute Push Notification Durations & Duplicate Stops**: Uses bounded backward scanning to locate the current turn's input in long conversations instead of falling back to whole-session span, tracks per-conversation idle boundaries to isolate delayed async wakes, and hardens cross-process cooldown claiming and duplicate-stop suppression.
+- **Format Long Push Durations as `XhYm`**: Displays task durations of 1 hour or longer as `XhYm` (e.g. `1h5m`) in notification titles while keeping sub-hour runs as `XmYs` / `Xs`.
+
+**Full Changelog**: https://github.com/eosglyph/agy-claude-studio/compare/v2.7.0...v2.7.1
+
+---
+
 ## [v2.7.0] - 2026-12-19
 
 > [中文](#v270-更新亮点) · [English](#whats-new-in-v270)
