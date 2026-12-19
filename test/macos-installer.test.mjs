@@ -214,6 +214,10 @@ test('macOS Swift installer sources, UI Dark Mode contract, and standalone workf
   assert.doesNotMatch(uiSrc, /零重启/);
   assert.match(uiSrc, /重启一次 Dock/);
   assert.match(uiSrc, /原版图标/);
+  assert.doesNotMatch(uiSrc, /重新安装\s*\/\s*更新/);
+  assert.match(uiSrc, /"更新插件"/);
+  assert.match(uiSrc, /"重新安装"/);
+  assert.match(uiSrc, /"卸载插件"/);
 
   // Standalone decoupled macOS workflow (separate SHA256SUMS-macOS.txt, no Homebrew tap)
   assert.match(workflowSrc, /!github\.event\.release\.prerelease/);
