@@ -9,8 +9,8 @@ struct InstallerOptions {
     var noKillLegacy = false
     var desktopShortcut = true
     var noDesktopShortcut = false
-    var replaceDockIcon = false
-    var noDockReplace = false
+    var addDockIcon = false
+    var noDockAdd = false
     var installDir: String?
     var antigravityApp: String?
     var cdpPort: Int?
@@ -156,15 +156,65 @@ enum InstallerCore {
     }
 
     static func applicationsLauncherPath() -> String {
+        if testSystemRoot() == nil, FileManager.default.isWritableFile(atPath: "/Applications") {
+            return ("/Applications" as NSString).appendingPathComponent(launcherBundleName)
+        }
         return ((userHomeDir() as NSString)
             .appendingPathComponent("Applications") as NSString)
             .appendingPathComponent(launcherBundleName)
+    }
+
+    static func allCandidateApplicationsLauncherPaths() -> [String] {
+        var candidates: [String] = [
+            applicationsLauncherPath(),
+            ((userHomeDir() as NSString)
+                .appendingPathComponent("Applications") as NSString)
+                .appendingPathComponent(launcherBundleName),
+        ]
+        if testSystemRoot() == nil {
+            candidates.append(("/Applications" as NSString).appendingPathComponent(launcherBundleName))
+        }
+        var seen = Set<String>()
+        var result: [String] = []
+        for path in candidates {
+            let std = (path as NSString).standardizingPath
+            if seen.insert(std).inserted {
+                result.append(std)
+            }
+        }
+        return result
     }
 
     static func desktopLauncherPath() -> String {
         return ((userHomeDir() as NSString)
             .appendingPathComponent("Desktop") as NSString)
             .appendingPathComponent(launcherBundleName)
+    }
+
+    static func isStudioLauncherBundle(_ bundlePath: String) -> Bool {
+        let infoPlist = (bundlePath as NSString).appendingPathComponent("Contents/Info.plist")
+        guard let dict = NSDictionary(contentsOfFile: infoPlist),
+              let bundleId = dict["CFBundleIdentifier"] as? String
+        else {
+            return false
+        }
+        return bundleId.trimmingCharacters(in: .whitespacesAndNewlines) == launcherBundleId
+    }
+
+    static func createDesktopLauncherShortcut(at deskLauncher: String, pointingTo targetApp: String) throws {
+        let fm = FileManager.default
+        let desktopDir = (deskLauncher as NSString).deletingLastPathComponent
+        try fm.createDirectory(atPath: desktopDir, withIntermediateDirectories: true)
+        if isSymlink(deskLauncher) {
+            try fm.removeItem(atPath: deskLauncher)
+        } else if fm.fileExists(atPath: deskLauncher) {
+            if isStudioLauncherBundle(deskLauncher) {
+                try fm.removeItem(atPath: deskLauncher)
+            } else {
+                throw InstallerError.message("桌面路径已存在其他文件或应用，已拒绝覆盖: \(deskLauncher)")
+            }
+        }
+        try fm.createSymbolicLink(atPath: deskLauncher, withDestinationPath: targetApp)
     }
 
     static func locatePayloadZip() -> String? {
@@ -829,15 +879,23 @@ enum InstallerCore {
         return false
     }
 
-    private static func isStudioLauncherDockEntry(_ item: [String: Any], launcherPath: String) -> Bool {
+    private static func isStudioLauncherDockEntry(_ item: [String: Any], launcherPaths: [String]) -> Bool {
         let bundleId = dockEntryBundleId(item).lowercased()
         if bundleId == launcherBundleId.lowercased() {
             return true
         }
         let entryPath = dockEntryPath(item)
-        let normalizedLauncher = (launcherPath as NSString).standardizingPath
         let base = (entryPath as NSString).lastPathComponent.lowercased()
-        return (!normalizedLauncher.isEmpty && entryPath == normalizedLauncher) || base == launcherBundleName.lowercased()
+        if base == launcherBundleName.lowercased() {
+            return true
+        }
+        for launcherPath in launcherPaths {
+            let normalizedLauncher = (launcherPath as NSString).standardizingPath
+            if !normalizedLauncher.isEmpty && entryPath == normalizedLauncher {
+                return true
+            }
+        }
+        return false
     }
 
     private static func makeDockAppTile(
@@ -907,8 +965,9 @@ enum InstallerCore {
             return (false, "unchanged")
         }
         var apps = plist["persistent-apps"] as? [[String: Any]] ?? []
+        let candidatePaths = allCandidateApplicationsLauncherPaths()
 
-        if let existingIdx = apps.firstIndex(where: { isStudioLauncherDockEntry($0, launcherPath: launcherPath) }) {
+        if let existingIdx = apps.firstIndex(where: { isStudioLauncherDockEntry($0, launcherPaths: candidatePaths) }) {
             apps[existingIdx] = makeDockAppTile(
                 appPath: launcherPath,
                 bundleId: launcherBundleId,
@@ -926,24 +985,6 @@ enum InstallerCore {
             return (false, "unchanged")
         }
 
-        if let stockIdx = apps.firstIndex(where: { isStockAntigravityDockEntry($0, targetAppPath: antigravityApp) }) {
-            let origPath = dockEntryPath(apps[stockIdx])
-            let savedOriginal = origPath.isEmpty ? antigravityApp : origPath
-            apps[stockIdx] = makeDockAppTile(
-                appPath: launcherPath,
-                bundleId: launcherBundleId,
-                label: "Antigravity (Claude Studio)",
-                existingItem: apps[stockIdx]
-            )
-            plist["persistent-apps"] = apps
-            if writeDockPlist(plist) {
-                saveDockRestoreState(DockRestoreState(originalAppPath: savedOriginal, replacedInPlace: true))
-                log("已将 Dock 栏原版 Antigravity 图标替换为 Claude Studio 启动入口（已重启 Dock，卸载时可原位还原）")
-                return (true, "replaced")
-            }
-            return (false, "unchanged")
-        }
-
         apps.append(
             makeDockAppTile(
                 appPath: launcherPath,
@@ -955,14 +996,14 @@ enum InstallerCore {
         plist["persistent-apps"] = apps
         if writeDockPlist(plist) {
             saveDockRestoreState(DockRestoreState(originalAppPath: antigravityApp, replacedInPlace: false))
-            log("已将 Claude Studio 启动入口固定至 Dock 栏（已重启 Dock，卸载时自动移除）")
+            log("已在 Dock 栏新增 Claude Studio 启动入口（未改动原版 Antigravity 图标，已重启 Dock，卸载时自动移除）")
             return (true, "added")
         }
         return (false, "unchanged")
     }
 
     static func restoreDockLauncherOnUninstall(log: (String) -> Void) -> (Bool, String) {
-        let launcherPath = applicationsLauncherPath()
+        let candidatePaths = allCandidateApplicationsLauncherPaths()
         guard let restoreState = loadDockRestoreState() else {
             return (false, "unchanged")
         }
@@ -971,7 +1012,7 @@ enum InstallerCore {
             return (false, "unchanged")
         }
         var apps = plist["persistent-apps"] as? [[String: Any]] ?? []
-        let launcherIndices = apps.indices.filter { isStudioLauncherDockEntry(apps[$0], launcherPath: launcherPath) }
+        let launcherIndices = apps.indices.filter { isStudioLauncherDockEntry(apps[$0], launcherPaths: candidatePaths) }
         guard !launcherIndices.isEmpty else {
             removeDockRestoreState()
             return (false, "unchanged")
@@ -1149,16 +1190,16 @@ enum InstallerCore {
                 let appsLauncher = applicationsLauncherPath()
                 try createDirectAntigravityLauncher(at: appsLauncher, antigravityApp: ag.appPath, iconIcnsPath: iconPath)
                 result.launcherAppPath = appsLauncher
-                report(90, "已创建「应用程序」启动器: \(appsLauncher)")
+                report(90, "已创建「应用程序」启动器本体: \(appsLauncher)")
 
                 if opts.desktopShortcut && !opts.noDesktopShortcut {
                     let deskLauncher = desktopLauncherPath()
-                    try createDirectAntigravityLauncher(at: deskLauncher, antigravityApp: ag.appPath, iconIcnsPath: iconPath)
+                    try createDesktopLauncherShortcut(at: deskLauncher, pointingTo: appsLauncher)
                     result.desktopLauncherAppPath = deskLauncher
-                    report(93, "已创建桌面启动入口 (Gemini × Clawd): \(deskLauncher)")
+                    report(93, "已创建桌面快捷方式: \(deskLauncher) -> \(appsLauncher)")
                 }
 
-                if opts.replaceDockIcon && !opts.noDockReplace {
+                if opts.addDockIcon && !opts.noDockAdd {
                     let (dockOk, dockAct) = syncDockLauncherOnInstall(
                         launcherPath: appsLauncher,
                         antigravityApp: ag.appPath
@@ -1168,7 +1209,7 @@ enum InstallerCore {
                 } else {
                     result.dockUpdated = false
                     result.dockAction = "unchanged"
-                    report(96, "保持系统 Dock 栏不变（默认不替换；如需替换请勾选或传入 --replace-dock-icon）")
+                    report(96, "保持系统 Dock 栏不变（默认不添加到 Dock；如需新增请勾选或传入 --add-to-dock）")
                 }
             } else if opts.noAutostart {
                 report(88, "已按参数跳过启动器创建 (--no-autostart)")
@@ -1264,10 +1305,18 @@ enum InstallerCore {
         result.dockAction = dockAct
 
         let fm = FileManager.default
-        for launcher in [applicationsLauncherPath(), desktopLauncherPath()] {
-            if fm.fileExists(atPath: launcher) || isSymlink(launcher) {
+        let launcherTargets = allCandidateApplicationsLauncherPaths() + [desktopLauncherPath()]
+        for launcher in launcherTargets {
+            if isSymlink(launcher) {
                 try? fm.removeItem(atPath: launcher)
-                report(76, "已移除启动入口: \(launcher)")
+                report(76, "已移除启动快捷方式: \(launcher)")
+            } else if fm.fileExists(atPath: launcher) {
+                if isStudioLauncherBundle(launcher) {
+                    try? fm.removeItem(atPath: launcher)
+                    report(76, "已移除启动入口: \(launcher)")
+                } else {
+                    report(76, "跳过非 Claude Studio 启动入口: \(launcher)")
+                }
             }
         }
 
