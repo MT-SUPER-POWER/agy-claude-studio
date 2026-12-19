@@ -1092,38 +1092,49 @@ function prepareBackgroundProcess({ stateDir = STATE_DIR, env = process.env, chd
   return { changedDir: false };
 }
 
-function resolvePortCandidates() {
+function normalizePortHostKind(options) {
+  const raw = typeof options === 'string' ? options : options?.hostKind;
+  const kind = String(raw || 'all').trim().toLowerCase();
+  return kind === 'desktop' || kind === 'ide' ? kind : 'all';
+}
+
+function resolvePortCandidates(options = {}) {
+  const kind = normalizePortHostKind(options);
+  let desktopCandidates;
+  let ideCandidates;
   if (IS_MAC) {
-    return [
-      PORT_FILE,
+    desktopCandidates = [PORT_FILE];
+    ideCandidates = [
       path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity IDE', 'DevToolsActivePort'),
     ];
-  }
-  if (IS_WIN) {
+  } else if (IS_WIN) {
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    return Array.from(
+    desktopCandidates = Array.from(
+      new Set([PORT_FILE, path.join(localAppData, 'Antigravity', 'DevToolsActivePort')])
+    );
+    ideCandidates = Array.from(
       new Set([
-        PORT_FILE,
-        path.join(localAppData, 'Antigravity', 'DevToolsActivePort'),
         path.join(APP_DATA, 'Antigravity IDE', 'DevToolsActivePort'),
         path.join(localAppData, 'Antigravity IDE', 'DevToolsActivePort'),
       ])
     );
+  } else {
+    desktopCandidates = [PORT_FILE];
+    ideCandidates = [path.join(APP_DATA, 'Antigravity IDE', 'DevToolsActivePort')];
   }
-  return [
-    PORT_FILE,
-    path.join(APP_DATA, 'Antigravity IDE', 'DevToolsActivePort'),
-  ];
+  if (kind === 'desktop') return desktopCandidates;
+  if (kind === 'ide') return ideCandidates;
+  return Array.from(new Set([...desktopCandidates, ...ideCandidates]));
 }
 
-function readActivePorts() {
+function readActivePorts(options = {}) {
   if (process.env.AG_CDP_PORT) {
     const envPort = parseInt(process.env.AG_CDP_PORT, 10);
     return Number.isInteger(envPort) && envPort > 0 ? [envPort] : [];
   }
   const ports = [];
   const seen = new Set();
-  for (const candidate of resolvePortCandidates()) {
+  for (const candidate of resolvePortCandidates(options)) {
     try {
       const text = fs.readFileSync(candidate, 'utf8');
       const port = parseInt(text.split(/\r?\n/)[0].trim(), 10);
@@ -1136,8 +1147,8 @@ function readActivePorts() {
   return ports;
 }
 
-function readPort() {
-  const ports = readActivePorts();
+function readPort(options = {}) {
+  const ports = readActivePorts(options);
   return ports.length > 0 ? ports[0] : null;
 }
 
@@ -2423,10 +2434,42 @@ const REMOVE_EXPRESSION = `(() => {
   return { removed: removed + styles.length };
 })()`;
 
-function detectAntigravityProcess() {
+function normalizeMacBundlePath(rawPath) {
+  const trimmed = String(rawPath || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  const match = trimmed.match(/^(.+\.app)(?:\/.*)?$/i);
+  return match && match[1] ? match[1] : '';
+}
+
+function matchMacHostComm(comm, { appPath = '', hostKind = '' } = {}) {
+  const trimmed = String(comm || '').trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  const rawTarget = String(appPath || '').trim().replace(/\/+$/, '');
+  if (rawTarget) {
+    const bundlePath = normalizeMacBundlePath(rawTarget);
+    if (bundlePath) {
+      const prefix = `${bundlePath.toLowerCase()}/contents/macos/`;
+      if (!lower.startsWith(prefix)) return false;
+      const tail = lower.slice(prefix.length);
+      return tail.length > 0 && !tail.includes('/');
+    }
+    return lower === rawTarget.toLowerCase();
+  }
+  const normalizedKind = String(hostKind || '').trim().toLowerCase();
+  if (normalizedKind === 'ide') {
+    return /\/antigravity\s*ide\.app\/contents\/macos\/[^/]+$/i.test(trimmed);
+  }
+  return (
+    lower.endsWith('/antigravity.app/contents/macos/antigravity') ||
+    lower === 'antigravity'
+  );
+}
+
+function detectAntigravityProcess(options = {}) {
   try {
     if (IS_MAC) {
-      const out = execFileSync('/bin/ps', ['-ax', '-o', 'pid=,comm='], {
+      const out = execFileSync('/bin/ps', ['-ww', '-ax', '-o', 'pid=,comm='], {
         encoding: 'utf8',
         timeout: 2000,
         stdio: ['ignore', 'pipe', 'ignore'],
@@ -2439,11 +2482,7 @@ function detectAntigravityProcess() {
         if (!m) continue;
         const pid = parseInt(m[1], 10);
         const comm = m[2].trim();
-        const lower = comm.toLowerCase();
-        if (
-          lower.endsWith('/antigravity.app/contents/macos/antigravity') ||
-          lower === 'antigravity'
-        ) {
+        if (matchMacHostComm(comm, options)) {
           pids.push(pid);
         }
       }
@@ -2472,7 +2511,7 @@ function detectAntigravityProcess() {
       }
       return { running: pids.length > 0, pids };
     }
-    const out = execFileSync('ps', ['-eo', 'pid=,comm='], {
+    const out = execFileSync('ps', ['-ww', '-eo', 'pid=,comm='], {
       encoding: 'utf8',
       timeout: 2000,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -2523,23 +2562,35 @@ function findAntigravityExecutable() {
   return null;
 }
 
-function resolveRunningAntigravityPath(pids = []) {
+function resolveRunningAntigravityPath(pids = [], options = {}) {
   const validPids = Array.isArray(pids) ? pids.filter((p) => Number.isInteger(p) && p > 0) : [];
   try {
     if (IS_MAC) {
-      const args = validPids.length > 0 ? ['-p', validPids.join(','), '-o', 'comm='] : ['-ax', '-o', 'comm='];
+      const args = validPids.length > 0
+        ? ['-ww', '-p', validPids.join(','), '-o', 'comm=']
+        : ['-ww', '-ax', '-o', 'comm='];
       const out = execFileSync('/bin/ps', args, {
         encoding: 'utf8',
         timeout: 2000,
         stdio: ['ignore', 'pipe', 'ignore'],
       });
-      const suffix = '/contents/macos/antigravity';
+      const requestedKind = String(options?.hostKind || '').trim().toLowerCase();
       for (const rawLine of out.split(/\r?\n/)) {
         const comm = rawLine.trim();
-        const lower = comm.toLowerCase();
-        if (lower.endsWith(`.app${suffix}`) && comm.length > suffix.length) {
-          const appPath = comm.slice(0, comm.length - suffix.length);
-          if (fs.existsSync(appPath)) return appPath;
+        if (!comm) continue;
+        if (validPids.length > 0) {
+          const match = comm.match(/^(.+\.app)\/Contents\/MacOS\/[^/]+$/i);
+          if (match && match[1] && !/\/Contents\/Frameworks\//i.test(match[1]) && fs.existsSync(match[1])) {
+            return match[1];
+          }
+          continue;
+        }
+        if (requestedKind === 'ide') {
+          const ideMatch = comm.match(/^(.+\/Antigravity\s*IDE\.app)\/Contents\/MacOS\/[^/]+$/i);
+          if (ideMatch && ideMatch[1] && fs.existsSync(ideMatch[1])) return ideMatch[1];
+        } else {
+          const deskMatch = comm.match(/^(.+\/Antigravity\.app)\/Contents\/MacOS\/Antigravity$/i);
+          if (deskMatch && deskMatch[1] && fs.existsSync(deskMatch[1])) return deskMatch[1];
         }
       }
       return null;
@@ -2583,7 +2634,7 @@ function hasRemoteDebuggingFlag(pids = []) {
   if (validPids.length === 0) return false;
   try {
     if (IS_MAC) {
-      const out = execFileSync('/bin/ps', ['-p', validPids.join(','), '-o', 'args='], {
+      const out = execFileSync('/bin/ps', ['-ww', '-p', validPids.join(','), '-o', 'args='], {
         encoding: 'utf8',
         timeout: 2000,
         stdio: ['ignore', 'pipe', 'ignore'],
@@ -2670,7 +2721,7 @@ function inspectProcessInfo(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   try {
     if (IS_MAC) {
-      const cmd = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'command='], {
+      const cmd = execFileSync('/bin/ps', ['-ww', '-p', String(pid), '-o', 'command='], {
         encoding: 'utf8',
         timeout: 1500,
         stdio: ['ignore', 'pipe', 'ignore'],
@@ -2678,7 +2729,7 @@ function inspectProcessInfo(pid) {
       if (!cmd) return null;
       let exePath = null;
       try {
-        exePath = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'comm='], {
+        exePath = execFileSync('/bin/ps', ['-ww', '-p', String(pid), '-o', 'comm='], {
           encoding: 'utf8',
           timeout: 1500,
           stdio: ['ignore', 'pipe', 'ignore'],
@@ -3034,10 +3085,17 @@ function resolveExistingWatchPidAction(pidFile = PID_FILE, targetDir = ROOT_DIR,
   return { action: 'refuse', status: 'unknown', pid, reason: cls.reason };
 }
 
-function removeStalePortFile() {
-  try {
-    if (fs.existsSync(PORT_FILE)) fs.unlinkSync(PORT_FILE);
-  } catch {}
+function removeStalePortFile(options = {}) {
+  const kind = typeof options === 'string' ? options : options?.hostKind;
+  const targets =
+    kind === 'desktop' || kind === 'ide'
+      ? resolvePortCandidates({ hostKind: kind })
+      : [PORT_FILE];
+  for (const target of targets) {
+    try {
+      if (fs.existsSync(target)) fs.unlinkSync(target);
+    } catch {}
+  }
 }
 
 function activateAntigravityWindow(opts = {}) {
@@ -3174,13 +3232,28 @@ async function closeBrowserViaCdp(port, { timeoutMs = 2500, fetchFn = fetch, con
 
 async function relaunchAntigravityWithCdp(opts = {}) {
   const waitMs = Number.isInteger(opts.waitMs) && opts.waitMs > 0 ? opts.waitMs : 8000;
-  const detectFn = typeof opts.detectProcess === 'function' ? opts.detectProcess : detectAntigravityProcess;
+  const explicitKind = String(opts.hostKind || '').trim().toLowerCase();
+  const inferredHostKind =
+    explicitKind === 'desktop' || explicitKind === 'ide'
+      ? explicitKind
+      : /antigravity\s*ide\.app(?:\/|$)/i.test(String(opts.appPath || ''))
+      ? 'ide'
+      : /antigravity\.app(?:\/|$)/i.test(String(opts.appPath || ''))
+      ? 'desktop'
+      : '';
+  const hasCustomDetect = typeof opts.detectProcess === 'function';
+  const defaultDetect = (targetAppPath = opts.appPath) =>
+    detectAntigravityProcess({ appPath: targetAppPath || '', hostKind: inferredHostKind });
   const resolveRunningFn =
-    typeof opts.resolveRunningPath === 'function' ? opts.resolveRunningPath : resolveRunningAntigravityPath;
+    typeof opts.resolveRunningPath === 'function'
+      ? opts.resolveRunningPath
+      : (pids) => resolveRunningAntigravityPath(pids, { hostKind: inferredHostKind });
   const findExeFn = typeof opts.findExecutable === 'function' ? opts.findExecutable : findAntigravityExecutable;
   const launchFn = typeof opts.launch === 'function' ? opts.launch : launchAntigravityWithCdp;
   const removePortFileFn =
-    typeof opts.removePortFile === 'function' ? opts.removePortFile : removeStalePortFile;
+    typeof opts.removePortFile === 'function'
+      ? opts.removePortFile
+      : (kind = '') => removeStalePortFile(kind ? { hostKind: kind } : undefined);
   const killFn =
     typeof opts.terminate === 'function'
       ? opts.terminate
@@ -3215,14 +3288,19 @@ async function relaunchAntigravityWithCdp(opts = {}) {
           }
         };
 
-  const initialProc = detectFn();
-  const initialPids = Array.isArray(initialProc?.pids) ? initialProc.pids : [];
+  let initialProc = hasCustomDetect ? opts.detectProcess() : defaultDetect(opts.appPath);
+  let initialPids = Array.isArray(initialProc?.pids) ? initialProc.pids : [];
   const resolvedPath = opts.appPath || resolveRunningFn(initialPids) || findExeFn();
   const hasValidTarget = Boolean(
     resolvedPath && (typeof opts.launch === 'function' || fs.existsSync(resolvedPath))
   );
   if (!hasValidTarget) {
     return { relaunched: false, reason: 'executable-not-found' };
+  }
+  const detectFn = hasCustomDetect ? opts.detectProcess : () => defaultDetect(resolvedPath);
+  if (!hasCustomDetect && !opts.appPath && resolvedPath) {
+    initialProc = detectFn();
+    initialPids = Array.isArray(initialProc?.pids) ? initialProc.pids : [];
   }
 
   const closeBrowserFn =
@@ -3231,10 +3309,19 @@ async function relaunchAntigravityWithCdp(opts = {}) {
       : typeof opts.terminate === 'function'
       ? null
       : closeBrowserViaCdp;
+  const resolvedHostKind =
+    inferredHostKind ||
+    (/antigravity\s*ide\.app(?:\/|$)/i.test(String(resolvedPath || ''))
+      ? 'ide'
+      : /antigravity\.app(?:\/|$)/i.test(String(resolvedPath || ''))
+      ? 'desktop'
+      : '');
   let closedGracefully = false;
   if (closeBrowserFn && initialProc && initialProc.running !== false) {
     try {
-      const activePort = typeof opts.readPort === 'function' ? opts.readPort() : readPort();
+      const activePort = typeof opts.readPort === 'function'
+        ? opts.readPort()
+        : readPort(resolvedHostKind ? { hostKind: resolvedHostKind } : undefined);
       if (activePort && (await closeBrowserFn(activePort))) {
         const closeDeadline = Date.now() + Math.min(waitMs, 3000);
         while (Date.now() < closeDeadline && detectFn().running) {
@@ -3257,7 +3344,7 @@ async function relaunchAntigravityWithCdp(opts = {}) {
   if (detectFn().running) {
     return { relaunched: false, reason: 'still-running' };
   }
-  removePortFileFn();
+  removePortFileFn(resolvedHostKind);
   await new Promise((r) => setTimeout(r, 350));
   const launched = launchFn({ ...opts, appPath: resolvedPath });
   return { relaunched: launched, reason: launched ? 'ok' : 'executable-not-found' };
@@ -3686,6 +3773,7 @@ module.exports = {
   handleUsageCacheBinding,
   isInjectableTarget,
   listPages,
+  matchMacHostComm,
   detectAntigravityProcess,
   findAntigravityExecutable,
   resolveRunningAntigravityPath,

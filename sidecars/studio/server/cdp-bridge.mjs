@@ -1,7 +1,19 @@
-import { cdp } from './shared.mjs';
+import { cdp, lifecycle } from './shared.mjs';
+
+function readHostScopedPorts(cdpClient = cdp, lifecycleApi = lifecycle) {
+  try {
+    const hostKind = typeof lifecycleApi?.detectCurrentHostKind === 'function'
+      ? lifecycleApi.detectCurrentHostKind()
+      : 'unknown';
+    if (hostKind === 'desktop' || hostKind === 'ide') {
+      return cdpClient.readActivePorts({ hostKind });
+    }
+  } catch {}
+  return cdpClient.readActivePorts();
+}
 
 async function openUsageMonitorPaneInHost() {
-  const ports = cdp.readActivePorts();
+  const ports = readHostScopedPorts(cdp);
   let lastResult = { ok: false, status: 'cdp_unavailable' };
   for (const port of ports) {
     let pages = [];
@@ -39,7 +51,7 @@ async function showScriptOutputInHostChat(data) {
     durationMs: Math.max(0, Number(data?.durationMs || 0) || 0),
     combined: String(data?.combined || '').slice(0, 48000),
   };
-  const ports = cdp.readActivePorts();
+  const ports = readHostScopedPorts(cdp);
   let lastResult = { ok: false, status: 'cdp_unavailable' };
   for (const port of ports) {
     let pages = [];
@@ -69,7 +81,7 @@ async function showScriptOutputInHostChat(data) {
 
 async function collectSortedCdpCandidates(cdpClient = cdp, preferredConversationId = '') {
   const reqId = String(preferredConversationId || '').trim();
-  const ports = cdpClient.readActivePorts();
+  const ports = readHostScopedPorts(cdpClient);
   const all = [];
   for (const port of ports) {
     let pages = [];
@@ -250,7 +262,7 @@ async function openSideQuestionInHost(data = {}, { cdpClient = cdp } = {}) {
 }
 
 async function getLiveTasksCdpFallback(cdpClient = cdp) {
-  const ports = cdpClient.readActivePorts();
+  const ports = readHostScopedPorts(cdpClient);
   for (const port of ports) {
     let pages = [];
     try {
