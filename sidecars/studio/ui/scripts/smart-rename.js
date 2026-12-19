@@ -36,7 +36,17 @@
       const text = draftDirty ? draftValue : smartRenamePromptText();
       if (input.value !== text) input.value = text;
       save.setAttribute('aria-disabled', String(!loaded || loading || !draftDirty));
-      if (loaded && !draftDirty && document.activeElement === save) input.focus({ preventScroll: true });
+      if (loaded && !draftDirty && document.activeElement === save) {
+        let canFocusInput = true;
+        try {
+          if (typeof chatFrameFocused === 'boolean' && !chatFrameFocused) canFocusInput = false;
+        } catch {}
+        if (canFocusInput && typeof document !== 'undefined') {
+          if (document.visibilityState === 'hidden') canFocusInput = false;
+          else if (typeof document.hasFocus === 'function' && !document.hasFocus()) canFocusInput = false;
+        }
+        if (canFocusInput) input.focus({ preventScroll: true });
+      }
       save.disabled = !loaded || !draftDirty;
     }
 

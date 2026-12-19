@@ -547,7 +547,7 @@
     refreshOpenPeriodicSelector, isModelButtonLocked, openPeriodicSelector,
     syncOrchestratorMenuIcons, clearOrchMenuIcons, clearAllOrchTriggers,
     teardownSmoothCarets, queueSmoothCaret, cleanupUsageMonitorFooterSplit,
-    openRightSidecarPane, openStudioPane, pinnedDock, detachAllThemeSyncIframes,
+    openRightSidecarPane, openStudioPane, pinnedDock, flushPendingDockHostActions, detachAllThemeSyncIframes,
     detachAllConvoSyncIframes, teardownPinnedStudioDock, syncAllStudioIframesHostFocus,
     ensureHostThemeObserver,
     teardownHostThemeObserver, onWindowHostThemeMessage, invalidateHostSidecarPluginsCache,
@@ -557,7 +557,7 @@
     syncLeftSidebar, teardownLeftSidebar, onEmptyProjectClick,
     syncPinnedStudioDock, syncStudioActivityDomHint, syncComposers, teardownNativeContext, teardownSeasonalOverlays, SETTINGS_SEC_ID, teardownPageTranslate,
     syncPluginDetailTranslateButton, pendingThoughtTranslates, createThoughtCancelledError,
-    isThoughtTranslateEnabled, handleThoughtTriggerClick, teardownThoughtAutoExpand,
+    isThoughtTranslateEnabled, handleThoughtTriggerClick, flushPendingThoughtAutoExpand, teardownThoughtAutoExpand,
     hasActiveThoughtTranslateState, syncThoughtTranslateButtons, teardownThoughtTranslate,
     getThoughtTranslateSummary, quotaRetryEntries, cleanupAllQuotaSlimBanners,
     onDocQuotaCompositionStart, onDocQuotaCompositionEnd, isQuotaEntryActive,
@@ -1858,12 +1858,15 @@
 
   let hostFocusSyncTimer = null;
   function onWindowFocus() {
+    if (runtime.destroyed) return;
     if (hostFocusSyncTimer) {
       clearTimeout(hostFocusSyncTimer);
       hostFocusSyncTimer = null;
     }
     onWindowFocusTitleBar();
     syncAllStudioIframesHostFocus(true);
+    flushPendingDockHostActions?.();
+    flushPendingThoughtAutoExpand?.();
   }
   function onWindowBlur() {
     clearCrabPress();

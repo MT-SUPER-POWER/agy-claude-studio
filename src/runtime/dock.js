@@ -20,6 +20,15 @@
   let lastPinnedPaneConvoKey = null;
   let lastPinnedPaneTarget = 'off';
   let homeTabRequest = null;
+  let pendingPinRightPaneConvoKey = null;
+  let pendingStudioDockSync = false;
+
+  function canPerformBackgroundHostAction() {
+    if (typeof document === 'undefined') return false;
+    if (document.visibilityState === 'hidden') return false;
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+    return true;
+  }
 
   function getEffectivePinRightPane() {
     if (runtime.cfg.pinRightPane === 'off' || runtime.cfg.pinRightPane === 'usage-monitor') {
@@ -116,7 +125,7 @@
     return null;
   }
 
-  function openRightSidecarPane(targetKey, { forceSwitch = true } = {}) {
+  function openRightSidecarPane(targetKey, { forceSwitch = true, allowBackground = true } = {}) {
     const spec = RIGHT_PANE_TARGETS[targetKey];
     if (!spec) return { ok: false, status: 'invalid_target' };
 
@@ -127,6 +136,10 @@
 
     if (isAuxOpen && activeTabId === spec.tabId) {
       return { ok: true, status: 'already_open' };
+    }
+
+    if (!allowBackground && !canPerformBackgroundHostAction()) {
+      return { ok: false, status: 'deferred_unfocused' };
     }
 
     const existingTab = findRightSidecarTabButton(strip, spec);
@@ -175,6 +188,7 @@
     if (target === 'off') {
       lastPinnedPaneTarget = 'off';
       lastPinnedPaneConvoKey = null;
+      pendingPinRightPaneConvoKey = null;
       return;
     }
     const key = String(convoKey || '');
@@ -183,10 +197,16 @@
     if (target === 'studio' && findLiveStudioSlot()) {
       lastPinnedPaneTarget = target;
       lastPinnedPaneConvoKey = key;
+      pendingPinRightPaneConvoKey = null;
       return;
     }
     if (waitForStudioRemount()) return;
-    const res = openRightSidecarPane(target, { forceSwitch: true });
+    if (!canPerformBackgroundHostAction()) {
+      pendingPinRightPaneConvoKey = key;
+      return;
+    }
+    pendingPinRightPaneConvoKey = null;
+    const res = openRightSidecarPane(target, { forceSwitch: true, allowBackground: false });
     if (res.ok) {
       lastPinnedPaneTarget = target;
       lastPinnedPaneConvoKey = key;
@@ -707,6 +727,10 @@
 
   function teardownPinnedStudioDock() {
     finishSlotGap();
+    pendingStudioDockSync = false;
+    if (runtime.destroyed || getEffectivePinRightPane() === 'off') {
+      pendingPinRightPaneConvoKey = null;
+    }
     const shouldNotifyAux = Boolean(
       !runtime.destroyed &&
         pinnedDock.splitEl &&
@@ -2961,6 +2985,8 @@
     if (runtime.destroyed) return;
     if (getEffectivePinRightPane() !== 'studio') {
       homeTabRequest = null;
+      pendingPinRightPaneConvoKey = null;
+      pendingStudioDockSync = false;
       teardownPinnedStudioDock();
       return;
     }
@@ -3003,6 +3029,10 @@
         if (tab && width >= (isAuxOpen ? DOCK_MIN_SPLIT_WIDTH : DOCK_MIN_SOLO_SPLIT_WIDTH)) {
           const toggle = !isAuxOpen && findDockAuxToggle(split, home);
           if (isAuxOpen || toggle) {
+            if (!canPerformBackgroundHostAction()) {
+              pendingStudioDockSync = true;
+              return;
+            }
             homeTabRequest = { home, split };
             pinnedDock.prevAuxOpen = isAuxOpen;
             if (isAuxOpen && activeTabId) pinnedDock.lastNonStudioTabId = activeTabId;
@@ -3099,60 +3129,66 @@
     let soloMode = expectedSoloMode;
     const hasPendingHostAction = Boolean(activePendingHostAction);
     if (isAuxOpen && isStudioActiveTab && strip && !hasPendingHostAction) {
-      const otherTabBtn = findNonStudioTabButton(strip, pinnedDock.lastNonStudioTabId);
-      const newTabBtn = strip.querySelector('[data-testid="side-panel-new-tab-button"]');
+      if (!canPerformBackgroundHostAction()) {
+        if (plannedHostOp === 'close_aux' || plannedHostOp === 'switch_tab' || plannedHostOp === 'new_tab') {
+          pendingStudioDockSync = true;
+        }
+      } else {
+        const otherTabBtn = findNonStudioTabButton(strip, pinnedDock.lastNonStudioTabId);
+        const newTabBtn = strip.querySelector('[data-testid="side-panel-new-tab-button"]');
 
-      if (plannedHostOp === 'close_aux') {
-        // Right sidebar was CLOSED and user clicked Plugins -> Claude Studio (or only redundant Studio tab remains):
-        // stay in pinned solo mode and quietly close the native right sidebar back so it does not pop open.
-        const toggleBtn = findDockAuxToggle(split, home);
-        if (toggleBtn && typeof toggleBtn.click === 'function' && !pinnedDock.auxCloseAttempted) {
-          pinnedDock.auxCloseAttempted = true;
-          pinnedDock.pendingHostAction = { type: 'close_aux', startedAt: now };
-          pinnedDock.internalToggleClick = true;
-          try {
-            toggleBtn.click();
-          } catch {}
-          pinnedDock.internalToggleClick = false;
-          const nextAuxOpen = auxPane ? auxPane.getAttribute('data-aux-pane-open') === 'true' : false;
-          pinnedDock.prevAuxOpen = nextAuxOpen;
-          if (!nextAuxOpen) {
-            pinnedDock.auxCloseAttempted = false;
-            pinnedDock.pendingHostAction = null;
+        if (plannedHostOp === 'close_aux') {
+          // Right sidebar was CLOSED and user clicked Plugins -> Claude Studio (or only redundant Studio tab remains):
+          // stay in pinned solo mode and quietly close the native right sidebar back so it does not pop open.
+          const toggleBtn = findDockAuxToggle(split, home);
+          if (toggleBtn && typeof toggleBtn.click === 'function' && !pinnedDock.auxCloseAttempted) {
+            pinnedDock.auxCloseAttempted = true;
+            pinnedDock.pendingHostAction = { type: 'close_aux', startedAt: now };
+            pinnedDock.internalToggleClick = true;
+            try {
+              toggleBtn.click();
+            } catch {}
+            pinnedDock.internalToggleClick = false;
+            const nextAuxOpen = auxPane ? auxPane.getAttribute('data-aux-pane-open') === 'true' : false;
+            pinnedDock.prevAuxOpen = nextAuxOpen;
+            if (!nextAuxOpen) {
+              pinnedDock.auxCloseAttempted = false;
+              pinnedDock.pendingHostAction = null;
+            }
           }
-        }
-      } else if (plannedHostOp === 'switch_tab' && otherTabBtn && typeof otherTabBtn.click === 'function') {
-        // Right sidebar was already open (or user toggled it open) and another non-Studio tab exists ->
-        // bounce back to keep 3-column mode intact without showing a duplicate Studio tab.
-        if (now - pinnedDock.bounceAt >= 250) {
-          pinnedDock.bounceAt = now;
-          pinnedDock.pendingHostAction = { type: 'switch_tab', startedAt: now };
-          try {
-            otherTabBtn.click();
-          } catch {}
-          const refreshedTabId = strip.getAttribute('data-active-tab-id') || '';
-          if (refreshedTabId && refreshedTabId !== RIGHT_PANE_TARGETS.studio.tabId) {
-            pinnedDock.lastNonStudioTabId = refreshedTabId;
-            pinnedDock.prevActiveTabId = refreshedTabId;
-            pinnedDock.pendingHostAction = null;
-            soloMode = false;
+        } else if (plannedHostOp === 'switch_tab' && otherTabBtn && typeof otherTabBtn.click === 'function') {
+          // Right sidebar was already open (or user toggled it open) and another non-Studio tab exists ->
+          // bounce back to keep 3-column mode intact without showing a duplicate Studio tab.
+          if (now - pinnedDock.bounceAt >= 250) {
+            pinnedDock.bounceAt = now;
+            pinnedDock.pendingHostAction = { type: 'switch_tab', startedAt: now };
+            try {
+              otherTabBtn.click();
+            } catch {}
+            const refreshedTabId = strip.getAttribute('data-active-tab-id') || '';
+            if (refreshedTabId && refreshedTabId !== RIGHT_PANE_TARGETS.studio.tabId) {
+              pinnedDock.lastNonStudioTabId = refreshedTabId;
+              pinnedDock.prevActiveTabId = refreshedTabId;
+              pinnedDock.pendingHostAction = null;
+              soloMode = false;
+            }
           }
-        }
-      } else if (plannedHostOp === 'new_tab') {
-        // User explicitly toggled open the right native aux pane (or was viewing the blank new tab):
-        // never swallow the right blank panel; open Antigravity's native New Tab if available.
-        soloMode = false;
-        if (newTabBtn && typeof newTabBtn.click === 'function' && now - pinnedDock.bounceAt >= 250) {
-          pinnedDock.bounceAt = now;
-          pinnedDock.pendingHostAction = { type: 'new_tab', startedAt: now };
-          try {
-            newTabBtn.click();
-          } catch {}
-          const refreshedTabId = strip.getAttribute('data-active-tab-id') || '';
-          if (refreshedTabId && refreshedTabId !== RIGHT_PANE_TARGETS.studio.tabId) {
-            pinnedDock.lastNonStudioTabId = refreshedTabId;
-            pinnedDock.prevActiveTabId = refreshedTabId;
-            pinnedDock.pendingHostAction = null;
+        } else if (plannedHostOp === 'new_tab') {
+          // User explicitly toggled open the right native aux pane (or was viewing the blank new tab):
+          // never swallow the right blank panel; open Antigravity's native New Tab if available.
+          soloMode = false;
+          if (newTabBtn && typeof newTabBtn.click === 'function' && now - pinnedDock.bounceAt >= 250) {
+            pinnedDock.bounceAt = now;
+            pinnedDock.pendingHostAction = { type: 'new_tab', startedAt: now };
+            try {
+              newTabBtn.click();
+            } catch {}
+            const refreshedTabId = strip.getAttribute('data-active-tab-id') || '';
+            if (refreshedTabId && refreshedTabId !== RIGHT_PANE_TARGETS.studio.tabId) {
+              pinnedDock.lastNonStudioTabId = refreshedTabId;
+              pinnedDock.prevActiveTabId = refreshedTabId;
+              pinnedDock.pendingHostAction = null;
+            }
           }
         }
       }
@@ -3219,8 +3255,23 @@
     applyPinnedDockStateToDom({ preFound: found });
   }
 
+  function flushPendingDockHostActions() {
+    if (runtime.destroyed || !canPerformBackgroundHostAction()) return;
+    const deferredConvoKey = pendingPinRightPaneConvoKey;
+    const hadPendingDockSync = pendingStudioDockSync;
+    pendingPinRightPaneConvoKey = null;
+    pendingStudioDockSync = false;
+    if (deferredConvoKey) {
+      syncPinRightPane(deferredConvoKey);
+    }
+    if (hadPendingDockSync) {
+      syncPinnedStudioDock();
+    }
+  }
+
   return {
     openRightSidecarPane, openStudioPane, getStudioCommandFrame, syncPinRightPane, pinnedDock,
+    flushPendingDockHostActions,
     detachAllThemeSyncIframes, detachAllConvoSyncIframes, teardownPinnedStudioDock,
     syncAllStudioIframesHostTheme, syncAllStudioIframesHostFocus, notifyStudioIframesActivityHint, syncStudioActivityDomHint, ensureHostThemeBodyObserved, ensureHostThemeObserver,
     teardownHostThemeObserver, onWindowHostThemeMessage, invalidateHostSidecarPluginsCache,
