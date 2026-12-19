@@ -249,36 +249,200 @@ function buildInstaller({ outputPath, version = cdp.PLUGIN_VERSION } = {}) {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
-  const args = process.argv.slice(2);
+const VALID_TARGETS = new Set(['win', 'macos', 'all']);
+
+function parseBuildInstallerArgs(args = process.argv.slice(2), defaultVersion = cdp.PLUGIN_VERSION) {
   let outputPath;
+  let outDir;
   let pluginZipOut;
   let pluginZipOnly = false;
-  let version = cdp.PLUGIN_VERSION;
+  let version = defaultVersion;
+  let target = null;
+  let arch = 'universal';
+  let appOnly = false;
+
   for (let i = 0; i < args.length; i++) {
-    if ((args[i] === '--out' || args[i] === '-o') && i + 1 < args.length) {
+    const arg = args[i];
+    if ((arg === '--out' || arg === '-o') && i + 1 < args.length) {
       outputPath = path.resolve(args[++i]);
-    } else if (args[i] === '--plugin-zip' && i + 1 < args.length) {
+    } else if (arg === '--out-dir' && i + 1 < args.length) {
+      outDir = path.resolve(args[++i]);
+    } else if (arg === '--plugin-zip' && i + 1 < args.length) {
       pluginZipOut = path.resolve(args[++i]);
-    } else if (args[i] === '--plugin-zip-only') {
+    } else if (arg === '--plugin-zip-only') {
       pluginZipOnly = true;
-    } else if (args[i] === '--version' && i + 1 < args.length) {
+    } else if (arg === '--version' && i + 1 < args.length) {
       version = args[++i];
+    } else if (arg === '--target' && i + 1 < args.length) {
+      target = String(args[++i]).trim().toLowerCase();
+    } else if (arg.startsWith('--target=')) {
+      target = arg.slice('--target='.length).trim().toLowerCase();
+    } else if (arg === '--arch' && i + 1 < args.length) {
+      arch = args[++i];
+    } else if (arg === '--app-only') {
+      appOnly = true;
     }
   }
-  if (pluginZipOnly || pluginZipOut) {
-    const zipRes = buildPluginZip({ outputPath: pluginZipOut, version });
+
+  if (target !== null && !VALID_TARGETS.has(target)) {
+    throw new Error(`Invalid --target "${target}": expected one of win, macos, all`);
+  }
+
+  return {
+    outputPath,
+    outDir,
+    pluginZipOut,
+    pluginZipOnly,
+    version: normalizeVersion(version),
+    target,
+    arch,
+    appOnly,
+  };
+}
+
+function resolveTargetPlan(parsedArgs, platform = process.platform) {
+  const {
+    outputPath,
+    outDir,
+    pluginZipOut,
+    pluginZipOnly = false,
+    version = cdp.PLUGIN_VERSION,
+    target = null,
+    appOnly = false,
+  } = parsedArgs || {};
+  const cleanVersion = normalizeVersion(version);
+  const names = getArtifactNames(cleanVersion);
+  const skipped = [];
+
+  if (pluginZipOnly) {
+    return {
+      target,
+      platform,
+      version: cleanVersion,
+      buildPluginZip: true,
+      buildWindows: false,
+      buildMacos: false,
+      skipped,
+      outputs: {
+        pluginZip: pluginZipOut || (outDir ? path.join(outDir, names.pluginZip) : undefined),
+        windows: undefined,
+        macos: undefined,
+      },
+    };
+  }
+
+  if (target === 'macos') {
+    const macosName = appOnly ? 'Claude Studio Installer.app' : names.macosInstaller;
+    return {
+      target,
+      platform,
+      version: cleanVersion,
+      buildPluginZip: Boolean(pluginZipOut),
+      buildWindows: false,
+      buildMacos: true,
+      skipped,
+      outputs: {
+        pluginZip: pluginZipOut,
+        windows: undefined,
+        macos: outputPath || (outDir ? path.join(outDir, macosName) : undefined),
+      },
+    };
+  }
+
+  if (target === 'all') {
+    const buildWindows = platform === 'win32';
+    const buildMacos = platform === 'darwin';
+    if (!buildWindows) {
+      skipped.push({
+        target: 'win',
+        reason: `Skipped Windows .exe installer on ${platform} (requires Windows .NET Framework csc.exe)`,
+      });
+    }
+    if (!buildMacos) {
+      skipped.push({
+        target: 'macos',
+        reason: `Skipped macOS .dmg installer on ${platform} (requires macOS swiftc/hdiutil toolchain)`,
+      });
+    }
+    const macosName = appOnly ? 'Claude Studio Installer.app' : names.macosInstaller;
+    return {
+      target,
+      platform,
+      version: cleanVersion,
+      buildPluginZip: true,
+      buildWindows,
+      buildMacos,
+      skipped,
+      outputs: {
+        pluginZip: pluginZipOut || (outDir ? path.join(outDir, names.pluginZip) : undefined),
+        windows: outDir ? path.join(outDir, names.windowsInstaller) : undefined,
+        macos: outDir ? path.join(outDir, macosName) : undefined,
+      },
+    };
+  }
+
+  // Default (target omitted) or explicit --target win: preserve upstream Windows CLI behavior.
+  return {
+    target,
+    platform,
+    version: cleanVersion,
+    buildPluginZip: Boolean(pluginZipOut),
+    buildWindows: true,
+    buildMacos: false,
+    skipped,
+    outputs: {
+      pluginZip: pluginZipOut,
+      windows: outputPath || (outDir ? path.join(outDir, names.windowsInstaller) : undefined),
+      macos: undefined,
+    },
+  };
+}
+
+async function runCli(argv = process.argv.slice(2)) {
+  const parsed = parseBuildInstallerArgs(argv);
+  const plan = resolveTargetPlan(parsed, process.platform);
+
+  if (plan.buildPluginZip) {
+    const zipRes = buildPluginZip({ outputPath: plan.outputs.pluginZip, version: plan.version });
     console.log(
       `[✓] Packaged ${zipRes.outputPath} (${(zipRes.sizeBytes / 1024).toFixed(1)} KB, ${zipRes.fileCount} files)`
     );
   }
-  if (!pluginZipOnly) {
-    const res = buildInstaller({ outputPath, version });
+  if (plan.buildWindows) {
+    const res = buildInstaller({ outputPath: plan.outputs.windows, version: plan.version });
     console.log(
       `[✓] Built ${res.outputPath} (${(res.sizeBytes / 1024).toFixed(1)} KB; ` +
       `payload ${(res.payloadZipBytes / 1024).toFixed(1)} KB, ${res.fileCount} files)`
     );
   }
+  if (plan.buildMacos) {
+    const { buildMacosInstaller } = await import('./build-macos-installer.mjs');
+    const res = buildMacosInstaller({
+      outputPath: plan.outputs.macos,
+      version: plan.version,
+      arch: parsed.arch,
+      appOnly: parsed.appOnly,
+    });
+    console.log(
+      `[✓] Built ${res.outputPath}` +
+      `${res.sizeBytes ? ` (${(res.sizeBytes / 1024).toFixed(1)} KB)` : ''}; ` +
+      `arch=[${res.arch.join(', ')}], payload ${(res.payloadZipBytes / 1024).toFixed(1)} KB, ${res.fileCount} files`
+    );
+  }
+  for (const skip of plan.skipped) {
+    console.log(`[i] ${skip.reason}`);
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  // Defer CLI execution past ESM module evaluation so dynamic import('./build-macos-installer.mjs')
+  // does not deadlock against build-macos-installer.mjs's static import of collectPluginPayloadFiles.
+  setImmediate(() => {
+    runCli(process.argv.slice(2)).catch((err) => {
+      console.error(err?.stack || String(err));
+      process.exitCode = 1;
+    });
+  });
 }
 
 export {
@@ -289,4 +453,6 @@ export {
   buildInstaller,
   buildZip,
   buildMultiResIco,
+  parseBuildInstallerArgs,
+  resolveTargetPlan,
 };

@@ -9,6 +9,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { SWIFT_SOURCES, buildMacosInstaller } from '../scripts/build-macos-installer.mjs';
+import { parseBuildInstallerArgs, resolveTargetPlan } from '../scripts/build-installer.mjs';
 import { getArtifactNames } from '../scripts/build-common.mjs';
 
 const require = createRequire(import.meta.url);
@@ -230,6 +231,74 @@ test('macOS Swift installer sources, UI Dark Mode contract, and standalone workf
   }
   assert.match(fs.readFileSync(path.join(ROOT_DIR, 'README.md'), 'utf8'), /Open Anyway/);
   assert.match(fs.readFileSync(path.join(ROOT_DIR, 'README.zh-CN.md'), 'utf8'), /仍要打开/);
+});
+
+test('package.json installer scripts and build-installer --target win|macos|all planning work cleanly across OSes', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+  assert.equal(pkg.scripts['build:installer'], 'node scripts/build-installer.mjs');
+  assert.equal(pkg.scripts['build:installer:win'], 'node scripts/build-installer.mjs --target win');
+  assert.equal(pkg.scripts['build:installer:macos'], 'node scripts/build-installer.mjs --target macos');
+  assert.equal(pkg.scripts['build:installer:all'], 'node scripts/build-installer.mjs --target all');
+
+  const outDir = path.resolve(os.tmpdir(), 'agy-plan-out');
+
+  // Default omitted --target preserves upstream Windows CLI behavior
+  const defaultPlan = resolveTargetPlan(parseBuildInstallerArgs(['--version', '2.7.1']), 'win32');
+  assert.equal(defaultPlan.buildWindows, true);
+  assert.equal(defaultPlan.buildMacos, false);
+  assert.equal(defaultPlan.buildPluginZip, false);
+
+  // --plugin-zip-only builds only plugin ZIP regardless of platform
+  const zipOnlyPlan = resolveTargetPlan(parseBuildInstallerArgs(['--plugin-zip-only', '--out-dir', outDir, '--version', '2.7.1']), 'linux');
+  assert.equal(zipOnlyPlan.buildPluginZip, true);
+  assert.equal(zipOnlyPlan.buildWindows, false);
+  assert.equal(zipOnlyPlan.buildMacos, false);
+  assert.equal(zipOnlyPlan.outputs.pluginZip, path.join(outDir, 'Claude-Studio-v2.7.1-plugin.zip'));
+
+  // --target win
+  const winPlan = resolveTargetPlan(parseBuildInstallerArgs(['--target', 'win', '--out-dir', outDir, '--version', '2.7.1']), 'win32');
+  assert.equal(winPlan.buildWindows, true);
+  assert.equal(winPlan.buildMacos, false);
+  assert.equal(winPlan.buildPluginZip, false);
+  assert.equal(winPlan.outputs.windows, path.join(outDir, 'Claude-Studio-v2.7.1-Windows-x64.exe'));
+
+  // --target macos with --arch & --app-only pass-through
+  const macParsed = parseBuildInstallerArgs(['--target=macos', '--arch', 'native', '--app-only', '--out-dir', outDir, '--version', '2.7.1']);
+  assert.equal(macParsed.arch, 'native');
+  assert.equal(macParsed.appOnly, true);
+  const macPlan = resolveTargetPlan(macParsed, 'darwin');
+  assert.equal(macPlan.buildWindows, false);
+  assert.equal(macPlan.buildMacos, true);
+  assert.equal(macPlan.buildPluginZip, false);
+  assert.equal(macPlan.outputs.macos, path.join(outDir, 'Claude Studio Installer.app'));
+
+  // --target all on darwin: builds plugin ZIP + macOS DMG, skips Windows
+  const allDarwin = resolveTargetPlan(parseBuildInstallerArgs(['--target', 'all', '--out-dir', outDir, '--version', '2.7.1']), 'darwin');
+  assert.equal(allDarwin.buildPluginZip, true);
+  assert.equal(allDarwin.buildMacos, true);
+  assert.equal(allDarwin.buildWindows, false);
+  assert.equal(allDarwin.outputs.pluginZip, path.join(outDir, 'Claude-Studio-v2.7.1-plugin.zip'));
+  assert.equal(allDarwin.outputs.macos, path.join(outDir, 'Claude-Studio-v2.7.1-macOS-Universal.dmg'));
+  assert.deepEqual(allDarwin.skipped.map((s) => s.target), ['win']);
+
+  // --target all on win32: builds plugin ZIP + Windows EXE, skips macOS
+  const allWin = resolveTargetPlan(parseBuildInstallerArgs(['--target', 'all', '--out-dir', outDir, '--version', '2.7.1']), 'win32');
+  assert.equal(allWin.buildPluginZip, true);
+  assert.equal(allWin.buildWindows, true);
+  assert.equal(allWin.buildMacos, false);
+  assert.equal(allWin.outputs.pluginZip, path.join(outDir, 'Claude-Studio-v2.7.1-plugin.zip'));
+  assert.equal(allWin.outputs.windows, path.join(outDir, 'Claude-Studio-v2.7.1-Windows-x64.exe'));
+  assert.deepEqual(allWin.skipped.map((s) => s.target), ['macos']);
+
+  // --target all on linux: builds plugin ZIP, skips both win and macos
+  const allLinux = resolveTargetPlan(parseBuildInstallerArgs(['--target', 'all', '--out-dir', outDir, '--version', '2.7.1']), 'linux');
+  assert.equal(allLinux.buildPluginZip, true);
+  assert.equal(allLinux.buildWindows, false);
+  assert.equal(allLinux.buildMacos, false);
+  assert.deepEqual(allLinux.skipped.map((s) => s.target), ['win', 'macos']);
+
+  // Invalid target throws
+  assert.throws(() => parseBuildInstallerArgs(['--target', 'solaris']), /Invalid --target/);
 });
 
 test(
