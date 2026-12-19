@@ -890,22 +890,46 @@
     if (!ed || !ed.isConnected || quotaRetryComposing || ed._agCsComposing) return false;
     if (!doesComposerMatchInsertedPrompt(ed, expectedPrompt)) return false;
     try {
-      focusAndCollapseSelectionToEnd(ed);
-      if (
-        typeof window !== 'undefined' &&
-        typeof window.getSelection === 'function' &&
-        typeof document.createRange === 'function'
-      ) {
-        try {
-          const sel = window.getSelection();
-          if (sel) {
-            const range = document.createRange();
-            range.selectNodeContents(ed);
-            sel.removeAllRanges();
-            sel.addRange(range);
+      const docUnfocused = typeof document.hasFocus === 'function' && !document.hasFocus();
+      const selectAllInEditor = () => {
+        if (
+          typeof window !== 'undefined' &&
+          typeof window.getSelection === 'function' &&
+          typeof document.createRange === 'function'
+        ) {
+          try {
+            const sel = window.getSelection();
+            if (sel) {
+              const range = document.createRange();
+              range.selectNodeContents(ed);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+          } catch {}
+        }
+      };
+      const tryBeforeInputDelete = () => {
+        if (typeof InputEvent === 'function' && typeof ed.dispatchEvent === 'function') {
+          const delEv = new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'deleteContentBackward',
+          });
+          const res = ed.dispatchEvent(delEv);
+          if (res === false || delEv.defaultPrevented) {
+            return true;
           }
-        } catch {}
+        }
+        return false;
+      };
+      if (docUnfocused) {
+        selectAllInEditor();
+        if (tryBeforeInputDelete()) {
+          return true;
+        }
       }
+      focusAndCollapseSelectionToEnd(ed);
+      selectAllInEditor();
       if (typeof document.execCommand === 'function') {
         try {
           document.execCommand('selectAll', false);
@@ -914,24 +938,16 @@
           return true;
         }
       }
-      if (typeof InputEvent === 'function' && typeof ed.dispatchEvent === 'function') {
-        const delEv = new InputEvent('beforeinput', {
-          bubbles: true,
-          cancelable: true,
-          inputType: 'deleteContentBackward',
-        });
-        const res = ed.dispatchEvent(delEv);
-        if (res === false || delEv.defaultPrevented) {
-          return true;
-        }
+      if (!docUnfocused && tryBeforeInputDelete()) {
+        return true;
       }
     } catch {}
     return false;
   }
 
-  function focusAndCollapseSelectionToEnd(ed) {
+  function focusAndCollapseSelectionToEnd(ed, { focus = true } = {}) {
     if (!ed) return;
-    if (typeof ed.focus === 'function') ed.focus();
+    if (focus && typeof ed.focus === 'function') ed.focus();
     try {
       if (typeof window !== 'undefined' && typeof window.getSelection === 'function' && typeof document.createRange === 'function') {
         const sel = window.getSelection();
@@ -968,8 +984,18 @@
   function insertPromptIntoLexicalEditor(ed, prompt, meta = null) {
     if (!ed || !ed.isConnected || !prompt) return false;
     try {
-      focusAndCollapseSelectionToEnd(ed);
       const docUnfocused = typeof document.hasFocus === 'function' && !document.hasFocus();
+      if (docUnfocused) {
+        // Avoid stealing OS window focus via ed.focus() when the host window is blurred:
+        // try Lexical's focus-free beforeinput insertion path first.
+        focusAndCollapseSelectionToEnd(ed, { focus: false });
+        if (meta) meta.beforeInputTried = true;
+        if (dispatchBeforeInputInsert(ed, prompt)) {
+          if (meta) meta.method = 'beforeinput';
+          return true;
+        }
+      }
+      focusAndCollapseSelectionToEnd(ed);
       if (typeof document.execCommand === 'function') {
         let sawBeforeInput = false;
         const onProbe = () => {
@@ -1000,10 +1026,12 @@
           }
         }
       }
-      if (meta) meta.beforeInputTried = true;
-      if (dispatchBeforeInputInsert(ed, prompt)) {
-        if (meta) meta.method = 'beforeinput';
-        return true;
+      if (!docUnfocused) {
+        if (meta) meta.beforeInputTried = true;
+        if (dispatchBeforeInputInsert(ed, prompt)) {
+          if (meta) meta.method = 'beforeinput';
+          return true;
+        }
       }
       // Preserve Lexical ownership contract: never directly mutate ed.textContent when __lexicalEditor exists.
       if (ed.__lexicalEditor) {
@@ -1393,7 +1421,8 @@
         // fall back once to InputEvent('beforeinput') without ever double-inserting when text is already present.
         if (!insertMeta.beforeInputTried) {
           insertMeta.beforeInputTried = true;
-          focusAndCollapseSelectionToEnd(ed);
+          const docUnfocused = typeof document.hasFocus === 'function' && !document.hasFocus();
+          focusAndCollapseSelectionToEnd(ed, { focus: !docUnfocused });
           if (dispatchBeforeInputInsert(ed, prompt)) {
             scheduleAsyncSubmit();
             return;

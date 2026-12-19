@@ -26,6 +26,7 @@
     let chatPollPinned = false;
     let inspectorPollTimer = null;
     let pendingWakeConfirm = false;
+    let statusRefreshPendingOnFocus = false;
     // A newly mounted dock may not own the keyboard (the host editor does).
     // Do not mistake that for a blurred window until an actual host blur event.
     let chatFrameFocused = window.parent !== window || document.hasFocus?.() !== false;
@@ -44,9 +45,16 @@
       if (msg.type === 'ag-cs:host-focus' && typeof msg.focused === 'boolean') {
         if (msg.focused === chatFrameFocused) return;
         chatFrameFocused = msg.focused;
-        if (chatFrameFocused && activeTab === 'settings') refreshRenameSettings();
-        if (chatFrameFocused) refreshChatData({ fresh: true });
-        else scheduleChatPoll({ rescheduleInspector: true });
+        if (chatFrameFocused) {
+          if (statusRefreshPendingOnFocus && isStudioFrameVisible()) {
+            statusRefreshPendingOnFocus = false;
+            void refreshStatus();
+          }
+          if (activeTab === 'settings') refreshRenameSettings();
+          refreshChatData({ fresh: true });
+        } else {
+          scheduleChatPoll({ rescheduleInspector: true });
+        }
         return;
       }
       if (msg.type === 'ag-cs:activity-hint') {
@@ -1045,9 +1053,13 @@
       return Number(window.innerWidth || 0) > 0 && Number(window.innerHeight || 0) > 0;
     }
     setInterval(() => {
-      if (isStudioFrameVisible()) {
-        void refreshStatus();
+      if (!isStudioFrameVisible()) return;
+      if (!chatFrameFocused) {
+        statusRefreshPendingOnFocus = true;
+        return;
       }
+      statusRefreshPendingOnFocus = false;
+      void refreshStatus();
     }, 8000);
     function isChatVisible() {
       return activeTab === 'chat' && isStudioFrameVisible();
@@ -1187,8 +1199,15 @@
       const visible = isStudioFrameVisible();
       if (visible === chatFrameVisible) return;
       chatFrameVisible = visible;
-      if (visible) refreshChatData({ fresh: true });
-      else scheduleChatPoll(); // Cancel the timers; visibility/resize will resume them.
+      if (visible) {
+        if (chatFrameFocused && statusRefreshPendingOnFocus) {
+          statusRefreshPendingOnFocus = false;
+          void refreshStatus();
+        }
+        refreshChatData({ fresh: true });
+      } else {
+        scheduleChatPoll(); // Cancel the timers; visibility/resize will resume them.
+      }
     }
     document.addEventListener('visibilitychange', onChatFrameVisibilityChange);
     // In an embedded sidecar iframe, clicking back into the Antigravity chat box
@@ -1220,6 +1239,10 @@
         return;
       }
       chatFrameFocused = true;
+      if (statusRefreshPendingOnFocus && isStudioFrameVisible()) {
+        statusRefreshPendingOnFocus = false;
+        void refreshStatus();
+      }
       refreshChatData({ fresh: true });
     });
     refreshChatData();

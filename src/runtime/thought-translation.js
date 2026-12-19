@@ -44,6 +44,7 @@
   const THOUGHT_AUTO_EXPAND_COOLDOWN_MS = 250;
   let thoughtAutoExpandTimer = null;
   let thoughtAutoExpandPostTimer = null;
+  let pendingThoughtAutoExpand = false;
   let thoughtAutoActive = false;
   let thoughtTranslateMounted = false;
   let thoughtAutoExpandMounted = false;
@@ -144,11 +145,25 @@
     });
   }
 
+  function canAutoExpandThoughtsInForeground() {
+    if (typeof document === 'undefined') return false;
+    if (document.visibilityState === 'hidden') return false;
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+    const activeTag = String(document.activeElement?.tagName || '').toUpperCase();
+    if (activeTag === 'IFRAME') return false;
+    return true;
+  }
+
   function syncThoughtAutoExpand(triggers) {
-    if (runtime.destroyed || !isThoughtAutoExpandEnabled()) return;
+    if (runtime.destroyed || !isThoughtAutoExpandEnabled()) {
+      pendingThoughtAutoExpand = false;
+      return;
+    }
     thoughtAutoExpandMounted = true;
     const list = triggers || document.querySelectorAll(THOUGHT_TR_TRIGGER_SEL);
     const now = Date.now();
+    const canClick = canAutoExpandThoughtsInForeground();
+    let deferredForFocus = false;
     let expandedThisPass = 0;
     let needRetryMs = 0;
     for (const triggerBtn of list) {
@@ -177,6 +192,11 @@
         thoughtExpandState.set(triggerBtn, st);
         continue;
       }
+      if (!canClick) {
+        deferredForFocus = true;
+        thoughtExpandState.set(triggerBtn, st);
+        continue;
+      }
       const sinceLast = now - st.lastAt;
       if (st.lastAt > 0 && sinceLast < THOUGHT_AUTO_EXPAND_COOLDOWN_MS) {
         const wait = THOUGHT_AUTO_EXPAND_COOLDOWN_MS - sinceLast + 30;
@@ -194,6 +214,11 @@
       if (clickThoughtTriggerProgrammatically(triggerBtn)) {
         expandedThisPass += 1;
       }
+    }
+    if (deferredForFocus) {
+      pendingThoughtAutoExpand = true;
+    } else if (canClick) {
+      pendingThoughtAutoExpand = false;
     }
     if (needRetryMs > 0 && !thoughtAutoExpandTimer && !runtime.destroyed) {
       thoughtAutoExpandTimer = setTimeout(() => {
@@ -217,8 +242,20 @@
     }
   }
 
+  function flushPendingThoughtAutoExpand() {
+    if (!pendingThoughtAutoExpand || runtime.destroyed || !isThoughtAutoExpandEnabled()) {
+      pendingThoughtAutoExpand = false;
+      return;
+    }
+    if (!canAutoExpandThoughtsInForeground()) return;
+    pendingThoughtAutoExpand = false;
+    syncThoughtAutoExpand();
+    if (isThoughtTranslateEnabled()) scheduleSync();
+  }
+
   function teardownThoughtAutoExpand() {
     thoughtAutoExpandMounted = false;
+    pendingThoughtAutoExpand = false;
     if (thoughtAutoExpandTimer) {
       clearTimeout(thoughtAutoExpandTimer);
       thoughtAutoExpandTimer = null;
@@ -1376,7 +1413,7 @@
 
   return {
     pendingThoughtTranslates, createThoughtCancelledError, isThoughtTranslateEnabled,
-    handleThoughtTriggerClick, teardownThoughtAutoExpand, hasActiveThoughtTranslateState,
+    handleThoughtTriggerClick, flushPendingThoughtAutoExpand, teardownThoughtAutoExpand, hasActiveThoughtTranslateState,
     syncThoughtTranslateButtons, teardownThoughtTranslate, getThoughtTranslateSummary,
     get thoughtAutoExpandMounted() { return thoughtAutoExpandMounted; },
   };

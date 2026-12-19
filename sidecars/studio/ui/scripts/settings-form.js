@@ -1668,7 +1668,15 @@
               || container.querySelector?.(`[data-row-key="${focusTarget.clusterParent}"] input, [data-row-key="${focusTarget.clusterParent}"] select`);
           }
         }
-        if (restoreEl && typeof restoreEl.focus === 'function') {
+        let canRestoreFocus = true;
+        try {
+          if (typeof chatFrameFocused === 'boolean' && !chatFrameFocused) canRestoreFocus = false;
+        } catch {}
+        if (canRestoreFocus && typeof document !== 'undefined') {
+          if (document.visibilityState === 'hidden') canRestoreFocus = false;
+          else if (typeof document.hasFocus === 'function' && !document.hasFocus()) canRestoreFocus = false;
+        }
+        if (canRestoreFocus && restoreEl && typeof restoreEl.focus === 'function') {
           try {
             restoreEl.focus({ preventScroll: true });
           } catch {

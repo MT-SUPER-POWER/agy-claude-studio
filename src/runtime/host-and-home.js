@@ -2560,7 +2560,13 @@
     }
     head.appendChild(ranges);
     panel.appendChild(head);
-    if (syncWasFocused) syncButton?.focus({ preventScroll: true });
+    if (
+      syncWasFocused &&
+      document.visibilityState !== 'hidden' &&
+      (typeof document.hasFocus !== 'function' || document.hasFocus())
+    ) {
+      syncButton?.focus({ preventScroll: true });
+    }
 
     if (activeTab === 'overview') {
       // 3x2 KPI grid
