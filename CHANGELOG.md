@@ -2,6 +2,32 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.7.1-beta.0] - 2026-12-19
+
+> [中文](#v271-beta0-更新亮点) · [English](#whats-new-in-v271-beta0)
+
+### v2.7.1-beta.0 更新亮点
+
+- **同步上游 `v2.7.0` / `v2.7.1` 及 `dev` 增量更新**。保持本地 macOS 原生安装包（`.dmg`）、Homebrew 双轨分流与多端口 CDP 隔离等定制能力的同时，对齐上游最新基线。
+- **多窗格 `workingDots` 加固同步（上游 PR #52）**。同步上游在合并 PR #52 时补充的 ID 隔离、去重、共享子读取防死锁、延迟回退/取消逻辑、通用窗格显现监听及卸载清理加固。
+- **Antigravity `v2.42.0` 适配与官方界面翻译自动退让**。检测到宿主启用非英文官方 UI 时自动退让宿主界面翻译，避免冲突，同时保留 Studio 面板与按需 AI 翻译；更新四语言离线词库并切换更新日志抓取至官方 Markdown 源。
+- **Gemini 元素周期表适配（上游 Issue #53）**。支持无主版本号的 Gemini 命名，新增 Helium 与 Titanium 元素卡片，为已退役的 Argon 增加退役样式，对齐 Carbon/Neon 描述与 `modelId` 匹配并同步 AI Studio 元数据抓取。
+- **手机推送耗时与重复通知修复**。长对话改用有界倒序扫描定位本轮用户输入，隔离闲置数小时后的异步唤醒，加固多进程去重，并将超过 1 小时的任务耗时格式化为 `XhYm`。
+
+---
+
+### What's New in v2.7.1-beta.0
+
+- **Upstream `v2.7.0` / `v2.7.1` and `dev` baseline sync.** Syncs the latest upstream changes while preserving local macOS native installer (`.dmg`), Homebrew dual-channel cask automation, and multi-port CDP isolation customizations.
+- **Multi-pane `workingDots` hardening (Upstream PR #52).** Integrates upstream hardening for scope-local ID isolation, deduplication, shared child-read deadlock prevention, lazy fallback/cancellation, generic pane unhide observation, and teardown cleanup.
+- **Antigravity `v2.42.0` support and automatic official i18n yield.** Automatically yields host UI translation when Antigravity runs a non-English official UI while keeping Studio panels and on-demand translation intact, updates all four offline locale packs, and switches changelog fetching to the official Markdown source.
+- **Gemini Periodic Table updates (Upstream Issue #53).** Adds support for unversioned Gemini element names, adds Helium and Titanium tiles, applies retired styling for deprecated Argon, aligns Carbon/Neon descriptions and `modelId` matching, and updates AI Studio metadata sync.
+- **Push notification duration drift and deduplication fixes.** Uses bounded backward transcript scanning to locate current-turn input in long conversations, tracks idle boundaries across delayed async wakes, hardens cross-process deduplication, and formats >=1h durations as `XhYm`.
+
+[完整变更 / Full changelog](https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.6.0-beta.6...v2.7.1-beta.0)
+
+---
+
 ## [v2.7.1 (Upstream)] - 2026-12-19
 
 > [中文](#v271-更新亮点) · [English](#whats-new-in-v271)
