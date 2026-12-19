@@ -19,10 +19,10 @@ import { collectPluginPayloadFiles } from './build-installer.mjs';
 const __filename = fileURLToPath(import.meta.url);
 
 const SWIFT_SOURCES = [
-  'installer/macos/CdpClient.swift',
-  'installer/macos/InstallerCore.swift',
-  'installer/macos/InstallerUI.swift',
-  'installer/macos/main.swift',
+  'installer/macos/common/CdpClient.swift',
+  'installer/macos/setup/InstallerCore.swift',
+  'installer/macos/setup/InstallerUI.swift',
+  'installer/macos/setup/main.swift',
 ];
 
 function escapeXml(text) {

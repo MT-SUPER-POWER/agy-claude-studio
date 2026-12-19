@@ -14,7 +14,7 @@ const cdp = require(path.join(root, 'src', 'cdp.js'));
 const i18nCore = require(path.join(root, 'src', 'i18n-core.js'));
 const css = cdp.readCss();
 const runtime = cdp.readRuntimeBundle();
-const csClient = fs.readFileSync(path.join(root, 'installer', 'common', 'CdpClient.cs'), 'utf8');
+const csClient = fs.readFileSync(path.join(root, 'installer', 'windows', 'common', 'CdpClient.cs'), 'utf8');
 
 function makeThrowingDocument() {
   return new Proxy(

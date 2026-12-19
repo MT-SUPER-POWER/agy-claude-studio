@@ -283,7 +283,7 @@ test('closeBrowserViaCdp sends Browser.close over a loopback websocket only', as
 
 // ── P2-2 · Installer AV hygiene + High-DPI (static source guards) ───────────
 test('installer self-delete avoids PowerShell -EncodedCommand and form scales by DPI', () => {
-  const src = fs.readFileSync(path.join(root, 'installer', 'setup', 'Program.cs'), 'utf8');
+  const src = fs.readFileSync(path.join(root, 'installer', 'windows', 'setup', 'Program.cs'), 'utf8');
   assert.equal(/EncodedCommand/.test(src), false);
   assert.match(src, /new ProcessStartInfo\("cmd\.exe"/);
   assert.match(src, /SuspendLayout\(\);\s*AutoScaleDimensions = new SizeF\(96F, 96F\);\s*AutoScaleMode = AutoScaleMode\.Dpi;/);
@@ -357,7 +357,7 @@ test('sidecar and MCP host JSON file reads are BOM-safe', () => {
 
 // ── Dual-Review Regressions (Astra P1-1/P1-2/P1-3/P2-1 & Neon P1-6/P2-3/P2-4) ─
 test('C# CdpClient excludes wcvBrowser/agy-browser and sends CDP Browser.close before CloseMainWindow', () => {
-  const cs = fs.readFileSync(path.join(root, 'installer', 'common', 'CdpClient.cs'), 'utf8');
+  const cs = fs.readFileSync(path.join(root, 'installer', 'windows', 'common', 'CdpClient.cs'), 'utf8');
   assert.match(cs, /raw\.IndexOf\("wcvBrowser",\s*StringComparison\.OrdinalIgnoreCase\)\s*>=\s*0/);
   assert.match(cs, /raw\.StartsWith\("agy-browser:",\s*StringComparison\.OrdinalIgnoreCase\)/);
   assert.match(cs, /raw\.StartsWith\("blob:",\s*StringComparison\.OrdinalIgnoreCase\)/);
@@ -374,7 +374,7 @@ test('C# CdpClient excludes wcvBrowser/agy-browser and sends CDP Browser.close b
 });
 
 test('Program.cs self-delete uses /d /v:off, disabledelayedexpansion, rejects CR/LF, and handles % paths', () => {
-  const cs = fs.readFileSync(path.join(root, 'installer', 'setup', 'Program.cs'), 'utf8');
+  const cs = fs.readFileSync(path.join(root, 'installer', 'windows', 'setup', 'Program.cs'), 'utf8');
   assert.match(cs, /setlocal disabledelayedexpansion/);
   assert.match(cs, /"\/d \/v:off \/s \/c /);
   assert.match(cs, /Replace\("%",\s*"%%"\)/);

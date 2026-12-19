@@ -106,13 +106,13 @@ flowchart TD
 - **独立快照差量与 UTF-8 预算**：`buildRendererConfigDelta()` 生成带 `_d: 1` 与 `codeHash` 的自包含差量，仅携带与基线不同的渲染键（`compactCustomText` 仅在 `compactPreset === 'custom'` 且非空时发送），并保留 C3 显式清空字段（`i18nOptOutSelectors`、`periodicOverride`、`i18nPackOverride`、`i18nPackHash`）；仅当有效钉选列表为空时发送 `pinnedPluginIcons: {}`（精简档亦不剥离）。`buildConfigScriptExpression()` 对详细档与精简档统一按 `< 3072` UTF-8 字节校验，超限返回 `''` 触发完整重注入并清理旧 `__agCsOverrideConfig`，绝不截断用户数据。
 - **字段所有权与三层清理**：`src/ui-runtime.js` 的 `decodeRendererDelta()` 同时服务 bootstrap 首挂载、主窗口 `refreshDelta()` 与 `src/sidecar-core.js` 的 Swarm Sidecar 刷新（普通 `refreshConfig()` 保留向后兼容，但遇到含 `_d` 的对象时强制转交 `refreshDelta()`）。解码按默认基线重建全量配置、保留可信 `binding` 与 `codeHash`、`i18nPackOverride` 为空时强制清零 `i18nPackHash`，且绝不泄漏 `_d`、未知键或凭据。`loadSettings()` 与无参 `refreshConfig()` 从文件对比和本地设置中双向过滤 `NON_LOCAL_SETTINGS`（`_d`、`binding`、`codeHash`、`pollIntervalMs`、`pinnedPluginIcons` 及 C3 覆盖字段）。`src/runtime/dock.js` 通过 `reconcileToolbarPluginIcons()` 同步清理配置层、内存 `Map` 与 `localStorage` 三层图标缓存；主窗口全关闭休眠态同样在钉选为空时清除持久缓存，Sidecar 不触碰主窗口缓存。
 - **新文档注册启动顺序**：`src/inject.js` 的 `writePageScripts()` 为所有注册到 `Page.addScriptToEvaluateOnNewDocument` 的 bootstrap（含超限回退期）统一注入词法标志 `__agCsWaitForConfig`，在 DOM 已就绪的新文档上将首次 `mount()` 延迟到下一任务（登记到 `__agCsPendingReady`，可被重注入与 `REMOVE_EXPRESSION` 取消），待紧随执行的配置脚本写入 `__agCsOverrideConfig` 后再读取最新配置；当前页面主动 `evaluate(expr)` 仍同步执行并返回 `{ status: 'ok', ... }`。配置脚本执行异常时清除旧 `__agCsOverrideConfig` 并以最新完整配置回退（或明确报错，不返回假 `ok`）；一次性注入 `injectOnce` 同样在执行前清除遗留 override。
-- **跨代与 C# 安装器边界**：Windows C# 注入器（`installer/common/CdpClient.cs`）第一阶段维持完整普通配置 `refreshConfig()` 协议；因 Node 端在 `readRuntimeBundle()` 注入默认基线，两者 bundle hash 有意分离，跨代或交接时安全回退到完整重注入。
+- **跨代与 C# 安装器边界**：Windows C# 注入器（`installer/windows/common/CdpClient.cs`）第一阶段维持完整普通配置 `refreshConfig()` 协议；因 Node 端在 `readRuntimeBundle()` 注入默认基线，两者 bundle hash 有意分离，跨代或交接时安全回退到完整重注入。
 
 ### 离线图形安装器（Windows & macOS）与发布版本
 
 发布标签校验三处版本声明：`package.json`、`plugin.json` 和 `src/cdp.js` 的 `PLUGIN_VERSION`。构建时，`scripts/build-installer.mjs`（Windows）与 `scripts/build-macos-installer.mjs`（社区维护的 macOS Universal `.dmg`）复用 `scripts/build-common.mjs`，把选定版本写入 ZIP 根目录的 `manifest.json`，以资源名 `AGY_PAYLOAD.zip` 嵌入安装器；与通用插件 ZIP 不同，该资源内没有插件目录前缀。
 
-Windows 外壳（`installer/setup/Program.cs`、`installer/common/CdpClient.cs`）与 macOS 原生 Swift + AppKit 外壳（`installer/macos/CdpClient.swift`、`installer/macos/InstallerCore.swift`、`installer/macos/InstallerUI.swift`、`installer/macos/main.swift`）均在解包前动态读取内嵌 `manifest.json` 版本，源码本身不写死版本号；安装器仅部署插件、清理旧版守护/LaunchAgent 并创建携带 `--remote-debugging-port=0` 的启动入口，运行时守护由 `plugin/mcp-host.js` 托管。
+Windows 外壳（`installer/windows/setup/Program.cs`、`installer/windows/common/CdpClient.cs`）与 macOS 原生 Swift + AppKit 外壳（`installer/macos/common/CdpClient.swift`、`installer/macos/setup/InstallerCore.swift`、`installer/macos/setup/InstallerUI.swift`、`installer/macos/setup/main.swift`）均在解包前动态读取内嵌 `manifest.json` 版本，源码本身不写死版本号；安装器仅部署插件、清理旧版守护/LaunchAgent 并创建携带 `--remote-debugging-port=0` 的启动入口，运行时守护由 `plugin/mcp-host.js` 托管。
 
 ### 零构建拼接清单（权威加载顺序）
 

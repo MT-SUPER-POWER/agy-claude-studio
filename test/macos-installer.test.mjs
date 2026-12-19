@@ -181,9 +181,9 @@ test('macOS Swift installer sources, UI Dark Mode contract, and standalone workf
     const abs = path.join(ROOT_DIR, rel);
     assert.ok(fs.existsSync(abs), `Missing ${rel}`);
   }
-  const coreSrc = fs.readFileSync(path.join(ROOT_DIR, 'installer/macos/InstallerCore.swift'), 'utf8');
-  const uiSrc = fs.readFileSync(path.join(ROOT_DIR, 'installer/macos/InstallerUI.swift'), 'utf8');
-  const mainSrc = fs.readFileSync(path.join(ROOT_DIR, 'installer/macos/main.swift'), 'utf8');
+  const coreSrc = fs.readFileSync(path.join(ROOT_DIR, 'installer/macos/setup/InstallerCore.swift'), 'utf8');
+  const uiSrc = fs.readFileSync(path.join(ROOT_DIR, 'installer/macos/setup/InstallerUI.swift'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(ROOT_DIR, 'installer/macos/setup/main.swift'), 'utf8');
   const workflowSrc = fs.readFileSync(path.join(ROOT_DIR, '.github/workflows/macos-installer.yml'), 'utf8');
 
   // Core safety & opt-in Dock default
