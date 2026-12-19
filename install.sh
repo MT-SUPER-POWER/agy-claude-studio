@@ -15,7 +15,7 @@ PLUGIN_DATA_DIR="${AGY_CLAUDE_STUDIO_DATA_DIR:-$HOME/.gemini/antigravity/plugin_
 LEGACY_DATA_DIR="${AGY_CLAUDE_STUDIO_LEGACY_DATA_DIR:-$HOME/.gemini/antigravity/plugin_data/$LEGACY_PLUGIN_ID}"
 HOST_CONFIG_PATH="${AGY_CLAUDE_STUDIO_ANTIGRAVITY_CONFIG:-$HOME/.gemini/config/config.json}"
 LAUNCH_AGENTS_DIR="${AGY_CLAUDE_STUDIO_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
-LAUNCHER_DIR="${AGY_CLAUDE_STUDIO_LAUNCHER_DIR:-$HOME/Applications}"
+LAUNCHER_DIR_OVERRIDE="${AGY_CLAUDE_STUDIO_LAUNCHER_DIR:-}"
 LAUNCHER_APP_NAME="Antigravity (Claude Studio).app"
 LAUNCHER_BUNDLE_ID="dev.agy.claude-studio.launcher"
 
@@ -53,7 +53,7 @@ Options:
   --zip <path>              Install offline from a local Claude-Studio-v*-plugin.zip archive
   --dir <path>              Override target plugin directory (default: ~/.gemini/config/plugins/agy-claude-studio)
   --antigravity-app <path>  Override Antigravity.app path for the macOS CDP launcher
-  --no-launcher             Skip creating ~/Applications/Antigravity (Claude Studio).app on macOS
+  --no-launcher             Skip creating /Applications/Antigravity (Claude Studio).app (or ~/Applications fallback) on macOS
   --status                  Show current installation status without modifying files
   --uninstall               Disable plugin and remove installed plugin files (preserves personal data by default)
   --purge-data              With --uninstall, also delete ~/.gemini/antigravity/plugin_data/agy-claude-studio
@@ -127,12 +127,30 @@ strip_trailing_slashes() {
   printf '%s' "$p"
 }
 
-LAUNCHER_DIR="$(strip_trailing_slashes "$LAUNCHER_DIR")"
-if [ "$LAUNCHER_DIR" = "/" ]; then
-  LAUNCHER_APP_PATH="/$LAUNCHER_APP_NAME"
-else
-  LAUNCHER_APP_PATH="$LAUNCHER_DIR/$LAUNCHER_APP_NAME"
-fi
+resolve_default_launcher_dir() {
+  if [ -n "$LAUNCHER_DIR_OVERRIDE" ]; then
+    printf '%s' "$LAUNCHER_DIR_OVERRIDE"
+    return 0
+  fi
+  if [ "$(uname -s)" = "Darwin" ] && [ -d "/Applications" ] && [ ! -L "/Applications" ] && [ -w "/Applications" ]; then
+    printf '%s' "/Applications"
+    return 0
+  fi
+  printf '%s' "$HOME/Applications"
+}
+
+launcher_app_path_for_dir() {
+  local dir
+  dir="$(strip_trailing_slashes "$1")"
+  if [ "$dir" = "/" ]; then
+    printf '/%s' "$LAUNCHER_APP_NAME"
+  else
+    printf '%s/%s' "$dir" "$LAUNCHER_APP_NAME"
+  fi
+}
+
+LAUNCHER_DIR="$(strip_trailing_slashes "$(resolve_default_launcher_dir)")"
+LAUNCHER_APP_PATH="$(launcher_app_path_for_dir "$LAUNCHER_DIR")"
 
 xml_escape() {
   printf '%s\n' "$1" | sed \
@@ -176,20 +194,22 @@ detect_antigravity_app() {
 
 validate_launcher_paths_no_symlink() {
   local action="$1"
-  if [ -L "$LAUNCHER_DIR" ]; then
-    warn "Refusing to $action macOS launcher: parent directory is a symlink ($LAUNCHER_DIR)."
+  local dir="${2:-$LAUNCHER_DIR}"
+  local app_path="${3:-$LAUNCHER_APP_PATH}"
+  if [ -L "$dir" ]; then
+    warn "Refusing to $action macOS launcher: parent directory is a symlink ($dir)."
     return 1
   fi
-  if [ -e "$LAUNCHER_DIR" ] && [ ! -d "$LAUNCHER_DIR" ]; then
-    warn "Refusing to $action macOS launcher: parent path is not a directory ($LAUNCHER_DIR)."
+  if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+    warn "Refusing to $action macOS launcher: parent path is not a directory ($dir)."
     return 1
   fi
-  if [ -L "$LAUNCHER_APP_PATH" ]; then
-    warn "Refusing to $action macOS launcher: target path is a symlink ($LAUNCHER_APP_PATH)."
+  if [ -L "$app_path" ]; then
+    warn "Refusing to $action macOS launcher: target path is a symlink ($app_path)."
     return 1
   fi
-  if [ -e "$LAUNCHER_APP_PATH" ] && [ ! -d "$LAUNCHER_APP_PATH" ]; then
-    warn "Refusing to $action macOS launcher: target path is not a directory ($LAUNCHER_APP_PATH)."
+  if [ -e "$app_path" ] && [ ! -d "$app_path" ]; then
+    warn "Refusing to $action macOS launcher: target path is not a directory ($app_path)."
     return 1
   fi
   return 0
@@ -451,20 +471,35 @@ EOF
   info "Created macOS CDP launcher: $LAUNCHER_APP_PATH -> $antigravity_app"
 }
 
+remove_macos_launcher_at() {
+  local dir="$1"
+  local app_path="$2"
+  if ! validate_launcher_paths_no_symlink "remove" "$dir" "$app_path"; then
+    return 0
+  fi
+  if [ ! -e "$app_path" ]; then
+    return 0
+  fi
+  if ! is_our_launcher_bundle "$app_path"; then
+    warn "Refusing to remove $app_path (does not appear to be a Claude Studio launcher)."
+    return 0
+  fi
+  rm -rf "$app_path"
+  info "Removed macOS launcher: $app_path"
+}
+
 remove_macos_launcher() {
   [ "$(uname -s)" = "Darwin" ] || return 0
-  if ! validate_launcher_paths_no_symlink "remove"; then
+  if [ -n "$LAUNCHER_DIR_OVERRIDE" ]; then
+    remove_macos_launcher_at "$LAUNCHER_DIR" "$LAUNCHER_APP_PATH"
     return 0
   fi
-  if [ ! -e "$LAUNCHER_APP_PATH" ]; then
-    return 0
-  fi
-  if ! is_our_launcher_bundle "$LAUNCHER_APP_PATH"; then
-    warn "Refusing to remove $LAUNCHER_APP_PATH (does not appear to be a Claude Studio launcher)."
-    return 0
-  fi
-  rm -rf "$LAUNCHER_APP_PATH"
-  info "Removed macOS launcher: $LAUNCHER_APP_PATH"
+  local dir app_path
+  for dir in "/Applications" "$HOME/Applications"; do
+    dir="$(strip_trailing_slashes "$dir")"
+    app_path="$(launcher_app_path_for_dir "$dir")"
+    remove_macos_launcher_at "$dir" "$app_path"
+  done
 }
 
 normalize_version() {
@@ -800,16 +835,30 @@ cmd_status() {
     info "Personal data: $PLUGIN_DATA_DIR (not created yet)"
   fi
   if [ "$(uname -s)" = "Darwin" ]; then
-    if [ -L "$LAUNCHER_DIR" ] || [ -L "$LAUNCHER_APP_PATH" ]; then
-      info "Launcher app : $LAUNCHER_APP_PATH (symlink - ignored)"
-    elif [ -d "$LAUNCHER_APP_PATH" ] && is_our_launcher_bundle "$LAUNCHER_APP_PATH" && [ -x "$LAUNCHER_APP_PATH/Contents/MacOS/launch" ]; then
-      info "Launcher app : $LAUNCHER_APP_PATH (present)"
-    elif [ -d "$LAUNCHER_APP_PATH" ] && ! is_our_launcher_bundle "$LAUNCHER_APP_PATH"; then
-      info "Launcher app : $LAUNCHER_APP_PATH (other app - ignored)"
-    elif [ -d "$LAUNCHER_APP_PATH" ]; then
-      info "Launcher app : $LAUNCHER_APP_PATH (partial)"
+    local status_dir="$LAUNCHER_DIR"
+    local status_app="$LAUNCHER_APP_PATH"
+    if [ -z "$LAUNCHER_DIR_OVERRIDE" ] && [ ! -e "$status_app" ] && [ ! -L "$status_app" ]; then
+      local alt_dir="/Applications"
+      if [ "$status_dir" = "/Applications" ]; then
+        alt_dir="$HOME/Applications"
+      fi
+      local alt_app
+      alt_app="$(launcher_app_path_for_dir "$alt_dir")"
+      if [ -e "$alt_app" ] || [ -L "$alt_app" ]; then
+        status_dir="$alt_dir"
+        status_app="$alt_app"
+      fi
+    fi
+    if [ -L "$status_dir" ] || [ -L "$status_app" ]; then
+      info "Launcher app : $status_app (symlink - ignored)"
+    elif [ -d "$status_app" ] && is_our_launcher_bundle "$status_app" && [ -x "$status_app/Contents/MacOS/launch" ]; then
+      info "Launcher app : $status_app (present)"
+    elif [ -d "$status_app" ] && ! is_our_launcher_bundle "$status_app"; then
+      info "Launcher app : $status_app (other app - ignored)"
+    elif [ -d "$status_app" ]; then
+      info "Launcher app : $status_app (partial)"
     else
-      info "Launcher app : $LAUNCHER_APP_PATH (not installed)"
+      info "Launcher app : $status_app (not installed)"
     fi
   fi
   local legacy_found=0
@@ -975,7 +1024,7 @@ EOF
     else
       cat <<'EOF'
        open -a "Antigravity" --args --remote-debugging-port=0
-       (or re-run install.sh with Antigravity.app installed to create ~/Applications/Antigravity (Claude Studio).app)
+       (or re-run install.sh with Antigravity.app installed to create /Applications/Antigravity (Claude Studio).app (or ~/Applications))
 EOF
     fi
   else
