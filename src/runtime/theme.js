@@ -229,7 +229,7 @@
     const getPlannerSym = (p) => {
       if (!p || typeof periodicCore?.matchGemini4Element !== 'function') return '';
       const parsed = periodicCore.parseOptionEffort(p.label || p.modelId || '');
-      const el = periodicCore.matchGemini4Element(parsed.base || p.label || '');
+      const el = periodicCore.matchGemini4Element(parsed.base || p.label || '', p.modelId || '');
       return el ? el.symbol : '';
     };
 

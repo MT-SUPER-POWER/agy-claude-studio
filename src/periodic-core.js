@@ -108,6 +108,18 @@
       pricing: 'All context lengths • Input: $1.50 / Output: $7.50',
       released: 'Released Nov 12, 2026',
     },
+    He: {
+      title: 'Gemini Helium',
+      slug: 'gemini-helium',
+      theme: 'rose',
+      isHero: true,
+      isNew: true,
+      paid: false,
+      desc: 'Best-in-class intelligence with speed and efficiency for high-volume workloads, parallel subagents, and complex everyday tasks.',
+      context: '1M input · 64K output',
+      pricing: 'All context lengths • Input: $1.50 / Output: $7.50',
+      released: 'Released Dec 18, 2026',
+    },
     C: {
       title: 'Gemini 4 Carbon',
       slug: 'gemini-4-carbon',
@@ -123,10 +135,10 @@
     Ne: {
       title: 'Gemini 4 Neon',
       slug: 'gemini-4-neon',
-      theme: 'neon',
-      isHero: true,
-      isNew: true,
-      paid: false,
+      theme: 'neon-subtle',
+      isHero: false,
+      isNew: false,
+      paid: true,
       desc: 'Frontier-level intelligence with fast end-to-end task completion across complex software engineering, knowledge work, and science workflows.',
       context: '1M input · 64K output',
       pricing: 'All context lengths • Input: $3.00 / Output: $15.00',
@@ -139,10 +151,26 @@
       isHero: false,
       isNew: false,
       paid: false,
+      deprecated: true,
+      retiredAt: 'Dec 15, 2026',
       desc: 'A highly capable model, built to solve complex problems with depth and precision across real-world software engineering and knowledge work.',
       context: '1M input · 32K output',
       pricing: 'All context lengths • Input: $4.00 / Output: $20.00',
       released: 'Released Oct 13, 2026',
+    },
+    Ti: {
+      title: 'Gemini Titanium',
+      slug: '',
+      theme: 'titanium',
+      isHero: false,
+      isNew: false,
+      paid: false,
+      accessNote: 'Only available for cyber defenders',
+      externalUrl: 'https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-titanium-frontier-cyber-defense/',
+      desc: 'A frontier cybersecurity model built for vulnerability discovery, patching, and red teaming.',
+      context: '',
+      pricing: '',
+      released: 'Released Dec 16, 2026',
     },
   });
 
@@ -161,17 +189,39 @@
     dynamicSpecs = Object.keys(clean).length ? clean : null;
   }
 
-  function getEffectiveSpecs() {
-    if (!dynamicSpecs) return GEMINI4_SPECS;
-    return { ...GEMINI4_SPECS, ...dynamicSpecs };
-  }
-
   function getSpec(symbol) {
     if (!symbol) return null;
+    const base = GEMINI4_SPECS[symbol] || null;
     if (dynamicSpecs && Object.prototype.hasOwnProperty.call(dynamicSpecs, symbol)) {
-      return dynamicSpecs[symbol];
+      const dyn = dynamicSpecs[symbol];
+      if (!base) return dyn;
+      const stalePreHeliumNeon =
+        symbol === 'Ne' &&
+        !Object.prototype.hasOwnProperty.call(dynamicSpecs, 'He') &&
+        base.theme === 'neon-subtle' &&
+        !base.isHero &&
+        dyn.theme === 'neon' &&
+        dyn.isHero;
+      return {
+        ...base,
+        ...dyn,
+        ...(stalePreHeliumNeon ? { theme: base.theme, isHero: false, isNew: false, paid: base.paid } : {}),
+        ...(base.deprecated && dyn.deprecated === undefined ? { deprecated: true } : {}),
+        ...(base.retiredAt && !dyn.retiredAt ? { retiredAt: base.retiredAt } : {}),
+        ...(base.accessNote && !dyn.accessNote ? { accessNote: base.accessNote } : {}),
+        ...(base.externalUrl && !dyn.externalUrl ? { externalUrl: base.externalUrl } : {}),
+      };
     }
-    return GEMINI4_SPECS[symbol] || null;
+    return base;
+  }
+
+  function getEffectiveSpecs() {
+    if (!dynamicSpecs) return GEMINI4_SPECS;
+    const merged = {};
+    for (const sym of new Set([...Object.keys(GEMINI4_SPECS), ...Object.keys(dynamicSpecs)])) {
+      merged[sym] = getSpec(sym);
+    }
+    return merged;
   }
 
   const EFFORT_DISPLAY_MAP = {
@@ -221,11 +271,22 @@
     };
   }
 
-  function matchGemini4Element(baseName) {
+  function matchGemini4Element(baseName, modelId) {
     const raw = String(baseName || '').trim();
-    const m = raw.match(/^gemini\s+4\s+([a-z]+)\b/i);
-    if (!m) return null;
-    return ELEMENT_BY_NAME.get(m[1].toLowerCase()) || null;
+    const m = raw.match(/^gemini(?:\s+4)?\s+([a-z]+)\b/i);
+    if (m) {
+      const byLabel = ELEMENT_BY_NAME.get(m[1].toLowerCase());
+      if (byLabel) return byLabel;
+    }
+    const rawId = String(modelId || '').trim().toLowerCase();
+    if (rawId) {
+      const idMatch = rawId.match(/^gemini-(?:4-)?([a-z]+)(?:-|$)/);
+      if (idMatch) {
+        const byId = ELEMENT_BY_NAME.get(idMatch[1]);
+        if (byId) return byId;
+      }
+    }
+    return null;
   }
 
   function isUpgradeGroupMeta(groupMeta) {
@@ -410,7 +471,7 @@
     let activeSymbol = activeOrch ? activeOrch.elementSymbol : '';
     if (!activeSymbol && selectedModel) {
       const parsedSel = parseOptionEffort(selectedModel.label || selectedModel.modelId || '');
-      const el = matchGemini4Element(parsedSel.base || selectedModel.label || '');
+      const el = matchGemini4Element(parsedSel.base || selectedModel.label || '', selectedModel.modelId || '');
       if (el) activeSymbol = el.symbol;
     }
 
@@ -493,10 +554,10 @@
       }
     }
 
-    const el = matchGemini4Element(targetBase || targetOption.label || '');
+    const el = matchGemini4Element(targetBase || targetOption.label || '', targetOption.modelId || '');
     if (el) {
       const elMatches = planners.filter((p) => {
-        const pe = matchGemini4Element(parseOptionEffort(p.label || '').base || p.label || '');
+        const pe = matchGemini4Element(parseOptionEffort(p.label || '').base || p.label || '', p.modelId || '');
         return pe && pe.symbol === el.symbol;
       });
       if (elMatches.length) {
@@ -584,7 +645,7 @@
 
     const recordNonSelectable = (opt, baseName) => {
       const planLocked = isPlanLockedOption(opt);
-      const disabledEl = matchGemini4Element(baseName);
+      const disabledEl = matchGemini4Element(baseName, opt.modelId || '');
       if (disabledEl && !disabledBySymbol[disabledEl.symbol]) {
         disabledBySymbol[disabledEl.symbol] = {
           baseName,
@@ -614,7 +675,7 @@
       const key = baseName.toLowerCase();
       let fam = familyMap.get(key);
       if (!fam) {
-        const elementEl = matchGemini4Element(baseName);
+        const elementEl = matchGemini4Element(baseName, opt.modelId || '');
         const elementSymbol = elementEl ? elementEl.symbol : '';
         const spec = elementSymbol ? getSpec(elementSymbol) : null;
         fam = {
@@ -681,7 +742,7 @@
       if (midLower) lockedModelIds.add(midLower);
       let fam = lockedFamilyMap.get(key);
       if (!fam) {
-        const elementEl = matchGemini4Element(baseName);
+        const elementEl = matchGemini4Element(baseName, opt.modelId || '');
         const elementSymbol = elementEl ? elementEl.symbol : '';
         const spec = elementSymbol ? getSpec(elementSymbol) : null;
         fam = {
@@ -746,8 +807,9 @@
       const isAvailableInHost = Boolean(fam);
       const isDisabledInHost = Boolean(disabledInfo);
       const isLaunched = Boolean(fam || disabledInfo || spec);
+      const isRetired = Boolean(spec?.deprecated && !fam && !disabledInfo);
       const isPreviewOnly = Boolean((spec || disabledInfo) && !fam);
-      const isSubscriptionLocked = Boolean((spec || disabledInfo) && !fam && (disabledInfo || spec?.paid));
+      const isSubscriptionLocked = Boolean((spec || disabledInfo) && !fam && !isRetired && (disabledInfo || spec?.paid));
       const theme = spec ? spec.theme : isLaunched ? 'hydrogen' : '';
       return {
         ...el,
@@ -758,6 +820,7 @@
         isOrchestratorSelected,
         theme,
         isLaunched,
+        isRetired,
         isAvailableInHost,
         isDisabledInHost,
         isPreviewOnly,

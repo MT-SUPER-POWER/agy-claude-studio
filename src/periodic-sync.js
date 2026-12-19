@@ -219,6 +219,8 @@ function parseColorV3Tokens(cssText) {
     '--color-v3-surface': 'light-dark(#fff,#191919)',
     '--color-v3-surface-container': 'light-dark(#fff,#1f1f1f)',
     '--color-v3-surface-container-high': 'light-dark(#fcfcfc,#252525)',
+    '--color-v3-button-container-high': 'light-dark(#eaeaeb,#424242)',
+    '--color-v3-button-container-highest': 'light-dark(#caccce,#555)',
     '--color-v3-text': 'light-dark(#1b1b1e,#d4d4d4)',
     '--color-v3-text-var': 'light-dark(#565b61,#8c8c8c)',
     '--color-v3-text-on-button-reverse': 'light-dark(#fff,#fff)',
@@ -274,34 +276,45 @@ function parsePeriodicChunk(ptJs, v3Tokens = parseColorV3Tokens('')) {
   const launched = [];
   const seenNum = new Set();
 
-  // Resilient structural match for AI Studio's launched elements Map entries:
-  // [1,{SGa:"hydrogen",SUa:["models/gemini-4-hydrogen"],fallbackDisplayName:"Gemini 4 Hydrogen"}]
-  // Matches regardless of Closure variable renaming (SGa/SUa/pBa).
-  const entryRe =
-    /\[\s*(\d{1,3})\s*,\s*\{([^{}]{10,360}?models\/gemini-4-[a-z0-9-]+[^{}]{0,260}?)\}\s*\]/g;
-  let m;
-  while ((m = entryRe.exec(src)) !== null) {
-    const atomicNum = Number(m[1]);
-    const body = m[2];
+  const recordElementEntry = (atomicNum, body) => {
     if (!Number.isInteger(atomicNum) || atomicNum < 1 || atomicNum > 118 || seenNum.has(atomicNum)) {
-      continue;
+      return;
     }
     const el = ELEMENT_BY_NUM.get(atomicNum);
-    if (!el) continue;
+    if (!el) return;
 
-    const slugMatch = body.match(/models\/(gemini-4-[a-z0-9-]+)/i);
-    const slug = slugMatch ? slugMatch[1].toLowerCase() : `gemini-4-${el.name.toLowerCase()}`;
+    const slugMatch = body.match(/["']models\/(gemini-(?:4-)?[a-z0-9-]+)["']/i);
+    const extUrlMatch = body.match(/externalUrl\s*:\s*["'](https:\/\/[^"'\s<>]+)["']/i);
+    if (!slugMatch && !extUrlMatch) return;
+    const slug = slugMatch ? slugMatch[1].toLowerCase() : '';
+    const externalUrl = extUrlMatch ? extUrlMatch[1].trim() : '';
     const displayMatch = body.match(/fallbackDisplayName\s*:\s*["']([^"']+)["']/);
-    const title = displayMatch ? displayMatch[1].trim() : `Gemini 4 ${el.name}`;
+    const title = displayMatch ? displayMatch[1].trim() : `Gemini ${el.name}`;
 
-    // Theme key is the lowercase single-word string prop (e.g., SGa:"hydrogen")
-    let theme = el.name.toLowerCase();
-    const themeMatch = body.match(/[A-Za-z0-9_$]+\s*:\s*["']([a-z][a-z0-9-]{1,24})["']/);
-    if (themeMatch && themeMatch[1] !== slug && !themeMatch[1].startsWith('models/')) {
-      theme = themeMatch[1].toLowerCase();
+    // Guard matches so unrelated objects with a numeric prop can't hijack an element
+    const elNameLc = el.name.toLowerCase();
+    if (!slug.includes(elNameLc) && !title.toLowerCase().includes(elNameLc)) {
+      return;
     }
 
-    // Hero / 3D flip boolean flag (e.g., pBa:!0 or pBa:true)
+    // Access restriction note (e.g. "Only available for cyber defenders")
+    let accessNote = '';
+    const noteMatch = body.match(/[A-Za-z0-9_$]+\s*:\s*["'](Only available[^"']{1,110})["']/i);
+    if (noteMatch) accessNote = noteMatch[1].trim();
+
+    // Theme key is the lowercase single-word string prop (e.g., C8:"rose" or SGa:"hydrogen")
+    let theme = elNameLc;
+    const themeRe = /[A-Za-z0-9_$]+\s*:\s*["']([a-z][a-z0-9-]{1,24})["']/g;
+    let thM;
+    while ((thM = themeRe.exec(body)) !== null) {
+      const candidate = thM[1].toLowerCase();
+      if (candidate !== slug && !candidate.startsWith('models/') && !candidate.startsWith('http')) {
+        theme = candidate;
+        break;
+      }
+    }
+
+    // Hero / 3D flip boolean flag (e.g., Dpa:!0 or pBa:true)
     const isHero = /:\s*(?:!0|true)\b/.test(body);
 
     seenNum.add(atomicNum);
@@ -313,14 +326,36 @@ function parsePeriodicChunk(ptJs, v3Tokens = parseColorV3Tokens('')) {
       slug,
       title,
       isHero,
+      ...(accessNote ? { accessNote } : {}),
+      ...(externalUrl ? { externalUrl } : {}),
     });
+  };
+
+  // 1. Resilient structural match for AI Studio's launched elements Map literal entries:
+  // [1,{SGa:"hydrogen",SUa:["models/gemini-4-hydrogen"],fallbackDisplayName:"Gemini 4 Hydrogen"}]
+  // or restricted entries with externalUrl (e.g. [22,{C8:"titanium",fallbackDisplayName:"Gemini Titanium",externalUrl:"https://..."}])
+  const mapEntryRe =
+    /\[\s*(\d{1,3})\s*,\s*\{([^{}]{10,480}?(?:["']models\/gemini-(?:4-)?[a-z0-9-]+["']|externalUrl\s*:\s*["']https:\/\/[^"']+["'])[^{}]{0,260}?)\}\s*\]/g;
+  let m;
+  while ((m = mapEntryRe.exec(src)) !== null) {
+    recordElementEntry(Number(m[1]), m[2]);
   }
 
-  // Extract host-level custom vars (like --neon-hero-bg) from component styles
+  // 2. Also match dynamically registered element objects appended via Map.set():
+  // var eTc={Hr:2,C8:"rose",h1a:["models/gemini-helium"],Dpa:!0,fallbackDisplayName:"Gemini Helium",...};_.vSc.set(eTc.Hr,eTc)
+  const objEntryRe =
+    /\{([^{}]{0,40}?[A-Za-z0-9_$]+\s*:\s*(\d{1,3})\s*,[^{}]{10,480}?(?:["']models\/gemini-(?:4-)?[a-z0-9-]+["']|externalUrl\s*:\s*["']https:\/\/[^"']+["'])[^{}]{0,260}?)\}/g;
+  while ((m = objEntryRe.exec(src)) !== null) {
+    recordElementEntry(Number(m[2]), m[1]);
+  }
+
+  // Extract host-level custom hero-bg vars (e.g. --neon-hero-bg, --rose-hero-bg) from component styles
   const hostVars = {};
-  const heroBgMatch = src.match(/--(?:%NS%)?neon-hero-bg\s*:\s*([^;}"]+)/);
-  if (heroBgMatch) {
-    hostVars['--neon-hero-bg'] = heroBgMatch[1].trim();
+  const heroBgRe = /(--(?:%NS%)?[a-z0-9-]+-hero-bg)\s*:\s*([^;}"]+)/gi;
+  let hm;
+  while ((hm = heroBgRe.exec(src)) !== null) {
+    const varName = normalizeCssVarName(hm[1]);
+    if (varName) hostVars[varName] = hm[2].trim();
   }
 
   // Extract every .tile-theme-<name>{...} CSS block
@@ -354,6 +389,16 @@ function parsePeriodicChunk(ptJs, v3Tokens = parseColorV3Tokens('')) {
     }
   }
 
+  // When a newer hero element (e.g. Helium/rose) supersedes Neon and AI Studio ships
+  // .tile-theme-neon-subtle, demote Neon to neon-subtle so only the newest flagship flips.
+  if (themes['neon-subtle'] && launched.some((item) => item.symbol !== 'Ne' && item.isHero)) {
+    const neItem = launched.find((item) => item.symbol === 'Ne');
+    if (neItem && neItem.theme === 'neon') {
+      neItem.theme = 'neon-subtle';
+      neItem.isHero = false;
+    }
+  }
+
   return { launched, themes };
 }
 
@@ -362,7 +407,15 @@ function parseDocsModelsAndPricing(modelsHtml, pricingHtml) {
   const pricingText = decodeHtmlEntities(pricingHtml);
   const bySlug = {};
 
-  // 1. Parse {% card description="..." title="Gemini 4 ..." ... %} blocks in docs/models
+  const parseContextPair = (body) => {
+    const ctxM = body.match(/\*Context\*\s*\*\*([^*]+)\*\*/i);
+    const outM = body.match(/\*Max output\*\s*\*\*([^*]+)\*\*/i);
+    const ctxShort = ctxM ? ctxM[1].replace(/\s*tokens?/i, '').trim() : '';
+    const outShort = outM ? outM[1].replace(/\s*tokens?/i, '').split('/')[0].trim() : '';
+    return ctxShort && outShort ? `${ctxShort} input · ${outShort} output` : ctxShort ? `${ctxShort} input` : '';
+  };
+
+  // 1a. Legacy {% card description="..." title="Gemini ..." ... %} blocks in docs/models
   const cardRe = /\{%\s*card\s+([^%]+?)\s*%\}([\s\S]*?)\{%\s*\/card\s*%\}/gi;
   let m;
   while ((m = cardRe.exec(modelsText)) !== null) {
@@ -370,15 +423,10 @@ function parseDocsModelsAndPricing(modelsHtml, pricingHtml) {
     const body = m[2];
     const titleM = attrs.match(/title="([^"]+)"/i);
     const descM = attrs.match(/description="([^"]+)"/i);
-    const slugM = body.match(/\*\*(gemini-4-[a-z0-9-]+)\*\*/i);
+    const slugM = body.match(/(?:\*\*|`)(gemini-(?:4-)?[a-z0-9-]+)(?:\*\*|`)/i);
     if (!slugM) continue;
     const slug = slugM[1].toLowerCase();
-    const ctxM = body.match(/\*Context\*\s*\*\*([^*]+)\*\*/i);
-    const outM = body.match(/\*Max output\*\s*\*\*([^*]+)\*\*/i);
-    const ctxShort = ctxM ? ctxM[1].replace(/\s*tokens?/i, '').trim() : '';
-    const outShort = outM ? outM[1].replace(/\s*tokens?/i, '').split('/')[0].trim() : '';
-    const context =
-      ctxShort && outShort ? `${ctxShort} input · ${outShort} output` : ctxShort ? `${ctxShort} input` : '';
+    const context = parseContextPair(body);
     bySlug[slug] = {
       ...(bySlug[slug] || {}),
       slug,
@@ -388,8 +436,30 @@ function parseDocsModelsAndPricing(modelsHtml, pricingHtml) {
     };
   }
 
-  // Also scan "## All Gemini 4 models" table in case a newly released model isn't in the top cards
-  const tableSlugRe = /\[(Gemini 4 [A-Za-z0-9 .-]+)\]\(\/docs\/models\/(gemini-4-[a-z0-9-]+)\)/gi;
+  // 1b. Current Markdown model summary blocks in docs/models:
+  // Gemini Helium — Best-in-class intelligence...
+  // * *Model code* `gemini-helium`
+  // * *Context* **1M tokens**
+  // * *Max output* **64K / 1M tokens**
+  const mdBlockRe =
+    /(?:^|\n)(Gemini(?:\s+4)?\s+[A-Z][A-Za-z0-9 .-]{1,40}?)\s+[—–-]\s+([^\n]{10,320})\n([\s\S]{0,600}?\*Model code\*\s*(?:\*\*|`)(gemini-(?:4-)?[a-z0-9-]+)(?:\*\*|`)[\s\S]{0,400}?)(?=\n\n\[Try in AI Studio|\n\nGemini |\n## |\n\{%|$)/g;
+  while ((m = mdBlockRe.exec(modelsText)) !== null) {
+    const title = m[1].trim();
+    const desc = m[2].trim();
+    const body = m[3];
+    const slug = m[4].toLowerCase();
+    const context = parseContextPair(body);
+    bySlug[slug] = {
+      ...(bySlug[slug] || {}),
+      slug,
+      title: bySlug[slug]?.title || title,
+      desc: bySlug[slug]?.desc || desc,
+      context: bySlug[slug]?.context || context,
+    };
+  }
+
+  // Also scan docs/models links in case a newly released element isn't in the top cards
+  const tableSlugRe = /\[(Gemini(?:\s+4)?\s+[A-Za-z0-9 .-]+)\]\(\/docs\/models\/(gemini-(?:4-)?[a-z0-9-]+)\)/gi;
   while ((m = tableSlugRe.exec(modelsText)) !== null) {
     const title = m[1].trim();
     const slug = m[2].toLowerCase();
@@ -398,15 +468,23 @@ function parseDocsModelsAndPricing(modelsHtml, pricingHtml) {
     }
   }
 
-  // 2. Parse "## Gemini 4 ..." sections in docs/pricing
-  const sectionRe = /##\s+(Gemini 4 [^\n{]+?)\s*\{%\s*id="(gemini-4-[a-z0-9-]+)"\s*%\}([\s\S]*?)(?=\n##\s+|$)/gi;
+  // Detect explicitly deprecated element slugs from docs/models caution callouts
+  const depRe = /`(gemini-(?:4-)?[a-z0-9-]+)`\s+is\s+\[?deprecated\]?/gi;
+  while ((m = depRe.exec(modelsText)) !== null) {
+    const slug = m[1].toLowerCase();
+    bySlug[slug] = { ...(bySlug[slug] || { slug }), deprecated: true };
+  }
+
+  // 2. Parse "## Gemini ..." sections in docs/pricing (supports both legacy {% id="..." %} and {#...})
+  const sectionRe =
+    /##\s+(Gemini(?:\s+4)?\s+[^\n{]+?)\s*(?:\{%\s*id="(gemini-(?:4-)?[a-z0-9-]+)"\s*%\}|\{#(gemini-(?:4-)?[a-z0-9-]+)\})([\s\S]*?)(?=\n##\s+|$)/gi;
   while ((m = sectionRe.exec(pricingText)) !== null) {
     const title = m[1].trim();
-    const slug = m[2].toLowerCase();
-    const secBody = m[3];
+    const slug = (m[2] || m[3] || '').toLowerCase();
+    const secBody = m[4];
     const notFree = /not available on the free tier/i.test(secBody);
-    const inputM = secBody.match(/Input price[\s\S]{0,160}?(\$[\d.]+)/i);
-    const outputM = secBody.match(/Output price[\s\S]{0,160}?(\$[\d.]+)/i);
+    const inputM = secBody.match(/Input price[\s\S]{0,240}?(\$[\d.]+)/i);
+    const outputM = secBody.match(/Output price[\s\S]{0,240}?(\$[\d.]+)/i);
     let pricing = '';
     if (inputM && outputM) {
       pricing = `All context lengths • Input: ${inputM[1]} / Output: ${outputM[1]}`;
@@ -417,7 +495,7 @@ function parseDocsModelsAndPricing(modelsHtml, pricingHtml) {
       ...(bySlug[slug] || {}),
       slug,
       title: bySlug[slug]?.title || title,
-      pricing,
+      pricing: pricing || bySlug[slug]?.pricing || '',
       paid: notFree,
     };
   }
@@ -472,6 +550,12 @@ function sanitizeOverrideData(raw) {
         isHero: Boolean(spec.isHero),
         isNew: Boolean(spec.isNew),
         paid: Boolean(spec.paid),
+        ...(spec.deprecated ? { deprecated: true } : {}),
+        ...(spec.retiredAt ? { retiredAt: String(spec.retiredAt).trim().slice(0, 40) } : {}),
+        ...(spec.accessNote ? { accessNote: String(spec.accessNote).trim().slice(0, 120) } : {}),
+        ...(typeof spec.externalUrl === 'string' && /^https:\/\/[^\s"'<>]{1,260}$/i.test(spec.externalUrl.trim())
+          ? { externalUrl: spec.externalUrl.trim() }
+          : {}),
         desc: String(spec.desc || '').trim().slice(0, 320),
         context: String(spec.context || '').trim().slice(0, 80),
         pricing: String(spec.pricing || '').trim().slice(0, 120),
@@ -586,10 +670,10 @@ async function fetchPeriodicFromAiStudio({
     ]);
     const v3Tokens = parseColorV3Tokens(baseCss);
 
-    // Dynamically discover chat chunk ID (prompts/new_chat -> <id>)
+    // Dynamically discover chat chunk ID (prompts/new_chat -> <id>), resilient to Closure loader renaming
     const chatChunkMatch =
-      baseJs.match(/path\s*:\s*["']prompts\/new_chat["'][^}]{0,260}?\.gq\)\(\s*["']([A-Za-z0-9_]+)["']\s*\)/) ||
-      baseJs.match(/path\s*:\s*["']prompts\/:id["'][^}]{0,260}?\.gq\)\(\s*["']([A-Za-z0-9_]+)["']\s*\)/);
+      baseJs.match(/path\s*:\s*["']prompts\/new_chat["'][^}]{0,260}?\.[A-Za-z0-9_$]{1,4}\)\(\s*["']([A-Za-z0-9_]+)["']\s*\)/) ||
+      baseJs.match(/path\s*:\s*["']prompts\/:id["'][^}]{0,260}?\.[A-Za-z0-9_$]{1,4}\)\(\s*["']([A-Za-z0-9_]+)["']\s*\)/);
     if (chatChunkMatch) {
       const chatId = chatChunkMatch[1];
       const chatUrl = jsUrl.replace(/\/m=_b$/, `/m=${chatId}`);
@@ -597,7 +681,7 @@ async function fetchPeriodicFromAiStudio({
 
       // Dynamically discover Periodic Table component chunk ID
       const ptChunkMatch = chatJs.match(
-        /Periodic table of Gemini 4[\s\S]{0,260}?\.gq\)\(\s*["']([A-Za-z0-9_]+)["']\s*\)/i
+        /Periodic table of Gemini(?:\s*4)?[\s\S]{0,320}?\.[A-Za-z0-9_$]{1,4}\)\(\s*["']([A-Za-z0-9_]+)["']\s*\)/i
       );
       if (ptChunkMatch) {
         const ptId = ptChunkMatch[1];
@@ -612,23 +696,23 @@ async function fetchPeriodicFromAiStudio({
     }
   }
 
-  // Fallback: if chunk discovery ever misses, still pick up any gemini-4-<element> from docs/models
-  if (launched.length === 0) {
-    for (const [slug, doc] of Object.entries(docsBySlug)) {
-      const m = slug.match(/^gemini-4-([a-z]+)$/);
-      if (!m) continue;
-      const el = ELEMENT_BY_NAME_LC.get(m[1]);
-      if (!el) continue;
-      launched.push({
-        num: el.num,
-        symbol: el.symbol,
-        elementName: el.name,
-        theme: m[1],
-        slug,
-        title: doc.title || `Gemini 4 ${el.name}`,
-        isHero: Boolean(baseSpecs?.[el.symbol]?.isHero),
-      });
-    }
+  // Merge any launched element from docs/models that wasn't already found in JS chunk
+  const launchedSymbols = new Set(launched.map((item) => item.symbol));
+  for (const [slug, doc] of Object.entries(docsBySlug)) {
+    const m = slug.match(/^gemini-(?:4-)?([a-z]+)$/);
+    if (!m) continue;
+    const el = ELEMENT_BY_NAME_LC.get(m[1]);
+    if (!el || launchedSymbols.has(el.symbol)) continue;
+    launchedSymbols.add(el.symbol);
+    launched.push({
+      num: el.num,
+      symbol: el.symbol,
+      elementName: el.name,
+      theme: baseSpecs?.[el.symbol]?.theme || m[1],
+      slug,
+      title: doc.title || `Gemini ${el.name}`,
+      isHero: Boolean(baseSpecs?.[el.symbol]?.isHero),
+    });
   }
 
   if (launched.length === 0) {
@@ -645,16 +729,23 @@ async function fetchPeriodicFromAiStudio({
     const prev = (baseSpecs && baseSpecs[sym]) || null;
     const doc = docsBySlug[item.slug] || {};
 
+    const slug = item.slug || prev?.slug || (item.externalUrl ? '' : `gemini-4-${item.elementName.toLowerCase()}`);
     const nextSpec = {
-      title: item.title || doc.title || prev?.title || `Gemini 4 ${item.elementName}`,
-      slug: item.slug || prev?.slug || `gemini-4-${item.elementName.toLowerCase()}`,
+      title: item.title || doc.title || prev?.title || `Gemini ${item.elementName}`,
+      slug,
       theme: item.theme || prev?.theme || item.elementName.toLowerCase(),
       isHero: Boolean(item.isHero),
-      isNew: item.isHero ? true : prev ? Boolean(prev.isNew) : true,
+      isNew: item.isHero ? true : prev ? Boolean(prev.isNew) : Boolean(slug),
       // Preserve curated Antigravity paid flag on known elements; for brand-new elements infer from pricing Free tier note
       paid: prev ? Boolean(prev.paid) : Boolean(doc.paid),
+      ...(doc.deprecated !== undefined
+        ? (doc.deprecated ? { deprecated: true } : {})
+        : (prev?.deprecated ? { deprecated: true } : {})),
+      ...(prev?.retiredAt ? { retiredAt: prev.retiredAt } : {}),
+      ...((item.accessNote || prev?.accessNote) ? { accessNote: item.accessNote || prev.accessNote } : {}),
+      ...((item.externalUrl || prev?.externalUrl) ? { externalUrl: item.externalUrl || prev.externalUrl } : {}),
       desc: doc.desc || prev?.desc || '',
-      context: doc.context || prev?.context || '1M input · 64K output',
+      context: doc.context || prev?.context || (slug ? '1M input · 64K output' : ''),
       pricing: doc.pricing || prev?.pricing || '',
       released: prev?.released || '',
     };

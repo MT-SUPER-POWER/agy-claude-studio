@@ -448,6 +448,54 @@
 .ag-cs-ps-tile.is-launched.is-preview-only {
   opacity: 0.86;
 }
+.ag-cs-ps-tile.is-launched.is-retired {
+  transition: background-color 180ms ease, box-shadow 180ms ease, color 180ms ease, transform 140ms ease;
+}
+.ag-cs-ps-drawer[data-ps-theme="light"] .ag-cs-ps-tile.is-launched.is-retired:not(:hover):not(:focus-visible):not(.is-pinned) {
+  --tile-bg: #e2e5e4;
+  --tile-edge-lip: #bcc2c0;
+  --tile-symbol-ink: #57605e;
+  --tile-num-ink: #76807d;
+  background-image:
+    repeating-linear-gradient(
+      -45deg,
+      rgba(70, 82, 78, 0.085) 0 2px,
+      transparent 2px 6px
+    ),
+    linear-gradient(155deg, var(--ps-sheen-top), transparent 46%, var(--ps-sheen-bot));
+}
+.ag-cs-ps-drawer[data-ps-theme="dark"] .ag-cs-ps-tile.is-launched.is-retired:not(:hover):not(:focus-visible):not(.is-pinned) {
+  --tile-bg: #2e3233;
+  --tile-edge-lip: #1b1e1f;
+  --tile-symbol-ink: #9ca5a2;
+  --tile-num-ink: #707977;
+  background-image:
+    repeating-linear-gradient(
+      -45deg,
+      rgba(255, 255, 255, 0.07) 0 2px,
+      transparent 2px 6px
+    ),
+    linear-gradient(155deg, var(--ps-sheen-top), transparent 46%, var(--ps-sheen-bot));
+}
+.ag-cs-ps-tile.is-launched.is-retired::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  border: 1.2px solid var(--tile-num-ink);
+  box-sizing: border-box;
+  opacity: 0.7;
+  pointer-events: none;
+  transition: opacity 160ms ease, border-color 160ms ease;
+}
+.ag-cs-ps-tile.is-launched.is-retired:hover::after,
+.ag-cs-ps-tile.is-launched.is-retired:focus-visible::after,
+.ag-cs-ps-tile.is-launched.is-retired.is-pinned::after {
+  opacity: 0.9;
+}
 .ag-cs-ps-tile.is-launched:hover {
   transform: translateY(-2px);
   z-index: 3;
@@ -587,6 +635,26 @@
   --tile-num-ink: rgba(255, 255, 255, 0.86);
   --tile-pip: #ffffff;
 }
+.ag-cs-ps-drawer[data-ps-theme="light"] .ag-cs-ps-theme-neon-subtle {
+  --tile-bg: #f8d7c2;
+  --tile-edge-lip: #f3be9c;
+  --tile-symbol-ink: #96451c;
+  --tile-num-ink: #9e5129;
+}
+.ag-cs-ps-drawer[data-ps-theme="light"] .ag-cs-ps-theme-rose {
+  --tile-bg: #b24186;
+  --tile-edge-lip: #8e386d;
+  --tile-symbol-ink: #ffffff;
+  --tile-num-ink: rgba(255, 255, 255, 0.88);
+  --tile-pip: #ffffff;
+}
+.ag-cs-ps-drawer[data-ps-theme="light"] .ag-cs-ps-theme-titanium {
+  --tile-bg: #caccce;
+  --tile-edge-lip: #a7a9ab;
+  --tile-symbol-ink: #535456;
+  --tile-num-ink: #666769;
+  --tile-pip: #535456;
+}
 
 .ag-cs-ps-drawer[data-ps-theme="dark"] .ag-cs-ps-theme-hydrogen {
   --tile-bg: #263554;
@@ -612,6 +680,26 @@
   --tile-symbol-ink: #ffffff;
   --tile-num-ink: rgba(255, 255, 255, 0.86);
   --tile-pip: #ffffff;
+}
+.ag-cs-ps-drawer[data-ps-theme="dark"] .ag-cs-ps-theme-neon-subtle {
+  --tile-bg: #5b422f;
+  --tile-edge-lip: #3c2d21;
+  --tile-symbol-ink: #f8c2a2;
+  --tile-num-ink: #ebb899;
+}
+.ag-cs-ps-drawer[data-ps-theme="dark"] .ag-cs-ps-theme-rose {
+  --tile-bg: #a94c72;
+  --tile-edge-lip: #723950;
+  --tile-symbol-ink: #ffffff;
+  --tile-num-ink: rgba(255, 255, 255, 0.88);
+  --tile-pip: #ffffff;
+}
+.ag-cs-ps-drawer[data-ps-theme="dark"] .ag-cs-ps-theme-titanium {
+  --tile-bg: #3f3f3f;
+  --tile-edge-lip: #282828;
+  --tile-symbol-ink: #b4b4b4;
+  --tile-num-ink: #a1a1a1;
+  --tile-pip: #b4b4b4;
 }
 
 /* Preview Detail Card Below Periodic Table */
@@ -763,6 +851,23 @@
   background: var(--ps-surface-highest);
   border: 1px solid var(--ps-outline-var);
   color: var(--ps-text-var);
+}
+.ag-cs-ps-meta-chip.is-retired {
+  color: var(--ps-text-var);
+  background: color-mix(in srgb, var(--ps-text-var) 10%, transparent);
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--ps-text-var) 36%, transparent);
+  font-weight: 500;
+}
+.ag-cs-ps-meta-chip.is-link {
+  text-decoration: none;
+  cursor: pointer;
+  color: var(--ps-text);
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.ag-cs-ps-meta-chip.is-link:hover {
+  background: var(--ps-hover);
+  border-color: var(--ps-accent);
 }
 .ag-cs-ps-effort-row {
   display: flex;

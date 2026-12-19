@@ -44,7 +44,7 @@ test('groupModelOptions maps Gemini 4 models accurately without colliding with O
   const selected = SAMPLE_OPTIONS[7]; // Gemini 4 Hydrogen (High)
   const res = periodicCore.groupModelOptions(SAMPLE_OPTIONS, selected);
 
-  assert.equal(res.releasedCount, 4); // H, C (preview), Ne, Ar
+  assert.equal(res.releasedCount, 6); // H, He (preview), C (preview), Ne, Ar, Ti (preview)
   assert.equal(res.availableCount, 3); // H, Ne, Ar
   assert.ok(res.bySymbol.H);
   assert.ok(res.bySymbol.Ne);
@@ -65,9 +65,16 @@ test('groupModelOptions maps Gemini 4 models accurately without colliding with O
   assert.match(tileC.spec.pricing, /\$4\.00/);
 
   const tileNe = res.tiles.find((t) => t.symbol === 'Ne');
-  assert.equal(tileNe.isHero, true);
-  assert.equal(tileNe.isNew, true);
+  assert.equal(tileNe.isHero, false);
+  assert.equal(tileNe.theme, 'neon-subtle');
+  assert.equal(tileNe.spec.paid, true);
+  assert.equal(tileNe.isNew, true); // tagTitle === 'New' on SAMPLE_OPTIONS
   assert.equal(tileNe.isAvailableInHost, true);
+
+  const tileHe = res.tiles.find((t) => t.symbol === 'He');
+  assert.equal(tileHe.isHero, true);
+  assert.equal(tileHe.isNew, true);
+  assert.equal(tileHe.theme, 'rose');
 
   const orchNeon = res.families.find((f) => f.baseName === 'Orchestrator (Neon)');
   assert.equal(orchNeon.category, 'orchestrator');
@@ -111,7 +118,7 @@ test('groupModelOptions marks disabled host Gemini 4 models as subscription-lock
   const res = periodicCore.groupModelOptions(withDisabled, SAMPLE_OPTIONS[7]);
 
   assert.equal(res.availableCount, 3);
-  assert.equal(res.releasedCount, 5); // H, He (disabled), C (spec+disabled), Ne, Ar
+  assert.equal(res.releasedCount, 6); // H, He (disabled), C (spec+disabled), Ne, Ar, Ti (preview)
   assert.equal(res.families.some((f) => f.elementSymbol === 'C' || f.elementSymbol === 'He'), false);
 
   for (const sym of ['C', 'He']) {
@@ -132,7 +139,7 @@ test('buildPeriodicSyncPrompt generates self-contained AI Studio sync prompts fo
     const step3 = lines.find((line) => line.startsWith('3.')) || '';
     const step4 = lines.find((line) => line.startsWith('4.')) || '';
     assert.ok(prompt.includes('aistudio.google.com'), `${lang} includes aistudio.google.com`);
-    assert.ok(prompt.includes('H, C, Ne, Ar'), `${lang} includes known symbols`);
+    assert.ok(prompt.includes('H, He, C, Ne, Ar, Ti'), `${lang} includes known symbols`);
     assert.ok(prompt.includes('agy-claude-studio'), `${lang} references repo`);
     assert.ok(step3.includes('src/periodic-core.js'), `${lang} step 3 includes src/periodic-core.js`);
     assert.ok(step3.includes('src/styles/periodic-selector.css'), `${lang} step 3 includes src/styles/periodic-selector.css`);
@@ -387,4 +394,65 @@ test('v2.37.0 sidebar conversation drag-into-composer highlight CSS aligns to Ti
     /bottom:\s*calc\(var\(--ag-cs-composer-footer-h,\s*28px\)\s*\+\s*var\(--ag-cs-composer-gap,\s*6px\)\)\s*!important/
   );
   assert.equal(ruleMatch[0].includes(':has('), false, 'drag highlight rule must not use :has()');
+});
+
+test('v2.42.0 unversioned Gemini element labels (Neon/Carbon/Helium/Hydrogen) activate tiles and mark unavailable Argon retired', () => {
+  const unversionedOptions = [
+    { label: 'Gemini Neon (High)', value: 1532, disabled: false, tagTitle: 'New', modelId: 'gemini-4-neon-high' },
+    { label: 'Gemini Neon (Medium)', value: 1533, disabled: false, tagTitle: 'New', modelId: 'gemini-4-neon-medium' },
+    { label: 'Gemini Carbon (High)', value: 1427, disabled: false, tagTitle: '', modelId: 'gemini-4-carbon-high' },
+    { label: 'Gemini Helium (High)', value: 1701, disabled: false, tagTitle: 'New', modelId: 'gemini-helium-high' },
+    { label: 'Gemini Helium (XHigh)', value: 1702, disabled: false, tagTitle: 'New', modelId: 'gemini-helium-xhigh' },
+    { label: 'Gemini Hydrogen (High)', value: 1525, disabled: false, tagTitle: '', modelId: 'gemini-4-hydrogen-high' },
+    { label: 'Orchestrator (Neon)', value: 1537, disabled: false, tagTitle: 'New', modelId: 'gemini-pro-orchestrator-neon' },
+    { label: 'Orchestrator (Carbon)', value: 1667, disabled: false, tagTitle: 'New', modelId: 'gemini-pro-orchestrator' },
+    { label: 'Gemini Pro (High)', value: 1999, disabled: false, tagTitle: '', modelId: 'gemini-pro-high' },
+  ];
+
+  const grouped = periodicCore.groupModelOptions(unversionedOptions, unversionedOptions[3]);
+  assert.equal(grouped.availableCount, 4); // H, He, C, Ne
+  assert.equal(grouped.releasedCount, 6); // H, He, C, Ne, Ar (retired), Ti (restricted)
+  assert.ok(grouped.bySymbol.H);
+  assert.ok(grouped.bySymbol.He);
+  assert.ok(grouped.bySymbol.C);
+  assert.ok(grouped.bySymbol.Ne);
+  assert.equal(grouped.bySymbol.Ar, undefined);
+
+  const heTile = grouped.tiles.find((t) => t.symbol === 'He');
+  assert.equal(heTile.isAvailableInHost, true);
+  assert.equal(heTile.isSelected, true);
+  assert.equal(heTile.isHero, true);
+  assert.equal(heTile.theme, 'rose');
+  assert.equal(heTile.isRetired, false);
+
+  const arTile = grouped.tiles.find((t) => t.symbol === 'Ar');
+  assert.equal(arTile.isLaunched, true);
+  assert.equal(arTile.isAvailableInHost, false);
+  assert.equal(arTile.isRetired, true);
+  assert.equal(arTile.isSubscriptionLocked, false);
+  assert.equal(arTile.theme, 'argon');
+  assert.match(arTile.spec.pricing, /\$4\.00/);
+  assert.match(arTile.spec.released, /Oct 13, 2026/);
+
+  const tiTile = grouped.tiles.find((t) => t.symbol === 'Ti');
+  assert.equal(tiTile.isLaunched, true);
+  assert.equal(tiTile.isAvailableInHost, false);
+  assert.equal(tiTile.isRetired, false);
+  assert.equal(tiTile.isPreviewOnly, true);
+  assert.equal(tiTile.theme, 'titanium');
+  assert.equal(tiTile.spec.accessNote, 'Only available for cyber defenders');
+  assert.match(tiTile.spec.externalUrl, /^https:\/\/blog\.google\//);
+
+  // Non-element Gemini models must not collide with element tiles
+  const geminiPro = grouped.families.find((f) => f.baseName === 'Gemini Pro');
+  assert.equal(geminiPro.category, 'gemini');
+  assert.equal(geminiPro.elementSymbol, '');
+
+  // Orchestrator toggle still maps unversioned Gemini Neon <-> Orchestrator (Neon)
+  const toggleOn = periodicCore.computeOrchestratorToggleTarget(unversionedOptions, unversionedOptions[0], 'high');
+  assert.equal(toggleOn.available, true);
+  assert.equal(toggleOn.targetOption.modelId, 'gemini-pro-orchestrator-neon');
+  const toggleOff = periodicCore.computeOrchestratorToggleTarget(unversionedOptions, unversionedOptions[6], 'high');
+  assert.equal(toggleOff.available, true);
+  assert.equal(toggleOff.targetOption.modelId, 'gemini-4-neon-high');
 });
