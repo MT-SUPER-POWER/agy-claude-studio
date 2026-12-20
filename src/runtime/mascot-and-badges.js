@@ -3,7 +3,7 @@
   else (globalThis.__agCsRuntimeParts ||= []).push(factory);
 })(function createMascotAndBadges(runtime) {
   const {
-    usageCore, mascotCore, crabAssets, cornerDotsCore, isUsageStatsEnabled, setTimeout, clearTimeout,
+    usageCore, mascotCore, crabAssets, geminiMascotAssets, cornerDotsCore, isUsageStatsEnabled, setTimeout, clearTimeout,
     requestAnimationFrame, cancelAnimationFrame, getLang,
     uiText, fmtBucketReset, fmtBucketResetCompact, sameCascadeId, motionReduced, activeTrajCache,
     getKnownMaxContextForCard, knownModelMaxCtx, normalizeModelCtxKey, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
@@ -19,7 +19,11 @@
   const ICON_BOT_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-bot')}><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>`;
   const ICON_CACHE_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-cache')}><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>`;
 
-  // ── Pixel Crab Mascot Player ───────────────────────────────────────────
+  // ── Clawd pixel mascot player ─────────────────────────────────────────
+  function isMascotEnabled() {
+    return runtime.cfg.mascot === 'crab' || runtime.cfg.mascot === 'gemini';
+  }
+
   let crabState = {
     root: null,
     sprite: null,
@@ -79,18 +83,26 @@
     }
   }
 
+  // Both skins share the same grid and timing. Swap only the two textures
+  // when settings change, even during an in-flight poke or a held drag.
+  function applyMascotSkin(key) {
+    const skin = runtime.cfg.mascot;
+    const urls = (skin === 'gemini' ? geminiMascotAssets : crabAssets.CRAB_SHEET_URLS)[key];
+    crabState.root.setAttribute('data-mascot', skin);
+    crabState.root.style.setProperty('--ag-cs-mascot-sheet', `url("${urls.body}")`);
+    crabState.root.style.setProperty('--ag-cs-crab-ink', `url("${urls.ink}")`);
+  }
+
   function showCrabSheet(next, now) {
     const sheet = crabAssets.CRAB_SHEETS[next.key];
-    const urls = crabAssets.CRAB_SHEET_URLS[next.key];
-    if (!sheet || !urls || !crabState.root || !crabState.strip) return;
+    if (!sheet || !crabState.root || !crabState.strip) return;
     const [cw, ch] = mascotCore.cellSize(sheet, crabAssets.CRAB_GUTTER);
     crabState.stage.current = { key: next.key, mode: next.mode, priority: next.priority, start: now };
     if (crabState.stage.reaction && crabState.stage.reaction.key === next.key) {
       crabState.stage.reaction.fresh = false;
     }
+    applyMascotSkin(next.key);
     const st = crabState.root.style;
-    st.setProperty('--ag-cs-mascot-sheet', `url("${urls.body}")`);
-    st.setProperty('--ag-cs-crab-ink', `url("${urls.ink}")`);
     st.setProperty('--ag-cs-mascot-x', String(sheet.box[0]));
     st.setProperty('--ag-cs-mascot-y', String(sheet.box[1]));
     st.setProperty('--ag-cs-mascot-w', String(sheet.box[2]));
@@ -313,7 +325,7 @@
   }
 
   function syncCrab(activeCard, activeInfo, cascadeId = '') {
-    if (runtime.cfg.mascot !== 'crab' || !activeCard) {
+    if (!isMascotEnabled() || !activeCard) {
       unmountCrab();
       return;
     }
@@ -329,6 +341,8 @@
       crabState.sprite = built.sprite;
       crabState.strip = built.strip;
       needsStep = true;
+    } else if (crabState.stage.current && crabState.root.getAttribute('data-mascot') !== runtime.cfg.mascot) {
+      applyMascotSkin(crabState.stage.current.key);
     }
     if (crabState.root.parentElement !== activeCard) {
       if (crabState.anchor) crabState.anchor.removeAttribute('data-ag-cs-crab-anchor');
@@ -2249,7 +2263,7 @@
   }
 
   return {
-    stepCrab, clearCrabPress, syncCrabVisibility, unmountCrab, syncCrab,
+    isMascotEnabled, stepCrab, clearCrabPress, syncCrabVisibility, unmountCrab, syncCrab,
     resolveDotsScope, resolveScopeLocalCascadeId, syncWorkingDotsVisibility, unmountWorkingDots,
     syncWorkingDots, syncWorkingDotsForScope, hasMountedWorkingDots, hasMountedWorkingDotsForCascade,
     isWorkingDotsScopeNode, isInsideWorkingDotsHost,

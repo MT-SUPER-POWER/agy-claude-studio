@@ -68,6 +68,16 @@
       return btn;
     }
 
+    const MASCOT_ICONS = {
+      crab: '<path fill="#d97757" d="M4 0h16v4h4v4h-4v8h-2v-4h-2v4h-2v-4h-4v4H8v-4H6v4H4V8H0V4h4z"/><path fill="#141413" d="M6 2h2v2H6zm10 0h2v2h-2z"/>',
+      gemini: '<path fill="#947fd5" d="M1 0h2v2h2v1h10V2h2V0h2v12H1zM2 14h2v2H2zm14 0h2v2h-2z"/>' +
+        '<path fill="#846bc6" d="M1 12h18v1H1zM5 14h2v2H5zm8 0h2v2h-2z"/>' +
+        '<path fill="#7660b6" d="M2 13h2v1H2zm3 0h2v1H5zm8 0h2v1h-2zm3 0h2v1h-2zM19 10h2v2h-2z"/>' +
+        '<path fill="#aa94e0" d="M22 7h2v3h-1v1h-2V9h1z"/><path fill="#cab7f3" d="M22 5h2v2h-2z"/>' +
+        '<path fill="#21162f" d="M4 6h2v3H4zm10 0h2v3h-2z"/>',
+      off: '<g stroke="currentColor" stroke-width="1.5" fill="none"><circle cx="12" cy="8" r="6.5"/><path d="m7.5 3.5 9 9"/></g>',
+    };
+
     function buildSubSegControl(key, options, currentVal, ariaLabel, { disabled = false } = {}) {
       const wrap = document.createElement('div');
       wrap.className = 'sub-seg-control' + (options.length === 3 ? ' is-3col' : '');
@@ -83,7 +93,12 @@
         btn.setAttribute('aria-pressed', String(isActive));
         btn.disabled = Boolean(disabled);
         btn.title = label;
-        btn.textContent = label;
+        if (key === 'mascot') {
+          btn.innerHTML = `<svg aria-hidden="true" width="24" height="16" viewBox="0 0 24 16">${MASCOT_ICONS[val]}</svg>`;
+          const caption = document.createElement('span');
+          caption.textContent = label;
+          btn.appendChild(caption);
+        } else btn.textContent = label;
         btn.addEventListener('click', () => {
           if (disabled || btn.disabled) return;
           const latestCfg = typeof getEffectiveConfig === 'function' ? getEffectiveConfig() : currentConfig;
@@ -163,9 +178,7 @@
         }
         void saveOne(
           key,
-          key === 'mascot'
-            ? (cb.checked ? 'crab' : 'off')
-            : key === 'pinRightPane'
+          key === 'pinRightPane'
             ? (cb.checked ? 'studio' : 'off')
             : key === 'nativeContextRing'
             ? (cb.checked ? 'auto' : 'hide')
@@ -185,7 +198,6 @@
         key === 'conversationFork' || key === 'quotaAutoRetry' || key === 'compactEnhance' ||
         key === 'geminiLoader' || key === 'workingDots' || key === 'turnBadges' || key === 'hudTopBarQuota' || key === 'smartRenameMenu'
       ) return cfg[key] !== false;
-      if (key === 'mascot') return cfg[key] === 'crab';
       if (key === 'pinRightPane') return getEffectivePinRightPane(cfg) === 'studio';
       if (key === 'nativeContextRing') return cfg[key] !== 'hide' && cfg[key] !== false;
       if (key === 'usageStatsEnabled') return statsOn;
@@ -195,6 +207,7 @@
     function getSelectCurrentValue(key, cfg) {
       if (key === 'palette') return paletteFamily(cfg.palette);
       if (key === 'paletteMode') return paletteMode(cfg.palette, cfg.paletteFollowSystem);
+      if (key === 'mascot') return cfg.mascot || 'crab';
       if (key === 'compactPreset') return cfg.compactPreset || 'clean';
       if (key === 'stepTimelineStyle') return cfg.stepTimelineStyle || 'card';
       if (key === 'footerLayout') return cfg.footerLayout === 'centered' ? 'centered' : 'compact';
@@ -1462,7 +1475,7 @@
             cfg,
             t,
             statsOn,
-            key === 'usageStatsEnabled' ? { hideDesc: statsOn } : {}
+            key === 'usageStatsEnabled' ? { hideDesc: statsOn } : { segmented: key === 'mascot' }
           );
           if (!row) continue;
           body.appendChild(row);
