@@ -1,5 +1,5 @@
 // Run with node scripts/generate-gemini-mascot.mjs after editing the pixel art.
-// Share Clawd's exact frame grid so changing skins never restarts an action.
+// Share Clawd's timing and baseline, with room above the face for ears.
 import fs from 'node:fs';
 import { encodePngRgba } from './build-common.mjs';
 import { createRequire } from 'node:module';
@@ -16,39 +16,46 @@ function drawFrame(key, f, width, height, rect) {
   });
   const star = (x, y) => stamp(x, y, ['.#.', '###', '.#.']);
   const blink = f % 24 === 16 || f % 24 === 17;
-  const wag = phase([0, 1, 2, 1, 0, -1, -1, 0], 3);
+  const wag = phase([0, 1, 2, 2, 1, 0, 0, -1, -2, -2, -1, 0], 2);
 
   // Attach ears, tail and paws to the belly. y is the first row below the body.
-  function cat({ x = 25 - CRAB_SHEETS[key].box[0], y = height - 3, w = 18, h = 10,
+  function cat({ x = 25 - CRAB_SHEETS[key].box[0], y = height - 4, w = 18, h = 12,
     look = 0, eyes = blink ? 'closed' : 'open', ears = [3, 3], tail = wag,
-    feet = [3, 3, 3, 3], blush = false } = {}) {
+    feet = [4, 4, 4, 4], bent = false, blush = false } = {}) {
     const top = y - h, back = x + w;
     rect(x, top, w, h, FUR);
     rect(x, y - 1, w, 1, SHADE);
     for (const side of [0, 1]) {
       rect(x + side * (w - 4), top - 1, 4, 1, FUR);
       rect(x + side * (w - 2), top - ears[side], 2, ears[side], FUR);
+      if (bent) {
+        const tip = x + side * (w + 1) - 2;
+        rect(tip, top - ears[side], 3, 1, FUR);
+        rect(tip + 2 * side, top - ears[side] + 1, 1, 1, SHADE);
+      }
     }
     [1, 4, w - 6, w - 3].forEach((dx, i) => {
       if (!feet[i]) return;
-      rect(x + dx, y, 2, feet[i], i === 1 || i === 2 ? SHADE : FUR);
+      const color = i === 1 || i === 2 ? SHADE : FUR;
+      rect(x + dx, y, 2, feet[i] - (bent ? 1 : 0), color);
+      if (bent) rect(x + dx + 1, y + feet[i] - 2, 2, 2, color);
       rect(x + dx, y, 2, 1, SHADOW);
     });
     // Keep the root low and in shadow. Only the bend and pale tip sway.
     rect(back, y - 3, 2, 2, SHADOW);
     if (tail === 'curled') {
       rect(back + 1, y - 2, 2, 3, TAIL);
-      rect(back - 8, y, 10, 2, TAIL);
-      rect(back - 9, y - 1, 3, 2, TIP);
+      const flick = phase([0, 0, -1, 0, 1, 1, 0, 0], 4);
+      rect(back - 8 + flick, y, 10 - flick, 2, TAIL);
+      rect(back - 9 + flick, y - 1 + (flick === 1 ? 1 : 0), 3, 2, TIP);
     } else {
-      // Leave a pixel of air before the right compression arrow.
-      const edge = key === 'compacting' ? width - 4 : width;
-      const bend = Math.min(back + 3, edge - 2);
-      const tipY = y - 8 - Math.sign(tail);
-      const curl = tail === 2 ? 1 : 0;
+      const bend = back + 3;
+      const lean = Math.sign(tail);
+      const tipY = y - 9 + (Math.abs(tail) === 2 ? 1 : 0);
       rect(bend - 1, y - 4, 2, 2, TAIL);
-      rect(bend, tipY, 2, y - 3 - tipY, TAIL);
-      rect(bend - curl, tipY, 2 + curl, 2, TIP);
+      rect(bend, y - 6, 2, 3, TAIL);
+      rect(bend + lean, tipY + 1, 2, y - 5 - tipY, TAIL);
+      rect(bend + tail, tipY, 2, 2, TIP);
     }
     for (const dx of [3, w - 5]) {
       const ex = x + dx + look, ey = top + Math.floor((h - 3) / 2);
@@ -60,18 +67,27 @@ function drawFrame(key, f, width, height, rect) {
     }
   }
 
-  function laptop(open, beat) {
-    const x = width - 19, y = height - 3;
-    cat({ x, y, w: 15, h: 9, ears: [2, 2], look: -2, tail: beat });
-    rect(4, height - 2, x - 1, 2, INK);
-    for (let i = 0; i < open; i++) rect(4 - Math.floor(i / 2), y - i, 2, 1, INK);
-    rect(x - 3, y - 3 + beat, 4, 2, SHADOW);
-    rect(x, y - 1 - beat, 4, 2, FUR);
+  function laptop(open) {
+    // Two keystrokes per six frames. The hinge dips on contact, then springs back.
+    const x = 25 - CRAB_SHEETS[key].box[0], y = height - 3;
+    const press = f % 3 !== 0;
+    const hinge = height - (press ? 1 : 2);
+    const left = x - 6;
+    const ear = press ? 2 : 3;
+    cat({ x, y, w: 16, h: 11, ears: [ear, ear], bent: true, feet: [3, 3, 3, 3],
+      look: -2, tail: key === 'typing' ? phase([0, 1, 1, 0, -1, -1]) : wag });
+    rect(left, hinge, 6, 1, INK);
+    for (let i = 1; i <= open; i++) {
+      rect(left - Math.min(i, open - 1), hinge - i, i === open ? 1 : 2, 1, INK);
+    }
+    const front = phase([2, 0, 4]);
+    rect(x - 3, y - 4 + (4 - front), 4, 2, SHADOW);
+    rect(x - 2, y - 4 + front, 5, 2, FUR);
   }
 
   switch (key) {
     case 'idle':
-      cat({ ears: f === 7 || f === 8 ? [3, 2] : [3, 3], h: f >= 15 && f < 20 ? 9 : 10 });
+      cat({ ears: f === 7 || f === 8 ? [3, 2] : [3, 3], h: f >= 15 && f < 20 ? 11 : 12 });
       break;
     case 'idle-look':
       cat({ look: f < 4 || f > 26 ? 0 : f < 13 ? -2 : f < 17 ? 0 : 2,
@@ -89,17 +105,17 @@ function drawFrame(key, f, width, height, rect) {
     }
     case 'idle-laptop':
       if (f < 5 || f > 37) cat({ look: f === 0 || f === 42 ? 0 : -2 });
-      else laptop(Math.min(7, f - 5, 37 - f), phase([0, 1, 2, 2, 1, 0]));
+      else laptop(Math.min(5, f - 5, 37 - f));
       break;
     case 'typing':
-      laptop(7, phase([0, 1, 2, 2, 1, 0]));
+      laptop(5);
       break;
     case 'thinking': {
       const beat = f % 16;
-      cat({ look: -1, h: beat < 4 ? 9 : 10, ears: beat < 4 ? [2, 3] : [3, 3] });
-      rect(4, height - 5, 4, 2, SHADOW);
-      rect(3, height - 7, 3, 3, FUR);
-      const y = phase([5, 4, 3, 4], 4);
+      cat({ look: -1, h: beat < 4 ? 11 : 12, ears: beat < 4 ? [2, 3] : [3, 3] });
+      rect(4, height - 6, 4, 2, SHADOW);
+      rect(3, height - 8, 3, 3, FUR);
+      const y = phase([3, 2, 1, 2], 4);
       rect(4, y, 13, 1, INK);
       rect(4, y + 8, 13, 1, INK);
       for (const x of [2, 18]) {
@@ -115,7 +131,7 @@ function drawFrame(key, f, width, height, rect) {
     }
     case 'happy': {
       const hop = phase([0, 1, 4, 7, 8, 7, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
-      cat({ y: height - 3 - hop, eyes: 'smile', blush: true, h: f % 16 === 8 ? 9 : 10 });
+      cat({ y: height - 4 - hop, eyes: 'smile', blush: true, h: f % 16 === 8 ? 11 : 12 });
       if (hop >= 4) { star(1, height - 13 - hop); star(29, height - 18 - hop); }
       if (hop > 6) star(7, 1);
       break;
@@ -126,7 +142,7 @@ function drawFrame(key, f, width, height, rect) {
       rect(10, 9, 2, 2, INK);
       break;
     case 'sleeping': {
-      cat({ y: height - 2, h: phase([6, 7, 7, 6], 8), eyes: 'closed', ears: [2, 2],
+      cat({ y: height - 2, h: phase([8, 9, 9, 8], 8), eyes: 'closed', ears: [2, 2],
         feet: [2, 2, 0, 0], tail: 'curled' });
       for (let i = 0; i < 2; i++) {
         const t = (f + i * 16) % 32;
@@ -137,7 +153,7 @@ function drawFrame(key, f, width, height, rect) {
     }
     case 'waking': {
       const stretch = phase([0, 0, 1, 3, 5, 6, 6, 5, 3, 2, 2, 2]);
-      cat({ h: 8 + stretch, eyes: f < 8 ? 'closed' : 'open', tail: f < 4 ? -1 : 2 });
+      cat({ h: 10 + stretch, eyes: f < 8 ? 'closed' : 'open', tail: f < 4 ? -1 : 2 });
       if (stretch > 4) star(16, 5);
       break;
     }
@@ -160,7 +176,7 @@ function drawFrame(key, f, width, height, rect) {
     case 'music':
     case 'conducting': {
       const beat = phase([0, 1, 2, 1], 2);
-      cat({ y: height - 3 - beat, eyes: 'closed' });
+      cat({ y: height - 4 - beat, eyes: 'closed' });
       stamp(3, 2 + beat, ['..###', '..#..', '..#..', '###..', '###..']);
       if (key === 'music') stamp(23, 3 - beat, ['..##', '..#.', '###.', '###.']);
       else {
@@ -183,16 +199,18 @@ function drawFrame(key, f, width, height, rect) {
       break;
     case 'compacting': {
       const squeeze = phase([0, 1, 2, 3, 4, 4, 3, 2, 1, 0], 2);
-      cat({ h: 10 - squeeze, eyes: squeeze > 2 ? 'closed' : 'open' });
-      stamp(0, 6, ['#..', '.#.', '..#', '.#.', '#..']);
-      stamp(27, 6, ['..#', '.#.', '#..', '.#.', '..#']);
+      cat({ h: 12 - squeeze, eyes: squeeze > 2 ? 'closed' : 'open' });
+      stamp(0, 7, ['#..', '.#.', '..#', '.#.', '#..']);
+      stamp(width - 3, 7, ['..#', '.#.', '#..', '.#.', '..#']);
       break;
     }
     default: throw new Error('Missing cat animation: ' + key);
   }
 }
 
-function renderSheet(key, { box: [, , width, height], frames }) {
+function renderSheet(key, { box: [x, y, w0, h0], frames }) {
+  const width = Math.min(w0 + 4, 52 - x);
+  const height = h0 + Math.min(3, y);
   const cw = width + CRAB_GUTTER * 2, ch = height + CRAB_GUTTER * 2;
   const w = cw * 8, h = ch * Math.ceil(frames / 8);
   const body = Buffer.alloc(w * h * 4), ink = Buffer.alloc(body.length);
@@ -209,7 +227,7 @@ function renderSheet(key, { box: [, , width, height], frames }) {
     });
   }
   const uri = (layer) => 'data:image/png;base64,' + encodePngRgba(w, h, layer).toString('base64');
-  return { body: uri(body), ink: uri(ink) };
+  return { box: [x, y + h0 - height, width, height], body: uri(body), ink: uri(ink) };
 }
 
 const sheets = Object.fromEntries(Object.entries(CRAB_SHEETS).map(([key, sheet]) => [key, renderSheet(key, sheet)]));

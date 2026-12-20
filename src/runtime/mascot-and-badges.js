@@ -19,7 +19,7 @@
   const ICON_BOT_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-bot')}><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>`;
   const ICON_CACHE_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-cache')}><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>`;
 
-  // ── Clawd pixel mascot player ─────────────────────────────────────────
+  // ── Pixel mascot player ───────────────────────────────────────────────
   function isMascotEnabled() {
     return runtime.cfg.mascot === 'crab' || runtime.cfg.mascot === 'gemini';
   }
@@ -34,14 +34,15 @@
     anchor: null,
   };
 
-  function playCrabAnimation(strip, key, mode) {
-    if (crabState.stage.animation) {
-      crabState.stage.animation.cancel();
-      crabState.stage.animation = null;
+  function playCrabAnimation(sheet, changingSkin) {
+    const { stage, strip } = crabState;
+    const { key, mode } = stage.current;
+    const still = motionReduced() && !stage.reaction;
+    if (stage.animation && (still || !changingSkin || !stage.animation.effect?.setKeyframes)) {
+      stage.animation.cancel();
+      stage.animation = null;
     }
-    const sheet = crabAssets.CRAB_SHEETS[key];
-    if (!sheet) return;
-    if (motionReduced() && !crabState.stage.reaction) {
+    if (still) {
       strip.style.transform = mascotCore.frameOffset(sheet, sheet.still, crabAssets.CRAB_GUTTER);
       return;
     }
@@ -59,6 +60,11 @@
       offset: 1,
       transform: mascotCore.frameOffset(sheet, mode === 'loop' ? 0 : sheet.frames - 1, crabAssets.CRAB_GUTTER),
     });
+    if (stage.animation) {
+      // Resize the grid in place without losing the playhead or the finish listener.
+      stage.animation.effect.setKeyframes(keyframes);
+      return;
+    }
     const anim = strip.animate(keyframes, {
       duration,
       iterations: mode === 'loop' ? Infinity : 1,
@@ -83,26 +89,19 @@
     }
   }
 
-  // Both skins share the same grid and timing. Swap only the two textures
-  // when settings change, even during an in-flight poke or a held drag.
-  function applyMascotSkin(key) {
+  // Both skins share timing and the same baseline, but Gemini needs space
+  // above the face for ears and to the right for the tail.
+  function applyMascotSkin(changingSkin) {
+    const { key } = crabState.stage.current;
     const skin = runtime.cfg.mascot;
     const urls = (skin === 'gemini' ? geminiMascotAssets : crabAssets.CRAB_SHEET_URLS)[key];
-    crabState.root.setAttribute('data-mascot', skin);
-    crabState.root.style.setProperty('--ag-cs-mascot-sheet', `url("${urls.body}")`);
-    crabState.root.style.setProperty('--ag-cs-crab-ink', `url("${urls.ink}")`);
-  }
-
-  function showCrabSheet(next, now) {
-    const sheet = crabAssets.CRAB_SHEETS[next.key];
-    if (!sheet || !crabState.root || !crabState.strip) return;
+    const base = crabAssets.CRAB_SHEETS[key];
+    const sheet = urls.box ? { ...base, box: urls.box } : base;
     const [cw, ch] = mascotCore.cellSize(sheet, crabAssets.CRAB_GUTTER);
-    crabState.stage.current = { key: next.key, mode: next.mode, priority: next.priority, start: now };
-    if (crabState.stage.reaction && crabState.stage.reaction.key === next.key) {
-      crabState.stage.reaction.fresh = false;
-    }
-    applyMascotSkin(next.key);
     const st = crabState.root.style;
+    crabState.root.setAttribute('data-mascot', skin);
+    st.setProperty('--ag-cs-mascot-sheet', `url("${urls.body}")`);
+    st.setProperty('--ag-cs-crab-ink', `url("${urls.ink}")`);
     st.setProperty('--ag-cs-mascot-x', String(sheet.box[0]));
     st.setProperty('--ag-cs-mascot-y', String(sheet.box[1]));
     st.setProperty('--ag-cs-mascot-w', String(sheet.box[2]));
@@ -110,8 +109,18 @@
     st.setProperty('--ag-cs-mascot-cell-w', String(cw));
     st.setProperty('--ag-cs-mascot-columns', '8');
     st.setProperty('--ag-cs-mascot-strip-h', String(ch * Math.ceil(sheet.frames / 8)));
+    playCrabAnimation(sheet, changingSkin);
+  }
+
+  function showCrabSheet(next, now) {
+    const sheet = crabAssets.CRAB_SHEETS[next.key];
+    if (!sheet || !crabState.root || !crabState.strip) return;
+    crabState.stage.current = { key: next.key, mode: next.mode, priority: next.priority, start: now };
+    if (crabState.stage.reaction && crabState.stage.reaction.key === next.key) {
+      crabState.stage.reaction.fresh = false;
+    }
+    applyMascotSkin(false);
     crabState.root.setAttribute('data-animation', next.key);
-    playCrabAnimation(crabState.strip, next.key, next.mode);
     if (!crabState.root.hasAttribute('data-ready')) crabState.root.setAttribute('data-ready', '');
   }
 
@@ -342,7 +351,7 @@
       crabState.strip = built.strip;
       needsStep = true;
     } else if (crabState.stage.current && crabState.root.getAttribute('data-mascot') !== runtime.cfg.mascot) {
-      applyMascotSkin(crabState.stage.current.key);
+      applyMascotSkin(true);
     }
     if (crabState.root.parentElement !== activeCard) {
       if (crabState.anchor) crabState.anchor.removeAttribute('data-ag-cs-crab-anchor');
