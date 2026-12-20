@@ -308,12 +308,6 @@ test('unified artifact naming, native plugin payload, and version parity stay co
   assert.equal(JSON.parse(manifests[0].data.toString('utf8')).version, buildVersion);
   const names = new Set(payload.entries.map((e) => e.name));
   assert.ok(names.has('plugin.json'));
-  const runtimePkg = JSON.parse(payload.entries.find((e) => e.name === 'package.json').data);
-  assert.equal(runtimePkg.devDependencies, undefined);
-  assert.equal(runtimePkg.scripts.prepare, undefined);
-  assert.ok(names.has('src/gemini-mascot-assets.js'));
-  assert.ok(!names.has('scripts/prepare-gemini.mjs'));
-  assert.ok(![...names].some((name) => name.startsWith('node_modules/')));
   assert.ok(names.has('src/ai-translate-core.js'));
   for (const rel of ['src/smart-rename-core.js', 'sidecars/studio/server/smart-rename.mjs', 'sidecars/studio/ui/scripts/smart-rename.js']) {
     assert.ok(names.has(rel), rel);

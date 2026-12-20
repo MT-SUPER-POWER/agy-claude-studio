@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
 
 const require = createRequire(import.meta.url);
 const mascotCore = require('../src/mascot-core.js');
@@ -21,22 +20,12 @@ test('all 19 crab animations have matching body & ink PNG data URIs', () => {
   }
 });
 
-test('the offline Gemini asset comes from the version declared for development', () => {
-  const pkg = require('../package.json');
-  const name = '@mt-super-power/gemini-pixel-cat';
-  const spec = pkg.devDependencies[name];
-  assert.match(spec, /^github:MT-SUPER-POWER\/gemini-pixel-cat#v\d+\.\d+\.\d+$/);
-  assert.equal(pkg.dependencies?.[name], undefined);
-  const header = readFileSync(require.resolve('../src/gemini-mascot-assets.js'), 'utf8').split('\n')[0];
-  assert.ok(header.includes(name + ' ' + spec.split('#')[1] + ' '));
-});
-
-test('Gemini keeps Clawd’s baseline with its own room for ears and tail', () => {
+test('Gemini keeps Clawd’s baseline and timing with its own room for ears and tail', () => {
   assert.deepEqual(Object.keys(geminiMascotAssets).sort(), Object.keys(crabAssets.CRAB_SHEETS).sort());
   assert.equal(geminiMascotAssets.idle.box[1], crabAssets.CRAB_SHEETS.idle.box[1] - 3);
   for (const [key, sheet] of Object.entries(crabAssets.CRAB_SHEETS)) {
-    const { box, frames, still } = geminiMascotAssets[key];
-    assert.ok(frames >= 1 && still >= 0 && still < frames, key);
+    const { box, frames } = geminiMascotAssets[key];
+    assert.equal(frames, key === 'typing' ? sheet.frames * 8 : sheet.frames, key);
     assert.equal(box[1] + box[3], sheet.box[1] + sheet.box[3], key);
     assert.ok(box[0] >= 0 && box[1] >= 0 && box[0] + box[2] <= 52 && box[1] + box[3] <= 36, key);
     const [cw, ch] = mascotCore.cellSize({ box }, crabAssets.CRAB_GUTTER);

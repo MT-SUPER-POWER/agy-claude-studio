@@ -50,11 +50,6 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Prepare offline assets
-        run: |
-          npm install --include=dev --ignore-scripts --no-package-lock --no-audit --no-fund
-          npm run prepare
-
       - name: Resolve version and unified artifact filenames
         id: meta
         env:
@@ -119,11 +114,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-
-      - name: Prepare offline assets
-        run: |
-          npm install --include=dev --ignore-scripts --no-package-lock --no-audit --no-fund
-          npm run prepare
 
       - name: Run test suite (including Windows installer E2E)
         run: npm test
