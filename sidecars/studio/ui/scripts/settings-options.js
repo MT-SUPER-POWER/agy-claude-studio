@@ -175,7 +175,7 @@
       }
       if (groupId === 'motion') {
         const flags = [
-          cfg.mascot === 'crab',
+          cfg.mascot === 'crab' || cfg.mascot === 'gemini',
           Boolean(cfg.smoothCaret),
           cfg.homeLayout !== 'off' && Boolean(cfg.homeRipple),
           cfg.geminiLoader !== false,

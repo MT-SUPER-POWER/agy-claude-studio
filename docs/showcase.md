@@ -85,9 +85,18 @@
 
 ---
 
-## 像素小螃蟹 Clawd 与 Windows 安装器 / Clawd & Windows Installer
+## 像素挂件与 Windows 安装器 / Pixel Mascots & Windows Installer
 
 <div align="center">
+
+#### Clawd 与 Gemini 动画对比 / Clawd & Gemini in Motion
+<img src="../assets/screenshots/gemini-mascot.gif" alt="Clawd and Gemini idle, thinking, typing, happy and sleeping" width="800" />
+
+[设置 → 趣味动效 → 像素挂件 / Settings → Motion & Flair → Pixel mascot](configuration.md#像素挂件互动速览--mascot-interactions)
+
+<img src="../assets/screenshots/gemini-mascot-picker.png" alt="Clawd, Gemini, 关闭" width="240" />
+
+<br/><br/>
 
 #### 像素小螃蟹 Clawd 状态一览 / Clawd Pixel Moods
 <img src="../assets/clawd-moods.svg" alt="Clawd Pixel Moods" width="840" />

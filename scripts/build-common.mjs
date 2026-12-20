@@ -273,6 +273,7 @@ export {
   getArtifactNames,
   createManifest,
   resolveActiveConfigFile,
+  encodePngRgba,
   renderCrabIconPng,
   buildMultiResIco,
   buildZip,

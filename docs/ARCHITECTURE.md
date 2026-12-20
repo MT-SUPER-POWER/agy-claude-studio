@@ -138,7 +138,7 @@ flowchart TD
 | 输入框布局 / 用量 HUD / 上下文检查 | `runtime/composer-layout.js`, `runtime/composer-hud.js`, `runtime/context-inspector.js`, `usage-core.js` | `styles/composer.css`, `styles/token-hud.css` | `workspace-inspector.mjs`, `workspace-git.mjs` | `ui/styles/inspector.css`, `ui/scripts/inspector.js` |
 | 思考强度滑块 / 打字光标 / 底栏 | `runtime/effort.js`, `runtime/caret-and-footer.js`, `effort-core.js` | `styles/effort-and-caret.css` | — | — |
 | 元素周期表模型选择器 | `runtime/periodic-selector.js`, `periodic-core.js`, `periodic-sync.js` | `styles/periodic-selector.css` | `sync-apis.mjs` | `ui/scripts/settings-options.js` |
-| 像素小螃蟹 Clawd / 语义圆点 / 徽章 / 对话美化 | `runtime/mascot-and-badges.js`, `mascot-core.js`, `crab-assets.js`, `corner-dots-core.js` | `styles/mascot-and-conversation.css` | — | — |
+| 像素挂件 / 语义圆点 / 徽章 / 对话美化 | `runtime/mascot-and-badges.js`, `mascot-core.js`, `crab-assets.js`, `gemini-mascot-assets.js`, `corner-dots-core.js` | `styles/mascot-and-conversation.css` | — | `ui/scripts/settings-form.js` |
 | 5 语种全局汉化 / 翻译保护 | `runtime/page-translation.js`, `i18n-core.js`, `i18n-locales.js`, `i18n-sync.js` | — | `sync-apis.mjs` | `ui/scripts/localization.js` |
 | 思考链 AI 翻译 | `runtime/thought-translation.js`, `ai-translate-core.js` | `styles/thought-translation.css` | `integrations.mjs` | `ui/styles/translation.css`, `ui/scripts/translation.js` |
 | 额度感知与自动重试 / 流式步骤 / 对话分叉 | `runtime/quota-retry.js`, `quota-retry-core.js`, `runtime/stream-steps.js`, `stream-steps-core.js`, `fork-core.js` | `styles/quota.css`, `styles/stream-steps-and-fork.css` | `live-tasks.mjs` | `ui/styles/activity.css`, `ui/scripts/live-tasks.js` |
@@ -167,8 +167,9 @@ flowchart TD
 - `src/sidecar-core.js` — Sidecar 面板协作、三栏 Dock 状态辅助计算。
 - `src/usage-core.js` — 首页用量看板、上下文 Token 数据解析与统一配额快照引擎（SHA-256 账号/配额池脱敏隔离、30 分钟快照 TTL 与窗口 `resetTime` 统一过期、按池与窗口时间戳合并、跨周期增量过滤及无 PII `localStorage` 持久化）。
 - `src/ripple-core.js` — 首页字符波纹海网格与动画计算。
-- `src/mascot-core.js` — 像素小螃蟹 Clawd 情绪与交互状态机。
-- `src/crab-assets.js` — Clawd 像素帧与内嵌 SVG 资源。
+- `src/mascot-core.js` — Clawd 和 Gemini 共享的情绪与交互状态机。
+- `src/crab-assets.js` — 螃蟹的 PNG 图集和两种外观共用的帧数、裁剪区域与播放速度。
+- `src/gemini-mascot-assets.js` — Gemini 的 PNG 图集。修改像素画后运行 `node scripts/generate-gemini-mascot.mjs` 重新生成。两套图集布局一致，切换时只替换主体和道具蒙版，保留当前动画进度。
 - `src/corner-dots-core.js` — Claude 六态语义圆点纯数学模型、seam→hub 状态机与 Antigravity 运行步骤映射（改编自 sentacraft/corner-dots，MIT 协议）。
 - `src/effort-core.js` — 思考强度档位解析与滑块映射。
 - `src/periodic-core.js` — Gemini 4 元素周期表模型元数据、分组与同步提示词。
@@ -188,13 +189,13 @@ flowchart TD
 - `src/runtime/host-and-home.js` — 宿主顶栏/壳层适配、首页用量看板与字符波纹海挂载。
 - `src/runtime/composer-hud.js` — 输入区上下文用量双环 HUD 与快捷操作胶囊。仅显式刷新时点击当前输入框的宿主指示器；统一承接原生 View Usage 被动读取、手动刷新与跨重启脱敏快照恢复（与 180 秒手动冷却解耦），切换账号或匿名会话时隔离并暂禁旧 `modelQuotaApi` 缓存、中止在途手动刷新，零自动配额 RPC。
 - `src/runtime/context-inspector.js` — 对话上下文检查器浮层与 `/compact` / `/btw` 交互协同；主轨迹与子代理摘要共享同版本分析结果并支持圆点独占队列读取取消。
-- `src/runtime/mascot-and-badges.js` — 像素小螃蟹 Clawd 渲染、协作模式徽章与对话装饰。语义圆点按主会话、Side Question、Subagent 与侧栏子窗格独立挂载并共享单一 `rAF` 动画循环，排除左栏历史行，丢失本地 ID 时清空旧绑定降级文本并清理独占监听。轮次上下文热力条只使用 `usage-core.js` 从本轮同模型调用或关联步骤提取的 `turnDetails[].ctxMax`，子会话使用对应 Fiber 步骤的窗口与对齐的上下文口径；缺失时隐藏热力线并清除旧提示，不套用当前会话或父会话上限。
+- `src/runtime/mascot-and-badges.js` — 像素挂件渲染、协作模式徽章与对话装饰。语义圆点按主会话、Side Question、Subagent 与侧栏子窗格独立挂载并共享单一 `rAF` 动画循环，排除左栏历史行，丢失本地 ID 时清空旧绑定降级文本并清理独占监听。轮次上下文热力条只使用 `usage-core.js` 从本轮同模型调用或关联步骤提取的 `turnDetails[].ctxMax`，子会话使用对应 Fiber 步骤的窗口与对齐的上下文口径；缺失时隐藏热力线并清除旧提示，不套用当前会话或父会话上限。
 - `src/runtime/effort.js` — 思考强度滑块与宿主原生选项同步；通过 `resolveModelEffortContext()` 导出真实多档位/可提交判定与稳定 `contextKey`，供行内徽章与停靠胶囊共享并维护弹窗生命周期。
 - `src/runtime/periodic-selector.js` — 元素周期表模型选择器弹窗、编排模式快捷开关/紧凑轨道图标（`syncOrchCompact`），以及停靠推理胶囊（`syncEffortSwitch`，按 `hasRealVariants && canCommitSelection` 守卫并同步隐藏原生档位后缀）。
 - `src/runtime/caret-and-footer.js` — 丝滑打字光标、输入框底部信息栏与快捷预设。
 - `src/runtime/dock.js` — 独立三栏常驻 Claude Studio 侧栏与防遮挡布局；向左侧扩展区提供已发现的面板入口与仅打开式后备。
 - `src/runtime/left-sidebar.js` — 独立项目导引线、空占位折叠，以及实验室 `Chat` 入口（调用宿主内置浏览器面板打开 Gemini 网页版）；仅对识别的原生结构写入私有标记，不搬动宿主 React 节点。
-- `src/runtime/composer-layout.js` — 输入框布局、主卡片/会话的小螃蟹同步、悬浮胶囊、窄宽适配与底栏统计（含可选 `hudPolish` 与 `cacheTtlHint` 协同）；按 `composer-layout → periodic-selector.syncEffortSwitch → effort.resolveModelEffortContext / openEffortPopover` 顺序在单轮同步内协调停靠胶囊与行内徽章。次级窗格优先按本地会话 ID 统一发起轨迹请求与回包核对；圆点关闭时不触发次级 Fiber 扫描，开启时仅为可见运行行按需补读。原生环读数只写属性；仅对归属明确的手动面板挂载 /compact。程序刷新短暂隐藏自己打开的面板，释放后恢复宿主控制。
+- `src/runtime/composer-layout.js` — 输入框布局、主卡片/会话的像素挂件同步、悬浮胶囊、窄宽适配与底栏统计（含可选 `hudPolish` 与 `cacheTtlHint` 协同）；按 `composer-layout → periodic-selector.syncEffortSwitch → effort.resolveModelEffortContext / openEffortPopover` 顺序在单轮同步内协调停靠胶囊与行内徽章。次级窗格优先按本地会话 ID 统一发起轨迹请求与回包核对；圆点关闭时不触发次级 Fiber 扫描，开启时仅为可见运行行按需补读。原生环读数只写属性；仅对归属明确的手动面板挂载 /compact。程序刷新短暂隐藏自己打开的面板，释放后恢复宿主控制。
 - `src/runtime/page-translation.js` — DOM 增量全局汉化与第三方区域保护跳过。
 - `src/runtime/thought-translation.js` — 通过 `runtime/stream-steps.js` 的共用面板识别定位思考正文；翻译框与原文节点配对，宿主复用节点时恢复原文。
 - `src/runtime/quota-retry.js` — 被动额度展示卡片与限流自动重试交互。
@@ -210,7 +211,7 @@ flowchart TD
 - `src/style.css` — 基础设计 Token、暖纸/炭黑/Obsidian 调色板与全局基础规则。
 - `src/styles/shell-and-home.css` — 窗口壳层、侧边栏与首页波纹海/看板样式。
 - `src/styles/composer.css` — 输入框、附件区与快捷预设按钮样式。
-- `src/styles/mascot-and-conversation.css` — 像素小螃蟹 Clawd 与消息流排版样式。
+- `src/styles/mascot-and-conversation.css` — 像素挂件与消息流排版样式。
 - `src/styles/settings.css` — 宿主内设置页美化与控件覆盖样式。
 - `src/styles/token-hud.css` — 上下文 Token 双环 HUD 与检查浮层样式。
 - `src/styles/effort-and-caret.css` — 思考强度滑块与平滑打字光标样式。

@@ -218,7 +218,7 @@ test('Q&A takeover card, side-question panel, and running tasks clear Clawd masc
     // 2. When queued message is also present, queuedWrap takes the 46px clearance and takeoverWrap avoids double spacing
     const queuedItem = makeEl('div', { text: '排队中的消息' });
     queuedWrap.appendChild(queuedItem);
-    sandbox.window.__agClaudeStudio.refreshConfig(cdp.DEFAULT_CONFIG);
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, mascot: 'gemini' });
     assert.equal(queuedWrap.getAttribute('data-ag-cs-queued'), '1');
     assert.equal(queuedWrap.style.getPropertyValue('margin-bottom'), '8px');
     assert.equal(takeoverWrap.hasAttribute('data-ag-cs-takeover'), false);
@@ -1070,6 +1070,21 @@ test('syncCrab falls back to scoped DOM running signal when trajectory cache lag
     sandbox.window.__agClaudeStudio.refreshConfig(cdp.DEFAULT_CONFIG);
     assert.equal(crab.getAttribute('data-animation'), 'thinking');
 
+    // Switching skins mid-animation updates both layers without replacing the player.
+    const strip = crab.querySelector('.ag-cs-crab-strip');
+    const changeSkin = (mascot, urls) => {
+      const result = vm.runInNewContext(cdp.buildRefreshExpression({ ...cdp.DEFAULT_CONFIG, mascot }), sandbox);
+      assert.equal(result.status, 'refreshed');
+      assert.equal(card.querySelectorAll('.ag-cs-crab').length, 1);
+      assert.equal(card.querySelector('.ag-cs-crab-strip'), strip);
+      assert.equal(crab.getAttribute('data-mascot'), mascot);
+      assert.equal(crab.getAttribute('data-animation'), 'thinking');
+      assert.equal(crab.style.getPropertyValue('--ag-cs-mascot-sheet'), `url("${urls.body}")`);
+      assert.equal(crab.style.getPropertyValue('--ag-cs-crab-ink'), `url("${urls.ink}")`);
+    };
+    changeSkin('gemini', sandbox.__agCsGeminiMascotAssets.thinking);
+    changeSkin('crab', sandbox.__agCsCrabAssets.CRAB_SHEET_URLS.thinking);
+
     // A DOM-only falling edge could be cancellation; don't claim a completion.
     fakeNow += 1200;
     stopBtn.remove();
@@ -1095,8 +1110,12 @@ test('syncCrab falls back to scoped DOM running signal when trajectory cache lag
     sandbox.window.__agClaudeStudio.refreshConfig(cdp.DEFAULT_CONFIG);
     assert.equal(card.querySelector('.ag-cs-crab').getAttribute('data-animation'), 'idle');
 
-    // Clean teardown
+    // Clean teardown while Gemini is active
+    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, mascot: 'gemini' });
+    assert.equal(card.querySelector('.ag-cs-crab').getAttribute('data-mascot'), 'gemini');
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox);
+    assert.equal(sandbox.__agCsGeminiMascotAssets, undefined);
+    assert.equal(card.hasAttribute('data-ag-cs-crab-anchor'), false);
     assert.equal(card.querySelector('.ag-cs-crab'), null);
   } finally {
     for (const id of timers) clearTimeout(id);

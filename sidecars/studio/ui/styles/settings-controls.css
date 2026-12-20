@@ -259,6 +259,11 @@
       padding: 2px 3px;
       font-size: 10.5px;
     }
+    .sub-seg-control.is-3col button[data-seg-key="mascot"] {
+      flex-direction: column;
+      gap: 3px;
+      padding: 6px 1px 4px;
+    }
     .row.is-dimmed .sub-seg-btn,
     button.sub-seg-btn:disabled {
       cursor: not-allowed;
