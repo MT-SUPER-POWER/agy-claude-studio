@@ -83,7 +83,7 @@ See [Architecture & Module Map](docs/ARCHITECTURE.md) for the complete zero-buil
 | Quota & Context | 5h / 7d dual-window concentric quota rings paired with the native context ring, passive local quota caching, and automatic backoff retry on quota exhaustion |
 | Localization | 5-language UI localization (`en` & `zh-CN` bundled; `zh-TW`, `yue`, `ja` on demand with SHA-256 verification), thought-summary translation with Google AI Studio or a custom OpenAI-compatible endpoint, and on-demand translate pills for Marketplace & Skills |
 | Tools & Alerts | Local Node / Python / Shell script runner (pre-seeded with an Antigravity changelog fetcher), plus 8-channel local mobile push alerts (ServerChan, Bark, ntfy, Feishu, DingTalk, WeCom, Telegram, Webhook) |
-| Mascots & Skills | Clawd and Gemini pixel mascots with 19 animations, Gemini-chan loader animation, and 4 built-in skills (`studio-setup`, `studio-doctor`, `studio-notify`, `studio-translation-protect`) |
+| Mascots & Skills | Clawd and [Gemini](https://github.com/MT-SUPER-POWER/gemini-pixel-cat) pixel mascots with 19 animations, Gemini-chan loader animation, and 4 built-in skills (`studio-setup`, `studio-doctor`, `studio-notify`, `studio-translation-protect`) |
 
 ### Boundaries & behavior
 

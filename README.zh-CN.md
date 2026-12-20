@@ -84,7 +84,7 @@ flowchart LR
 | 配额与上下文 | 5h / 7d 双窗口同心圆环与互补双环指示器、被动读取本地配额缓存、额度耗尽后自动退避重试与统一限额卡片 |
 | 本地化与翻译 | 5 语种全局界面汉化（`zh-CN` / `en` 内置，`zh-TW` / `yue` / `ja` 按需校验下载）、思考摘要三态翻译（Google AI Studio 或自定义 OpenAI 兼容端点）、插件市场与技能页按需翻译胶囊 |
 | 工具与推送 | 本地 Node / Python / Shell 脚本工具箱（内置 Antigravity 更新日志抓取与翻译）、8 渠道长任务手机推送（Server酱 / Bark / ntfy / 飞书 / 钉钉 / 企微 / Telegram / Webhook） |
-| 挂件与技能 | 像素挂件（Clawd 或 Gemini，19 组动画）、Gemini 娘加载动效，以及 `studio-setup` / `studio-doctor` / `studio-notify` / `studio-translation-protect` 4 项对话向导技能 |
+| 挂件与技能 | 像素挂件（Clawd 或 [Gemini](https://github.com/MT-SUPER-POWER/gemini-pixel-cat)，19 组动画）、Gemini 娘加载动效，以及 `studio-setup` / `studio-doctor` / `studio-notify` / `studio-translation-protect` 4 项对话向导技能 |
 
 ### 工作方式与边界
 
