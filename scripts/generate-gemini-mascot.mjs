@@ -21,24 +21,19 @@ function drawFrame(key, f, width, height, rect) {
   // Attach ears, tail and paws to the belly. y is the first row below the body.
   function cat({ x = 25 - CRAB_SHEETS[key].box[0], y = height - 4, w = 18, h = 12,
     look = 0, eyes = blink ? 'closed' : 'open', ears = [3, 3], tail = wag,
-    feet = [4, 4, 4, 4], bent = false, blush = false } = {}) {
+    feet = [4, 4, 4, 4], bentFeet = false, blush = false } = {}) {
     const top = y - h, back = x + w;
     rect(x, top, w, h, FUR);
     rect(x, y - 1, w, 1, SHADE);
     for (const side of [0, 1]) {
       rect(x + side * (w - 4), top - 1, 4, 1, FUR);
       rect(x + side * (w - 2), top - ears[side], 2, ears[side], FUR);
-      if (bent) {
-        const tip = x + side * (w + 1) - 2;
-        rect(tip, top - ears[side], 3, 1, FUR);
-        rect(tip + 2 * side, top - ears[side] + 1, 1, 1, SHADE);
-      }
     }
     [1, 4, w - 6, w - 3].forEach((dx, i) => {
       if (!feet[i]) return;
       const color = i === 1 || i === 2 ? SHADE : FUR;
-      rect(x + dx, y, 2, feet[i] - (bent ? 1 : 0), color);
-      if (bent) rect(x + dx + 1, y + feet[i] - 2, 2, 2, color);
+      rect(x + dx, y, 2, feet[i] - (bentFeet ? 1 : 0), color);
+      if (bentFeet) rect(x + dx + 1, y + feet[i] - 2, 2, 2, color);
       rect(x + dx, y, 2, 1, SHADOW);
     });
     // Keep the root low and in shadow. Only the bend and pale tip sway.
@@ -73,9 +68,10 @@ function drawFrame(key, f, width, height, rect) {
     const press = f % 3 !== 0;
     const hinge = height - (press ? 1 : 2);
     const left = x - 6;
-    const ear = press ? 2 : 3;
-    cat({ x, y, w: 16, h: 11, ears: [ear, ear], bent: true, feet: [3, 3, 3, 3],
-      look: -2, tail: key === 'typing' ? phase([0, 1, 1, 0, -1, -1]) : wag });
+    // One subtle ear twitch per long loop, independent of the key presses.
+    const ears = f === 26 || f === 27 ? [3, 2] : [3, 3];
+    cat({ x, y, w: 16, h: 11, ears, bentFeet: true, feet: [3, 3, 3, 3],
+      look: -2, tail: Math.sign(wag) });
     rect(left, hinge, 6, 1, INK);
     for (let i = 1; i <= open; i++) {
       rect(left - Math.min(i, open - 1), hinge - i, i === open ? 1 : 2, 1, INK);
@@ -208,7 +204,8 @@ function drawFrame(key, f, width, height, rect) {
   }
 }
 
-function renderSheet(key, { box: [x, y, w0, h0], frames }) {
+function renderSheet(key, { box: [x, y, w0, h0], frames: baseFrames }) {
+  const frames = key === 'typing' ? baseFrames * 8 : baseFrames;
   const width = Math.min(w0 + 4, 52 - x);
   const height = h0 + Math.min(3, y);
   const cw = width + CRAB_GUTTER * 2, ch = height + CRAB_GUTTER * 2;
@@ -227,7 +224,7 @@ function renderSheet(key, { box: [x, y, w0, h0], frames }) {
     });
   }
   const uri = (layer) => 'data:image/png;base64,' + encodePngRgba(w, h, layer).toString('base64');
-  return { box: [x, y + h0 - height, width, height], body: uri(body), ink: uri(ink) };
+  return { box: [x, y + h0 - height, width, height], frames, body: uri(body), ink: uri(ink) };
 }
 
 const sheets = Object.fromEntries(Object.entries(CRAB_SHEETS).map(([key, sheet]) => [key, renderSheet(key, sheet)]));

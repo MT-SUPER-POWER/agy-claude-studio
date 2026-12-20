@@ -929,7 +929,11 @@ test('syncCrab falls back to scoped DOM running signal when trajectory cache lag
       getContext() { return null; },
       getBoundingClientRect() { return { left: 0, top: 0, right: 640, bottom: 40, width: 640, height: 40 }; },
       animate(keyframes) {
-        const effect = { keyframes, setKeyframes(next) { this.keyframes = next; } };
+        const effect = {
+          keyframes,
+          setKeyframes(next) { this.keyframes = next; },
+          updateTiming(next) { this.duration = next.duration; },
+        };
         this.animation = { effect, cancel() {}, finished: Promise.resolve() };
         return this.animation;
       },
@@ -1083,6 +1087,7 @@ test('syncCrab falls back to scoped DOM running signal when trajectory cache lag
       assert.equal(card.querySelectorAll('.ag-cs-crab').length, 1);
       assert.equal(card.querySelector('.ag-cs-crab-strip'), strip);
       assert.equal(strip.animation, animation);
+      assert.equal(animation.effect.duration, sandbox.__agCsCrabAssets.CRAB_SHEETS.thinking.frames * 80);
       const sheet = { box: urls.box || sandbox.__agCsCrabAssets.CRAB_SHEETS.thinking.box };
       assert.equal(animation.effect.keyframes[9].transform, sandbox.__agCsMascotCore.frameOffset(sheet, 9, 1));
       assert.equal(crab.getAttribute('data-mascot'), mascot);

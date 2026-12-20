@@ -168,8 +168,8 @@ flowchart TD
 - `src/usage-core.js` — 首页用量看板、上下文 Token 数据解析与统一配额快照引擎（SHA-256 账号/配额池脱敏隔离、30 分钟快照 TTL 与窗口 `resetTime` 统一过期、按池与窗口时间戳合并、跨周期增量过滤及无 PII `localStorage` 持久化）。
 - `src/ripple-core.js` — 首页字符波纹海网格与动画计算。
 - `src/mascot-core.js` — Clawd 和 Gemini 共享的情绪与交互状态机。
-- `src/crab-assets.js` — Clawd 的 PNG 图集和两种外观共用的帧数、静止帧与播放速度。
-- `src/gemini-mascot-assets.js` — Gemini 的 PNG 图集和独立裁剪区域。脚底与 Clawd 对齐，上方和右侧为猫耳、尾巴留出空间。切换外观时更新图层和关键帧位移，保留播放进度。修改像素画后运行 `node scripts/generate-gemini-mascot.mjs` 重新生成。
+- `src/crab-assets.js` — Clawd 的 PNG 图集和两种外观共用的静止帧与播放速度。
+- `src/gemini-mascot-assets.js` — Gemini 的 PNG 图集、帧数和裁剪区域。脚底与 Clawd 对齐，猫耳和尾巴有独立空间。打字动画每八个敲键循环轻动一次耳尖。切换外观时更新图层、关键帧位移和循环时长，保留播放进度。修改像素画后运行 `node scripts/generate-gemini-mascot.mjs` 重新生成。
 - `src/corner-dots-core.js` — Claude 六态语义圆点纯数学模型、seam→hub 状态机与 Antigravity 运行步骤映射（改编自 sentacraft/corner-dots，MIT 协议）。
 - `src/effort-core.js` — 思考强度档位解析与滑块映射。
 - `src/periodic-core.js` — Gemini 4 元素周期表模型元数据、分组与同步提示词。

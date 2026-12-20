@@ -37,8 +37,9 @@
   function playCrabAnimation(sheet, changingSkin) {
     const { stage, strip } = crabState;
     const { key, mode } = stage.current;
-    const still = motionReduced() && !stage.reaction;
-    if (stage.animation && (still || !changingSkin || !stage.animation.effect?.setKeyframes)) {
+    const still = typeof strip.animate !== 'function' || (motionReduced() && !stage.reaction);
+    const effect = stage.animation?.effect;
+    if (stage.animation && (still || !changingSkin || !effect?.setKeyframes || !effect.updateTiming)) {
       stage.animation.cancel();
       stage.animation = null;
     }
@@ -62,7 +63,8 @@
     });
     if (stage.animation) {
       // Resize the grid in place without losing the playhead or the finish listener.
-      stage.animation.effect.setKeyframes(keyframes);
+      effect.setKeyframes(keyframes);
+      effect.updateTiming({ duration });
       return;
     }
     const anim = strip.animate(keyframes, {
@@ -96,7 +98,7 @@
     const skin = runtime.cfg.mascot;
     const urls = (skin === 'gemini' ? geminiMascotAssets : crabAssets.CRAB_SHEET_URLS)[key];
     const base = crabAssets.CRAB_SHEETS[key];
-    const sheet = urls.box ? { ...base, box: urls.box } : base;
+    const sheet = skin === 'gemini' ? { ...base, ...urls } : base;
     const [cw, ch] = mascotCore.cellSize(sheet, crabAssets.CRAB_GUTTER);
     const st = crabState.root.style;
     crabState.root.setAttribute('data-mascot', skin);

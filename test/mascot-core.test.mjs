@@ -24,7 +24,8 @@ test('Gemini keeps Clawd’s baseline and timing with its own room for ears and 
   assert.deepEqual(Object.keys(geminiMascotAssets).sort(), Object.keys(crabAssets.CRAB_SHEETS).sort());
   assert.equal(geminiMascotAssets.idle.box[1], crabAssets.CRAB_SHEETS.idle.box[1] - 3);
   for (const [key, sheet] of Object.entries(crabAssets.CRAB_SHEETS)) {
-    const { box } = geminiMascotAssets[key];
+    const { box, frames } = geminiMascotAssets[key];
+    assert.equal(frames, key === 'typing' ? sheet.frames * 8 : sheet.frames, key);
     assert.equal(box[1] + box[3], sheet.box[1] + sheet.box[3], key);
     assert.ok(box[0] >= 0 && box[1] >= 0 && box[0] + box[2] <= 52 && box[1] + box[3] <= 36, key);
     const [cw, ch] = mascotCore.cellSize({ box }, crabAssets.CRAB_GUTTER);
@@ -36,7 +37,7 @@ test('Gemini keeps Clawd’s baseline and timing with its own room for ears and 
       const bytes = Buffer.from(url.split(',')[1], 'base64');
       assert.equal(bytes.toString('ascii', 12, 16), 'IHDR');
       assert.equal(bytes.readUInt32BE(16), columns * cw, key + ' ' + layer);
-      assert.equal(bytes.readUInt32BE(20), Math.ceil(sheet.frames / columns) * ch, key + ' ' + layer);
+      assert.equal(bytes.readUInt32BE(20), Math.ceil(frames / columns) * ch, key + ' ' + layer);
     }
   }
 });
