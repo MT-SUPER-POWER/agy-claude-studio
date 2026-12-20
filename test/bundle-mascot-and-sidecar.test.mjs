@@ -928,7 +928,11 @@ test('syncCrab falls back to scoped DOM running signal when trajectory cache lag
       removeEventListener() {},
       getContext() { return null; },
       getBoundingClientRect() { return { left: 0, top: 0, right: 640, bottom: 40, width: 640, height: 40 }; },
-      animate() { return { cancel() {}, finished: Promise.resolve() }; },
+      animate(keyframes) {
+        const effect = { keyframes, setKeyframes(next) { this.keyframes = next; } };
+        this.animation = { effect, cancel() {}, finished: Promise.resolve() };
+        return this.animation;
+      },
       closest(sel) { let cur = this; while (cur) { if (matchesChain(cur, sel)) return cur; cur = cur.parentElement; } return null; },
       querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
       querySelectorAll(sel) {
@@ -1072,11 +1076,15 @@ test('syncCrab falls back to scoped DOM running signal when trajectory cache lag
 
     // Switching skins mid-animation updates both layers without replacing the player.
     const strip = crab.querySelector('.ag-cs-crab-strip');
+    const animation = strip.animation;
     const changeSkin = (mascot, urls) => {
       const result = vm.runInNewContext(cdp.buildRefreshExpression({ ...cdp.DEFAULT_CONFIG, mascot }), sandbox);
       assert.equal(result.status, 'refreshed');
       assert.equal(card.querySelectorAll('.ag-cs-crab').length, 1);
       assert.equal(card.querySelector('.ag-cs-crab-strip'), strip);
+      assert.equal(strip.animation, animation);
+      const sheet = { box: urls.box || sandbox.__agCsCrabAssets.CRAB_SHEETS.thinking.box };
+      assert.equal(animation.effect.keyframes[9].transform, sandbox.__agCsMascotCore.frameOffset(sheet, 9, 1));
       assert.equal(crab.getAttribute('data-mascot'), mascot);
       assert.equal(crab.getAttribute('data-animation'), 'thinking');
       assert.equal(crab.style.getPropertyValue('--ag-cs-mascot-sheet'), `url("${urls.body}")`);

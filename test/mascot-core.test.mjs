@@ -20,10 +20,14 @@ test('all 19 crab animations have matching body & ink PNG data URIs', () => {
   }
 });
 
-test('Gemini has its own artwork on the exact Clawd grid for every animation', () => {
+test('Gemini keeps Clawd’s baseline and timing with its own room for ears and tail', () => {
   assert.deepEqual(Object.keys(geminiMascotAssets).sort(), Object.keys(crabAssets.CRAB_SHEETS).sort());
+  assert.equal(geminiMascotAssets.idle.box[1], crabAssets.CRAB_SHEETS.idle.box[1] - 3);
   for (const [key, sheet] of Object.entries(crabAssets.CRAB_SHEETS)) {
-    const [cw, ch] = mascotCore.cellSize(sheet, crabAssets.CRAB_GUTTER);
+    const { box } = geminiMascotAssets[key];
+    assert.equal(box[1] + box[3], sheet.box[1] + sheet.box[3], key);
+    assert.ok(box[0] >= 0 && box[1] >= 0 && box[0] + box[2] <= 52 && box[1] + box[3] <= 36, key);
+    const [cw, ch] = mascotCore.cellSize({ box }, crabAssets.CRAB_GUTTER);
     const columns = sheet.columns || 8;
     assert.notEqual(geminiMascotAssets[key].body, crabAssets.CRAB_SHEET_URLS[key].body, key);
     for (const layer of ['body', 'ink']) {
