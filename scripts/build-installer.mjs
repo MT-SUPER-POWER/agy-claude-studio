@@ -134,6 +134,15 @@ function collectPluginPayloadFiles(version = cdp.PLUGIN_VERSION) {
   };
 
   for (const f of PLUGIN_ROOT_FILES) {
+    if (f === 'package.json') {
+      // The release already contains the prepared sprites. Ship no npm install hook.
+      const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, f), 'utf8'));
+      delete pkg.devDependencies;
+      delete pkg.scripts.prepare;
+      entries.push({ name: f, data: Buffer.from(JSON.stringify(pkg, null, 2) + '\n') });
+      seen.add(f);
+      continue;
+    }
     addFile(f, false);
   }
   for (const f of PLUGIN_SRC_FILES) {

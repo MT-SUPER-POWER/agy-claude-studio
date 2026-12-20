@@ -168,8 +168,10 @@ flowchart TD
 - `src/usage-core.js` — 首页用量看板、上下文 Token 数据解析与统一配额快照引擎（SHA-256 账号/配额池脱敏隔离、30 分钟快照 TTL 与窗口 `resetTime` 统一过期、按池与窗口时间戳合并、跨周期增量过滤及无 PII `localStorage` 持久化）。
 - `src/ripple-core.js` — 首页字符波纹海网格与动画计算。
 - `src/mascot-core.js` — Clawd 和 Gemini 共享的情绪与交互状态机。
-- `src/crab-assets.js` — Clawd 的 PNG 图集和两种外观共用的静止帧与播放速度。
-- `src/gemini-mascot-assets.js` — [Gemini Pixel Cat](https://github.com/MT-SUPER-POWER/gemini-pixel-cat) 发布的离线图集。版本号在文件第一行。升级时查看[版本说明](https://github.com/MT-SUPER-POWER/gemini-pixel-cat/releases)，用所选版本的同名文件替换即可。播放器沿用 Studio 的状态机，切换外观时保留播放进度。
+- `src/crab-assets.js` — Clawd 的 PNG 图集和播放器使用的帧间隔与边距。
+- `src/gemini-mascot-assets.js` — 从 [Gemini Pixel Cat](https://github.com/MT-SUPER-POWER/gemini-pixel-cat) 的 `atlas.json` 自动生成的离线动画。Studio 沿用自己的播放器和交互状态机。
+  - **升级**　查看[版本说明](https://github.com/MT-SUPER-POWER/gemini-pixel-cat/releases)，修改根 `package.json` 中 `@mt-super-power/gemini-pixel-cat` 的版本标签。运行 `npm install --no-package-lock` 时，npm 的 `prepare` 会执行 `scripts/prepare-gemini.mjs`。将生成文件与版本声明一起提交，保证直接 Git 克隆也能离线使用。
+  - **分发**　CI 从开发依赖重新生成动画。ZIP 和安装器只包含准备好的动画数据，移除开发依赖与安装钩子。插件运行时不需要 npm 安装、联网或版本检查。
 - `src/corner-dots-core.js` — Claude 六态语义圆点纯数学模型、seam→hub 状态机与 Antigravity 运行步骤映射（改编自 sentacraft/corner-dots，MIT 协议）。
 - `src/effort-core.js` — 思考强度档位解析与滑块映射。
 - `src/periodic-core.js` — Gemini 4 元素周期表模型元数据、分组与同步提示词。
