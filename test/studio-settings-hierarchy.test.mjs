@@ -5,6 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { STUDIO_SCRIPT_PARTS } from '../sidecars/studio/server/html-bundle.mjs';
 import cdp from '../src/cdp.js';
+import i18nLocales from '../src/i18n-locales.js';
 import { readStudioHtml } from '../sidecars/studio/main.mjs';
 import { matchesSelector } from './helpers/mock-dom.mjs';
 
@@ -863,13 +864,15 @@ test('rename selects save in place with independent drafts, focus and localized 
   assert.equal(timing().value, 'turn2');
   const notice = () => rename().querySelector('.smart-rename-notice');
   assert.equal(notice().hidden, false);
-  assert.match(notice().textContent, /Hydrogen/);
+  assert.match(notice().textContent, /轻量模型/);
   assert.match(notice().textContent, /权限/);
-  for (const lang of ['zh-CN', 'zh-TW', 'yue', 'en', 'ja']) {
-    const autoNotice = vm.runInContext("TEXTS['" + lang + "'].subCluster.smartRename.autoNotice", ctx);
-    assert.equal(typeof autoNotice, 'string', `${lang} autoNotice is a string`);
-    assert.ok(autoNotice.trim().length > 0, `${lang} autoNotice is non-empty`);
-    assert.match(autoNotice, /Hydrogen/, `${lang} autoNotice mentions Hydrogen`);
+  const models = { 'zh-CN': '轻量模型', 'zh-TW': '輕量模型', yue: '輕量模型', en: 'lightweight model', ja: '軽量モデル' };
+  for (const [lang, model] of Object.entries(models)) {
+    const { autoNotice, placeholder } = vm.runInContext("TEXTS['" + lang + "'].subCluster.smartRename", ctx);
+    for (const text of [autoNotice, placeholder, i18nLocales.getUiStrings(lang).smartRenameRunning]) {
+      assert.ok(text.includes(model), `${lang} mentions ${model}`);
+      assert.doesNotMatch(text, /Hydrogen|Helium/i);
+    }
     assert.match(autoNotice, /临时|臨時|temporary|一時的/, `${lang} autoNotice mentions temporary chat`);
     assert.match(autoNotice, /权限|權限|permissions|権限/, `${lang} autoNotice mentions host tool permissions`);
     assert.match(autoNotice, /删除|刪除|deleted|削除/, `${lang} autoNotice mentions auto deletion`);

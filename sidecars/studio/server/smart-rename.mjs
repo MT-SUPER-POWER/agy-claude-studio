@@ -127,19 +127,262 @@ const ID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const MARKER = new RegExp('^(?:internal-|auto-[0-9a-f]{32}-)' + ID + '$', 'i');
 const LOCK_FILE_RE = new RegExp('^([0-9a-f]{32}-' + ID + ')-(\\d+)$', 'i');
 const RELAY = new RegExp('^\\.notify-(?:stop-' + ID + '|deliver-\\d+-\\d+-[a-z0-9]+)\\.json$', 'i');
+const QUEUE_TTL_MS = 5 * 60_000;
+const QUEUE_BATCH_SIZE = 4;
+const QUEUE_SLOTS = Array.from({ length: 32 }, (_, i) => i + '.json');
+const QUEUE_RETRY_RE = new RegExp('^' + ID + '\\.retry$', 'i');
+const QUEUE_TEMP = new RegExp('^' + ID + '\\.(?:tmp|running|pruning|retry)$', 'i');
+const NLINK_SETTLE_DELAYS_MS = [25, 50, 75, 100, 150];
+const FOREIGN_404_BACKOFF_MS = 15_000;
+const queueDir = dir => path.join(workDir(dir), 'pending');
+const hasLsEnv = env => env.ANTIGRAVITY_LS_ADDRESS?.trim() && env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+const queueEventKey = event => `${event.conversationId.toLowerCase()}:${event.autoMode}:${event.stopTime}`;
+
+function validEvent(event, now = Date.now()) {
+  return core.validId(event?.conversationId) && ['turn1', 'turn2'].includes(event.autoMode) &&
+    Number.isSafeInteger(event.stopTime) && event.stopTime <= now && event.stopTime > now - QUEUE_TTL_MS &&
+    Object.keys(event).length === 3;
+}
+
+// Only the detached Stop worker publishes. Link a complete file into a free
+// slot so simultaneous workers cannot overwrite one another or exceed the cap.
+function enqueueRename(dataDir, event) {
+  const dir = queueDir(dataDir);
+  for (const folder of [dataDir, workDir(dataDir), dir]) {
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    if (!fs.lstatSync(folder).isDirectory()) throw new Error('Invalid queue directory');
+  }
+  const tmp = path.join(dir, randomUUID() + '.tmp');
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(event), { mode: 0o600, flag: 'wx' });
+    for (const name of QUEUE_SLOTS) {
+      try {
+        fs.linkSync(tmp, path.join(dir, name));
+        return true;
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+      }
+    }
+    return false;
+  } finally { discard(tmp); }
+}
+
+// Return an exclusively claimed queue file via atomic rename to a recoverable
+// `.retry` name so we never reintroduce a multi-hardlink (nlink=2) window and
+// never unlink the sole copy on failure.
+function returnClaimedFile(dir, claimedFile) {
+  try {
+    fs.renameSync(claimedFile, path.join(dir, randomUUID() + '.retry'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function returnClaimedFileAsync(dir, claimedFile) {
+  for (const wait of [0, 25, 75]) {
+    if (wait) await delay(wait);
+    try {
+      await fs.promises.rename(claimedFile, path.join(dir, randomUUID() + '.retry'));
+      return true;
+    } catch (err) {
+      if (err.code === 'ENOENT') return true;
+    }
+  }
+  return false;
+}
+
+export async function runAutoRename({ conversationId, autoMode, stopTime }, {
+  env = process.env, dataDir = core.resolveDataDir(env), fromQueue = false, ...options
+} = {}) {
+  if (!core.validId(conversationId) || !['turn1', 'turn2'].includes(autoMode)) return { ok: false, reason: 'invalid_conversation_id' };
+  let reason;
+  let result = null;
+  if (!hasLsEnv(env)) {
+    const event = { conversationId, autoMode, stopTime };
+    if (!validEvent(event) || core.isInternalConversation(dataDir, conversationId)) return { ok: false, reason: 'invalid_event' };
+    try {
+      if (enqueueRename(dataDir, event)) return { ok: true, queued: true };
+      reason = 'queue_full';
+    } catch { reason = 'queue_unavailable'; }
+  } else {
+    result = await renameConversation({ conversationId }, { ...options, env, dataDir, autoMode, stopTime });
+    reason = result.cleanupFailed ? 'cleanup_failed' : result.dedupeFailed ? 'dedupe_failed' : result.reason;
+    if (fromQueue && (result.sourceNotFound || (result.reason === 'interrupted' && !result.sideEffectStarted))) {
+      return result;
+    }
+  }
+  // Store only a diagnostic code, never conversation text or credentials.
+  if (['queue_full', 'queue_unavailable', 'cleanup_failed', 'dedupe_failed', 'no_ls_env', 'host_unavailable',
+    'timeout', 'unverified_temp', 'generation_failed'].includes(reason)) {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dataDir, 'smart-rename-last-error.json'),
+      JSON.stringify({ reason, time: Date.now() }), { mode: 0o600 });
+  }
+  return result || { ok: false, reason };
+}
+
+async function readQueuedRename(file, { settleNlink = true } = {}) {
+  const stat = await fs.promises.lstat(file, { bigint: true });
+  if (!stat.isFile() || stat.size > 256n || Number(stat.mtimeMs) <= Date.now() - QUEUE_TTL_MS) return;
+  const handle = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    let opened = await handle.stat({ bigint: true });
+    // A publisher may still be unlinking its temporary name under OS scheduling jitter.
+    if (settleNlink && opened.isFile() && opened.nlink > 1n) {
+      for (const wait of NLINK_SETTLE_DELAYS_MS) {
+        await delay(wait);
+        opened = await handle.stat({ bigint: true });
+        if (opened.nlink === 1n) break;
+      }
+    }
+    if (!opened.isFile() || opened.nlink !== 1n || opened.ino !== stat.ino || opened.dev !== stat.dev ||
+        opened.size > 256n || Number(opened.mtimeMs) <= Date.now() - QUEUE_TTL_MS) return;
+    const buffer = Buffer.alloc(257);
+    const { bytesRead } = await handle.read(buffer);
+    if (bytesRead > 256) return;
+    try {
+      return JSON.parse(buffer.toString('utf8', 0, bytesRead));
+    } catch {
+      return;
+    }
+  } finally { await handle.close(); }
+}
+
+const draining = new Set();
+const backoffByHost = new Map();
+const scanCursorByDir = new Map();
+function getHostBackoff(host, now = Date.now()) {
+  let map = backoffByHost.get(host);
+  if (!map) {
+    map = new Map();
+    backoffByHost.set(host, map);
+  }
+  for (const [key, until] of map) {
+    if (until <= now) map.delete(key);
+  }
+  while (map.size > 256) map.delete(map.keys().next().value);
+  return map;
+}
+
+export async function drainQueuedRenames({
+  env = process.env, dataDir = core.resolveDataDir(env), ready = () => true, ...options
+} = {}) {
+  if (!hasLsEnv(env) || draining.has(dataDir) || !ready()) return;
+  draining.add(dataDir);
+  try {
+    const dir = queueDir(dataDir);
+    for (const folder of [dataDir, workDir(dataDir), dir]) {
+      if (!(await fs.promises.lstat(folder)).isDirectory()) return;
+    }
+    const now = Date.now();
+    const myHost = hostKey(env);
+    const backoff = getHostBackoff(myHost, now);
+    const allEntries = (await fs.promises.readdir(dir, { withFileTypes: true }))
+      .filter(entry => entry.isFile() && (QUEUE_SLOTS.includes(entry.name) || QUEUE_RETRY_RE.test(entry.name)));
+    if (!allEntries.length) return;
+    const prevCursor = scanCursorByDir.get(dataDir) || 0;
+    const start = prevCursor % allEntries.length;
+    scanCursorByDir.set(dataDir, (start + 1) % allEntries.length);
+    while (scanCursorByDir.size > 64) scanCursorByDir.delete(scanCursorByDir.keys().next().value);
+    let processed = 0;
+    for (let i = 0; i < allEntries.length; i++) {
+      if (!ready() || processed >= QUEUE_BATCH_SIZE) break;
+      const entry = allEntries[(start + i) % allEntries.length];
+      const slotPath = path.join(dir, entry.name);
+      // Fast read-only peek: skip events currently in backoff for this host without renaming or churning inodes.
+      try {
+        const peek = await readQueuedRename(slotPath, { settleNlink: false });
+        if (validEvent(peek, Date.now()) && (backoff.get(queueEventKey(peek)) || 0) > Date.now()) continue;
+      } catch {}
+      // An atomic claim allows only one Sidecar to handle this Stop.
+      const file = path.join(dir, randomUUID() + '.running');
+      try { await fs.promises.rename(slotPath, file); }
+      catch { continue; }
+      let preserved = false;
+      let startedHostCall = false;
+      try {
+        const event = await readQueuedRename(file);
+        if (!validEvent(event) || core.isInternalConversation(dataDir, event.conversationId)) continue;
+        const evKey = queueEventKey(event);
+        if ((backoff.get(evKey) || 0) > Date.now()) {
+          await returnClaimedFileAsync(dir, file);
+          preserved = true;
+          continue;
+        }
+        if (!ready()) {
+          // Shutdown or upgrade started before any host RPC was issued; hand the event back safely.
+          await returnClaimedFileAsync(dir, file);
+          preserved = true;
+          break;
+        }
+        processed++;
+        startedHostCall = true;
+        const res = await runAutoRename(event, { ...options, env, dataDir, ready, fromQueue: true });
+        if (res?.sourceNotFound) {
+          const until = Math.min(Date.now() + FOREIGN_404_BACKOFF_MS, event.stopTime + QUEUE_TTL_MS);
+          backoff.set(evKey, until);
+          await returnClaimedFileAsync(dir, file);
+          preserved = true;
+        } else if (res?.reason === 'interrupted' && !res?.sideEffectStarted) {
+          await returnClaimedFileAsync(dir, file);
+          preserved = true;
+          break;
+        }
+      } catch (err) {
+        // Transient filesystem I/O errors before any host RPC must preserve the event for retry,
+        // rather than discarding the sole copy as malformed data.
+        if (!startedHostCall && err?.code) {
+          await returnClaimedFileAsync(dir, file);
+          preserved = true;
+        }
+      } finally {
+        if (!preserved) await fs.promises.unlink(file).catch(() => {});
+      }
+    }
+  } catch { /* The queue is absent until the first Stop without LS credentials. */ }
+  finally { draining.delete(dataDir); }
+}
 
 // Limit metadata work even on long-lived installs. Rotate the sample across sweeps.
 export function pruneRenameFiles(dataDir, now = Date.now()) {
   for (const [dir, pattern, ttl] of [[dataDir, RELAY, 3600_000], [workDir(dataDir), MARKER, 30 * DAY],
-    [intentDir(dataDir), CREATE_INTENT_RE, DAY]]) {
+    [intentDir(dataDir), CREATE_INTENT_RE, DAY], [queueDir(dataDir), QUEUE_TEMP, QUEUE_TTL_MS]]) {
     let names;
-    try { names = fs.readdirSync(dir).filter(name => pattern.test(name)); } catch { continue; }
+    const queue = dir === queueDir(dataDir);
+    try {
+      if (queue && ![dataDir, workDir(dataDir), dir].every(folder => fs.lstatSync(folder).isDirectory())) continue;
+      names = fs.readdirSync(dir).filter(name => pattern.test(name) || (queue && QUEUE_SLOTS.includes(name)));
+    } catch { continue; }
     const offset = Math.floor(Math.random() * names.length);
     for (let i = 0; i < Math.min(names.length, 64); i++) {
-      const file = path.join(dir, names[(offset + i) % names.length]);
+      const name = names[(offset + i) % names.length];
+      const file = path.join(dir, name);
       try {
         const stat = fs.lstatSync(file);
-        if (stat.isFile() && stat.mtimeMs < now - ttl) discard(file);
+        if (!stat.isFile() || stat.mtimeMs >= now - ttl) continue;
+        if (queue && QUEUE_SLOTS.includes(name)) {
+          // Claim fixed queue slots atomically before deleting so concurrent slot reuse cannot lose a fresh event.
+          const claimed = path.join(dir, randomUUID() + '.pruning');
+          try { fs.renameSync(file, claimed); }
+          catch { continue; }
+          let confirmedExpired = false;
+          try {
+            const claimedStat = fs.lstatSync(claimed);
+            if (claimedStat.isFile() && claimedStat.mtimeMs < now - ttl) {
+              confirmedExpired = true;
+            } else {
+              returnClaimedFile(dir, claimed);
+            }
+          } catch {
+            // Do not delete on transient stat error; return to recoverable `.retry` instead.
+            returnClaimedFile(dir, claimed);
+          } finally {
+            if (confirmedExpired) discard(claimed);
+          }
+        } else {
+          discard(file);
+        }
       } catch {}
     }
   }
@@ -475,15 +718,16 @@ export async function renameConversation({ conversationId: cid }, {
   env = process.env, dataDir = core.resolveDataDir(env), autoMode = null, stopTime = null,
   callConv = callConversationService, callLs = callLanguageServer, waitMs = JOB_MS, pollMs = 250,
   enabled = cdp.createWatcherEnabledReader(), menuEnabled = () => cdp.readConfig().smartRenameMenu !== false,
-  confirm = async () => {},
+  ready = () => true, confirm = async () => {},
 } = {}) {
   if (!core.validId(cid)) return { ok: false, reason: 'invalid_conversation_id' };
   if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN) return { ok: false, reason: 'no_ls_env' };
   const end = Date.now() + waitMs;
   const dir = workDir(dataDir);
-  let release, ownedId, intent, pending, cleanupFailed = false, result;
+  let release, ownedId, intent, pending, cleanupFailed = false, sourceProbeDone = false, sourceNotFound = false, sideEffectStarted = false, result;
   const remaining = () => Math.max(0, end - Date.now());
   function checkSettings() {
+    if (!ready()) fail('interrupted');
     if (!enabled() || (autoMode ? core.readConfig(dataDir).autoMode !== autoMode : !menuEnabled())) fail('disabled');
   }
   async function rpc(call, method, body, pendingCreate) {
@@ -496,6 +740,10 @@ export async function renameConversation({ conversationId: cid }, {
     if (!r?.ok) {
       if (pendingCreate && /^(?:invalid_ls_address|no_ls_env|http_(?:400|401|403|404|405|422|429))$/.test(r?.reason)) {
         fs.rmSync(pendingCreate, { force: true });
+      }
+      if (!sideEffectStarted && !ready()) fail('interrupted');
+      if (method === 'GetConversation' && body?.conversationId === cid && !sourceProbeDone && !sideEffectStarted && r?.reason === 'http_404') {
+        sourceNotFound = true;
       }
       fail(r?.reason === 'timeout' ? 'timeout' : 'host_unavailable');
     }
@@ -557,6 +805,7 @@ export async function renameConversation({ conversationId: cid }, {
     if (!release) fail('busy');
     if (autoMode && fs.existsSync(done)) fail('already_renamed');
     const source = await conversation(cid);
+    sourceProbeDone = true;
     const originalTitle = source.annotations?.title ?? '';
     const info = await summary(cid);
     const turn = checkSource(source, info);
@@ -566,6 +815,7 @@ export async function renameConversation({ conversationId: cid }, {
     await confirm(remaining());
     if (autoMode && checkSource(await conversation(cid), await summary(cid)) !== turn) fail('wrong_turn');
     checkSettings();
+    sideEffectStarted = true;
     const tag = core.TEMP_TAG + '-' + randomUUID();
     fs.mkdirSync(intentDir(dataDir), { recursive: true, mode: 0o700 });
     pruneRenameFiles(dataDir);
@@ -649,7 +899,11 @@ export async function renameConversation({ conversationId: cid }, {
     return { ok: true, title };
   }
   try { result = await execute(); }
-  catch (err) { result = { ok: false, reason: err.code ? 'storage_unavailable' : err.message }; }
+  catch (err) {
+    result = { ok: false, reason: err.code ? 'storage_unavailable' : err.message };
+    if (sourceNotFound && result.reason === 'host_unavailable') result.sourceNotFound = true;
+    if (result.reason === 'interrupted') result.sideEffectStarted = sideEffectStarted;
+  }
   finally {
     let handoffHandled = false;
     try {

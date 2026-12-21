@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import smart from '../src/smart-rename-core.js';
 import { callConversationService, callLanguageServer } from '../sidecars/studio/server/host-services.mjs';
-import { isInternalStop, renameConversation, pruneRenameFiles } from '../sidecars/studio/server/smart-rename.mjs';
+import { isInternalStop, runAutoRename, pruneRenameFiles } from '../sidecars/studio/server/smart-rename.mjs';
 
 const require = createRequire(import.meta.url);
 const __filename = fileURLToPath(import.meta.url);
@@ -419,16 +419,7 @@ async function runDispatchWorker() {
 
 async function runAutoWorker() {
   const [, , , conversationId, autoMode, timestamp] = process.argv;
-  if (!['turn1', 'turn2'].includes(autoMode) || !smart.validId(conversationId)) return;
-  const dataDir = smart.resolveDataDir();
-  const result = await renameConversation({ conversationId }, { dataDir, autoMode, stopTime: Number(timestamp) });
-  // Store only the diagnostic code, never conversation text or credentials.
-  const reason = result.cleanupFailed ? 'cleanup_failed' : result.dedupeFailed ? 'dedupe_failed' : result.reason;
-  if (['cleanup_failed', 'dedupe_failed', 'no_ls_env', 'host_unavailable', 'timeout', 'unverified_temp', 'generation_failed'].includes(reason)) {
-    fs.mkdirSync(dataDir, { recursive: true });
-    fs.writeFileSync(join(dataDir, 'smart-rename-last-error.json'),
-      JSON.stringify({ reason, time: Date.now() }), { mode: 0o600 });
-  }
+  await runAutoRename({ conversationId, autoMode, stopTime: Number(timestamp) });
 }
 
 async function runStopHook() {

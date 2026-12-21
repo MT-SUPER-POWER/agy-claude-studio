@@ -20,6 +20,7 @@ Everyday preferences can be toggled live in **Claude Studio → Settings** and p
 | `notify-state.json` | 手机推送运行时状态记录 |
 | `smart-rename.json` | 自动重命名时机与标题文案，供手动和自动重命名共用 / Auto-rename timing and title prompts shared by manual and automatic runs |
 | `smart-rename/` | 临时会话标识、创建记录与重命名去重状态 / Temporary conversation IDs, pending creates and rename deduplication state |
+| `smart-rename/pending/` | 缺少宿主连接信息时暂存的待整理事件（仅含会话 ID、自动模式与 Stop 时间，最多 32 条，5 分钟过期） / Queued auto-rename metadata when Stop lacks host credentials (conversation ID, mode and stopTime only; max 32, 5-minute TTL) |
 | `smart-rename-last-error.json` | 最近一次自动重命名失败的诊断代码与时间 / Diagnostic code and time of the latest automatic rename failure |
 | `scripts.json` | 「工具」页自定义脚本列表（自定义脚本文件保存在 `scripts/ops/`） |
 | `i18n-packs/` | 按需下载并通过 SHA-256 校验的多语种离线语言包缓存 |
@@ -36,15 +37,19 @@ The **Main conversations only** push setting (`suppressChildNotifications` in `n
 
 Use **Settings → Efficiency → Show AI Rename in chat menus** to configure the manual menu and auto-rename timing independently. Automatic runs only apply to main conversations without a custom title, after the selected substantive turn completes successfully.
 
+如果 Stop Hook 缺少宿主连接信息，请在 5 分钟内打开 Studio 面板，让后台处理待办事件。超时后该次自动整理会跳过。
+
+If the Stop hook lacks host connection details, open Studio within 5 minutes so the Sidecar can process the pending request. Expired requests are skipped.
+
 | `smart-rename.json` 字段 / Field | 可选值 / Values | 默认值 / Default |
 | --- | --- | --- |
 | `autoMode` | `'off'`（关闭 / Disabled）, `'turn1'`, `'turn2'` | `'off'` |
 | `promptPreset` | `'verb'`（动宾 / Verb-object）, `'topic'`, `'concise_en'`, `'custom'` | `'verb'` |
 | `customPrompt` | 自定义标题要求，最多 1200 个字符 / Custom title instructions, up to 1,200 characters | `''` |
 
-每次生成会把精简对话摘要与标题要求交给宿主的 Hydrogen（`flash_lite`）临时会话，结果检查通过后写入源对话标题。临时会话使用宿主的工具权限。
+每次生成会把精简对话摘要与标题要求交给宿主的轻量模型（`flash_lite`）临时会话，结果检查通过后写入源对话标题。临时会话使用宿主的工具权限。
 
-Each run sends a short conversation digest and title instructions to Hydrogen (`flash_lite`) in a temporary host conversation. The title is applied after the result passes validation. The temporary conversation uses the host's tool permissions.
+Each run sends a short conversation digest and title instructions to the lightweight model (`flash_lite`) in a temporary host conversation. The title is applied after the result passes validation. The temporary conversation uses the host's tool permissions.
 
 ---
 
