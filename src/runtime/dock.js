@@ -39,7 +39,7 @@
     try {
       activeCid = foregroundConversationId();
     } catch {
-      activeCid = '';
+      return null;
     }
     let fallback = null;
     try {
@@ -157,7 +157,7 @@
       if (!Object.prototype.hasOwnProperty.call(drafts, draftKey)) return null;
       const rawDraftCid = drafts[draftKey];
       if (typeof rawDraftCid !== 'string') return null;
-      const draftCid = normalizeCascadeId(rawDraftCid) || rawDraftCid.trim();
+      const draftCid = normalizeCascadeId(rawDraftCid);
       if (!draftCid) return null;
       const panelScope = projectId
         ? { kind: 'draft', cascadeId: draftCid, projectId }

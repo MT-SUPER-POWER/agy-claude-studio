@@ -939,7 +939,8 @@ test('pinned toolbar plugins and openStudioPane fall back to extensibility + sid
       isOpen: true,
     });
 
-    // 8. Prototype property names (e.g. ?project=constructor) must never resolve as a draft CID
+    // 8. Prototype property names (e.g. ?project=constructor) and placeholder CIDs (e.g. 'conversation')
+    // must never resolve as a draft CID.
     sandbox.location.href = 'http://127.0.0.1:60904/?project=constructor';
     sandbox.location.pathname = '/';
     sandbox.location.search = '?project=constructor';
@@ -949,6 +950,23 @@ test('pinned toolbar plugins and openStudioPane fall back to extensibility + sid
     assert.deepEqual(plain(protoRes), { ok: false, status: 'not_found' });
     assert.equal(dispatched.length, 0);
     assert.equal(startedCalls.length, 0);
+
+    const prevStoreGetStateForPlaceholder = store.getState;
+    store.getState = () => ({
+      conversation: { convoState: { type: 'active', cascadeId: convoCid } },
+      sidePanelV2: {
+        conversationPanes: {},
+        draftCascadeIds: { 'outside-of-project': 'conversation' },
+      },
+    });
+    sandbox.location.href = 'http://127.0.0.1:60904/';
+    sandbox.location.pathname = '/';
+    sandbox.location.search = '';
+    const placeholderRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(placeholderRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+    store.getState = prevStoreGetStateForPlaceholder;
 
     // 9. Viewless transition gap (neither conversation-view nor Home root mounted)
     // must NOT use cached Home drafts or stale Redux active cascadeId.
