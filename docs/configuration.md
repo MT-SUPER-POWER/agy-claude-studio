@@ -20,6 +20,7 @@ Everyday preferences can be toggled live in **Claude Studio → Settings** and p
 | `notify-state.json` | 手机推送运行时状态记录 |
 | `smart-rename.json` | 自动重命名时机与标题文案，供手动和自动重命名共用 / Auto-rename timing and title prompts shared by manual and automatic runs |
 | `smart-rename/` | 临时会话标识、创建记录与重命名去重状态 / Temporary conversation IDs, pending creates and rename deduplication state |
+| `smart-rename/pending/` | 缺少宿主连接信息时暂存的待整理事件（仅含会话 ID、自动模式与 Stop 时间，最多 32 条，5 分钟过期） / Queued auto-rename metadata when Stop lacks host credentials (conversation ID, mode and stopTime only; max 32, 5-minute TTL) |
 | `smart-rename-last-error.json` | 最近一次自动重命名失败的诊断代码与时间 / Diagnostic code and time of the latest automatic rename failure |
 | `scripts.json` | 「工具」页自定义脚本列表（自定义脚本文件保存在 `scripts/ops/`） |
 | `i18n-packs/` | 按需下载并通过 SHA-256 校验的多语种离线语言包缓存 |

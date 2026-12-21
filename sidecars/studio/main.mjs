@@ -328,10 +328,14 @@ async function startStudioSidecar() {
   void recoverSmartRenameTemps().catch(() => {});
 
   let shuttingDown = false;
+  let activeDrain = null;
   const ready = () => !shuttingDown && upgradeState.isReady();
   const pluginEnabled = cdp.createWatcherEnabledReader();
   const renameTimer = setInterval(() => {
-    void drainQueuedRenames({ ready, enabled: () => ready() && pluginEnabled() }).catch(() => {});
+    if (activeDrain) return;
+    activeDrain = drainQueuedRenames({ ready, enabled: () => ready() && pluginEnabled() })
+      .catch(() => {})
+      .finally(() => { activeDrain = null; });
   }, 2000);
   renameTimer.unref();
   let watchdog = null;
@@ -349,6 +353,9 @@ async function startStudioSidecar() {
       detachErrors?.();
       logger?.dispose();
       await app.close();
+      if (activeDrain) {
+        await Promise.race([activeDrain, new Promise((r) => { const t = setTimeout(r, 800); t.unref?.(); })]);
+      }
     } catch {
       // Ignore close errors
     } finally {

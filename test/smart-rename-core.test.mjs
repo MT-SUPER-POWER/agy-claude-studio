@@ -446,6 +446,130 @@ test('queue is bounded and a second poll cannot enter while a batch is awaiting 
   assert.equal(fs.readdirSync(dir).length, 28);
 });
 
+test('foreign host http_404 requeues the event without losing it or polluting diagnostics, and skips re-claiming', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const stopTime = Date.now();
+  await runAutoRename({ conversationId: f.cid, autoMode: 'turn1', stopTime }, { dataDir, env: {} });
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  const diagnostic = path.join(dataDir, 'smart-rename-last-error.json');
+
+  // Host B polls first, gets http_404 from GetConversation -> must preserve the event for Host A.
+  let hostBCalls = 0;
+  const hostBEnv = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49999', ANTIGRAVITY_CSRF_TOKEN: 'tok-b' };
+  await drainQueuedRenames({
+    ...f.opts,
+    env: hostBEnv,
+    async callConv(method) {
+      hostBCalls++;
+      if (method === 'GetConversation') return { ok: false, reason: 'http_404' };
+      return { ok: false, reason: 'unexpected' };
+    },
+  });
+  assert.equal(hostBCalls, 1);
+  assert.equal(fs.readdirSync(dir).length, 1, 'event must remain queued after foreign host 404');
+  assert.equal(fs.existsSync(diagnostic), false, 'foreign host 404 must not write diagnostic error');
+
+  // Host B polls again immediately -> skips the inode without issuing another RPC.
+  await drainQueuedRenames({
+    ...f.opts,
+    env: hostBEnv,
+    async callConv() {
+      hostBCalls++;
+      return { ok: false, reason: 'http_404' };
+    },
+  });
+  assert.equal(hostBCalls, 1, 'Host B must not thrash the same foreign-host queue entry');
+
+  // Host A (owning the conversation) polls next and completes the rename.
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+});
+
+test('queue waits through brief publisher unlink delay (>50ms) and hands back events if ready turns false after claim', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+
+  // Simulate a publisher whose temp hard-link unlink is delayed by 110ms.
+  const event = { conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() };
+  const tmpLink = path.join(dir, randomUUID() + '.tmp');
+  fs.writeFileSync(tmpLink, JSON.stringify(event), { mode: 0o600 });
+  fs.linkSync(tmpLink, path.join(dir, '0.json'));
+  const unlinkTimer = setTimeout(() => { try { fs.unlinkSync(tmpLink); } catch {} }, 110);
+  try {
+    await drainQueuedRenames(f.opts);
+  } finally {
+    clearTimeout(unlinkTimer);
+    try { fs.unlinkSync(tmpLink); } catch {}
+  }
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+
+  // Simulate ready() turning false after claim before any host RPC runs: event must be returned safely.
+  const cid2 = randomUUID();
+  await runAutoRename({ conversationId: cid2, autoMode: 'turn1', stopTime: Date.now() }, { dataDir, env: {} });
+  let readyChecks = 0;
+  let hostTouched = false;
+  await drainQueuedRenames({
+    ...f.opts,
+    ready: () => ++readyChecks <= 2,
+    async callConv() { hostTouched = true; return { ok: false, reason: 'unexpected' }; },
+  });
+  assert.equal(hostTouched, false);
+  assert.equal(fs.readdirSync(dir).length, 1, 'claimed event must be handed back when shutdown begins pre-RPC');
+});
+
+test('unclaimable leading slots do not starve later queued events in the same batch', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  for (let i = 0; i < 4; i++) {
+    fs.writeFileSync(path.join(dir, i + '.json'), JSON.stringify({ conversationId: randomUUID(), autoMode: 'turn1', stopTime: Date.now() }));
+  }
+  fs.writeFileSync(path.join(dir, '4.json'), JSON.stringify({ conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() }));
+  const origRename = fs.promises.rename;
+  fs.promises.rename = async (src, dst) => {
+    if (/[\\/][0-3]\.json$/.test(src)) {
+      const err = new Error('EBUSY');
+      err.code = 'EBUSY';
+      throw err;
+    }
+    return origRename(src, dst);
+  };
+  try {
+    await drainQueuedRenames(f.opts);
+  } finally {
+    fs.promises.rename = origRename;
+  }
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+  assert.equal(fs.existsSync(path.join(dir, '4.json')), false);
+});
+
+test('pruneRenameFiles claims fixed queue slots atomically and never leaves .pruning files behind', t => {
+  const { cid, opts: { dataDir } } = fixture(t);
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  const now = Date.now();
+  const staleSlot = path.join(dir, '0.json');
+  const freshSlot = path.join(dir, '1.json');
+  const stalePruning = path.join(dir, randomUUID() + '.pruning');
+  fs.writeFileSync(staleSlot, JSON.stringify({ conversationId: cid, autoMode: 'turn1', stopTime: now - 400_000 }));
+  fs.writeFileSync(freshSlot, JSON.stringify({ conversationId: cid, autoMode: 'turn1', stopTime: now }));
+  fs.writeFileSync(stalePruning, '');
+  const oldTime = new Date(now - 400_000);
+  fs.utimesSync(staleSlot, oldTime, oldTime);
+  fs.utimesSync(stalePruning, oldTime, oldTime);
+  pruneRenameFiles(dataDir, now);
+  assert.deepEqual(fs.readdirSync(dir), ['1.json']);
+});
+
 test('live tasks exclude proven temporary IDs across the list and summary sources', async t => {
   const f = fixture(t);
   const summaryTagged = randomUUID(), markerOnly = randomUUID();

@@ -130,7 +130,8 @@ const RELAY = new RegExp('^\\.notify-(?:stop-' + ID + '|deliver-\\d+-\\d+-[a-z0-
 const QUEUE_TTL_MS = 5 * 60_000;
 const QUEUE_BATCH_SIZE = 4;
 const QUEUE_SLOTS = Array.from({ length: 32 }, (_, i) => i + '.json');
-const QUEUE_TEMP = new RegExp('^' + ID + '\\.(?:tmp|running)$', 'i');
+const QUEUE_TEMP = new RegExp('^' + ID + '\\.(?:tmp|running|pruning)$', 'i');
+const NLINK_SETTLE_DELAYS_MS = [25, 50, 75, 100, 150];
 const queueDir = dir => path.join(workDir(dir), 'pending');
 const hasLsEnv = env => env.ANTIGRAVITY_LS_ADDRESS?.trim() && env.ANTIGRAVITY_CSRF_TOKEN?.trim();
 
@@ -140,8 +141,9 @@ function validEvent(event, now = Date.now()) {
     Object.keys(event).length === 3;
 }
 
-// Only the detached Stop worker publishes. Link a complete file into a free
-// slot so simultaneous workers cannot overwrite one another or exceed the cap.
+// Only the detached Stop worker (or a consumer safely returning an unowned/unstarted event)
+// publishes. Link a complete file into a free slot so simultaneous workers cannot overwrite
+// one another or exceed the cap. Returns the linked file's bigint inode on success, or null.
 function enqueueRename(dataDir, event) {
   const dir = queueDir(dataDir);
   for (const folder of [dataDir, workDir(dataDir), dir]) {
@@ -151,33 +153,36 @@ function enqueueRename(dataDir, event) {
   const tmp = path.join(dir, randomUUID() + '.tmp');
   try {
     fs.writeFileSync(tmp, JSON.stringify(event), { mode: 0o600, flag: 'wx' });
+    const ino = fs.lstatSync(tmp, { bigint: true }).ino;
     for (const name of QUEUE_SLOTS) {
       try {
         fs.linkSync(tmp, path.join(dir, name));
-        return true;
+        return ino;
       } catch (err) {
         if (err.code !== 'EEXIST') throw err;
       }
     }
-    return false;
+    return null;
   } finally { discard(tmp); }
 }
 
 export async function runAutoRename({ conversationId, autoMode, stopTime }, {
-  env = process.env, dataDir = core.resolveDataDir(env), ...options
+  env = process.env, dataDir = core.resolveDataDir(env), fromQueue = false, ...options
 } = {}) {
-  if (!core.validId(conversationId) || !['turn1', 'turn2'].includes(autoMode)) return;
+  if (!core.validId(conversationId) || !['turn1', 'turn2'].includes(autoMode)) return { ok: false, reason: 'invalid_conversation_id' };
   let reason;
+  let result = null;
   if (!hasLsEnv(env)) {
     const event = { conversationId, autoMode, stopTime };
-    if (!validEvent(event) || core.isInternalConversation(dataDir, conversationId)) return;
+    if (!validEvent(event) || core.isInternalConversation(dataDir, conversationId)) return { ok: false, reason: 'invalid_event' };
     try {
-      if (enqueueRename(dataDir, event)) return;
+      if (enqueueRename(dataDir, event) !== null) return { ok: true, queued: true };
       reason = 'queue_full';
     } catch { reason = 'queue_unavailable'; }
   } else {
-    const result = await renameConversation({ conversationId }, { ...options, env, dataDir, autoMode, stopTime });
+    result = await renameConversation({ conversationId }, { ...options, env, dataDir, autoMode, stopTime });
     reason = result.cleanupFailed ? 'cleanup_failed' : result.dedupeFailed ? 'dedupe_failed' : result.reason;
+    if (fromQueue && result.sourceNotFound) return result;
   }
   // Store only a diagnostic code, never conversation text or credentials.
   if (['queue_full', 'queue_unavailable', 'cleanup_failed', 'dedupe_failed', 'no_ls_env', 'host_unavailable',
@@ -186,17 +191,25 @@ export async function runAutoRename({ conversationId, autoMode, stopTime }, {
     fs.writeFileSync(path.join(dataDir, 'smart-rename-last-error.json'),
       JSON.stringify({ reason, time: Date.now() }), { mode: 0o600 });
   }
+  return result || { ok: false, reason };
 }
 
 async function readQueuedRename(file) {
-  const stat = await fs.promises.lstat(file);
-  if (!stat.isFile() || stat.size > 256 || stat.mtimeMs <= Date.now() - QUEUE_TTL_MS) return;
+  const stat = await fs.promises.lstat(file, { bigint: true });
+  if (!stat.isFile() || stat.size > 256n || Number(stat.mtimeMs) <= Date.now() - QUEUE_TTL_MS) return;
   const handle = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
-    // A publisher may still be unlinking its temporary name.
-    if (stat.nlink > 1) await delay(50);
-    const opened = await handle.stat();
-    if (!opened.isFile() || opened.nlink !== 1 || opened.ino !== stat.ino || opened.dev !== stat.dev) return;
+    let opened = await handle.stat({ bigint: true });
+    // A publisher may still be unlinking its temporary name under OS scheduling jitter.
+    if (opened.isFile() && opened.nlink > 1n) {
+      for (const wait of NLINK_SETTLE_DELAYS_MS) {
+        await delay(wait);
+        opened = await handle.stat({ bigint: true });
+        if (opened.nlink === 1n) break;
+      }
+    }
+    if (!opened.isFile() || opened.nlink !== 1n || opened.ino !== stat.ino || opened.dev !== stat.dev ||
+        opened.size > 256n || Number(opened.mtimeMs) <= Date.now() - QUEUE_TTL_MS) return;
     const buffer = Buffer.alloc(257);
     const { bytesRead } = await handle.read(buffer);
     if (bytesRead > 256) return;
@@ -205,6 +218,26 @@ async function readQueuedRename(file) {
 }
 
 const draining = new Set();
+const skippedInosByHost = new Map();
+function getSkippedInos(host, now = Date.now()) {
+  let map = skippedInosByHost.get(host);
+  if (!map) {
+    map = new Map();
+    skippedInosByHost.set(host, map);
+  }
+  for (const [ino, exp] of map) {
+    if (exp <= now) map.delete(ino);
+  }
+  while (map.size > 256) map.delete(map.keys().next().value);
+  return map;
+}
+function requeueSkippedForHost(dataDir, event, skipped) {
+  try {
+    const nextIno = enqueueRename(dataDir, event);
+    if (nextIno !== null) skipped.set(nextIno, event.stopTime + QUEUE_TTL_MS);
+  } catch {}
+}
+
 export async function drainQueuedRenames({
   env = process.env, dataDir = core.resolveDataDir(env), ready = () => true, ...options
 } = {}) {
@@ -215,19 +248,35 @@ export async function drainQueuedRenames({
     for (const folder of [dataDir, workDir(dataDir), dir]) {
       if (!(await fs.promises.lstat(folder)).isDirectory()) return;
     }
+    const myHost = hostKey(env);
+    const skipped = getSkippedInos(myHost);
     const entries = await fs.promises.readdir(dir, { withFileTypes: true });
     let count = 0;
     for (const entry of entries) {
       if (!entry.isFile() || !QUEUE_SLOTS.includes(entry.name)) continue;
-      if (!ready() || count++ >= QUEUE_BATCH_SIZE) break;
+      if (!ready() || count >= QUEUE_BATCH_SIZE) break;
+      const slotPath = path.join(dir, entry.name);
+      try {
+        const slotStat = await fs.promises.lstat(slotPath, { bigint: true });
+        if (skipped.has(slotStat.ino)) continue;
+      } catch { continue; }
       // An atomic claim allows only one Sidecar to handle this Stop.
       const file = path.join(dir, randomUUID() + '.running');
-      try { await fs.promises.rename(path.join(dir, entry.name), file); }
+      try { await fs.promises.rename(slotPath, file); }
       catch { continue; }
+      count++;
       try {
         const event = await readQueuedRename(file);
         if (!validEvent(event) || core.isInternalConversation(dataDir, event.conversationId)) continue;
-        await runAutoRename(event, { ...options, env, dataDir });
+        if (!ready()) {
+          // Shutdown or upgrade started before any host RPC was issued; hand the event back safely.
+          try { enqueueRename(dataDir, event); } catch {}
+          break;
+        }
+        const res = await runAutoRename(event, { ...options, env, dataDir, fromQueue: true });
+        if (res?.sourceNotFound) {
+          requeueSkippedForHost(dataDir, event, skipped);
+        }
       } catch { /* Malformed entries cannot block later Stops. */ }
       finally { await fs.promises.unlink(file).catch(() => {}); }
     }
@@ -240,17 +289,39 @@ export function pruneRenameFiles(dataDir, now = Date.now()) {
   for (const [dir, pattern, ttl] of [[dataDir, RELAY, 3600_000], [workDir(dataDir), MARKER, 30 * DAY],
     [intentDir(dataDir), CREATE_INTENT_RE, DAY], [queueDir(dataDir), QUEUE_TEMP, QUEUE_TTL_MS]]) {
     let names;
+    const queue = dir === queueDir(dataDir);
     try {
-      const queue = dir === queueDir(dataDir);
       if (queue && ![dataDir, workDir(dataDir), dir].every(folder => fs.lstatSync(folder).isDirectory())) continue;
       names = fs.readdirSync(dir).filter(name => pattern.test(name) || (queue && QUEUE_SLOTS.includes(name)));
     } catch { continue; }
     const offset = Math.floor(Math.random() * names.length);
     for (let i = 0; i < Math.min(names.length, 64); i++) {
-      const file = path.join(dir, names[(offset + i) % names.length]);
+      const name = names[(offset + i) % names.length];
+      const file = path.join(dir, name);
       try {
         const stat = fs.lstatSync(file);
-        if (stat.isFile() && stat.mtimeMs < now - ttl) discard(file);
+        if (!stat.isFile() || stat.mtimeMs >= now - ttl) continue;
+        if (queue && QUEUE_SLOTS.includes(name)) {
+          // Claim fixed queue slots atomically before deleting so concurrent slot reuse cannot lose a fresh event.
+          const claimed = path.join(dir, randomUUID() + '.pruning');
+          try { fs.renameSync(file, claimed); }
+          catch { continue; }
+          try {
+            const claimedStat = fs.lstatSync(claimed);
+            if (!claimedStat.isFile() || claimedStat.mtimeMs < now - ttl) continue;
+            // Slot was reused with a fresh event between lstat and rename; restore it into a free slot.
+            for (const slot of [name, ...QUEUE_SLOTS]) {
+              try {
+                fs.linkSync(claimed, path.join(dir, slot));
+                break;
+              } catch (err) {
+                if (err.code !== 'EEXIST') break;
+              }
+            }
+          } finally { discard(claimed); }
+        } else {
+          discard(file);
+        }
       } catch {}
     }
   }
@@ -592,7 +663,7 @@ export async function renameConversation({ conversationId: cid }, {
   if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN) return { ok: false, reason: 'no_ls_env' };
   const end = Date.now() + waitMs;
   const dir = workDir(dataDir);
-  let release, ownedId, intent, pending, cleanupFailed = false, result;
+  let release, ownedId, intent, pending, cleanupFailed = false, sourceNotFound = false, result;
   const remaining = () => Math.max(0, end - Date.now());
   function checkSettings() {
     if (!enabled() || (autoMode ? core.readConfig(dataDir).autoMode !== autoMode : !menuEnabled())) fail('disabled');
@@ -607,6 +678,9 @@ export async function renameConversation({ conversationId: cid }, {
     if (!r?.ok) {
       if (pendingCreate && /^(?:invalid_ls_address|no_ls_env|http_(?:400|401|403|404|405|422|429))$/.test(r?.reason)) {
         fs.rmSync(pendingCreate, { force: true });
+      }
+      if (method === 'GetConversation' && body?.conversationId === cid && !ownedId && !intent && r?.reason === 'http_404') {
+        sourceNotFound = true;
       }
       fail(r?.reason === 'timeout' ? 'timeout' : 'host_unavailable');
     }
@@ -760,7 +834,10 @@ export async function renameConversation({ conversationId: cid }, {
     return { ok: true, title };
   }
   try { result = await execute(); }
-  catch (err) { result = { ok: false, reason: err.code ? 'storage_unavailable' : err.message }; }
+  catch (err) {
+    result = { ok: false, reason: err.code ? 'storage_unavailable' : err.message };
+    if (sourceNotFound && result.reason === 'host_unavailable') result.sourceNotFound = true;
+  }
   finally {
     let handoffHandled = false;
     try {
