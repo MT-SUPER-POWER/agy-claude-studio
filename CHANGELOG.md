@@ -2,6 +2,30 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.7.1-beta.1] - 2026-12-21
+
+> [中文](#v271-beta1-更新亮点) · [English](#whats-new-in-v271-beta1)
+
+### v2.7.1-beta.1 更新亮点
+
+- **修复顶栏钉选插件无法打开侧边栏（上游 PR #59）**。当 Antigravity 宿主未挂载旧版 `resolveSidecarLink` / `onSidecarLinkClick` bridge（例如 Home 页或无 Markdown 消息流的页面）时，改为通过 `extensibility` provider 与 Redux `store`（`sidePanelV2/setContent` + `sidePanel/setSidePanelOpen`）打开对应侧边栏，并区分对话页 `cascadeId` 与 Home 页 `draft` scope；未启动的 sidecar 自动触发 `ensureSidecarStarted`，已禁用或无 Web UI 的插件会被拦截。
+- **可选 Gemini 像素伙伴**。新增 Gemini 像素猫作为可选桌面伙伴选项，接入发布资源并优化耳型、打字、摇尾、跳跃、侧影、爪势与思考动画细节。
+- **后台防抢焦点修复**。避免后台窗口的 Dock、Studio 面板与自动展开逻辑在未聚焦或不可见状态下抢占焦点。
+- **macOS 安装与 CDP 隔离改进**。整理 `installer/{windows,macos}/{common,setup}` 对称目录与 `build:installer` 平台脚本，优先安装启动器到 `/Applications`（回退 `~/Applications`），将 Dock 设为按需追加且不覆盖现有项，修复更新/重装文案与两行提示截断，默认构建输出到 `dist/`，并完善 macOS 多端口 CDP 隔离与安全重启。
+
+---
+
+### What's New in v2.7.1-beta.1
+
+- **Fix pinned toolbar plugins failing to open the side panel (Upstream PR #59).** When the host has not mounted the legacy `resolveSidecarLink` / `onSidecarLinkClick` bridge (such as on Home or conversations without Markdown messages), fall back to the `extensibility` provider and Redux `store` (`sidePanelV2/setContent` + `sidePanel/setSidePanelOpen`), handling both `cascadeId` and Home `draft` scopes, starting lazy sidecars via `ensureSidecarStarted`, and rejecting disabled or non-Web-UI sidecars.
+- **Optional Gemini pixel companion.** Adds Gemini as an optional pixel companion using the release asset, with refined ears, typing, tail, jumping, shadows, paw gestures, and thinking animations.
+- **Background focus-stealing fix.** Prevents background dock, Studio, and auto-expand actions from stealing focus when a window is unfocused or hidden.
+- **macOS installer and CDP isolation updates.** Organizes symmetric `installer/{windows,macos}/{common,setup}` layouts and per-platform `build:installer` scripts, prefers `/Applications` with `~/Applications` fallback for the macOS launcher, makes Dock addition opt-in and non-destructive, separates update/reinstall labels, fixes 2-line hint clipping, outputs builds to `dist/`, and hardens macOS multi-port CDP isolation and safe relaunch.
+
+[完整变更 / Full changelog](https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.7.1-beta.0...v2.7.1-beta.1)
+
+---
+
 ## [v2.7.1-beta.0] - 2026-12-19
 
 > [中文](#v271-beta0-更新亮点) · [English](#whats-new-in-v271-beta0)
