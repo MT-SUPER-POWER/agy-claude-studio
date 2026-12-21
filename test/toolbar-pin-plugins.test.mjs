@@ -549,3 +549,510 @@ test('Plugins submenu pin buttons pin/unpin to titlebar without closing menu, su
     for (const id of timers) clearTimeout(id);
   }
 });
+
+test('pinned toolbar plugins and openStudioPane fall back to extensibility + sidePanelV2 store when legacy sidecar bridge is absent (Antigravity 2.42+)', () => {
+  const makeEl = (tag, { id = '', className = '', attrs = {}, text = '', rect = null } = {}) => {
+    const styleProps = new Map();
+    const classes = new Set((className || '').split(/\s+/).filter(Boolean));
+    const listeners = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      id,
+      get className() { return Array.from(classes).join(' '); },
+      set className(v) { classes.clear(); for (const c of String(v || '').split(/\s+/).filter(Boolean)) classes.add(c); },
+      attrs: new Map(Object.entries(attrs)),
+      children: [],
+      get childNodes() { return this.children; },
+      parentElement: null,
+      textContent: text,
+      innerHTML: '',
+      get isConnected() {
+        let cur = this;
+        while (cur) {
+          if (cur === docEl) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      get firstElementChild() { return this.children[0] || null; },
+      get lastElementChild() { return this.children[this.children.length - 1] || null; },
+      get nextElementSibling() {
+        if (!this.parentElement) return null;
+        const idx = this.parentElement.children.indexOf(this);
+        return idx >= 0 ? this.parentElement.children[idx + 1] || null : null;
+      },
+      style: {
+        setProperty(k, v) { styleProps.set(k, String(v)); },
+        getPropertyValue(k) { return styleProps.get(k) || ''; },
+        removeProperty(k) { styleProps.delete(k); },
+      },
+      classList: {
+        add(...cs) { for (const c of cs) if (c) classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      getBoundingClientRect() {
+        return rect || { left: 0, top: 0, width: 1200, height: 700, right: 1200, bottom: 700 };
+      },
+      getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+      setAttribute(k, v) { this.attrs.set(k, String(v)); },
+      removeAttribute(k) { this.attrs.delete(k); },
+      hasAttribute(k) { return this.attrs.has(k); },
+      appendChild(c) {
+        if (c.parentElement) c.remove();
+        c.parentElement = this;
+        this.children.push(c);
+        return c;
+      },
+      insertBefore(c, ref) {
+        if (c.parentElement) c.remove();
+        c.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, c);
+        else this.children.push(c);
+        return c;
+      },
+      append(...nodes) { for (const n of nodes) this.appendChild(n); },
+      remove() {
+        if (this.parentElement) {
+          const i = this.parentElement.children.indexOf(this);
+          if (i >= 0) this.parentElement.children.splice(i, 1);
+          this.parentElement = null;
+        }
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = listeners.get(type);
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      dispatchEvent(ev) {
+        ev.target = ev.target || this;
+        let cur = this;
+        while (cur) {
+          ev.currentTarget = cur;
+          for (const fn of [...(listeners.get(ev.type) || [])]) {
+            fn(ev);
+            if (ev._immediateStopped) break;
+          }
+          if (ev._stopped || ev._immediateStopped) break;
+          cur = cur.parentElement;
+        }
+      },
+      click() {
+        this.dispatchEvent({
+          type: 'click',
+          _stopped: false,
+          _immediateStopped: false,
+          preventDefault() {},
+          stopPropagation() { this._stopped = true; },
+          stopImmediatePropagation() { this._immediateStopped = true; this._stopped = true; },
+        });
+      },
+      matches(sel) {
+        return sel.split(',').map((s) => s.trim()).filter(Boolean).some((p) => {
+          if (p.startsWith('.')) return classes.has(p.slice(1));
+          if (p.startsWith('#')) return this.id === p.slice(1);
+          if (p.startsWith('[data-testid="') && p.endsWith('"]')) return this.getAttribute('data-testid') === p.slice(14, -2);
+          return false;
+        });
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches?.(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+        const out = [];
+        const matchOne = (c, p) => {
+          if (p.startsWith('.')) return c.classList.contains(p.slice(1));
+          if (p.startsWith('#')) return c.id === p.slice(1);
+          if (p === 'button') return c.tagName === 'BUTTON';
+          if (p === 'img') return c.tagName === 'IMG';
+          if (p === 'iframe') return c.tagName === 'IFRAME';
+          if (p.startsWith('[data-testid="') && p.endsWith('"]')) return c.getAttribute('data-testid') === p.slice(14, -2);
+          if (p === '[data-aux-pane-open]') return c.hasAttribute('data-aux-pane-open');
+          if (p === '[data-side-panel-strip]') return c.hasAttribute('data-side-panel-strip');
+          return false;
+        };
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (parts.some((p) => matchOne(c, p))) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return el;
+  };
+
+  const docEl = makeEl('html');
+  const head = docEl.appendChild(makeEl('head'));
+  const body = docEl.appendChild(makeEl('body', { className: 'theme-standalone' }));
+  const root = body.appendChild(makeEl('div', { id: 'root' }));
+  const sheet = root.appendChild(makeEl('div', { className: 'agy-sheet' }));
+  const split = sheet.appendChild(makeEl('div', { attrs: { 'data-testid': 'aux-pane-split', 'data-split-root': 'true' } }));
+  const leftCol = split.appendChild(makeEl('div'));
+  const toolbar = leftCol.appendChild(makeEl('div', { attrs: { 'data-testid': 'pane-titlebar-toolbar' } }));
+  toolbar.appendChild(makeEl('button', { attrs: { 'data-testid': 'titlebar-more-actions' } }));
+  const convoCid = '11111111-1111-4111-8111-111111111111';
+  const draftCid = '22222222-2222-4222-8222-222222222222';
+  const convoView = leftCol.appendChild(makeEl('div', { attrs: { 'data-testid': 'conversation-view', 'data-cascade-id': convoCid } }));
+  const auxPane = split.appendChild(makeEl('div', { attrs: { 'data-aux-pane-open': 'false' } }));
+  auxPane.appendChild(makeEl('button', { attrs: { 'data-testid': 'toggle-aux-sidebar' } }));
+  auxPane.appendChild(makeEl('div', { attrs: { 'data-side-panel-strip': '', 'data-active-tab-id': 'newTab__empty' } }));
+
+  const dispatched = [];
+  const startedCalls = [];
+  const sidecarStates = [
+    {
+      sidecarId: 'agy-claude-studio/studio',
+      baseUrl: 'http://localhost:60933?token=test-studio',
+      isBundled: false,
+      config: {
+        hasWebUi: true,
+        disabled: false,
+        uiConfig: { displayName: 'Claude Studio', views: [{ entrypoint: 1, path: '/', title: 'Claude Studio' }] },
+      },
+      userConfig: { enabled: true },
+    },
+    {
+      sidecarId: 'swarm/swarm_board',
+      baseUrl: 'http://localhost:60941?token=test-swarm',
+      isBundled: true,
+      config: {
+        hasWebUi: true,
+        disabled: false,
+        uiConfig: { displayName: 'Swarm', views: [{ entrypoint: 1, path: '/', title: 'Swarm' }] },
+      },
+      userConfig: { enabled: true },
+    },
+    {
+      sidecarId: 'lazy-plugin/panel',
+      baseUrl: '',
+      isBundled: false,
+      config: {
+        hasWebUi: true,
+        disabled: false,
+        uiConfig: { displayName: 'Lazy Plugin', views: [{ entrypoint: 1, path: '/panel', title: 'Lazy Panel' }] },
+      },
+      userConfig: { enabled: true },
+    },
+    {
+      sidecarId: 'disabled-plugin/panel',
+      baseUrl: 'http://localhost:60999?token=disabled',
+      isBundled: false,
+      config: {
+        hasWebUi: true,
+        disabled: true,
+        uiConfig: { displayName: 'Disabled', views: [{ entrypoint: 1, path: '/', title: 'Disabled' }] },
+      },
+      userConfig: { enabled: false },
+    },
+  ];
+
+  const store = {
+    getState: () => ({
+      conversation: { convoState: { type: 'active', cascadeId: convoCid } },
+      sidePanelV2: {
+        conversationPanes: {},
+        draftCascadeIds: { 'proj-abc': draftCid },
+      },
+    }),
+    dispatch: (action) => { dispatched.push(action); },
+  };
+
+  root.__reactContainer$test = {
+    current: {
+      child: {
+        memoizedProps: {
+          value: {
+            featureNames: ['extensibility'],
+            get: (name) =>
+              name === 'extensibility'
+                ? {
+                    provider: { getState: () => sidecarStates },
+                    resolveSidecarUrl: (baseUrl, viewPath) => `plugin://resolved${viewPath}?src=${encodeURIComponent(baseUrl)}`,
+                    ensureSidecarStarted: (sid, cid) => {
+                      startedCalls.push({ sid, cid });
+                      return Promise.resolve();
+                    },
+                  }
+                : null,
+          },
+        },
+        sibling: {
+          memoizedProps: { value: { store } },
+        },
+      },
+    },
+  };
+
+  const doc = {
+    documentElement: docEl,
+    head,
+    body,
+    readyState: 'complete',
+    visibilityState: 'visible',
+    title: 'Test - Antigravity',
+    getElementById: (id) => (id === 'root' ? root : null),
+    querySelector: (sel) => docEl.querySelector(sel),
+    querySelectorAll: (sel) => docEl.querySelectorAll(sel),
+    createElement: (tag) => makeEl(tag),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const timers = new Set();
+  const sandbox = {
+    document: doc,
+    location: {
+      href: `http://127.0.0.1:60904/c/${convoCid}?project=proj-abc`,
+      protocol: 'http:',
+      hostname: '127.0.0.1',
+      pathname: `/c/${convoCid}`,
+      search: '?project=proj-abc',
+    },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: (fn) => { const id = setTimeout(() => fn(Date.now()), 5); timers.add(id); return id; },
+    cancelAnimationFrame: (id) => { timers.delete(id); clearTimeout(id); },
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timers.add(id); return id; },
+    clearTimeout: (id) => { timers.delete(id); clearTimeout(id); },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    performance: { now: () => Date.now() },
+    Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl, URL,
+    console,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(
+      cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        pinRightPane: 'off',
+        pinnedToolbarPlugins: ['agy-claude-studio/studio', 'swarm/swarm_board'],
+      }),
+      sandbox
+    );
+
+    // 1. Conversation page: clicking pinned Swarm button opens sidecar via sidePanelV2/setContent + sidePanel/setSidePanelOpen
+    const plain = (v) => JSON.parse(JSON.stringify(v));
+    const swarmBtn = toolbar.querySelectorAll('.ag-cs-toolbar-pin-btn').find((b) => b.getAttribute('data-ag-cs-sidecar-id') === 'swarm/swarm_board');
+    assert.ok(swarmBtn, 'Swarm toolbar pin button should mount');
+    swarmBtn.click();
+    assert.equal(dispatched.length, 2);
+    assert.equal(dispatched[0].type, 'sidePanelV2/setContent');
+    assert.deepEqual(plain(dispatched[0].payload.panelScope), { kind: 'cascadeId', cascadeId: convoCid });
+    assert.equal(dispatched[0].payload.tabId, 'sidecar__swarm/swarm_board__/');
+    assert.equal(dispatched[0].payload.content.type, 'sidecarView');
+    assert.equal(dispatched[0].payload.content.sidecarView.sidecarId, 'swarm/swarm_board');
+    assert.ok(dispatched[0].payload.content.sidecarView.url.startsWith('plugin://resolved/?src='));
+    assert.equal(dispatched[1].type, 'sidePanel/setSidePanelOpen');
+    assert.deepEqual(plain(dispatched[1].payload), { panelScope: { kind: 'cascadeId', cascadeId: convoCid }, isOpen: true });
+
+    // 2. openStudioPane also uses the fallback when legacy bridge is absent
+    dispatched.length = 0;
+    const openStudioRes = sandbox.window.__agClaudeStudio.openStudioPane();
+    assert.deepEqual(plain(openStudioRes), { ok: true, status: 'opened' });
+    assert.equal(dispatched[0].payload.tabId, 'sidecar__agy-claude-studio/studio__/');
+
+    // 3. Lazy / not-yet-started sidecar triggers ensureSidecarStarted
+    dispatched.length = 0;
+    const lazyRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(lazyRes), { ok: true, status: 'opened' });
+    assert.equal(dispatched[0].payload.tabId, 'sidecar__lazy-plugin/panel__/panel');
+    assert.equal(dispatched[0].payload.content.sidecarView.url, '');
+    assert.deepEqual(plain(startedCalls), [{ sid: 'lazy-plugin/panel', cid: convoCid }]);
+
+    // 4. Disabled sidecar is rejected
+    dispatched.length = 0;
+    const disabledRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('disabled-plugin/panel');
+    assert.deepEqual(plain(disabledRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+
+    // 5. Transitioning conversation (visible conversation-view without resolved cascadeId yet)
+    // must NOT fall through to the project's Home draft scope or trigger lazy sidecar start.
+    const prevAttrCid = convoView.getAttribute('data-cascade-id');
+    convoView.removeAttribute('data-cascade-id');
+    sandbox.location.href = 'http://127.0.0.1:60904/?project=proj-abc';
+    sandbox.location.pathname = '/';
+    sandbox.location.search = '?project=proj-abc';
+    dispatched.length = 0;
+    startedCalls.length = 0;
+    const transitionRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(transitionRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+    const transitionStudioRes = sandbox.window.__agClaudeStudio.openStudioPane();
+    assert.deepEqual(plain(transitionStudioRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    convoView.setAttribute('data-cascade-id', prevAttrCid);
+
+    // 6. Home / draft page (no conversation-view, even if /c/:id route lags behind) uses draft panelScope
+    convoView.remove();
+    sandbox.location.href = `http://127.0.0.1:60904/c/${convoCid}?project=proj-abc`;
+    sandbox.location.pathname = `/c/${convoCid}`;
+    sandbox.location.search = '?project=proj-abc';
+    leftCol.appendChild(makeEl('div', { className: 'agy-home' }));
+    dispatched.length = 0;
+    const laggingHomeRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('swarm/swarm_board');
+    assert.deepEqual(plain(laggingHomeRes), { ok: true, status: 'opened' });
+    assert.deepEqual(plain(dispatched[0].payload.panelScope), { kind: 'draft', cascadeId: draftCid, projectId: 'proj-abc' });
+    assert.deepEqual(plain(dispatched[1].payload), {
+      panelScope: { kind: 'draft', cascadeId: draftCid, projectId: 'proj-abc' },
+      isOpen: true,
+    });
+
+    // 7. Standard Home / draft page (?project=proj-abc) uses draft panelScope
+    sandbox.location.href = 'http://127.0.0.1:60904/?project=proj-abc';
+    sandbox.location.pathname = '/';
+    sandbox.location.search = '?project=proj-abc';
+    dispatched.length = 0;
+    const homeRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('swarm/swarm_board');
+    assert.deepEqual(plain(homeRes), { ok: true, status: 'opened' });
+    assert.deepEqual(plain(dispatched[0].payload.panelScope), { kind: 'draft', cascadeId: draftCid, projectId: 'proj-abc' });
+    assert.deepEqual(plain(dispatched[1].payload), {
+      panelScope: { kind: 'draft', cascadeId: draftCid, projectId: 'proj-abc' },
+      isOpen: true,
+    });
+
+    // 8. Prototype property names (e.g. ?project=constructor) and placeholder CIDs (e.g. 'conversation')
+    // must never resolve as a draft CID.
+    sandbox.location.href = 'http://127.0.0.1:60904/?project=constructor';
+    sandbox.location.pathname = '/';
+    sandbox.location.search = '?project=constructor';
+    dispatched.length = 0;
+    startedCalls.length = 0;
+    const protoRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(protoRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+
+    const prevStoreGetStateForPlaceholder = store.getState;
+    store.getState = () => ({
+      conversation: { convoState: { type: 'active', cascadeId: convoCid } },
+      sidePanelV2: {
+        conversationPanes: {},
+        draftCascadeIds: { 'outside-of-project': 'conversation' },
+      },
+    });
+    sandbox.location.href = 'http://127.0.0.1:60904/';
+    sandbox.location.pathname = '/';
+    sandbox.location.search = '';
+    const placeholderRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(placeholderRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+    store.getState = prevStoreGetStateForPlaceholder;
+
+    // 9. Viewless transition gap (neither conversation-view nor Home root mounted)
+    // must NOT use cached Home drafts or stale Redux active cascadeId.
+    const homeEl = leftCol.querySelector('.agy-home');
+    homeEl.remove();
+    sandbox.location.href = 'http://127.0.0.1:60904/?project=proj-abc';
+    sandbox.location.pathname = '/';
+    sandbox.location.search = '?project=proj-abc';
+    dispatched.length = 0;
+    startedCalls.length = 0;
+    const viewlessWithDraftRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(viewlessWithDraftRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+
+    // Even when there is no matching draft and Redux still holds a stale active cascadeId:
+    sandbox.location.href = 'http://127.0.0.1:60904/?project=other-proj';
+    sandbox.location.search = '?project=other-proj';
+    const viewlessNoDraftRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(viewlessNoDraftRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+
+    // 10. Uninstalled or freshly disabled plugin in Plugins Context must be blocked immediately
+    // even when extensibility.provider still retains a stale enabled entry.
+    leftCol.appendChild(convoView);
+    sandbox.location.href = `http://127.0.0.1:60904/c/${convoCid}?project=proj-abc`;
+    sandbox.location.pathname = `/c/${convoCid}`;
+    sandbox.location.search = '?project=proj-abc';
+    const pluginsList = [
+      {
+        name: 'agy-claude-studio',
+        displayName: 'Claude Studio',
+        disabled: false,
+        sidecars: [{ sidecarId: 'agy-claude-studio/studio', config: { hasWebUi: true } }],
+      },
+    ];
+    root.__reactContainer$test.current.child.sibling.sibling = {
+      memoizedProps: { value: { plugins: pluginsList } },
+    };
+    dispatched.length = 0;
+    startedCalls.length = 0;
+    // lazy-plugin/panel is non-bundled and absent from pluginsList (uninstalled)
+    const uninstalledRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(uninstalledRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+
+    // Newly disabled in Plugins Context (still enabled in extensibility)
+    pluginsList.push({
+      name: 'lazy-plugin',
+      displayName: 'Lazy Plugin',
+      disabled: true,
+      sidecars: [{ sidecarId: 'lazy-plugin/panel', config: { hasWebUi: true } }],
+    });
+    const freshlyDisabledRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(freshlyDisabledRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+
+    // Built-in bundled plugin (swarm/swarm_board, isBundled: true) still opens normally
+    const bundledRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('swarm/swarm_board');
+    assert.deepEqual(plain(bundledRes), { ok: true, status: 'opened' });
+    assert.equal(dispatched.length, 2);
+
+    // 11. Empty baseUrl without ensureSidecarStarted refuses to report opened
+    pluginsList[1].disabled = false;
+    const origExtGet = root.__reactContainer$test.current.child.memoizedProps.value.get;
+    root.__reactContainer$test.current.child.memoizedProps.value.get = (name) => {
+      if (name !== 'extensibility') return null;
+      const extObj = origExtGet(name);
+      return { ...extObj, ensureSidecarStarted: undefined };
+    };
+    dispatched.length = 0;
+    const unstartableRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(unstartableRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+
+    // 12. Throwing store.getState() during open degrades safely without throwing out
+    root.__reactContainer$test.current.child.memoizedProps.value.get = origExtGet;
+    const origGetState = store.getState;
+    store.getState = () => { throw new Error('store disposed'); };
+    const disposedRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('swarm/swarm_board');
+    assert.deepEqual(plain(disposedRes), { ok: false, status: 'not_found' });
+    store.getState = origGetState;
+  } finally {
+    for (const id of timers) clearTimeout(id);
+  }
+});
