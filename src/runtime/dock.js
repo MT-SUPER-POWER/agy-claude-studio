@@ -91,6 +91,159 @@
     return fallback;
   }
 
+  function findHostExtensibilityAndStore() {
+    let ext = null;
+    let store = null;
+    try {
+      store = typeof runtime.findHostReduxStore === 'function' ? runtime.findHostReduxStore() : null;
+    } catch {}
+    try {
+      const rootEl = document.getElementById('root') || document.body?.firstElementChild;
+      if (rootEl) {
+        const fk = Object.keys(rootEl).find((k) => k.startsWith('__reactContainer') || k.startsWith('__reactFiber'));
+        const start = fk ? rootEl[fk]?.current || rootEl[fk] : null;
+        if (start) {
+          const queue = [start];
+          let visited = 0;
+          while (queue.length && visited < 15000 && (!ext || !store)) {
+            const f = queue.shift();
+            visited += 1;
+            const val = f?.memoizedProps?.value;
+            if (val && typeof val === 'object') {
+              if (!ext && typeof val.get === 'function' && Array.isArray(val.featureNames)) {
+                try {
+                  const candidate = val.get('extensibility');
+                  if (candidate && typeof candidate.provider?.getState === 'function') {
+                    ext = candidate;
+                  }
+                } catch {}
+              }
+              if (
+                !store &&
+                val.store &&
+                typeof val.store.getState === 'function' &&
+                typeof val.store.dispatch === 'function'
+              ) {
+                store = val.store;
+              }
+            }
+            if (f?.child) queue.push(f.child);
+            if (f?.sibling) queue.push(f.sibling);
+          }
+        }
+      }
+    } catch {}
+    return { ext, store };
+  }
+
+  function resolveHostSidecarPanelScope(state, store) {
+    let routePath = '';
+    let projectId = '';
+    try {
+      const parsed = new URL(String(typeof location !== 'undefined' ? location.href || '' : ''));
+      routePath = String(parsed.pathname || '');
+      projectId = String(parsed.searchParams.get('project') || '').trim();
+    } catch {}
+    const routeCidMatch = routePath.match(/\/c\/([0-9a-f-]{8,})(?:\/|$)/i);
+    const hasVisibleConvo = Boolean(findVisibleConversationView(true));
+    const activeCid = hasVisibleConvo || routeCidMatch ? foregroundConversationId(store) : '';
+    if (activeCid) {
+      return { panelScope: { kind: 'cascadeId', cascadeId: activeCid }, cascadeId: activeCid };
+    }
+    const drafts = state?.sidePanelV2?.draftCascadeIds || state?.sidePanel?.draftCascadeIds;
+    if (drafts && typeof drafts === 'object') {
+      const draftKey = projectId || 'outside-of-project';
+      const draftCid = String(drafts[draftKey] || '').trim();
+      if (draftCid) {
+        const panelScope = projectId
+          ? { kind: 'draft', cascadeId: draftCid, projectId }
+          : { kind: 'draft', cascadeId: draftCid };
+        return { panelScope, cascadeId: draftCid };
+      }
+    }
+    const fallbackCid = foregroundConversationId(store);
+    if (fallbackCid) {
+      return { panelScope: { kind: 'cascadeId', cascadeId: fallbackCid }, cascadeId: fallbackCid };
+    }
+    return null;
+  }
+
+  function openSidecarViaExtensibilityStore(sidecarId, fallbackTitle = '') {
+    const id = normalizeToolbarSidecarId(sidecarId);
+    if (!id) return false;
+    const hostInfo = discoverHostSidecarPlugins();
+    if (hostInfo.disabledIds && hostInfo.disabledIds.has(id)) return false;
+
+    const { ext, store } = findHostExtensibilityAndStore();
+    if (!ext || !store) return false;
+
+    let states = null;
+    try {
+      states = ext.provider.getState();
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(states) || !states.length) return false;
+
+    const sc = states.find((item) => normalizeToolbarSidecarId(item?.sidecarId) === id);
+    if (!sc) return false;
+    const scCfg = sc.config || {};
+    if (scCfg.disabled || scCfg.hasWebUi === false || sc.userConfig?.enabled === false) {
+      return false;
+    }
+
+    let state = null;
+    try {
+      state = store.getState();
+    } catch {
+      return false;
+    }
+    const scopeInfo = resolveHostSidecarPanelScope(state, store);
+    if (!scopeInfo) return false;
+
+    const meta = parseHostSidecarMeta(id, scCfg, fallbackTitle || id.split('/')[0], {
+      pluginName: id.split('/')[0] || '',
+      isBundled: typeof sc.isBundled === 'boolean' ? sc.isBundled : undefined,
+    });
+    const viewPath = meta.viewPath || '/';
+    const title = meta.title || fallbackTitle || id.split('/')[0];
+    let url = '';
+    if (sc.baseUrl && typeof ext.resolveSidecarUrl === 'function') {
+      try {
+        url = String(ext.resolveSidecarUrl(sc.baseUrl, viewPath) || '');
+      } catch {}
+    } else if (sc.baseUrl) {
+      url = String(sc.baseUrl);
+    }
+
+    const sidecarView = { sidecarId: id, path: viewPath, url, title };
+    if (scopeInfo.cascadeId) sidecarView.cascadeId = scopeInfo.cascadeId;
+    const tabId = `sidecar__${id}__${viewPath}`;
+    try {
+      store.dispatch({
+        type: 'sidePanelV2/setContent',
+        payload: {
+          panelScope: scopeInfo.panelScope,
+          content: { type: 'sidecarView', sidecarView },
+          tabId,
+        },
+      });
+      store.dispatch({
+        type: 'sidePanel/setSidePanelOpen',
+        payload: {
+          panelScope: scopeInfo.panelScope,
+          isOpen: true,
+        },
+      });
+      if (!url && typeof ext.ensureSidecarStarted === 'function' && scopeInfo.cascadeId) {
+        Promise.resolve(ext.ensureSidecarStarted(id, scopeInfo.cascadeId)).catch(() => {});
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function findRightSidecarTabButton(strip, spec) {
     if (!strip || !spec) return null;
     for (const btn of strip.querySelectorAll('button')) {
@@ -153,6 +306,9 @@
           return { ok: true, status: 'opened' };
         } catch {}
       }
+    }
+    if (openSidecarViaExtensibilityStore(spec.sidecarId, 'Claude Studio')) {
+      return { ok: true, status: 'opened' };
     }
     return { ok: false, status: 'not_found' };
   }
@@ -2337,9 +2493,9 @@
       return { ok: true, status: 'switched' };
     }
 
+    const meta = toolbarPluginMeta.get(id) || discoverHostSidecarPlugins().map.get(id) || null;
     const bridge = findSidecarLinkBridge();
     if (bridge) {
-      const meta = toolbarPluginMeta.get(id) || discoverHostSidecarPlugins().map.get(id) || null;
       const primaryTarget = meta?.targetPath || `${id}/`;
       const fallbackTarget = id;
       let targetToOpen = primaryTarget;
@@ -2359,6 +2515,11 @@
           return { ok: true, status: 'opened' };
         } catch {}
       }
+    }
+    if (openSidecarViaExtensibilityStore(id, meta?.title || '')) {
+      pinnedDock.userForcedAuxOpen = true;
+      pinnedDock.userToggledAuxAt = Date.now();
+      return { ok: true, status: 'opened' };
     }
     return { ok: false, status: 'not_found' };
   }
