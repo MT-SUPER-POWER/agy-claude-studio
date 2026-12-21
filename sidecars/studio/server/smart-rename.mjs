@@ -167,30 +167,29 @@ function enqueueRename(dataDir, event) {
   } finally { discard(tmp); }
 }
 
-// Return an exclusively claimed queue file without creating a fresh copy and
-// without ever unlinking the unique copy on failure. Falls back to a recoverable
-// `.retry` name when all fixed slots are full or relinking fails.
-function returnClaimedFile(dir, claimedFile, preferredSlot = null) {
-  const slots = preferredSlot && QUEUE_SLOTS.includes(preferredSlot)
-    ? [preferredSlot, ...QUEUE_SLOTS.filter(s => s !== preferredSlot)]
-    : QUEUE_SLOTS;
-  for (const slot of slots) {
-    try {
-      fs.linkSync(claimedFile, path.join(dir, slot));
-      discard(claimedFile);
-      return true;
-    } catch (err) {
-      if (err.code !== 'EEXIST') break;
-    }
-  }
+// Return an exclusively claimed queue file via atomic rename to a recoverable
+// `.retry` name so we never reintroduce a multi-hardlink (nlink=2) window and
+// never unlink the sole copy on failure.
+function returnClaimedFile(dir, claimedFile) {
   try {
-    const retryPath = path.join(dir, randomUUID() + '.retry');
-    fs.renameSync(claimedFile, retryPath);
+    fs.renameSync(claimedFile, path.join(dir, randomUUID() + '.retry'));
     return true;
   } catch {
-    // Keep claimedFile intact on disk rather than deleting the sole copy.
     return false;
   }
+}
+
+async function returnClaimedFileAsync(dir, claimedFile) {
+  for (const wait of [0, 25, 75]) {
+    if (wait) await delay(wait);
+    try {
+      await fs.promises.rename(claimedFile, path.join(dir, randomUUID() + '.retry'));
+      return true;
+    } catch (err) {
+      if (err.code === 'ENOENT') return true;
+    }
+  }
+  return false;
 }
 
 export async function runAutoRename({ conversationId, autoMode, stopTime }, {
@@ -242,13 +241,17 @@ async function readQueuedRename(file, { settleNlink = true } = {}) {
     const buffer = Buffer.alloc(257);
     const { bytesRead } = await handle.read(buffer);
     if (bytesRead > 256) return;
-    return JSON.parse(buffer.toString('utf8', 0, bytesRead));
+    try {
+      return JSON.parse(buffer.toString('utf8', 0, bytesRead));
+    } catch {
+      return;
+    }
   } finally { await handle.close(); }
 }
 
 const draining = new Set();
 const backoffByHost = new Map();
-let queueScanCursor = 0;
+const scanCursorByDir = new Map();
 function getHostBackoff(host, now = Date.now()) {
   let map = backoffByHost.get(host);
   if (!map) {
@@ -278,8 +281,10 @@ export async function drainQueuedRenames({
     const allEntries = (await fs.promises.readdir(dir, { withFileTypes: true }))
       .filter(entry => entry.isFile() && (QUEUE_SLOTS.includes(entry.name) || QUEUE_RETRY_RE.test(entry.name)));
     if (!allEntries.length) return;
-    const start = queueScanCursor % allEntries.length;
-    queueScanCursor = (start + 1) % allEntries.length;
+    const prevCursor = scanCursorByDir.get(dataDir) || 0;
+    const start = prevCursor % allEntries.length;
+    scanCursorByDir.set(dataDir, (start + 1) % allEntries.length);
+    while (scanCursorByDir.size > 64) scanCursorByDir.delete(scanCursorByDir.keys().next().value);
     let processed = 0;
     for (let i = 0; i < allEntries.length; i++) {
       if (!ready() || processed >= QUEUE_BATCH_SIZE) break;
@@ -295,35 +300,43 @@ export async function drainQueuedRenames({
       try { await fs.promises.rename(slotPath, file); }
       catch { continue; }
       let preserved = false;
+      let startedHostCall = false;
       try {
         const event = await readQueuedRename(file);
         if (!validEvent(event) || core.isInternalConversation(dataDir, event.conversationId)) continue;
         const evKey = queueEventKey(event);
         if ((backoff.get(evKey) || 0) > Date.now()) {
-          returnClaimedFile(dir, file, entry.name);
+          await returnClaimedFileAsync(dir, file);
           preserved = true;
           continue;
         }
         if (!ready()) {
           // Shutdown or upgrade started before any host RPC was issued; hand the event back safely.
-          returnClaimedFile(dir, file, entry.name);
+          await returnClaimedFileAsync(dir, file);
           preserved = true;
           break;
         }
         processed++;
+        startedHostCall = true;
         const res = await runAutoRename(event, { ...options, env, dataDir, ready, fromQueue: true });
         if (res?.sourceNotFound) {
           const until = Math.min(Date.now() + FOREIGN_404_BACKOFF_MS, event.stopTime + QUEUE_TTL_MS);
           backoff.set(evKey, until);
-          returnClaimedFile(dir, file, entry.name);
+          await returnClaimedFileAsync(dir, file);
           preserved = true;
         } else if (res?.reason === 'interrupted' && !res?.sideEffectStarted) {
-          returnClaimedFile(dir, file, entry.name);
+          await returnClaimedFileAsync(dir, file);
           preserved = true;
           break;
         }
-      } catch { /* Malformed entries cannot block later Stops. */ }
-      finally {
+      } catch (err) {
+        // Transient filesystem I/O errors before any host RPC must preserve the event for retry,
+        // rather than discarding the sole copy as malformed data.
+        if (!startedHostCall && err?.code) {
+          await returnClaimedFileAsync(dir, file);
+          preserved = true;
+        }
+      } finally {
         if (!preserved) await fs.promises.unlink(file).catch(() => {});
       }
     }
@@ -353,15 +366,19 @@ export function pruneRenameFiles(dataDir, now = Date.now()) {
           const claimed = path.join(dir, randomUUID() + '.pruning');
           try { fs.renameSync(file, claimed); }
           catch { continue; }
-          let restored = false;
+          let confirmedExpired = false;
           try {
             const claimedStat = fs.lstatSync(claimed);
-            if (!claimedStat.isFile() || claimedStat.mtimeMs < now - ttl) continue;
-            // Slot was reused with a fresh event between lstat and rename; return without losing the unique copy.
-            returnClaimedFile(dir, claimed, name);
-            restored = true;
+            if (claimedStat.isFile() && claimedStat.mtimeMs < now - ttl) {
+              confirmedExpired = true;
+            } else {
+              returnClaimedFile(dir, claimed);
+            }
+          } catch {
+            // Do not delete on transient stat error; return to recoverable `.retry` instead.
+            returnClaimedFile(dir, claimed);
           } finally {
-            if (!restored) discard(claimed);
+            if (confirmedExpired) discard(claimed);
           }
         } else {
           discard(file);
@@ -724,6 +741,7 @@ export async function renameConversation({ conversationId: cid }, {
       if (pendingCreate && /^(?:invalid_ls_address|no_ls_env|http_(?:400|401|403|404|405|422|429))$/.test(r?.reason)) {
         fs.rmSync(pendingCreate, { force: true });
       }
+      if (!sideEffectStarted && !ready()) fail('interrupted');
       if (method === 'GetConversation' && body?.conversationId === cid && !sourceProbeDone && !sideEffectStarted && r?.reason === 'http_404') {
         sourceNotFound = true;
       }

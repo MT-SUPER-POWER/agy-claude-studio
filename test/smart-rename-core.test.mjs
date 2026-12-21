@@ -625,21 +625,25 @@ test('full queue during foreign-host 404 preserves sole copy as .retry and ownin
 
   const hostBEnv = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49997', ANTIGRAVITY_CSRF_TOKEN: 'tok-b3' };
   let filledVacatedSlot = false;
-  await drainQueuedRenames({
-    ...f.opts,
-    env: hostBEnv,
-    async callConv(method) {
-      if (!filledVacatedSlot && method === 'GetConversation') {
-        filledVacatedSlot = true;
-        // Another Stop fills the vacated slot while Host B is probing.
-        await runAutoRename({ conversationId: randomUUID(), autoMode: 'turn1', stopTime }, { dataDir, env: {} });
-      }
-      return { ok: false, reason: 'http_404' };
-    },
-  });
+  for (let round = 0; round < 10 && !filledVacatedSlot; round++) {
+    await drainQueuedRenames({
+      ...f.opts,
+      env: hostBEnv,
+      async callConv(method, body) {
+        if (!filledVacatedSlot && method === 'GetConversation' && body?.conversationId === f.cid) {
+          filledVacatedSlot = true;
+          // Another Stop fills the vacated slot while Host B is probing f.cid.
+          await runAutoRename({ conversationId: randomUUID(), autoMode: 'turn1', stopTime }, { dataDir, env: {} });
+        }
+        return { ok: false, reason: 'http_404' };
+      },
+    });
+  }
+  assert.equal(filledVacatedSlot, true, 'Host B must probe f.cid deterministically');
   const afterB = fs.readdirSync(dir);
-  const retryFile = afterB.find(name => /\.retry$/i.test(name));
-  assert.ok(retryFile, 'sole copy must be preserved as .retry when all 32 slots are full');
+  const retryFile = afterB.find(name => /\.retry$/i.test(name) &&
+    JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')).conversationId === f.cid);
+  assert.ok(retryFile, 'target event must be preserved as .retry with exact payload when all 32 slots are full');
 
   // Owning Host A drains and completes f.cid from the preserved .retry file.
   const hostAOpts = {
@@ -656,27 +660,55 @@ test('full queue during foreign-host 404 preserves sole copy as .retry and ownin
   }
   assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
   assert.equal(fs.existsSync(path.join(dir, retryFile)), false);
+  const remainingCids = fs.readdirSync(dir).map(name => JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')).conversationId);
+  assert.equal(remainingCids.includes(f.cid), false, 'no duplicate copy of f.cid may remain queued');
 });
 
-test('read-only phase shutdown interrupts and returns the queued event without creating a temp conversation', async t => {
+test('read-only phase shutdown (including concurrent RPC failure) and transient read EBUSY preserve queued events', async t => {
   const f = fixture(t);
   const { dataDir } = f.opts;
   core.saveConfig(dataDir, 'turn1');
   const dir = path.join(dataDir, 'smart-rename', 'pending');
   await runAutoRename({ conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() }, { dataDir, env: {} });
 
+  // 1. Shutdown occurs concurrently with a read-only RPC failure: must classify as interrupted and preserve.
   let alive = true;
   await drainQueuedRenames({
     ...f.opts,
     ready: () => alive,
-    async callConv(method, body, options) {
-      const res = await f.opts.callConv(method, body, options);
-      if (method === 'GetConversation') alive = false;
-      return res;
+    async callConv(method) {
+      if (method === 'GetConversation') {
+        alive = false;
+        return { ok: false, reason: 'timeout' };
+      }
+      return { ok: false, reason: 'unexpected' };
     },
   });
   assert.equal(f.calls.filter(([m]) => m === 'CreateConversation').length, 0);
-  assert.equal(fs.readdirSync(dir).length, 1, 'interrupted pre-write event must remain queued');
+  assert.equal(fs.readdirSync(dir).length, 1, 'interrupted pre-write RPC failure must remain queued');
+
+  // 2. Transient EBUSY when opening claimed `.running` file must preserve event as `.retry` and succeed next poll.
+  const origOpen = fs.promises.open;
+  let injectedEbusy = false;
+  fs.promises.open = async (p, flags) => {
+    if (!injectedEbusy && /\.running$/i.test(String(p))) {
+      injectedEbusy = true;
+      const err = new Error('EBUSY');
+      err.code = 'EBUSY';
+      throw err;
+    }
+    return origOpen(p, flags);
+  };
+  try {
+    await drainQueuedRenames(f.opts);
+  } finally {
+    fs.promises.open = origOpen;
+  }
+  assert.equal(injectedEbusy, true);
+  assert.equal(fs.readdirSync(dir).length, 1, 'transient EBUSY during claim read must preserve event');
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
 });
 
 test('live tasks exclude proven temporary IDs across the list and summary sources', async t => {
