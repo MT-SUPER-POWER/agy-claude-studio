@@ -1010,6 +1010,7 @@ test('quota-retry.js: blurred auto-continue prefers focus-free beforeinput path 
         getLang: () => 'en',
         uiText: () => ({}),
         isClaudeQuotaSlimStyleEnabled: () => false,
+        isMascotEnabled: () => true,
         syncCrabClearance: () => {},
         setTimeout: env.sandbox.setTimeout,
         clearTimeout: env.sandbox.clearTimeout,

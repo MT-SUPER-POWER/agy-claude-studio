@@ -71,6 +71,11 @@
   touch-action: none;
   cursor: grab;
 }
+.ag-cs-crab[data-mascot="gemini"] .ag-cs-crab-hit {
+  top: 34px;
+  height: 38px;
+  width: 52px;
+}
 .ag-cs-crab-hit:active {
   cursor: grabbing;
 }
