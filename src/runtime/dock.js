@@ -35,7 +35,12 @@
   }
 
   function findSidecarLinkBridge() {
-    const activeCid = foregroundConversationId();
+    let activeCid = '';
+    try {
+      activeCid = foregroundConversationId();
+    } catch {
+      activeCid = '';
+    }
     let fallback = null;
     try {
       const searchFiber = (start, limit) => {
@@ -136,45 +141,53 @@
     return { ext, store };
   }
 
-  function resolveHostSidecarPanelScope(state, store) {
-    let routePath = '';
+  function resolveHostSidecarPanelScope(state) {
     let projectId = '';
     try {
       const parsed = new URL(String(typeof location !== 'undefined' ? location.href || '' : ''));
-      routePath = String(parsed.pathname || '');
       projectId = String(parsed.searchParams.get('project') || '').trim();
     } catch {}
-    const routeCidMatch = routePath.match(/\/c\/([0-9a-f-]{8,})(?:\/|$)/i);
+    const stateSnapshotStore = { getState: () => state };
     const hasVisibleConvo = Boolean(findVisibleConversationView(true));
-    const activeCid = hasVisibleConvo || routeCidMatch ? foregroundConversationId(store) : '';
-    if (activeCid) {
-      return { panelScope: { kind: 'cascadeId', cascadeId: activeCid }, cascadeId: activeCid };
-    }
-    // A transitioning conversation is not a confirmed Home draft.
-    if (activeCid === null) return null;
-    const drafts = state?.sidePanelV2?.draftCascadeIds || state?.sidePanel?.draftCascadeIds;
-    if (drafts && typeof drafts === 'object') {
+    const hasHomeRoot = Boolean(runtime.findHomeRoot());
+    const readDraftScope = () => {
+      const drafts = state?.sidePanelV2?.draftCascadeIds || state?.sidePanel?.draftCascadeIds;
+      if (!drafts || typeof drafts !== 'object') return null;
       const draftKey = projectId || 'outside-of-project';
-      const draftCid = String(drafts[draftKey] || '').trim();
-      if (draftCid) {
-        const panelScope = projectId
-          ? { kind: 'draft', cascadeId: draftCid, projectId }
-          : { kind: 'draft', cascadeId: draftCid };
-        return { panelScope, cascadeId: draftCid };
+      if (!Object.prototype.hasOwnProperty.call(drafts, draftKey)) return null;
+      const rawDraftCid = drafts[draftKey];
+      if (typeof rawDraftCid !== 'string') return null;
+      const draftCid = normalizeCascadeId(rawDraftCid) || rawDraftCid.trim();
+      if (!draftCid) return null;
+      const panelScope = projectId
+        ? { kind: 'draft', cascadeId: draftCid, projectId }
+        : { kind: 'draft', cascadeId: draftCid };
+      return { panelScope, cascadeId: draftCid };
+    };
+    if (hasVisibleConvo) {
+      const activeCid = foregroundConversationId(stateSnapshotStore);
+      if (activeCid) {
+        return { panelScope: { kind: 'cascadeId', cascadeId: activeCid }, cascadeId: activeCid };
       }
+      // Empty string confirms a fresh blank draft conversation; null means a transitioning view.
+      if (activeCid === '') return readDraftScope();
+      return null;
     }
-    const fallbackCid = foregroundConversationId(store);
-    if (fallbackCid) {
-      return { panelScope: { kind: 'cascadeId', cascadeId: fallbackCid }, cascadeId: fallbackCid };
+    if (hasHomeRoot) {
+      return readDraftScope();
     }
+    // Neither a visible conversation view nor a confirmed Home surface is mounted:
+    // refuse to route using cached drafts or stale Redux conversation state.
     return null;
   }
 
   function openSidecarViaExtensibilityStore(sidecarId, fallbackTitle = '') {
     const id = normalizeToolbarSidecarId(sidecarId);
     if (!id) return false;
-    const hostInfo = discoverHostSidecarPlugins();
-    if (hostInfo.disabledIds && hostInfo.disabledIds.has(id)) return false;
+    const hostInfo = discoverHostSidecarPlugins(true);
+    if ((hostInfo.disabledIds && hostInfo.disabledIds.has(id)) || !isToolbarPluginVisibleInHost(id, hostInfo)) {
+      return false;
+    }
 
     const { ext, store } = findHostExtensibilityAndStore();
     if (!ext || !store) return false;
@@ -200,7 +213,12 @@
     } catch {
       return false;
     }
-    const scopeInfo = resolveHostSidecarPanelScope(state, store);
+    let scopeInfo = null;
+    try {
+      scopeInfo = resolveHostSidecarPanelScope(state);
+    } catch {
+      return false;
+    }
     if (!scopeInfo) return false;
 
     const meta = parseHostSidecarMeta(id, scCfg, fallbackTitle || id.split('/')[0], {
@@ -217,6 +235,8 @@
     } else if (sc.baseUrl) {
       url = String(sc.baseUrl);
     }
+    const canLazyStart = Boolean(typeof ext.ensureSidecarStarted === 'function' && scopeInfo.cascadeId);
+    if (!url && !canLazyStart) return false;
 
     const sidecarView = { sidecarId: id, path: viewPath, url, title };
     if (scopeInfo.cascadeId) sidecarView.cascadeId = scopeInfo.cascadeId;
@@ -237,7 +257,7 @@
           isOpen: true,
         },
       });
-      if (!url && typeof ext.ensureSidecarStarted === 'function' && scopeInfo.cascadeId) {
+      if (!url && canLazyStart) {
         Promise.resolve(ext.ensureSidecarStarted(id, scopeInfo.cascadeId)).catch(() => {});
       }
       return true;

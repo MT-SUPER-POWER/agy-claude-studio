@@ -938,6 +938,102 @@ test('pinned toolbar plugins and openStudioPane fall back to extensibility + sid
       panelScope: { kind: 'draft', cascadeId: draftCid, projectId: 'proj-abc' },
       isOpen: true,
     });
+
+    // 8. Prototype property names (e.g. ?project=constructor) must never resolve as a draft CID
+    sandbox.location.href = 'http://127.0.0.1:60904/?project=constructor';
+    sandbox.location.pathname = '/';
+    sandbox.location.search = '?project=constructor';
+    dispatched.length = 0;
+    startedCalls.length = 0;
+    const protoRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(protoRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+
+    // 9. Viewless transition gap (neither conversation-view nor Home root mounted)
+    // must NOT use cached Home drafts or stale Redux active cascadeId.
+    const homeEl = leftCol.querySelector('.agy-home');
+    homeEl.remove();
+    sandbox.location.href = 'http://127.0.0.1:60904/?project=proj-abc';
+    sandbox.location.pathname = '/';
+    sandbox.location.search = '?project=proj-abc';
+    dispatched.length = 0;
+    startedCalls.length = 0;
+    const viewlessWithDraftRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(viewlessWithDraftRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+
+    // Even when there is no matching draft and Redux still holds a stale active cascadeId:
+    sandbox.location.href = 'http://127.0.0.1:60904/?project=other-proj';
+    sandbox.location.search = '?project=other-proj';
+    const viewlessNoDraftRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(viewlessNoDraftRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+
+    // 10. Uninstalled or freshly disabled plugin in Plugins Context must be blocked immediately
+    // even when extensibility.provider still retains a stale enabled entry.
+    leftCol.appendChild(convoView);
+    sandbox.location.href = `http://127.0.0.1:60904/c/${convoCid}?project=proj-abc`;
+    sandbox.location.pathname = `/c/${convoCid}`;
+    sandbox.location.search = '?project=proj-abc';
+    const pluginsList = [
+      {
+        name: 'agy-claude-studio',
+        displayName: 'Claude Studio',
+        disabled: false,
+        sidecars: [{ sidecarId: 'agy-claude-studio/studio', config: { hasWebUi: true } }],
+      },
+    ];
+    root.__reactContainer$test.current.child.sibling.sibling = {
+      memoizedProps: { value: { plugins: pluginsList } },
+    };
+    dispatched.length = 0;
+    startedCalls.length = 0;
+    // lazy-plugin/panel is non-bundled and absent from pluginsList (uninstalled)
+    const uninstalledRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(uninstalledRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+
+    // Newly disabled in Plugins Context (still enabled in extensibility)
+    pluginsList.push({
+      name: 'lazy-plugin',
+      displayName: 'Lazy Plugin',
+      disabled: true,
+      sidecars: [{ sidecarId: 'lazy-plugin/panel', config: { hasWebUi: true } }],
+    });
+    const freshlyDisabledRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(freshlyDisabledRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+
+    // Built-in bundled plugin (swarm/swarm_board, isBundled: true) still opens normally
+    const bundledRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('swarm/swarm_board');
+    assert.deepEqual(plain(bundledRes), { ok: true, status: 'opened' });
+    assert.equal(dispatched.length, 2);
+
+    // 11. Empty baseUrl without ensureSidecarStarted refuses to report opened
+    pluginsList[1].disabled = false;
+    const origExtGet = root.__reactContainer$test.current.child.memoizedProps.value.get;
+    root.__reactContainer$test.current.child.memoizedProps.value.get = (name) => {
+      if (name !== 'extensibility') return null;
+      const extObj = origExtGet(name);
+      return { ...extObj, ensureSidecarStarted: undefined };
+    };
+    dispatched.length = 0;
+    const unstartableRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(unstartableRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+
+    // 12. Throwing store.getState() during open degrades safely without throwing out
+    root.__reactContainer$test.current.child.memoizedProps.value.get = origExtGet;
+    const origGetState = store.getState;
+    store.getState = () => { throw new Error('store disposed'); };
+    const disposedRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('swarm/swarm_board');
+    assert.deepEqual(plain(disposedRes), { ok: false, status: 'not_found' });
+    store.getState = origGetState;
   } finally {
     for (const id of timers) clearTimeout(id);
   }
