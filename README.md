@@ -83,7 +83,7 @@ See [Architecture & Module Map](docs/ARCHITECTURE.md) for the complete zero-buil
 | Quota & Context | 5h / 7d dual-window concentric quota rings paired with the native context ring, passive local quota caching, and automatic backoff retry on quota exhaustion |
 | Localization | 5-language UI localization (`en` & `zh-CN` bundled; `zh-TW`, `yue`, `ja` on demand with SHA-256 verification), thought-summary translation with Google AI Studio or a custom OpenAI-compatible endpoint, and on-demand translate pills for Marketplace & Skills |
 | Tools & Alerts | Local Node / Python / Shell script runner (pre-seeded with an Antigravity changelog fetcher), plus 8-channel local mobile push alerts (ServerChan, Bark, ntfy, Feishu, DingTalk, WeCom, Telegram, Webhook) |
-| Clawd & Skills | 19-state pixel crab Clawd, Gemini-chan loader animation, and 4 built-in skills (`studio-setup`, `studio-doctor`, `studio-notify`, `studio-translation-protect`) |
+| Mascots & Skills | Clawd and [Gemini](https://github.com/MT-SUPER-POWER/gemini-pixel-cat) pixel mascots with 19 animations, Gemini-chan loader animation, and 4 built-in skills (`studio-setup`, `studio-doctor`, `studio-notify`, `studio-translation-protect`) |
 
 ### Boundaries & behavior
 
@@ -154,12 +154,12 @@ In Antigravity chat, type `@Claude Studio` (`@[plugin:agy-claude-studio]`) and d
 
 If you don’t see expandable thought summaries, choose **Detailed** in Antigravity’s **Settings → Appearance → Conversation**. To use a local model, choose **OpenAI-compatible** in Studio’s thought translation settings and enter the endpoint and model name. Leave the key blank if your service doesn’t require one.
 
-The full list of configuration keys, local data isolation details, and Clawd interactions are documented in [Configuration Reference](docs/configuration.md).
+The full list of configuration keys, local data isolation details, and mascot interactions are documented in [Configuration Reference](docs/configuration.md).
 
 ## Documentation
 
 - [Visual Showcase](docs/showcase.md)
-- [Configuration Reference & Clawd Interactions](docs/configuration.md)
+- [Configuration Reference & Mascot Interactions](docs/configuration.md)
 - [Upgrade, Migration & Manual Install](docs/upgrade-and-migration.md)
 - [Troubleshooting & FAQ](docs/troubleshooting.md)
 - [Architecture & Module Map](docs/ARCHITECTURE.md)

@@ -6,7 +6,7 @@
     quotaRetryCore, setTimeout, clearTimeout, setInterval, clearInterval,
     requestAnimationFrame, getLang, uiText, sameCascadeId, normalizeCascadeId,
     resolveCascadeId, findHostReduxStore, resolveActiveConversationIdForHost,
-    isClaudeQuotaSlimStyleEnabled, clearCardCrabLift, syncCrabClearance,
+    isClaudeQuotaSlimStyleEnabled, isMascotEnabled, clearCardCrabLift, syncCrabClearance,
   } = runtime;
 
   // ── Quota Exhausted Banner Auto-Retry / Auto-Continue ──────────────────
@@ -100,7 +100,7 @@
     for (let i = 0; i < targetCards.length; i += 1) {
       const c = targetCards[i];
       const inputBox = c.closest?.('[data-testid="agent-input-box"]') || null;
-      syncCrabClearance(c, inputBox, runtime.cfg.mascot === 'crab' && c === primaryCard);
+      syncCrabClearance(c, inputBox, isMascotEnabled() && c === primaryCard);
     }
   }
 

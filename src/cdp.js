@@ -227,7 +227,7 @@ const CONFIG_VALIDATORS = {
   composerRestyle: 'boolean',
   stepTimelineStyle: ['guide', 'card', 'off'],
   workedForSummary: 'boolean',
-  mascot: ['crab', 'off'],
+  mascot: ['crab', 'gemini', 'off'],
   workingDots: 'boolean',
   logoInk: ['accent', 'foreground', 'host'],
   pinRightPane: ['off', 'studio'],
@@ -1924,6 +1924,7 @@ const RUNTIME_PARTS = [
   'ripple-core.js',
   'mascot-core.js',
   'crab-assets.js',
+  'gemini-mascot-assets.js',
   'corner-dots-core.js',
   'effort-core.js',
   'periodic-core.js',
@@ -2395,6 +2396,7 @@ const REMOVE_EXPRESSION = `(() => {
   delete globalThis.__agCsRuntimeParts;
   delete globalThis.__agCsUiMain;
   delete globalThis.__agCsCrabAssets;
+  delete globalThis.__agCsGeminiMascotAssets;
   delete globalThis.__agCsMascotCore;
   delete globalThis.__agCsCornerDotsCore;
   delete globalThis.__agCsRippleCore;

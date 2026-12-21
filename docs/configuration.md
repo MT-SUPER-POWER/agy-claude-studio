@@ -104,7 +104,7 @@ Each run sends a short conversation digest and title instructions to the lightwe
 | `windowUnreadBadge` | `boolean` | `false` | 标题栏显示后台完成数，聚焦即清除 / Title count for chats completed in the background |
 | `quotaAutoRetry` | `boolean` | `true` | 配额耗尽自动重试（支持退避重试与 Claude 风格限额卡片） / Quota exhaustion auto-retry & unified card |
 | `smoothCaret` | `boolean` | `true` | 中文输入法友好的丝滑打字光标 / CJK-friendly smooth typing caret |
-| `mascot` | `'crab'` \| `'off'` | `'crab'` | 像素小螃蟹 Clawd 桌面挂件 / Pixel Clawd mascot |
+| `mascot` | `'crab'` \| `'gemini'` \| `'off'` | `'crab'` | 输入框右上角的像素挂件 / Clawd or Gemini above the input |
 | `workingDots` | `boolean` | `true` | 对话运行状态行显示 Claude 六态语义圆点动画 / Claude 6-state semantic dot animation on live conversation status rows |
 
 ### 3. 侧栏、顶栏与用量配额 / Dock, Titlebar & Usage HUD
@@ -158,7 +158,11 @@ Selecting or saving a provider doesn’t test it. **Test** sends a fixed sample 
 
 ---
 
-## 小螃蟹 Clawd 互动速览 / Clawd Interactions
+## 像素挂件互动速览 / Mascot Interactions
+
+在 **设置 → 趣味动效 → 像素挂件** 中选择 **Clawd**（默认）、**Gemini** 或 **关闭**。两种外观支持相同的互动，切换后立即生效。
+
+Go to **Settings → Motion & Flair → Pixel mascot** and choose **Clawd** (default), **Gemini** or **Off**. Both skins support the same interactions and switch instantly.
 
 | 互动 / Action | 操作方式 / Trigger | 表现 / Behavior |
 | --- | --- | --- |
@@ -172,7 +176,7 @@ Selecting or saving a provider doesn’t test it. **Test** sends a fixed sample 
 
 ## Claude 语义圆点状态速览 / Claude Working Dots States
 
-可在 **设置 → 基础设置 → Claude 语义圆点**（**Settings → Basic Settings → Claude Working Dots**）开关。圆点挂载在对话流实时运行状态行左侧（与输入框右上角像素小螃蟹 `mascot` 相互独立、默认共存），通过 `seam → out → hub → in → loop` 状态机在不同动作间平滑过渡；对话空闲、窗口隐藏时零 `requestAnimationFrame` 占用，`prefers-reduced-motion` 下退化为静止姿态。参数化模型与过渡状态机改编自 `sentacraft/corner-dots`（MIT License）。
+可在 **设置 → 基础设置 → Claude 语义圆点**（**Settings → Basic Settings → Claude Working Dots**）开关。圆点挂载在对话流实时运行状态行左侧（与输入框右上角像素挂件 `mascot` 相互独立、默认共存），通过 `seam → out → hub → in → loop` 状态机在不同动作间平滑过渡；对话空闲、窗口隐藏时零 `requestAnimationFrame` 占用，`prefers-reduced-motion` 下退化为静止姿态。参数化模型与过渡状态机改编自 `sentacraft/corner-dots`（MIT License）。
 
 | 状态 / State | 圆点数 / Dots | 周期 / Period | 动效形态 / Motion | 对应 Antigravity 运行步骤与状态文案 / Triggers |
 | --- | --- | --- | --- | --- |

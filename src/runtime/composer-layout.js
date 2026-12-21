@@ -9,7 +9,7 @@
     formatCompactK, syncPassiveQuotaCache, resolveEffectiveRingMode, isQuotaRingMode,
     getRingTelemetryForCard, teardownCompactGuideHints, syncCompactGuideHint, ringDasharray,
     singleRingSvg, dualRingSvg, renderContextPopoverContent, positionPopoverAboveAnchor,
-    openContextPopover, fetchActiveConvo, syncCrab, resolveDotsScope, resolveScopeLocalCascadeId,
+    openContextPopover, fetchActiveConvo, isMascotEnabled, syncCrab, resolveDotsScope, resolveScopeLocalCascadeId,
     syncWorkingDots, syncWorkingDotsForScope, getMountedWorkingDotsSlots, clearTurnBadges, syncTurnBadges,
     hasAnySurroundHudEnabled, syncSurroundHud, closeEffortPopover, getModelFiberProps,
     stripEffortBadgeSuffix, findModelEffortBadgeSpan, clearInlineEffortBadge, isModelButtonLocked, syncPeriodicTrigger,
@@ -189,7 +189,7 @@
   function syncCrabSnowLift(card, compEl, snowOverlay, isCollapsed, snowTopRelToCard) {
     if (!card?.style) return;
     const crabOnCard =
-      runtime.cfg.mascot === 'crab' &&
+      isMascotEnabled() &&
       !isCollapsed &&
       (card === currentPrimaryCard || card.getAttribute?.('data-ag-cs-crab-anchor') === 'composer');
     let visibleSnow = false;
@@ -695,7 +695,7 @@
       const inputBox = card.closest('[data-testid="agent-input-box"]');
 
       // 0. Fix Queued-Message, Takeover Q&A Card, Side-Question, and Running-Tasks overlap with Clawd Mascot
-      syncCrabClearance(card, inputBox, runtime.cfg.mascot === 'crab' && card === primaryCard);
+      syncCrabClearance(card, inputBox, isMascotEnabled() && card === primaryCard);
 
       // 1. Studio placeholder override via attribute + ::before
       const p = card.querySelector('div.relative.w-full p.pointer-events-none');
@@ -827,7 +827,7 @@
       const cardScope = typeof resolveDotsScope === 'function' ? resolveDotsScope(card) : null;
       const secondary = isSecondaryComposerScope(cardScope);
       const needsHud = !hudSuppressed && Boolean(footer);
-      const needsCrab = isPrimary && runtime.cfg.mascot === 'crab';
+      const needsCrab = isPrimary && isMascotEnabled();
       // A secondary composer can become primary when the main view is hidden.
       // Resolve its local ID first (only when a HUD/Clawd consumer needs it) and defer legacy
       // resolveCascadeId fallback until genuinely required so disposed input Fibers never abort sync.
@@ -932,7 +932,7 @@
       hudSuppressed &&
       primaryCard &&
       cascadeIdForCrab &&
-      runtime.cfg.mascot === 'crab' &&
+      isMascotEnabled() &&
       !fetchedCascadeIds.has(cascadeIdForCrab)
     ) {
       fetchedCascadeIds.add(cascadeIdForCrab);

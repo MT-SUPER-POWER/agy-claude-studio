@@ -5,6 +5,8 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const mascotCore = require('../src/mascot-core.js');
 const crabAssets = require('../src/crab-assets.js');
+const geminiMascotAssets = require('../src/gemini-mascot-assets.js');
+const cdp = require('../src/cdp.js');
 
 test('all 19 crab animations have matching body & ink PNG data URIs', () => {
   const keys = Object.keys(crabAssets.CRAB_SHEETS);
@@ -16,6 +18,40 @@ test('all 19 crab animations have matching body & ink PNG data URIs', () => {
     assert.ok(url && url.body.startsWith('data:image/png;base64,'), `missing body png for ${key}`);
     assert.ok(url && url.ink.startsWith('data:image/png;base64,'), `missing ink png for ${key}`);
   }
+});
+
+test('Gemini keeps Clawd’s baseline and timing with its own room for ears and tail', () => {
+  assert.deepEqual(Object.keys(geminiMascotAssets).sort(), Object.keys(crabAssets.CRAB_SHEETS).sort());
+  assert.equal(geminiMascotAssets.idle.box[1], crabAssets.CRAB_SHEETS.idle.box[1] - 3);
+  for (const [key, sheet] of Object.entries(crabAssets.CRAB_SHEETS)) {
+    const { box, frames } = geminiMascotAssets[key];
+    assert.equal(frames, key === 'typing' ? sheet.frames * 8 : sheet.frames, key);
+    assert.equal(box[1] + box[3], sheet.box[1] + sheet.box[3], key);
+    assert.ok(box[0] >= 0 && box[1] >= 0 && box[0] + box[2] <= 52 && box[1] + box[3] <= 36, key);
+    const [cw, ch] = mascotCore.cellSize({ box }, crabAssets.CRAB_GUTTER);
+    const columns = sheet.columns || 8;
+    assert.notEqual(geminiMascotAssets[key].body, crabAssets.CRAB_SHEET_URLS[key].body, key);
+    for (const layer of ['body', 'ink']) {
+      const url = geminiMascotAssets[key][layer];
+      assert.match(url, /^data:image\/png;base64,/);
+      const bytes = Buffer.from(url.split(',')[1], 'base64');
+      assert.equal(bytes.toString('ascii', 12, 16), 'IHDR');
+      assert.equal(bytes.readUInt32BE(16), columns * cw, key + ' ' + layer);
+      assert.equal(bytes.readUInt32BE(20), Math.ceil(frames / columns) * ch, key + ' ' + layer);
+    }
+  }
+});
+
+test('Gemini is opt-in and existing mascot settings keep their meanings', () => {
+  assert.equal(cdp.DEFAULT_CONFIG.mascot, 'crab');
+  for (const mascot of ['crab', 'gemini', 'off']) {
+    assert.equal(cdp.sanitizeConfig({ mascot }).mascot, mascot);
+  }
+  assert.equal(cdp.sanitizeConfig({ mascot: 'unknown' }).mascot, 'crab');
+  const delta = cdp.buildRendererConfigDelta({ mascot: 'gemini' }, 'hash');
+  assert.equal(delta.mascot, 'gemini');
+  const bytes = Buffer.byteLength(cdp.encodeConfigScriptPayload(delta));
+  assert.ok(bytes > 0 && bytes < 3072);
 });
 
 test('mascot state machine handles idle, sleep/wake, extras, moments, and reactions', () => {
