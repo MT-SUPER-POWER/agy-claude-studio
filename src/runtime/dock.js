@@ -150,6 +150,8 @@
     if (activeCid) {
       return { panelScope: { kind: 'cascadeId', cascadeId: activeCid }, cascadeId: activeCid };
     }
+    // A transitioning conversation is not a confirmed Home draft.
+    if (activeCid === null) return null;
     const drafts = state?.sidePanelV2?.draftCascadeIds || state?.sidePanel?.draftCascadeIds;
     if (drafts && typeof drafts === 'object') {
       const draftKey = projectId || 'outside-of-project';

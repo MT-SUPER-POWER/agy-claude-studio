@@ -893,12 +893,43 @@ test('pinned toolbar plugins and openStudioPane fall back to extensibility + sid
     assert.deepEqual(plain(disabledRes), { ok: false, status: 'not_found' });
     assert.equal(dispatched.length, 0);
 
-    // 5. Home / draft page (no conversation-view, ?project=proj-abc) uses draft panelScope even if Redux convoState lags behind
-    convoView.remove();
+    // 5. Transitioning conversation (visible conversation-view without resolved cascadeId yet)
+    // must NOT fall through to the project's Home draft scope or trigger lazy sidecar start.
+    const prevAttrCid = convoView.getAttribute('data-cascade-id');
+    convoView.removeAttribute('data-cascade-id');
     sandbox.location.href = 'http://127.0.0.1:60904/?project=proj-abc';
     sandbox.location.pathname = '/';
     sandbox.location.search = '?project=proj-abc';
+    dispatched.length = 0;
+    startedCalls.length = 0;
+    const transitionRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('lazy-plugin/panel');
+    assert.deepEqual(plain(transitionRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    assert.equal(startedCalls.length, 0);
+    const transitionStudioRes = sandbox.window.__agClaudeStudio.openStudioPane();
+    assert.deepEqual(plain(transitionStudioRes), { ok: false, status: 'not_found' });
+    assert.equal(dispatched.length, 0);
+    convoView.setAttribute('data-cascade-id', prevAttrCid);
+
+    // 6. Home / draft page (no conversation-view, even if /c/:id route lags behind) uses draft panelScope
+    convoView.remove();
+    sandbox.location.href = `http://127.0.0.1:60904/c/${convoCid}?project=proj-abc`;
+    sandbox.location.pathname = `/c/${convoCid}`;
+    sandbox.location.search = '?project=proj-abc';
     leftCol.appendChild(makeEl('div', { className: 'agy-home' }));
+    dispatched.length = 0;
+    const laggingHomeRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('swarm/swarm_board');
+    assert.deepEqual(plain(laggingHomeRes), { ok: true, status: 'opened' });
+    assert.deepEqual(plain(dispatched[0].payload.panelScope), { kind: 'draft', cascadeId: draftCid, projectId: 'proj-abc' });
+    assert.deepEqual(plain(dispatched[1].payload), {
+      panelScope: { kind: 'draft', cascadeId: draftCid, projectId: 'proj-abc' },
+      isOpen: true,
+    });
+
+    // 7. Standard Home / draft page (?project=proj-abc) uses draft panelScope
+    sandbox.location.href = 'http://127.0.0.1:60904/?project=proj-abc';
+    sandbox.location.pathname = '/';
+    sandbox.location.search = '?project=proj-abc';
     dispatched.length = 0;
     const homeRes = sandbox.window.__agClaudeStudio.togglePinnedSidecarPlugin('swarm/swarm_board');
     assert.deepEqual(plain(homeRes), { ok: true, status: 'opened' });
