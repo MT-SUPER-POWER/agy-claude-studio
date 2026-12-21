@@ -570,6 +570,115 @@ test('pruneRenameFiles claims fixed queue slots atomically and never leaves .pru
   assert.deepEqual(fs.readdirSync(dir), ['1.json']);
 });
 
+test('two foreign hosts alternating on 4 unknown slots do not starve the 5th valid event (stable event backoff)', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  const stopTime = Date.now();
+  for (let i = 0; i < 4; i++) {
+    fs.writeFileSync(path.join(dir, i + '.json'), JSON.stringify({ conversationId: randomUUID(), autoMode: 'turn1', stopTime }));
+  }
+  fs.writeFileSync(path.join(dir, '4.json'), JSON.stringify({ conversationId: f.cid, autoMode: 'turn1', stopTime }));
+
+  const hostBEnv = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49998', ANTIGRAVITY_CSRF_TOKEN: 'tok-b2' };
+  const hostAOpts = {
+    ...f.opts,
+    async callConv(method, body, options) {
+      if (method === 'GetConversation' && body?.conversationId !== f.cid && body?.conversationId !== f.tmp) {
+        return { ok: false, reason: 'http_404' };
+      }
+      return f.opts.callConv(method, body, options);
+    },
+  };
+  let hostB404s = 0;
+  const hostBOpts = {
+    ...f.opts,
+    env: hostBEnv,
+    async callConv(method) {
+      if (method === 'GetConversation') hostB404s++;
+      return { ok: false, reason: 'http_404' };
+    },
+  };
+
+  // Host A and Host B alternate polling; Host A must finish f.cid on its second poll at latest without thrashing.
+  await drainQueuedRenames(hostAOpts);
+  await drainQueuedRenames(hostBOpts);
+  await drainQueuedRenames(hostAOpts);
+  await drainQueuedRenames(hostBOpts);
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+  assert.ok(hostB404s <= 5, `expected bounded Host B probes, got ${hostB404s}`);
+});
+
+test('full queue during foreign-host 404 preserves sole copy as .retry and owning host consumes it', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  const stopTime = Date.now();
+  fs.writeFileSync(path.join(dir, '0.json'), JSON.stringify({ conversationId: f.cid, autoMode: 'turn1', stopTime }));
+  for (let i = 1; i < 32; i++) {
+    fs.writeFileSync(path.join(dir, i + '.json'), JSON.stringify({ conversationId: randomUUID(), autoMode: 'turn1', stopTime }));
+  }
+
+  const hostBEnv = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49997', ANTIGRAVITY_CSRF_TOKEN: 'tok-b3' };
+  let filledVacatedSlot = false;
+  await drainQueuedRenames({
+    ...f.opts,
+    env: hostBEnv,
+    async callConv(method) {
+      if (!filledVacatedSlot && method === 'GetConversation') {
+        filledVacatedSlot = true;
+        // Another Stop fills the vacated slot while Host B is probing.
+        await runAutoRename({ conversationId: randomUUID(), autoMode: 'turn1', stopTime }, { dataDir, env: {} });
+      }
+      return { ok: false, reason: 'http_404' };
+    },
+  });
+  const afterB = fs.readdirSync(dir);
+  const retryFile = afterB.find(name => /\.retry$/i.test(name));
+  assert.ok(retryFile, 'sole copy must be preserved as .retry when all 32 slots are full');
+
+  // Owning Host A drains and completes f.cid from the preserved .retry file.
+  const hostAOpts = {
+    ...f.opts,
+    async callConv(method, body, options) {
+      if (method === 'GetConversation' && body?.conversationId !== f.cid && body?.conversationId !== f.tmp) {
+        return { ok: false, reason: 'http_404' };
+      }
+      return f.opts.callConv(method, body, options);
+    },
+  };
+  for (let round = 0; round < 10 && f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length === 0; round++) {
+    await drainQueuedRenames(hostAOpts);
+  }
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+  assert.equal(fs.existsSync(path.join(dir, retryFile)), false);
+});
+
+test('read-only phase shutdown interrupts and returns the queued event without creating a temp conversation', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  await runAutoRename({ conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() }, { dataDir, env: {} });
+
+  let alive = true;
+  await drainQueuedRenames({
+    ...f.opts,
+    ready: () => alive,
+    async callConv(method, body, options) {
+      const res = await f.opts.callConv(method, body, options);
+      if (method === 'GetConversation') alive = false;
+      return res;
+    },
+  });
+  assert.equal(f.calls.filter(([m]) => m === 'CreateConversation').length, 0);
+  assert.equal(fs.readdirSync(dir).length, 1, 'interrupted pre-write event must remain queued');
+});
+
 test('live tasks exclude proven temporary IDs across the list and summary sources', async t => {
   const f = fixture(t);
   const summaryTagged = randomUUID(), markerOnly = randomUUID();

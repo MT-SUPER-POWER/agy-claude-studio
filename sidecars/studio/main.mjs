@@ -333,7 +333,7 @@ async function startStudioSidecar() {
   const pluginEnabled = cdp.createWatcherEnabledReader();
   const renameTimer = setInterval(() => {
     if (activeDrain) return;
-    activeDrain = drainQueuedRenames({ ready, enabled: () => ready() && pluginEnabled() })
+    activeDrain = drainQueuedRenames({ ready, enabled: pluginEnabled })
       .catch(() => {})
       .finally(() => { activeDrain = null; });
   }, 2000);
@@ -352,7 +352,11 @@ async function startStudioSidecar() {
       watchdog?.stop();
       detachErrors?.();
       logger?.dispose();
-      await app.close();
+      try {
+        await app.close();
+      } catch {
+        // Ignore close errors so in-flight queue drain still gets its bounded settle window.
+      }
       if (activeDrain) {
         await Promise.race([activeDrain, new Promise((r) => { const t = setTimeout(r, 800); t.unref?.(); })]);
       }
