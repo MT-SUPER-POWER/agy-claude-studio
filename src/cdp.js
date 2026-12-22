@@ -763,6 +763,12 @@ function ensureMigratedPluginConfig({
   return false;
 }
 
+function readConfigReadOnly(configPath = CONFIG_FILE) {
+  const raw = readRawConfigObject(configPath);
+  if (!raw) return { ...DEFAULT_CONFIG };
+  return sanitizeConfig(raw);
+}
+
 function readConfig(configPath = CONFIG_FILE) {
   if (path.resolve(configPath) === path.resolve(CONFIG_FILE)) {
     ensureMigratedPluginConfig();
@@ -1383,6 +1389,7 @@ async function handleFileMenuBinding({ msg, session, executionContextId, trusted
       conversationId,
       fallbackWorkspaceUris,
       allowExternalChatActions: msg?.source === 'chat',
+      config: () => readConfigReadOnly(),
     });
   } catch { result = { ok: false, reason: 'unavailable' }; }
   if (!await stillCurrent()) return;
@@ -3669,6 +3676,7 @@ module.exports = {
   upgradePersistedConfig,
   ensureMigratedPluginConfig,
   readConfig,
+  readConfigReadOnly,
   updateConfigSetting,
   resetConfigFile,
   createBackendGenerationGuard,

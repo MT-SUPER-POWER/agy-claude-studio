@@ -1623,3 +1623,553 @@ test('Studio UI persistent pending-restart banner renders in all 5 locales, lock
   await vm.runInContext(`triggerSyncCompat()`, ctx);
   assert.equal(elements.get('btn-sync-compat').disabled, true, 'btn-sync-compat stays disabled after restart_required');
 });
+
+test('cross-gen drift freeze allows read-only usageCacheLoad/listLocalConversations while blocking usageCacheSave and config writes in watcher-core and inject', async () => {
+  // 1. Unit checks on inject.js drift allowlist & entry lifecycle predicates + readConfigReadOnly zero-write guarantee
+  assert.equal(injectMod.isDriftAllowedReadOnlyAction('fileLinkAction'), true);
+  assert.equal(injectMod.isDriftAllowedReadOnlyAction('usageCacheLoad'), true);
+  assert.equal(injectMod.isDriftAllowedReadOnlyAction('listLocalConversations'), true);
+  for (const blocked of ['usageCacheSave', 'translateText', 'syncPeriodicElements', '', undefined, null, '__proto__']) {
+    assert.equal(injectMod.isDriftAllowedReadOnlyAction(blocked), false, `action ${String(blocked)} must not be drift-allowed`);
+  }
+
+  const lifecycleEntry = {
+    bootstrapScriptId: 'b1',
+    configScriptId: 'c1',
+    session: { closed: false, async send() { return {}; }, async evaluate() { return {}; } },
+  };
+  assert.equal(injectMod.isEntryActiveForBinding(lifecycleEntry, { allowDriftReadOnly: false }), true);
+  assert.equal(injectMod.isEntryActiveForBinding(lifecycleEntry, { allowDriftReadOnly: true }), true);
+  await injectMod.unregisterPageScripts(lifecycleEntry);
+  assert.equal(lifecycleEntry.retired, true);
+  assert.equal(lifecycleEntry.driftUnregistered, true);
+  assert.equal(injectMod.isEntryActiveForBinding(lifecycleEntry, { allowDriftReadOnly: false }), false, 'mutating actions blocked after drift unregister');
+  assert.equal(injectMod.isEntryActiveForBinding(lifecycleEntry, { allowDriftReadOnly: true }), true, 'read-only actions allowed after drift unregister');
+  assert.equal(injectMod.isEntryActiveForBinding(lifecycleEntry, { allowDriftReadOnly: true, stopped: true }), false, 'stopped watcher blocks all actions');
+  await injectMod.retirePageScripts(lifecycleEntry);
+  assert.equal(lifecycleEntry.driftUnregistered, false);
+  assert.equal(injectMod.isEntryActiveForBinding(lifecycleEntry, { allowDriftReadOnly: true }), false, 'retired-by-disable blocks even read-only actions');
+
+  // Verify readConfigReadOnly never writes/migrates config.json even on legacy schema or missing file
+  const roDir = makeTempDir('agy-cs-ro-cfg-');
+  try {
+    const missingCfg = path.join(roDir, 'missing.json');
+    const missingRes = cdp.readConfigReadOnly(missingCfg);
+    assert.equal(missingRes.homeLayout, cdp.DEFAULT_CONFIG.homeLayout);
+    assert.equal(fs.existsSync(missingCfg), false, 'readConfigReadOnly must not create missing config');
+
+    const legacyCfg = path.join(roDir, 'legacy.json');
+    const legacyRaw = JSON.stringify({ configSchemaVersion: 1, homeLayout: 'studio', palette: 'claude' });
+    fs.writeFileSync(legacyCfg, legacyRaw, 'utf8');
+    const legacyRes = cdp.readConfigReadOnly(legacyCfg);
+    assert.equal(legacyRes.homeLayout, 'studio');
+    assert.equal(fs.readFileSync(legacyCfg, 'utf8'), legacyRaw, 'readConfigReadOnly must not rewrite legacy config');
+  } finally {
+    fs.rmSync(roDir, { recursive: true, force: true });
+  }
+
+  // 2. Unit check: handleThoughtTranslateBinding enforces canContinue TOCTOU guard and uses readConfigReadOnly
+  {
+    let allowTranslate = true;
+    let evalCount = 0;
+    let readConfigWritableCalls = 0;
+    let readConfigRoCalls = 0;
+    let releaseFrameTree;
+    const frameTreeHeld = new Promise((r) => { releaseFrameTree = r; });
+    const fakeSession = {
+      on() {},
+      async send(method) {
+        if (method === 'Page.getFrameTree') {
+          await frameTreeHeld;
+          return { frameTree: { frame: { id: 'f1', loaderId: 'L1', url: 'https://127.0.0.1:43123/c/11111111-1111-4111-8111-111111111111' } } };
+        }
+        return {};
+      },
+      async evaluate() { evalCount += 1; return { result: { value: true } }; },
+    };
+    const fakeOrigin = {
+      sameWorld: () => true,
+      current: async () => true,
+      evaluate: async () => { evalCount += 1; return { result: { value: true } }; },
+    };
+    const mockHost = {
+      captureBindingDocument: async () => {
+        await frameTreeHeld;
+        return fakeOrigin;
+      },
+      readConfig: () => { readConfigWritableCalls += 1; return { thoughtTranslate: true }; },
+      readConfigReadOnly: () => { readConfigRoCalls += 1; return { thoughtTranslate: true }; },
+      isThoughtTranslateAllowed: () => true,
+    };
+    const pendingTranslate = injectMod.handleThoughtTranslateBinding(
+      fakeSession,
+      { action: 'translateText', requestId: 'req-tr-toctou', text: 'hello' },
+      () => true,
+      7,
+      mockHost,
+      { canContinue: () => allowTranslate }
+    );
+    allowTranslate = false; // Drift engages while captureBindingDocument is in flight
+    releaseFrameTree();
+    await pendingTranslate;
+    assert.equal(evalCount, 0, 'translateText must not ack or reply when drift occurs during captureBindingDocument');
+    assert.equal(readConfigWritableCalls, 0, 'translateText must not call writable readConfig');
+    assert.equal(readConfigRoCalls, 0, 'translateText aborts before reading config when drift occurs mid-capture');
+  }
+
+  // 3. Unit check: handleFileMenuBinding invokes readConfigReadOnly against a migration-sensitive legacy config (zero writes)
+  {
+    const fmDir = makeTempDir('agy-cs-fm-ro-');
+    try {
+      const legacyFmCfg = path.join(fmDir, 'legacy-fm.json');
+      const legacyFmRaw = JSON.stringify({ configSchemaVersion: 1, fileLinkContextMenu: false });
+      fs.writeFileSync(legacyFmCfg, legacyFmRaw, 'utf8');
+      const probeScript = path.join(fmDir, 'probe-fm-ro.cjs');
+      fs.writeFileSync(
+        probeScript,
+        [
+          `const cdp = require(${JSON.stringify(path.resolve(import.meta.dirname, '..', 'src', 'cdp.js'))});`,
+          `(async () => {`,
+          `  const events = new Map();`,
+          `  const fakeSession = {`,
+          `    on: (ev, cb) => events.set(ev, cb),`,
+          `    send: async (method) => method === 'Page.getFrameTree'`,
+          `      ? { frameTree: { frame: { id: 'f1', loaderId: 'L1', url: 'https://127.0.0.1:43123/c/11111111-1111-4111-8111-111111111111' } } }`,
+          `      : {},`,
+          `  };`,
+          `  const trustedSource = cdp.trackBindingSource(fakeSession, {`,
+          `    type: 'page',`,
+          `    url: 'https://127.0.0.1:43123/c/11111111-1111-4111-8111-111111111111',`,
+          `    title: 'Antigravity',`,
+          `    webSocketDebuggerUrl: 'fixture',`,
+          `  });`,
+          `  events.get('Runtime.executionContextCreated')({ context: { id: 7, uniqueId: 'u-7', auxData: { isDefault: true, frameId: 'f1' } } });`,
+          `  let readValue = null;`,
+          `  await cdp.handleFileMenuBinding({`,
+          `    msg: { action: 'fileLinkAction', requestId: 'req-fm-ro', mode: 'reveal', source: 'chat', uri: 'file:///C:/nonexistent' },`,
+          `    session: fakeSession,`,
+          `    executionContextId: 7,`,
+          `    trustedSource,`,
+          `    enabled: () => true,`,
+          `    action: async (_msg, opts) => {`,
+          `      readValue = opts.config();`,
+          `      return { ok: false, reason: 'not-found' };`,
+          `    },`,
+          `  });`,
+          `  console.log(JSON.stringify({ ok: Boolean(readValue && readValue.fileLinkContextMenu === false) }));`,
+          `})();`,
+        ].join('\n'),
+        'utf8'
+      );
+      const out = JSON.parse(
+        execFileSync(process.execPath, [probeScript], {
+          encoding: 'utf8',
+          env: { ...process.env, AGY_CLAUDE_STUDIO_CONFIG: legacyFmCfg },
+        }).trim()
+      );
+      assert.equal(out.ok, true, 'handleFileMenuBinding must pass working read-only config reader');
+      assert.equal(fs.readFileSync(legacyFmCfg, 'utf8'), legacyFmRaw, 'calling handleFileMenuBinding config() must never migrate/rewrite legacy config.json');
+    } finally {
+      fs.rmSync(fmDir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. End-to-end CDP WebSocket verification for BOTH watcher-core.js and inject.js watch()
+  const runDriftBindingProbe = async (mode) => {
+    const dir = makeTempDir(`agy-cs-drift-ro-${mode}-`);
+    const sockets = new Set();
+    const evalExprs = [];
+    const registeredIds = new Set();
+    const removedIds = new Set();
+    let removeExprCount = 0;
+    let initialApplyDone;
+    const onInitialApplyDone = new Promise((r) => { initialApplyDone = r; });
+    let holdFrameTreeForToctou = false;
+    let frameTreeBlocked;
+    const onFrameTreeBlocked = new Promise((r) => { frameTreeBlocked = r; });
+    let releaseHeldFrameTree = null;
+    let allScriptsUnregistered;
+    const onAllScriptsUnregistered = new Promise((r) => { allScriptsUnregistered = r; });
+    let activeSocket = null;
+
+    const encodeWsTextFrame = (str) => {
+      const payload = Buffer.from(str, 'utf8');
+      const len = payload.length;
+      let header;
+      if (len < 126) {
+        header = Buffer.alloc(2);
+        header[0] = 0x81;
+        header[1] = len;
+      } else if (len < 65536) {
+        header = Buffer.alloc(4);
+        header[0] = 0x81;
+        header[1] = 126;
+        header.writeUInt16BE(len, 2);
+      } else {
+        header = Buffer.alloc(10);
+        header[0] = 0x81;
+        header[1] = 127;
+        header.writeBigUInt64BE(BigInt(len), 2);
+      }
+      return Buffer.concat([header, payload]);
+    };
+
+    const sendEvent = (method, params) => {
+      if (activeSocket && !activeSocket.destroyed) {
+        activeSocket.write(encodeWsTextFrame(JSON.stringify({ method, params })));
+      }
+    };
+
+    const pageUrl = 'https://127.0.0.1:43123/';
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/list') {
+        const { port } = server.address();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([{
+          id: 'PAGE_FROZEN',
+          type: 'page',
+          title: 'Antigravity',
+          url: pageUrl,
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/PAGE_FROZEN`,
+        }]));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    server.on('upgrade', (req, socket) => {
+      const key = req.headers['sec-websocket-key'];
+      const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+      );
+      sockets.add(socket);
+      activeSocket = socket;
+      socket.on('close', () => sockets.delete(socket));
+      socket.on('error', () => sockets.delete(socket));
+
+      let buf = Buffer.alloc(0);
+      socket.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 2) {
+          const b0 = buf[0];
+          const b1 = buf[1];
+          const opcode = b0 & 0x0f;
+          const masked = (b1 & 0x80) !== 0;
+          let payloadLen = b1 & 0x7f;
+          let offset = 2;
+          if (payloadLen === 126) {
+            if (buf.length < 4) return;
+            payloadLen = buf.readUInt16BE(2);
+            offset = 4;
+          } else if (payloadLen === 127) {
+            if (buf.length < 10) return;
+            payloadLen = Number(buf.readBigUInt64BE(2));
+            offset = 10;
+          }
+          const maskLen = masked ? 4 : 0;
+          if (buf.length < offset + maskLen + payloadLen) return;
+          let payload = buf.subarray(offset + maskLen, offset + maskLen + payloadLen);
+          if (masked) {
+            const mask = buf.subarray(offset, offset + 4);
+            const unmasked = Buffer.allocUnsafe(payloadLen);
+            for (let i = 0; i < payloadLen; i++) unmasked[i] = payload[i] ^ mask[i & 3];
+            payload = unmasked;
+          }
+          buf = buf.subarray(offset + maskLen + payloadLen);
+          if (opcode === 0x8) { socket.end(); return; }
+          if (opcode === 0x1) {
+            const msg = JSON.parse(payload.toString('utf8'));
+            const replyMsg = (result) => {
+              if (!socket.destroyed) {
+                socket.write(encodeWsTextFrame(JSON.stringify({ id: msg.id, result })));
+              }
+            };
+            if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
+              const identifier = `reg-${msg.id}`;
+              registeredIds.add(identifier);
+              replyMsg({ identifier });
+              continue;
+            }
+            if (msg.method === 'Page.removeScriptToEvaluateOnNewDocument') {
+              const id = msg.params?.identifier;
+              if (id) removedIds.add(id);
+              replyMsg({});
+              if (registeredIds.size > 0 && Array.from(registeredIds).every((rid) => removedIds.has(rid))) {
+                allScriptsUnregistered();
+              }
+              continue;
+            }
+            if (msg.method === 'Page.getFrameTree') {
+              const frameResult = { frameTree: { frame: { id: 'main-frame', loaderId: 'L1', url: pageUrl } } };
+              if (holdFrameTreeForToctou) {
+                holdFrameTreeForToctou = false;
+                releaseHeldFrameTree = () => replyMsg(frameResult);
+                frameTreeBlocked();
+                continue;
+              }
+              replyMsg(frameResult);
+              continue;
+            }
+            if (msg.method === 'Runtime.addBinding') {
+              replyMsg({});
+              sendEvent('Runtime.executionContextCreated', {
+                context: { id: 7, uniqueId: 'u-7', auxData: { isDefault: true, frameId: 'main-frame' } },
+              });
+              continue;
+            }
+            if (msg.method === 'Runtime.evaluate') {
+              const expr = String(msg.params?.expression || '');
+              evalExprs.push(expr);
+              if (expr === cdp.REMOVE_EXPRESSION) removeExprCount += 1;
+              replyMsg({ result: { type: 'object', value: { status: 'ok', version: cdp.PLUGIN_VERSION } } });
+              if (registeredIds.size >= 2) initialApplyDone();
+              continue;
+            }
+            replyMsg({});
+          }
+        }
+      });
+    });
+
+    const dataDir = path.join(dir, 'plugin_data');
+    const appDataDir = path.join(dir, 'app_data');
+    const convDir = path.join(appDataDir, 'conversations');
+    const pluginCopyDir = path.join(dir, 'plugin');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(convDir, { recursive: true });
+
+    const histId = '11111111-2222-4333-8444-555555555555';
+    const localConvId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const blockedSaveId = '99999999-8888-4777-8666-555555555555';
+    const usageCachePath = path.join(dataDir, 'usage-cache.json');
+    const initialUsageCache = JSON.stringify({
+      schemaVersion: 1,
+      updatedAt: 1796600000000,
+      conversations: {
+        [histId]: {
+          cascadeId: histId,
+          stepCount: 10,
+          summaryStepCount: 10,
+          lastModifiedSec: 1796600000,
+          subagent: false,
+          calls: 5,
+          days: { '2026-12-07': { calls: 5, input: 500, output: 100, cacheRead: 0, cacheWrite: 0, total: 600, hours: Array(24).fill(0), models: {} } },
+        },
+      },
+      tombstones: {},
+    });
+    fs.writeFileSync(usageCachePath, initialUsageCache, 'utf8');
+    fs.writeFileSync(path.join(convDir, `${localConvId}.db`), 'stub', 'utf8');
+
+    const cfgPath = path.join(dataDir, 'config.json');
+    const initialCfg = JSON.stringify({
+      configSchemaVersion: cdp.CURRENT_CONFIG_SCHEMA_VERSION,
+      homeLayout: 'studio',
+      palette: 'claude',
+    }, null, 2) + '\n';
+    fs.writeFileSync(cfgPath, initialCfg, 'utf8');
+
+    const hostCfgPath = path.join(dir, 'antigravity-config.json');
+    fs.writeFileSync(hostCfgPath, JSON.stringify({ plugins: { 'agy-claude-studio': { enabled: true } } }), 'utf8');
+
+    const srcRoot = path.resolve(import.meta.dirname, '..');
+    const copyTree = (rel) => {
+      const src = path.join(srcRoot, rel);
+      const dst = path.join(pluginCopyDir, rel);
+      const st = fs.statSync(src);
+      if (st.isDirectory()) {
+        fs.mkdirSync(dst, { recursive: true });
+        for (const ent of fs.readdirSync(src)) copyTree(path.join(rel, ent));
+      } else {
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(src, dst);
+      }
+    };
+    for (const rel of ['package.json', 'plugin.json', 'i18n-compat.json', 'locales', 'src']) {
+      copyTree(rel);
+    }
+
+    const { spawn } = await import('node:child_process');
+    let child = null;
+    try {
+      await new Promise((r) => server.listen(0, '127.0.0.1', r));
+      const cdpPort = server.address().port;
+
+      const runnerScript = path.join(dir, 'run-watcher.cjs');
+      if (mode === 'watcher-core') {
+        fs.writeFileSync(
+          runnerScript,
+          [
+            `const watcherCore = require(${JSON.stringify(path.join(pluginCopyDir, 'src', 'watcher-core.js'))});`,
+            `const cdp = require(${JSON.stringify(path.join(pluginCopyDir, 'src', 'cdp.js'))});`,
+            `let ctrl = null;`,
+            `(async () => {`,
+            `  ctrl = await watcherCore.startWatchController({`,
+            `    mode: 'test-drift-ro',`,
+            `    rootDir: ${JSON.stringify(pluginCopyDir)},`,
+            `    stateDir: ${JSON.stringify(dataDir)},`,
+            `    logFile: ${JSON.stringify(path.join(dir, 'watch.log'))},`,
+            `    antigravityConfigPath: ${JSON.stringify(hostCfgPath)},`,
+            `    watchHostExit: false,`,
+            `    installWatchdog: false,`,
+            `    enableConsole: false,`,
+            `    tickIntervalMs: 60000,`,
+            `    updateConfigSetting: (k, v) => cdp.updateConfigSetting(k, v, ${JSON.stringify(cfgPath)}),`,
+            `  });`,
+            `  process.on('SIGTERM', async () => { await ctrl.stop({ removeFromPages: false }); process.exit(0); });`,
+            `})();`,
+          ].join('\n'),
+          'utf8'
+        );
+      } else {
+        fs.writeFileSync(
+          runnerScript,
+          [
+            `const inject = require(${JSON.stringify(path.join(pluginCopyDir, 'src', 'inject.js'))});`,
+            `inject.watch({ forceExitOnHostClose: false, startupGraceEnabled: false });`,
+          ].join('\n'),
+          'utf8'
+        );
+      }
+
+      child = spawn(process.execPath, [runnerScript], {
+        cwd: pluginCopyDir,
+        env: {
+          ...process.env,
+          AG_CDP_PORT: String(cdpPort),
+          AGY_CLAUDE_STUDIO_PLUGIN_DATA: dataDir,
+          AGY_CLAUDE_STUDIO_STATE_DIR: dataDir,
+          AGY_CLAUDE_STUDIO_CONFIG: cfgPath,
+          AGY_CLAUDE_STUDIO_ANTIGRAVITY_CONFIG: hostCfgPath,
+          ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+          AG_WATCH_POLL_MS: '60000',
+        },
+        stdio: 'ignore',
+      });
+
+      await Promise.race([
+        onInitialApplyDone,
+        new Promise((_, rej) => setTimeout(() => rej(new Error(`${mode} did not complete initial attach in time`)), 8000)),
+      ]);
+      assert.ok(registeredIds.size >= 2, `${mode}: initial attach must register bootstrap and config scripts`);
+
+      // 1) TOCTOU test: send usageCacheSave BEFORE drift, hold Page.getFrameTree, trigger backend drift, then release
+      holdFrameTreeForToctou = true;
+      sendEvent('Runtime.bindingCalled', {
+        name: cdp.SETTING_BINDING,
+        executionContextId: 7,
+        payload: JSON.stringify({
+          action: 'usageCacheSave',
+          requestId: 'req-save-toctou-blocked',
+          upsert: {
+            [blockedSaveId]: {
+              cascadeId: blockedSaveId,
+              stepCount: 1,
+              lastModifiedSec: 1796600999,
+              calls: 1,
+              days: { '2026-12-08': { calls: 1, input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15, hours: Array(24).fill(0), models: {} } },
+            },
+          },
+        }),
+      });
+      await Promise.race([
+        onFrameTreeBlocked,
+        new Promise((_, rej) => setTimeout(() => rej(new Error(`${mode} did not reach Page.getFrameTree for TOCTOU`)), 5000)),
+      ]);
+
+      // Mutate backend file while usageCacheSave is suspended in captureBindingDocument()
+      fs.appendFileSync(path.join(pluginCopyDir, 'src', 'cdp.js'), '\n// simulated v2 backend update\n', 'utf8');
+      releaseHeldFrameTree();
+
+      // Deterministically wait for unregisterAttachedOnDrift() to remove all registered OnNewDocument scripts
+      await Promise.race([
+        onAllScriptsUnregistered,
+        new Promise((_, rej) => setTimeout(() => rej(new Error(`${mode} did not unregister OnNewDocument scripts on drift`)), 5000)),
+      ]);
+      for (const rid of registeredIds) {
+        assert.ok(removedIds.has(rid), `${mode}: script ${rid} must be removed on drift`);
+      }
+
+      // Replace config with a migration-sensitive legacy schema (v1) to prove read-only actions never rewrite config.json
+      const legacyConfigRaw = JSON.stringify({ configSchemaVersion: 1, homeLayout: 'studio', palette: 'claude' });
+      fs.writeFileSync(cfgPath, legacyConfigRaw, 'utf8');
+
+      // 2) Post-unregister mutating actions (usageCacheSave & config write) remain strictly BLOCKED
+      sendEvent('Runtime.bindingCalled', {
+        name: cdp.SETTING_BINDING,
+        executionContextId: 7,
+        payload: JSON.stringify({
+          action: 'usageCacheSave',
+          requestId: 'req-save-post-drift-blocked',
+          upsert: {
+            [blockedSaveId]: {
+              cascadeId: blockedSaveId,
+              stepCount: 2,
+              lastModifiedSec: 1796601000,
+              calls: 2,
+              days: { '2026-12-08': { calls: 2, input: 20, output: 10, cacheRead: 0, cacheWrite: 0, total: 30, hours: Array(24).fill(0), models: {} } },
+            },
+          },
+        }),
+      });
+      sendEvent('Runtime.bindingCalled', {
+        name: cdp.SETTING_BINDING,
+        executionContextId: 7,
+        payload: JSON.stringify({ key: 'palette', value: 'obsidian' }),
+      });
+
+      // 3) Read-only usageCacheLoad and listLocalConversations MUST still succeed even AFTER unregisterPageScripts set entry.retired = true
+      sendEvent('Runtime.bindingCalled', {
+        name: cdp.SETTING_BINDING,
+        executionContextId: 7,
+        payload: JSON.stringify({ action: 'usageCacheLoad', requestId: 'req-load-drift-ok' }),
+      });
+      sendEvent('Runtime.bindingCalled', {
+        name: cdp.SETTING_BINDING,
+        executionContextId: 7,
+        payload: JSON.stringify({ action: 'listLocalConversations', requestId: 'req-list-drift-ok' }),
+      });
+      // 4) Untrusted executionContextId must still be rejected
+      sendEvent('Runtime.bindingCalled', {
+        name: cdp.SETTING_BINDING,
+        executionContextId: 999,
+        payload: JSON.stringify({ action: 'usageCacheLoad', requestId: 'req-load-untrusted' }),
+      });
+
+      for (let i = 0; i < 60; i++) {
+        const hasLoad = evalExprs.some((e) => e.includes('req-load-drift-ok'));
+        const hasList = evalExprs.some((e) => e.includes('req-list-drift-ok'));
+        if (hasLoad && hasList) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      const loadReply = evalExprs.find((e) => e.includes('req-load-drift-ok'));
+      const listReply = evalExprs.find((e) => e.includes('req-list-drift-ok'));
+      assert.ok(loadReply && loadReply.includes(histId), `${mode}: usageCacheLoad must succeed and return historical record after drift unregister`);
+      assert.ok(listReply && listReply.includes(localConvId), `${mode}: listLocalConversations must succeed and return local files after drift unregister`);
+      assert.equal(evalExprs.some((e) => e.includes('req-save-toctou-blocked')), false, `${mode}: in-flight TOCTOU usageCacheSave must be blocked`);
+      assert.equal(evalExprs.some((e) => e.includes('req-save-post-drift-blocked')), false, `${mode}: post-drift usageCacheSave must be blocked`);
+      assert.equal(evalExprs.some((e) => e.includes('req-load-untrusted')), false, `${mode}: untrusted context must remain blocked in drift freeze`);
+      assert.equal(removeExprCount, 0, `${mode}: drift freeze must never run REMOVE_EXPRESSION`);
+      assert.equal(fs.readFileSync(usageCachePath, 'utf8'), initialUsageCache, `${mode}: usage-cache.json must remain untouched when usageCacheSave is blocked`);
+      assert.equal(fs.readFileSync(cfgPath, 'utf8'), legacyConfigRaw, `${mode}: legacy config.json must never be migrated/rewritten by read-only actions in drift freeze`);
+    } finally {
+      if (child && !child.killed) {
+        try { child.kill('SIGTERM'); } catch {}
+        await new Promise((r) => setTimeout(r, 150));
+        try { child.kill('SIGKILL'); } catch {}
+      }
+      for (const s of sockets) s.destroy();
+      await new Promise((r) => server.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  await runDriftBindingProbe('watcher-core');
+  await runDriftBindingProbe('inject');
+});
