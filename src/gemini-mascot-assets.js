@@ -1,5 +1,5 @@
-// Gemini Pixel Cat v0.1.0 · MIT
-// https://github.com/MT-SUPER-POWER/gemini-pixel-cat/releases/tag/v0.1.0
+// Gemini Pixel Cat (upstream snapshot 7761c002) · MIT
+// https://github.com/MT-SUPER-POWER/gemini-pixel-cat/tree/7761c00257ffbbf7760d7ad41d5daf262ea7446b
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.__agCsGeminiMascotAssets = factory();

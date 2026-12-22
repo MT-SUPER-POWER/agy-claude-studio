@@ -47,6 +47,7 @@ import {
   saveSmartRenameConfigApi,
   createManualRunHandler,
   recoverSmartRenameTemps,
+  drainQueuedRenames,
 } from './server/smart-rename.mjs';
 import { readStudioHtml, createStudioHtmlSnapshot } from './server/html-bundle.mjs';
 import { createUpgradeState } from './server/upgrade-state.mjs';
@@ -327,6 +328,16 @@ async function startStudioSidecar() {
   void recoverSmartRenameTemps().catch(() => {});
 
   let shuttingDown = false;
+  let activeDrain = null;
+  const ready = () => !shuttingDown && upgradeState.isReady();
+  const pluginEnabled = cdp.createWatcherEnabledReader();
+  const renameTimer = setInterval(() => {
+    if (activeDrain) return;
+    activeDrain = drainQueuedRenames({ ready, enabled: pluginEnabled })
+      .catch(() => {})
+      .finally(() => { activeDrain = null; });
+  }, 2000);
+  renameTimer.unref();
   let watchdog = null;
   let detachErrors = null;
   let logger = null;
@@ -334,13 +345,21 @@ async function startStudioSidecar() {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(renameTimer);
     const forceTimer = setTimeout(() => process.exit(0), 1500);
     forceTimer.unref?.();
     try {
       watchdog?.stop();
       detachErrors?.();
       logger?.dispose();
-      await app.close();
+      try {
+        await app.close();
+      } catch {
+        // Ignore close errors so in-flight queue drain still gets its bounded settle window.
+      }
+      if (activeDrain) {
+        await Promise.race([activeDrain, new Promise((r) => { const t = setTimeout(r, 800); t.unref?.(); })]);
+      }
     } catch {
       // Ignore close errors
     } finally {
