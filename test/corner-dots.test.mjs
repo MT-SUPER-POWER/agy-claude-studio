@@ -813,6 +813,12 @@ test('workingDots skips idle trajectory fetch when HUD and Clawd are off, fetche
   await flushMicrotasks();
   assert.equal(trajCalls, 2, 'Clawd alone must continue fetching trajectory without HUD');
 
+  stepCount += 1;
+  dom.sandbox.__agClaudeStudio.refreshConfig({ ...cfg, mascot: 'gemini', workingDots: false });
+  dom.flushRaf(0);
+  await flushMicrotasks();
+  assert.equal(trajCalls, 3, 'Gemini also follows the conversation without HUD');
+
   vm.runInNewContext(cdp.REMOVE_EXPRESSION, dom.sandbox);
 });
 

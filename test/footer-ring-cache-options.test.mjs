@@ -690,6 +690,26 @@ test('html attributes clear cleanly when composerRestyle, inlineStats, usageStat
   cleanup();
 });
 
+test('Studio offers Clawd, Gemini and Off in every locale and counts either mascot once', () => {
+  for (const language of cdp.CONFIG_VALIDATORS.language) {
+    const cfg = { ...cdp.DEFAULT_CONFIG, language, workingDots: false, smoothCaret: false, homeRipple: false, geminiLoader: false };
+    const { api, sectionsEl, apiCalls } = createMinimalSidecarDom(cfg);
+    api.renderForm(cfg, { force: true });
+    const skins = () => sectionsEl.querySelectorAll('button[data-seg-key="mascot"]');
+    const badge = () => sectionsEl.querySelector('[data-group-id="motion"]').querySelector('.section-badge').textContent;
+    assert.deepEqual(skins().map((b) => b.getAttribute('data-seg-val')), ['crab', 'gemini', 'off']);
+    assert.deepEqual(skins().slice(0, 2).map((b) => b.title), ['Clawd', 'Gemini']);
+    assert.equal(skins()[0].getAttribute('aria-pressed'), 'true');
+    for (const [i, value] of [[1, 'gemini'], [2, 'off'], [0, 'crab']]) {
+      skins()[i].fire('click');
+      assert.equal(apiCalls.at(-1).key, 'mascot');
+      assert.equal(apiCalls.at(-1).value, value);
+      assert.equal(skins()[i].getAttribute('aria-pressed'), 'true');
+      assert.equal(badge(), api.TEXTS[language].activeRatioBadge(value === 'off' ? 0 : 1, 5));
+    }
+  }
+});
+
 test('Sidecar handles composerRestyle cross-page dependency, 3-col segmented controls, and formatInlineStatsSummary', () => {
   const { api, sectionsEl, apiCalls } = createMinimalSidecarDom({
     language: 'zh-CN',

@@ -20,6 +20,7 @@ Everyday preferences can be toggled live in **Claude Studio → Settings** and p
 | `notify-state.json` | 手机推送运行时状态记录 |
 | `smart-rename.json` | 自动重命名时机与标题文案，供手动和自动重命名共用 / Auto-rename timing and title prompts shared by manual and automatic runs |
 | `smart-rename/` | 临时会话标识、创建记录与重命名去重状态 / Temporary conversation IDs, pending creates and rename deduplication state |
+| `smart-rename/pending/` | 缺少宿主连接信息时暂存的待整理事件（仅含会话 ID、自动模式与 Stop 时间，最多 32 条，5 分钟过期） / Queued auto-rename metadata when Stop lacks host credentials (conversation ID, mode and stopTime only; max 32, 5-minute TTL) |
 | `smart-rename-last-error.json` | 最近一次自动重命名失败的诊断代码与时间 / Diagnostic code and time of the latest automatic rename failure |
 | `scripts.json` | 「工具」页自定义脚本列表（自定义脚本文件保存在 `scripts/ops/`） |
 | `i18n-packs/` | 按需下载并通过 SHA-256 校验的多语种离线语言包缓存 |
@@ -36,15 +37,19 @@ The **Main conversations only** push setting (`suppressChildNotifications` in `n
 
 Use **Settings → Efficiency → Show AI Rename in chat menus** to configure the manual menu and auto-rename timing independently. Automatic runs only apply to main conversations without a custom title, after the selected substantive turn completes successfully.
 
+如果 Stop Hook 缺少宿主连接信息，请在 5 分钟内打开 Studio 面板，让后台处理待办事件。超时后该次自动整理会跳过。
+
+If the Stop hook lacks host connection details, open Studio within 5 minutes so the Sidecar can process the pending request. Expired requests are skipped.
+
 | `smart-rename.json` 字段 / Field | 可选值 / Values | 默认值 / Default |
 | --- | --- | --- |
 | `autoMode` | `'off'`（关闭 / Disabled）, `'turn1'`, `'turn2'` | `'off'` |
 | `promptPreset` | `'verb'`（动宾 / Verb-object）, `'topic'`, `'concise_en'`, `'custom'` | `'verb'` |
 | `customPrompt` | 自定义标题要求，最多 1200 个字符 / Custom title instructions, up to 1,200 characters | `''` |
 
-每次生成会把精简对话摘要与标题要求交给宿主的 Hydrogen（`flash_lite`）临时会话，结果检查通过后写入源对话标题。临时会话使用宿主的工具权限。
+每次生成会把精简对话摘要与标题要求交给宿主的轻量模型（`flash_lite`）临时会话，结果检查通过后写入源对话标题。临时会话使用宿主的工具权限。
 
-Each run sends a short conversation digest and title instructions to Hydrogen (`flash_lite`) in a temporary host conversation. The title is applied after the result passes validation. The temporary conversation uses the host's tool permissions.
+Each run sends a short conversation digest and title instructions to the lightweight model (`flash_lite`) in a temporary host conversation. The title is applied after the result passes validation. The temporary conversation uses the host's tool permissions.
 
 ---
 
@@ -99,7 +104,7 @@ Each run sends a short conversation digest and title instructions to Hydrogen (`
 | `windowUnreadBadge` | `boolean` | `true` | 标题栏显示后台完成数，聚焦即清除；开启 Windows「合并任务栏按钮并隐藏标签」时任务栏无法显示（位于「细节微调清单」） / Title count for chats completed in the background (hidden in Windows taskbar if "Combine taskbar buttons and hide labels" is enabled; under Fine-Tuning) |
 | `quotaAutoRetry` | `boolean` | `true` | 配额耗尽自动重试（支持退避重试与 Claude 风格限额卡片） / Quota exhaustion auto-retry & unified card |
 | `smoothCaret` | `boolean` | `true` | 中文输入法友好的丝滑打字光标 / CJK-friendly smooth typing caret |
-| `mascot` | `'crab'` \| `'off'` | `'crab'` | 像素小螃蟹 Clawd 桌面挂件 / Pixel Clawd mascot |
+| `mascot` | `'crab'` \| `'gemini'` \| `'off'` | `'crab'` | 输入框右上角的像素挂件 / Clawd or Gemini above the input |
 | `workingDots` | `boolean` | `true` | 对话运行状态行显示 Claude 六态语义圆点动画 / Claude 6-state semantic dot animation on live conversation status rows |
 
 ### 3. 侧栏、顶栏与用量配额 / Dock, Titlebar & Usage HUD
@@ -153,7 +158,11 @@ Selecting or saving a provider doesn’t test it. **Test** sends a fixed sample 
 
 ---
 
-## 小螃蟹 Clawd 互动速览 / Clawd Interactions
+## 像素挂件互动速览 / Mascot Interactions
+
+在 **设置 → 趣味动效 → 像素挂件** 中选择 **Clawd**（默认）、**Gemini** 或 **关闭**。两种外观支持相同的互动，切换后立即生效。
+
+Go to **Settings → Motion & Flair → Pixel mascot** and choose **Clawd** (default), **Gemini** or **Off**. Both skins support the same interactions and switch instantly.
 
 | 互动 / Action | 操作方式 / Trigger | 表现 / Behavior |
 | --- | --- | --- |
@@ -167,7 +176,7 @@ Selecting or saving a provider doesn’t test it. **Test** sends a fixed sample 
 
 ## Claude 语义圆点状态速览 / Claude Working Dots States
 
-可在 **设置 → 趣味动效 → Claude 语义圆点**（**Settings → Playful Motion → Claude Working Dots**）开关。圆点挂载在对话流实时运行状态行左侧（与输入框右上角像素小螃蟹 `mascot` 相互独立、默认共存），通过 `seam → out → hub → in → loop` 状态机在不同动作间平滑过渡；对话空闲、窗口隐藏时零 `requestAnimationFrame` 占用，`prefers-reduced-motion` 下退化为静止姿态。参数化模型与过渡状态机改编自 `sentacraft/corner-dots`（MIT License）。
+可在 **设置 → 趣味动效 → Claude 语义圆点**（**Settings → Motion & Flair → Claude Working Dots**）开关。圆点挂载在对话流实时运行状态行左侧（与输入框右上角像素挂件 `mascot` 相互独立、默认共存），通过 `seam → out → hub → in → loop` 状态机在不同动作间平滑过渡；对话空闲、窗口隐藏时零 `requestAnimationFrame` 占用，`prefers-reduced-motion` 下退化为静止姿态。参数化模型与过渡状态机改编自 `sentacraft/corner-dots`（MIT License）。
 
 | 状态 / State | 圆点数 / Dots | 周期 / Period | 动效形态 / Motion | 对应 Antigravity 运行步骤与状态文案 / Triggers |
 | --- | --- | --- | --- | --- |

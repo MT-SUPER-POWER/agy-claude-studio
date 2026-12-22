@@ -84,7 +84,7 @@ flowchart LR
 | 配额与上下文 | 5h / 7d 双窗口同心圆环与互补双环指示器、被动读取本地配额缓存、额度耗尽后自动退避重试与统一限额卡片 |
 | 本地化与翻译 | 5 语种全局界面汉化（`zh-CN` / `en` 内置，`zh-TW` / `yue` / `ja` 按需校验下载）、思考摘要三态翻译（Google AI Studio 或自定义 OpenAI 兼容端点）、插件市场与技能页按需翻译胶囊 |
 | 工具与推送 | 本地 Node / Python / Shell 脚本工具箱（内置 Antigravity 更新日志抓取与翻译）、8 渠道长任务手机推送（Server酱 / Bark / ntfy / 飞书 / 钉钉 / 企微 / Telegram / Webhook） |
-| 挂件与技能 | 19 状态像素小螃蟹 Clawd、Gemini 娘加载动效，以及 `studio-setup` / `studio-doctor` / `studio-notify` / `studio-translation-protect` 4 项对话向导技能 |
+| 挂件与技能 | 像素挂件（Clawd 或 [Gemini](https://github.com/MT-SUPER-POWER/gemini-pixel-cat)，19 组动画）、Gemini 娘加载动效，以及 `studio-setup` / `studio-doctor` / `studio-notify` / `studio-translation-protect` 4 项对话向导技能 |
 
 ### 工作方式与边界
 
@@ -155,12 +155,12 @@ curl -fsSL https://raw.githubusercontent.com/eosglyph/agy-claude-studio/main/ins
 
 如果看不到可展开的思考摘要，可在 Antigravity 的**设置 → 外观 → 对话**中选择**详细**（Detailed）。使用本地模型时，在 Studio 的思考翻译设置中选择「OpenAI 兼容」，填入端点和模型名称；服务不需要认证时，API Key 留空即可。
 
-全部配置键、本地数据隔离规则与小螃蟹 Clawd 互动表见 [配置参考](docs/configuration.md)。
+全部配置键、本地数据隔离规则与像素挂件互动表见 [配置参考](docs/configuration.md)。
 
 ## 文档
 
 - [界面截图画廊](docs/showcase.md)
-- [配置参考与 Clawd 互动](docs/configuration.md)
+- [配置参考与像素挂件互动](docs/configuration.md)
 - [升级、旧版迁移与手动安装](docs/upgrade-and-migration.md)
 - [常见问题与代理排障](docs/troubleshooting.md)
 - [系统架构与模块路牌](docs/ARCHITECTURE.md)

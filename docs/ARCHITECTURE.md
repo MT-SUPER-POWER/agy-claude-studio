@@ -77,8 +77,11 @@ flowchart TD
     SidecarSlot -- "SDK 认证 POST /api/smart-rename/run" --> Rename
     StopHook --> Notify --> Dispatch
     Dispatch --> Push
-    Dispatch --> Worker --> Rename
-    Rename --> LS["宿主轨迹、有标签的 Hydrogen 会话、更新源标题、清理临时会话"]
+    Dispatch --> Worker
+    Worker -- "宿主环境完整" --> Rename
+    Worker -- "缺少地址或令牌" --> Queue["smart-rename/pending/"]
+    Queue -- "Studio Sidecar 异步领取" --> Rename
+    Rename --> LS["宿主轨迹、有标签的轻量模型会话、更新源标题、清理临时会话"]
     Config --> Notify
     Locales --> Server
     Installer -. "离线构建与安装" .-> Daemon
@@ -88,9 +91,11 @@ flowchart TD
 
 手动路径通过当前行的 `conversation-kebab`、`aria-controls` 和菜单的 `aria-labelledby` 确认目标。选择 AI 重命名时通过宿主的 Escape 处理收起菜单。Dock 按当前窗口的会话与可见槽位选择 Studio iframe，校验槽位 ID、URL 与实际来源，冷启动时按需打开 Studio。iframe 校验父窗口与来源，通过 SDK 发起 POST。手动请求在创建和提交前分别要求原窗口确认一次性请求标识。
 
-共享 Stop Hook 将事件交给后台分发进程后返回 `{}`。后台在记录通知状态前检查标签、已确认的临时 CID 和宿主元数据。创建回执未到时，后台在创建的 25 秒时限内退避复查标签与 CID。已确认的内部事件不分发，身份未决或探测异常的事件只走通知判断。普通事件交给独立的手机推送与整理分支。自动 worker 只携带 CID、模式和原始 Stop 时间，使用 Hook 自身的宿主上下文。诊断日志只写入原因代码和时间。
+共享 Stop Hook 将事件交给后台分发进程后返回 `{}`。后台在记录通知状态前检查标签、已确认的临时 CID 和宿主元数据。创建回执未到时，后台在创建的 25 秒时限内退避复查标签与 CID。已确认的内部事件不分发，身份未决或探测异常的事件只走通知判断。普通事件交给独立的手机推送与整理分支。诊断日志只写入原因代码和时间。
 
-两路共享按宿主地址和 CID 的跨进程锁，并读取私有 `smart-rename.json` 中的自动模式与标题文案。手动模式在总步数不超过 600 时读取完整轨迹，超过时读取最后 96 步。自动模式要求完整轨迹在 96 步内，且能通过末次输入时间、步数与可用的轨迹 ID 确认设定轮次。创建与提交前均排除旁支、活跃子任务、已有标题和过期轮次。引用附件只提取名称。执行器把提取的短摘要交给带内部标签的 Hydrogen（`flash_lite`）会话。工具权限沿用宿主设置。生成结果只接受成功完成且轨迹中无工具调用的最终回复。
+自动 worker 在 Hook 同时提供 LS 地址和 CSRF 令牌时直接执行。缺少任一项时，worker 将 CID、自动模式和原始 Stop 时间原子写入私有目录 `smart-rename/pending/`，不保存令牌或对话内容。队列最多容纳 32 条，有效期 5 分钟，满时保留已有事件并记录 `queue_full`。具备宿主环境的 Studio Sidecar 每 2 秒异步检查一次，每轮串行领取最多 4 条，上一轮未结束时跳过。领取后校验字段、时效和内部会话标记，处理完毕或校验失败即清理。
+
+两路共享按宿主地址和 CID 的跨进程锁，并读取私有 `smart-rename.json` 中的自动模式与标题文案。手动模式在总步数不超过 600 时读取完整轨迹，超过时读取最后 96 步。自动模式要求完整轨迹在 96 步内，且能通过末次输入时间、步数与可用的轨迹 ID 确认设定轮次。创建与提交前均排除旁支、活跃子任务、已有标题和过期轮次。引用附件只提取名称。执行器把提取的短摘要交给带内部标签的轻量模型（`flash_lite`）会话。工具权限沿用宿主设置。生成结果只接受成功完成且轨迹中无工具调用的最终回复。
 
 提交时重读目标和相关设置，再用宿主 `UpdateConversationAnnotations` 的合并模式单独更新标题。采纳与删除前复核唯一标签和单轮提示词。创建前在私有 `smart-rename/creating/` 目录写入源 CID、标签、时间及提示词哈希。迟到 Stop 或 Sidecar 启动时（每次最多 8 条）在原锁下复核并尝试补偿删除。清理意图保留 24 小时，Stop 中转文件保留 1 小时，内部 CID 和自动去重标记保留 30 天，分批过期。活跃任务每轮只读取一次标记目录，在会话列表、轨迹摘要与 CDP 回退间共享内部 CID 集合。
 
@@ -138,7 +143,7 @@ flowchart TD
 | 输入框布局 / 用量 HUD / 上下文检查 | `runtime/composer-layout.js`, `runtime/composer-hud.js`, `runtime/context-inspector.js`, `usage-core.js` | `styles/composer.css`, `styles/token-hud.css` | `workspace-inspector.mjs`, `workspace-git.mjs` | `ui/styles/inspector.css`, `ui/scripts/inspector.js` |
 | 思考强度滑块 / 打字光标 / 底栏 | `runtime/effort.js`, `runtime/caret-and-footer.js`, `effort-core.js` | `styles/effort-and-caret.css` | — | — |
 | 元素周期表模型选择器 | `runtime/periodic-selector.js`, `periodic-core.js`, `periodic-sync.js` | `styles/periodic-selector.css` | `sync-apis.mjs` | `ui/scripts/settings-options.js` |
-| 像素小螃蟹 Clawd / 语义圆点 / 徽章 / 对话美化 | `runtime/mascot-and-badges.js`, `mascot-core.js`, `crab-assets.js`, `corner-dots-core.js` | `styles/mascot-and-conversation.css` | — | — |
+| 像素挂件 / 语义圆点 / 徽章 / 对话美化 | `runtime/mascot-and-badges.js`, `mascot-core.js`, `crab-assets.js`, `gemini-mascot-assets.js`, `corner-dots-core.js` | `styles/mascot-and-conversation.css` | — | `ui/scripts/settings-form.js` |
 | 5 语种全局汉化 / 翻译保护 | `runtime/page-translation.js`, `i18n-core.js`, `i18n-locales.js`, `i18n-sync.js` | — | `sync-apis.mjs` | `ui/scripts/localization.js` |
 | 思考链 AI 翻译 | `runtime/thought-translation.js`, `ai-translate-core.js` | `styles/thought-translation.css` | `integrations.mjs` | `ui/styles/translation.css`, `ui/scripts/translation.js` |
 | 额度感知与自动重试 / 流式步骤 / 对话分叉 | `runtime/quota-retry.js`, `quota-retry-core.js`, `runtime/stream-steps.js`, `stream-steps-core.js`, `fork-core.js` | `styles/quota.css`, `styles/stream-steps-and-fork.css` | `live-tasks.mjs` | `ui/styles/activity.css`, `ui/scripts/live-tasks.js` |
@@ -167,8 +172,9 @@ flowchart TD
 - `src/sidecar-core.js` — Sidecar 面板协作、三栏 Dock 状态辅助计算。
 - `src/usage-core.js` — 首页用量看板、上下文 Token 数据解析与统一配额快照引擎（SHA-256 账号/配额池脱敏隔离、30 分钟快照 TTL 与窗口 `resetTime` 统一过期、按池与窗口时间戳合并、跨周期增量过滤及无 PII `localStorage` 持久化）。
 - `src/ripple-core.js` — 首页字符波纹海网格与动画计算。
-- `src/mascot-core.js` — 像素小螃蟹 Clawd 情绪与交互状态机。
-- `src/crab-assets.js` — Clawd 像素帧与内嵌 SVG 资源。
+- `src/mascot-core.js` — Clawd 和 Gemini 共享的情绪与交互状态机。
+- `src/crab-assets.js` — Clawd 的 PNG 图集和两种外观共用的静止帧与播放速度。
+- `src/gemini-mascot-assets.js` — [Gemini Pixel Cat](https://github.com/MT-SUPER-POWER/gemini-pixel-cat) 离线图集（精确来源版本或上游提交见文件第一行）。升级时查看[上游仓库发行版](https://github.com/MT-SUPER-POWER/gemini-pixel-cat/releases)或对应提交快照，用匹配版本替换即可。播放器沿用 Studio 的状态机，切换外观时保留播放进度。
 - `src/corner-dots-core.js` — Claude 六态语义圆点纯数学模型、seam→hub 状态机与 Antigravity 运行步骤映射（改编自 sentacraft/corner-dots，MIT 协议）。
 - `src/effort-core.js` — 思考强度档位解析与滑块映射。
 - `src/periodic-core.js` — Gemini 4 元素周期表模型元数据、分组与同步提示词。
@@ -188,13 +194,13 @@ flowchart TD
 - `src/runtime/host-and-home.js` — 宿主顶栏/壳层适配、首页用量看板与字符波纹海挂载。
 - `src/runtime/composer-hud.js` — 输入区上下文用量双环 HUD 与快捷操作胶囊。仅显式刷新时点击当前输入框的宿主指示器；统一承接原生 View Usage 被动读取、手动刷新与跨重启脱敏快照恢复（与 180 秒手动冷却解耦），切换账号或匿名会话时隔离并暂禁旧 `modelQuotaApi` 缓存、中止在途手动刷新，零自动配额 RPC。
 - `src/runtime/context-inspector.js` — 对话上下文检查器浮层与 `/compact` / `/btw` 交互协同；主轨迹与子代理摘要共享同版本分析结果并支持圆点独占队列读取取消。
-- `src/runtime/mascot-and-badges.js` — 像素小螃蟹 Clawd 渲染、协作模式徽章与对话装饰。语义圆点按主会话、Side Question、Subagent 与侧栏子窗格独立挂载并共享单一 `rAF` 动画循环，排除左栏历史行，丢失本地 ID 时清空旧绑定降级文本并清理独占监听。轮次上下文热力条只使用 `usage-core.js` 从本轮同模型调用或关联步骤提取的 `turnDetails[].ctxMax`，子会话使用对应 Fiber 步骤的窗口与对齐的上下文口径；缺失时隐藏热力线并清除旧提示，不套用当前会话或父会话上限。
+- `src/runtime/mascot-and-badges.js` — 像素挂件渲染、协作模式徽章与对话装饰。语义圆点按主会话、Side Question、Subagent 与侧栏子窗格独立挂载并共享单一 `rAF` 动画循环，排除左栏历史行，丢失本地 ID 时清空旧绑定降级文本并清理独占监听。轮次上下文热力条只使用 `usage-core.js` 从本轮同模型调用或关联步骤提取的 `turnDetails[].ctxMax`，子会话使用对应 Fiber 步骤的窗口与对齐的上下文口径；缺失时隐藏热力线并清除旧提示，不套用当前会话或父会话上限。
 - `src/runtime/effort.js` — 思考强度滑块与宿主原生选项同步；通过 `resolveModelEffortContext()` 导出真实多档位/可提交判定与稳定 `contextKey`，供行内徽章与停靠胶囊共享并维护弹窗生命周期。
 - `src/runtime/periodic-selector.js` — 元素周期表模型选择器弹窗、编排模式快捷开关/紧凑轨道图标（`syncOrchCompact`），以及停靠推理胶囊（`syncEffortSwitch`，按 `hasRealVariants && canCommitSelection` 守卫并同步隐藏原生档位后缀）。
 - `src/runtime/caret-and-footer.js` — 丝滑打字光标、输入框底部信息栏与快捷预设。
-- `src/runtime/dock.js` — 独立三栏常驻 Claude Studio 侧栏与防遮挡布局；向左侧扩展区提供已发现的面板入口与仅打开式后备。
+- `src/runtime/dock.js` — 独立三栏常驻 Claude Studio 侧栏与防遮挡布局；向左侧扩展区提供已发现的面板入口与仅打开式后备。打开插件侧栏按「现有原生 Tab → 匹配当前会话的 `sidecarLinkBridge` → `extensibility` + Redux Store（校验实时启用/可见状态与明确会话或 Home 草稿范围后派发 `sidePanelV2/setContent` + `sidePanel/setSidePanelOpen`，按需调用 `ensureSidecarStarted`）」依次降级。
 - `src/runtime/left-sidebar.js` — 独立项目导引线、空占位折叠，以及实验室 `Chat` 入口（调用宿主内置浏览器面板打开 Gemini 网页版）；仅对识别的原生结构写入私有标记，不搬动宿主 React 节点。
-- `src/runtime/composer-layout.js` — 输入框布局、主卡片/会话的小螃蟹同步、悬浮胶囊、窄宽适配与底栏统计（含可选 `hudPolish` 与 `cacheTtlHint` 协同）；按 `composer-layout → periodic-selector.syncEffortSwitch → effort.resolveModelEffortContext / openEffortPopover` 顺序在单轮同步内协调停靠胶囊与行内徽章。次级窗格优先按本地会话 ID 统一发起轨迹请求与回包核对；圆点关闭时不触发次级 Fiber 扫描，开启时仅为可见运行行按需补读。原生环读数只写属性；仅对归属明确的手动面板挂载 /compact。程序刷新短暂隐藏自己打开的面板，释放后恢复宿主控制。
+- `src/runtime/composer-layout.js` — 输入框布局、主卡片/会话的像素挂件同步、悬浮胶囊、窄宽适配与底栏统计（含可选 `hudPolish` 与 `cacheTtlHint` 协同）；按 `composer-layout → periodic-selector.syncEffortSwitch → effort.resolveModelEffortContext / openEffortPopover` 顺序在单轮同步内协调停靠胶囊与行内徽章。次级窗格优先按本地会话 ID 统一发起轨迹请求与回包核对；圆点关闭时不触发次级 Fiber 扫描，开启时仅为可见运行行按需补读。原生环读数只写属性；仅对归属明确的手动面板挂载 /compact。程序刷新短暂隐藏自己打开的面板，释放后恢复宿主控制。
 - `src/runtime/page-translation.js` — DOM 增量全局汉化与第三方区域保护跳过。
 - `src/runtime/thought-translation.js` — 通过 `runtime/stream-steps.js` 的共用面板识别定位思考正文；翻译框与原文节点配对，宿主复用节点时恢复原文。
 - `src/runtime/quota-retry.js` — 被动额度展示卡片与限流自动重试交互。
@@ -210,7 +216,7 @@ flowchart TD
 - `src/style.css` — 基础设计 Token、暖纸/炭黑/Obsidian 调色板与全局基础规则。
 - `src/styles/shell-and-home.css` — 窗口壳层、侧边栏与首页波纹海/看板样式。
 - `src/styles/composer.css` — 输入框、附件区与快捷预设按钮样式。
-- `src/styles/mascot-and-conversation.css` — 像素小螃蟹 Clawd 与消息流排版样式。
+- `src/styles/mascot-and-conversation.css` — 像素挂件与消息流排版样式。
 - `src/styles/settings.css` — 宿主内设置页美化与控件覆盖样式。
 - `src/styles/token-hud.css` — 上下文 Token 双环 HUD 与检查浮层样式。
 - `src/styles/effort-and-caret.css` — 思考强度滑块与平滑打字光标样式。
@@ -239,7 +245,7 @@ flowchart TD
 - `sidecars/studio/server/live-tasks.mjs` — 当前会话与后台活跃任务聚合 API。会话列表与 Language Server 轨迹摘要合并，列表不可用时由摘要继续提供任务和子代理，两路 RPC 均不可用时回退到 CDP。各来源统一过滤可确认的内部重命名会话。
 - `sidecars/studio/server/workspace-git.mjs` — 工作区 Git 分支、状态与变更读取。
 - `sidecars/studio/server/file-menu.mjs` — Node 守护与 Sidecar POST 共用的文件菜单服务：按宿主工作区或已安装插件目录授权；固定工具发现与原生打开 / 复制。
-- `sidecars/studio/server/smart-rename.mjs` — 对话智能重命名服务：单轮调用 Hydrogen (`flash_lite`) 生成标题、写入 `annotations.title` 并清理临时会话。
+- `sidecars/studio/server/smart-rename.mjs` — 对话智能重命名服务：消费待处理事件、单轮调用轻量模型（`flash_lite`）生成标题、写入 `annotations.title` 并清理临时会话。
 - `sidecars/studio/server/workspace-inspector.mjs` — 对话工作区检查器、文件打开与环境操作 API。
 
 ### 3.6 Sidecar 控制室前端 (`sidecars/studio/ui/` + `sidecars/studio/index.html`)

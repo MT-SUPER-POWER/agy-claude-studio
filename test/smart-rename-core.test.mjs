@@ -8,7 +8,8 @@ import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import core from '../src/smart-rename-core.js';
 import { getLiveTasksApi } from '../sidecars/studio/server/live-tasks.mjs';
-import { createManualRunHandler, isInternalStop, pruneRenameFiles, recoverSmartRenameTemps, renameConversation } from '../sidecars/studio/server/smart-rename.mjs';
+import { createManualRunHandler, drainQueuedRenames, isInternalStop, pruneRenameFiles, recoverSmartRenameTemps,
+  renameConversation, runAutoRename } from '../sidecars/studio/server/smart-rename.mjs';
 import { dispatchStop } from '../scripts/notify-stop.mjs';
 
 const user = text => ({ status: 'CORTEX_STEP_STATUS_DONE', metadata: { source: 'CORTEX_STEP_SOURCE_USER_EXPLICIT' },
@@ -273,14 +274,17 @@ test('unresolved Stops stay ineligible for automatic writes until the cleanup in
 
 test('the Stop process acknowledges before a detached worker resolves a pending create', async t => {
   const f = fixture(t);
+  const other = fixture(t);
   core.saveConfig(f.opts.dataDir, 'turn1');
-  await f.run({ callConv: (m, body, opts) => m === 'CreateConversation' ?
-    { ok: false, reason: 'timeout' } : f.opts.callConv(m, body, opts) });
+  await other.run({ dataDir: f.opts.dataDir, callConv: (m, body, opts) => m === 'CreateConversation' ?
+    { ok: false, reason: 'timeout' } : other.opts.callConv(m, body, opts) });
   const dir = path.join(f.opts.dataDir, 'smart-rename', 'creating');
   const [name] = fs.readdirSync(dir);
   const diagnostic = path.join(f.opts.dataDir, 'smart-rename-last-error.json');
+  const queued = path.join(f.opts.dataDir, 'smart-rename', 'pending', '0.json');
+  const started = Date.now();
   const foreground = spawnSync(process.execPath, ['scripts/notify-stop.mjs'], {
-    input: JSON.stringify({ ...f.stop, conversationId: randomUUID() }), encoding: 'utf8',
+    input: JSON.stringify({ ...f.stop, transcriptPath: 'private-transcript' }), encoding: 'utf8',
     env: { ...process.env, AGY_CLAUDE_STUDIO_NOTIFY_DATA_DIR: f.opts.dataDir,
       ANTIGRAVITY_LS_ADDRESS: '', ANTIGRAVITY_CSRF_TOKEN: '' },
     timeout: 5000,
@@ -288,10 +292,423 @@ test('the Stop process acknowledges before a detached worker resolves a pending 
   assert.equal(foreground.status, 0, foreground.stderr);
   assert.deepEqual(JSON.parse(foreground.stdout), {});
   assert.equal(fs.existsSync(diagnostic), false);
+  assert.equal(fs.existsSync(queued), false);
   fs.unlinkSync(path.join(dir, name));
   const deadline = Date.now() + 5000;
-  while (!fs.existsSync(diagnostic) && Date.now() < deadline) await delay(25);
-  assert.equal(JSON.parse(fs.readFileSync(diagnostic, 'utf8')).reason, 'no_ls_env');
+  while (!fs.existsSync(queued) && Date.now() < deadline) await delay(25);
+  const event = JSON.parse(fs.readFileSync(queued, 'utf8'));
+  assert.ok(event.stopTime >= started && event.stopTime <= Date.now());
+  assert.deepEqual(event, { conversationId: f.cid, autoMode: 'turn1', stopTime: event.stopTime });
+  assert.equal(fs.existsSync(diagnostic), false);
+  await drainQueuedRenames(f.opts);
+  assert.equal(f.conv.annotations.title, '修复登录');
+  assert.equal(fs.existsSync(queued), false);
+});
+
+test('rename worker queues only public metadata for either missing value and uses complete LS env directly', t => {
+  const { cid, opts: { dataDir } } = fixture(t);
+  core.saveConfig(dataDir, 'turn1');
+  const stopTime = Date.now();
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  const diagnostic = path.join(dataDir, 'smart-rename-last-error.json');
+  function worker(address, token) {
+    const result = spawnSync(process.execPath, ['scripts/notify-stop.mjs', '--rename', cid, 'turn1', String(stopTime)], {
+      env: { ...process.env, AGY_CLAUDE_STUDIO_NOTIFY_DATA_DIR: dataDir,
+        AGY_CLAUDE_STUDIO_ANTIGRAVITY_CONFIG: path.join(dataDir, 'host.json'),
+        ANTIGRAVITY_LS_ADDRESS: address, ANTIGRAVITY_CSRF_TOKEN: token },
+      encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout + result.stderr, '');
+  }
+  worker('', 'private-fixture-token');
+  worker('test.invalid', '');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['0.json', '1.json']);
+  for (const name of fs.readdirSync(dir)) {
+    const file = path.join(dir, name);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { conversationId: cid, autoMode: 'turn1', stopTime });
+    if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  }
+  assert.equal(fs.existsSync(diagnostic), false);
+  // The transport rejects test.invalid without contacting a real server.
+  worker('test.invalid', 'private-fixture-token');
+  assert.equal(JSON.parse(fs.readFileSync(diagnostic)).reason, 'host_unavailable');
+  assert.equal(fs.readdirSync(dir).length, 2);
+});
+
+test('queued Stops respect current settings, internal IDs, host dedupe and diagnostic filtering', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  const enqueue = () => runAutoRename({ conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() }, { dataDir, env: {} });
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  await enqueue();
+  await drainQueuedRenames({ dataDir, env: {} });
+  await drainQueuedRenames({ ...f.opts, ready: () => false });
+  assert.equal(fs.readdirSync(dir).length, 1);
+  core.saveConfig(dataDir, 'turn2');
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  core.saveConfig(dataDir, 'turn1');
+  await enqueue();
+  await drainQueuedRenames({ ...f.opts, enabled: () => false });
+  assert.deepEqual(fs.readdirSync(dir), []);
+  await enqueue();
+  const marker = core.internalIdentityFile(dataDir, f.cid);
+  fs.writeFileSync(marker, '');
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(f.calls, []);
+  fs.unlinkSync(marker);
+  await enqueue();
+  await drainQueuedRenames({ ...f.opts, callConv: async () => ({ ok: false, reason: 'timeout' }) });
+  const error = JSON.parse(fs.readFileSync(path.join(dataDir, 'smart-rename-last-error.json')));
+  assert.deepEqual(error, { reason: 'timeout', time: error.time });
+  assert.ok(Number.isSafeInteger(error.time));
+  await enqueue();
+  await enqueue();
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(f.calls.filter(([m]) => m === 'CreateConversation').length, 1);
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+  assert.equal(f.calls.at(-1)[0], 'DeleteConversation');
+});
+
+test('queue rejects bad IDs, modes and timestamps, drops invalid files, and prunes only owned stale entries', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  const event = { conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() };
+  const invalid = [{ conversationId: '../invalid' }, { autoMode: 'off' }, { autoMode: null },
+    { stopTime: '123' }, { stopTime: event.stopTime + 60_000 }, { stopTime: event.stopTime - 300_000 },
+    { stopTime: event.stopTime - 0.5 }].map(patch => ({ ...event, ...patch }));
+  for (const item of invalid) await runAutoRename(item, { dataDir, env: {} });
+  assert.equal(fs.existsSync(dir), false);
+  fs.mkdirSync(dir, { recursive: true });
+  const malformed = [...invalid, { ...event, extra: true }, null].map(item => JSON.stringify(item));
+  malformed.push('{', JSON.stringify(event) + ' '.repeat(256));
+  malformed.forEach((raw, i) => fs.writeFileSync(path.join(dir, i + '.json'), raw));
+  for (let i = 0; i < malformed.length; i += 4) await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.deepEqual(f.calls, []);
+  const old = new Date(Date.now() - 310_000);
+  for (const name of ['0.json', randomUUID() + '.running', randomUUID() + '.tmp', 'notes.json']) {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, old, old);
+  }
+  fs.writeFileSync(path.join(dir, '1.json'), JSON.stringify(event));
+  pruneRenameFiles(dataDir);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['1.json', 'notes.json']);
+});
+
+test('queue never consumes linked data or follows a redirected pending directory', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const event = { conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() };
+  const other = fixture(t).opts.dataDir;
+  const target = path.join(other, '0.json');
+  fs.writeFileSync(target, JSON.stringify(event));
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.linkSync(target, path.join(dir, '0.json'));
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  const redirected = fixture(t).opts.dataDir;
+  core.saveConfig(redirected, 'turn1');
+  fs.mkdirSync(path.join(redirected, 'smart-rename'));
+  fs.symlinkSync(other, path.join(redirected, 'smart-rename', 'pending'), 'junction');
+  await runAutoRename(event, { dataDir: redirected, env: {} });
+  await drainQueuedRenames({ ...f.opts, dataDir: redirected });
+  pruneRenameFiles(redirected, Date.now() + 600_000);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(fs.readdirSync(other), ['0.json']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(target)), event);
+});
+
+test('queue is bounded and a second poll cannot enter while a batch is awaiting the host', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  for (let i = 0; i < 33; i++) {
+    await runAutoRename({ conversationId: randomUUID(), autoMode: 'turn1', stopTime: Date.now() }, { dataDir, env: {} });
+  }
+  assert.equal(fs.readdirSync(dir).length, 32);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, 'smart-rename-last-error.json'))).reason, 'queue_full');
+  let calls = 0;
+  const opts = { ...f.opts, async callConv() {
+    if (++calls === 1) await drainQueuedRenames(opts);
+    return { ok: false, reason: 'timeout' };
+  } };
+  await drainQueuedRenames(opts);
+  assert.equal(calls, 4);
+  assert.equal(fs.readdirSync(dir).length, 28);
+});
+
+test('foreign host http_404 requeues the event without losing it or polluting diagnostics, and skips re-claiming', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const stopTime = Date.now();
+  await runAutoRename({ conversationId: f.cid, autoMode: 'turn1', stopTime }, { dataDir, env: {} });
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  const diagnostic = path.join(dataDir, 'smart-rename-last-error.json');
+
+  // Host B polls first, gets http_404 from GetConversation -> must preserve the event for Host A.
+  let hostBCalls = 0;
+  const hostBEnv = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49999', ANTIGRAVITY_CSRF_TOKEN: 'tok-b' };
+  await drainQueuedRenames({
+    ...f.opts,
+    env: hostBEnv,
+    async callConv(method) {
+      hostBCalls++;
+      if (method === 'GetConversation') return { ok: false, reason: 'http_404' };
+      return { ok: false, reason: 'unexpected' };
+    },
+  });
+  assert.equal(hostBCalls, 1);
+  assert.equal(fs.readdirSync(dir).length, 1, 'event must remain queued after foreign host 404');
+  assert.equal(fs.existsSync(diagnostic), false, 'foreign host 404 must not write diagnostic error');
+
+  // Host B polls again immediately -> skips the inode without issuing another RPC.
+  await drainQueuedRenames({
+    ...f.opts,
+    env: hostBEnv,
+    async callConv() {
+      hostBCalls++;
+      return { ok: false, reason: 'http_404' };
+    },
+  });
+  assert.equal(hostBCalls, 1, 'Host B must not thrash the same foreign-host queue entry');
+
+  // Host A (owning the conversation) polls next and completes the rename.
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+});
+
+test('queue waits through brief publisher unlink delay (>50ms) and hands back events if ready turns false after claim', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+
+  // Simulate a publisher whose temp hard-link unlink is delayed by 110ms.
+  const event = { conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() };
+  const tmpLink = path.join(dir, randomUUID() + '.tmp');
+  fs.writeFileSync(tmpLink, JSON.stringify(event), { mode: 0o600 });
+  fs.linkSync(tmpLink, path.join(dir, '0.json'));
+  const unlinkTimer = setTimeout(() => { try { fs.unlinkSync(tmpLink); } catch {} }, 110);
+  try {
+    await drainQueuedRenames(f.opts);
+  } finally {
+    clearTimeout(unlinkTimer);
+    try { fs.unlinkSync(tmpLink); } catch {}
+  }
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+
+  // Simulate ready() turning false after claim before any host RPC runs: event must be returned safely.
+  const cid2 = randomUUID();
+  await runAutoRename({ conversationId: cid2, autoMode: 'turn1', stopTime: Date.now() }, { dataDir, env: {} });
+  let readyChecks = 0;
+  let hostTouched = false;
+  await drainQueuedRenames({
+    ...f.opts,
+    ready: () => ++readyChecks <= 2,
+    async callConv() { hostTouched = true; return { ok: false, reason: 'unexpected' }; },
+  });
+  assert.equal(hostTouched, false);
+  assert.equal(fs.readdirSync(dir).length, 1, 'claimed event must be handed back when shutdown begins pre-RPC');
+});
+
+test('unclaimable leading slots do not starve later queued events in the same batch', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  for (let i = 0; i < 4; i++) {
+    fs.writeFileSync(path.join(dir, i + '.json'), JSON.stringify({ conversationId: randomUUID(), autoMode: 'turn1', stopTime: Date.now() }));
+  }
+  fs.writeFileSync(path.join(dir, '4.json'), JSON.stringify({ conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() }));
+  const origRename = fs.promises.rename;
+  fs.promises.rename = async (src, dst) => {
+    if (/[\\/][0-3]\.json$/.test(src)) {
+      const err = new Error('EBUSY');
+      err.code = 'EBUSY';
+      throw err;
+    }
+    return origRename(src, dst);
+  };
+  try {
+    await drainQueuedRenames(f.opts);
+  } finally {
+    fs.promises.rename = origRename;
+  }
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+  assert.equal(fs.existsSync(path.join(dir, '4.json')), false);
+});
+
+test('pruneRenameFiles claims fixed queue slots atomically and never leaves .pruning files behind', t => {
+  const { cid, opts: { dataDir } } = fixture(t);
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  const now = Date.now();
+  const staleSlot = path.join(dir, '0.json');
+  const freshSlot = path.join(dir, '1.json');
+  const stalePruning = path.join(dir, randomUUID() + '.pruning');
+  fs.writeFileSync(staleSlot, JSON.stringify({ conversationId: cid, autoMode: 'turn1', stopTime: now - 400_000 }));
+  fs.writeFileSync(freshSlot, JSON.stringify({ conversationId: cid, autoMode: 'turn1', stopTime: now }));
+  fs.writeFileSync(stalePruning, '');
+  const oldTime = new Date(now - 400_000);
+  fs.utimesSync(staleSlot, oldTime, oldTime);
+  fs.utimesSync(stalePruning, oldTime, oldTime);
+  pruneRenameFiles(dataDir, now);
+  assert.deepEqual(fs.readdirSync(dir), ['1.json']);
+});
+
+test('two foreign hosts alternating on 4 unknown slots do not starve the 5th valid event (stable event backoff)', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  const stopTime = Date.now();
+  for (let i = 0; i < 4; i++) {
+    fs.writeFileSync(path.join(dir, i + '.json'), JSON.stringify({ conversationId: randomUUID(), autoMode: 'turn1', stopTime }));
+  }
+  fs.writeFileSync(path.join(dir, '4.json'), JSON.stringify({ conversationId: f.cid, autoMode: 'turn1', stopTime }));
+
+  const hostBEnv = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49998', ANTIGRAVITY_CSRF_TOKEN: 'tok-b2' };
+  const hostAOpts = {
+    ...f.opts,
+    async callConv(method, body, options) {
+      if (method === 'GetConversation' && body?.conversationId !== f.cid && body?.conversationId !== f.tmp) {
+        return { ok: false, reason: 'http_404' };
+      }
+      return f.opts.callConv(method, body, options);
+    },
+  };
+  let hostB404s = 0;
+  const hostBOpts = {
+    ...f.opts,
+    env: hostBEnv,
+    async callConv(method) {
+      if (method === 'GetConversation') hostB404s++;
+      return { ok: false, reason: 'http_404' };
+    },
+  };
+
+  // Host A and Host B alternate polling; Host A must finish f.cid on its second poll at latest without thrashing.
+  await drainQueuedRenames(hostAOpts);
+  await drainQueuedRenames(hostBOpts);
+  await drainQueuedRenames(hostAOpts);
+  await drainQueuedRenames(hostBOpts);
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+  assert.ok(hostB404s <= 5, `expected bounded Host B probes, got ${hostB404s}`);
+});
+
+test('full queue during foreign-host 404 preserves sole copy as .retry and owning host consumes it', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  const stopTime = Date.now();
+  fs.writeFileSync(path.join(dir, '0.json'), JSON.stringify({ conversationId: f.cid, autoMode: 'turn1', stopTime }));
+  for (let i = 1; i < 32; i++) {
+    fs.writeFileSync(path.join(dir, i + '.json'), JSON.stringify({ conversationId: randomUUID(), autoMode: 'turn1', stopTime }));
+  }
+
+  const hostBEnv = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49997', ANTIGRAVITY_CSRF_TOKEN: 'tok-b3' };
+  let filledVacatedSlot = false;
+  for (let round = 0; round < 10 && !filledVacatedSlot; round++) {
+    await drainQueuedRenames({
+      ...f.opts,
+      env: hostBEnv,
+      async callConv(method, body) {
+        if (!filledVacatedSlot && method === 'GetConversation' && body?.conversationId === f.cid) {
+          filledVacatedSlot = true;
+          // Another Stop fills the vacated slot while Host B is probing f.cid.
+          await runAutoRename({ conversationId: randomUUID(), autoMode: 'turn1', stopTime }, { dataDir, env: {} });
+        }
+        return { ok: false, reason: 'http_404' };
+      },
+    });
+  }
+  assert.equal(filledVacatedSlot, true, 'Host B must probe f.cid deterministically');
+  const afterB = fs.readdirSync(dir);
+  const retryFile = afterB.find(name => /\.retry$/i.test(name) &&
+    JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')).conversationId === f.cid);
+  assert.ok(retryFile, 'target event must be preserved as .retry with exact payload when all 32 slots are full');
+
+  // Owning Host A drains and completes f.cid from the preserved .retry file.
+  const hostAOpts = {
+    ...f.opts,
+    async callConv(method, body, options) {
+      if (method === 'GetConversation' && body?.conversationId !== f.cid && body?.conversationId !== f.tmp) {
+        return { ok: false, reason: 'http_404' };
+      }
+      return f.opts.callConv(method, body, options);
+    },
+  };
+  for (let round = 0; round < 10 && f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length === 0; round++) {
+    await drainQueuedRenames(hostAOpts);
+  }
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
+  assert.equal(fs.existsSync(path.join(dir, retryFile)), false);
+  const remainingCids = fs.readdirSync(dir).map(name => JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')).conversationId);
+  assert.equal(remainingCids.includes(f.cid), false, 'no duplicate copy of f.cid may remain queued');
+});
+
+test('read-only phase shutdown (including concurrent RPC failure) and transient read EBUSY preserve queued events', async t => {
+  const f = fixture(t);
+  const { dataDir } = f.opts;
+  core.saveConfig(dataDir, 'turn1');
+  const dir = path.join(dataDir, 'smart-rename', 'pending');
+  await runAutoRename({ conversationId: f.cid, autoMode: 'turn1', stopTime: Date.now() }, { dataDir, env: {} });
+
+  // 1. Shutdown occurs concurrently with a read-only RPC failure: must classify as interrupted and preserve.
+  let alive = true;
+  await drainQueuedRenames({
+    ...f.opts,
+    ready: () => alive,
+    async callConv(method) {
+      if (method === 'GetConversation') {
+        alive = false;
+        return { ok: false, reason: 'timeout' };
+      }
+      return { ok: false, reason: 'unexpected' };
+    },
+  });
+  assert.equal(f.calls.filter(([m]) => m === 'CreateConversation').length, 0);
+  assert.equal(fs.readdirSync(dir).length, 1, 'interrupted pre-write RPC failure must remain queued');
+
+  // 2. Transient EBUSY when opening claimed `.running` file must preserve event as `.retry` and succeed next poll.
+  const origOpen = fs.promises.open;
+  let injectedEbusy = false;
+  fs.promises.open = async (p, flags) => {
+    if (!injectedEbusy && /\.running$/i.test(String(p))) {
+      injectedEbusy = true;
+      const err = new Error('EBUSY');
+      err.code = 'EBUSY';
+      throw err;
+    }
+    return origOpen(p, flags);
+  };
+  try {
+    await drainQueuedRenames(f.opts);
+  } finally {
+    fs.promises.open = origOpen;
+  }
+  assert.equal(injectedEbusy, true);
+  assert.equal(fs.readdirSync(dir).length, 1, 'transient EBUSY during claim read must preserve event');
+  await drainQueuedRenames(f.opts);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(f.calls.filter(([m]) => m === 'UpdateConversationAnnotations').length, 1);
 });
 
 test('live tasks exclude proven temporary IDs across the list and summary sources', async t => {

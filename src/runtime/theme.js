@@ -10,6 +10,7 @@
   const rippleCore = globalThis.__agCsRippleCore;
   const mascotCore = globalThis.__agCsMascotCore;
   const crabAssets = globalThis.__agCsCrabAssets;
+  const geminiMascotAssets = globalThis.__agCsGeminiMascotAssets;
   const cornerDotsCore = globalThis.__agCsCornerDotsCore;
   const effortCore = globalThis.__agCsEffortCore;
   const periodicCore = globalThis.__agCsPeriodicCore;
@@ -944,7 +945,7 @@
   }
 
   return {
-    usageCore, rippleCore, mascotCore, crabAssets, cornerDotsCore, effortCore, periodicCore, quotaRetryCore,
+    usageCore, rippleCore, mascotCore, crabAssets, geminiMascotAssets, cornerDotsCore, effortCore, periodicCore, quotaRetryCore,
     streamStepsCore, forkCore, nodeContains, getEffectivePalette, isUsageStatsEnabled,
     domTranslator, STORAGE_USAGE_CACHE_KEY, rememberOrchestratorPlanner,
     readOrchestratorPrefHint, syncOrRestoreOrchestratorPlanner, rememberStandardModel,
