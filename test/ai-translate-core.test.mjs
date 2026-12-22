@@ -828,7 +828,7 @@ test('thoughtTranslate runtime and watcher bridge enforce thoughtTranslate switc
   const watcherSrc = fs.readFileSync(new URL('../src/watcher-core.js', import.meta.url), 'utf8');
   const cliSrc = fs.readFileSync(new URL('../src/inject.js', import.meta.url), 'utf8');
   for (const source of [watcherSrc, cliSrc]) {
-    assert.match(source, /msg\?\.action === 'translateText'\)\s*\{\s*await handleThoughtTranslateBinding\(session, msg, trustedSource, executionContextId\)/);
+    assert.match(source, /msg\?\.action === 'translateText'\)\s*\{\s*await handleThoughtTranslateBinding\(session, msg, trustedSource, executionContextId[,)]/);
   }
   assert.equal(cdp.isThoughtTranslateAllowed({ receivePrerelease: false, thoughtTranslate: true }), true);
   assert.equal(cdp.isThoughtTranslateAllowed({ receivePrerelease: true, thoughtTranslate: false }), false);

@@ -90,20 +90,31 @@ function shortTitle(page) {
 }
 
 // Both standalone --watch and the MCP watcher use this bridge. Provider settings stay in Node.
-async function handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId, host = cdpApi) {
+async function handleThoughtTranslateBinding(
+  session,
+  msg,
+  trustedSource,
+  executionContextId,
+  host = cdpApi,
+  { canContinue = null } = {}
+) {
+  const isAllowed = () => typeof canContinue !== 'function' || Boolean(canContinue());
   const requestId = String(msg.requestId || '').slice(0, 100);
-  if (!requestId) return;
+  if (!requestId || !isAllowed()) return;
   const origin = await (host.captureBindingDocument || cdpApi.captureBindingDocument)(session, trustedSource, executionContextId);
-  if (!origin) return;
+  if (!origin || !origin.sameWorld() || !isAllowed()) return;
   const reply = async (fields) => {
     const expression = `typeof window.__agClaudeStudio?.onAiTranslateResult === 'function' && window.__agClaudeStudio.onAiTranslateResult?.(${JSON.stringify({ requestId, ...fields })})`;
     const result = await origin.evaluate(expression);
     return !!result && !result.exceptionDetails && result.result?.value !== false && await origin.current();
   };
   try {
-    const cfg = host.readConfig();
+    const readCfg = typeof host.readConfigReadOnly === 'function' ? host.readConfigReadOnly : host.readConfig;
+    const cfg = readCfg();
     if (!host.isThoughtTranslateAllowed(cfg)) return reply({ ok: false, error: 'thought_translate_disabled' });
+    if (!isAllowed()) return;
     if (!await reply({ ack: true })) return;
+    if (!origin.sameWorld() || !isAllowed()) return;
     // Only accept translation input from the host. Ignore any renderer-supplied endpoint or key.
     const aiCore = pinnedAiTranslateCore || require('./ai-translate-core.js');
     const result = await aiCore.translateText({
@@ -114,10 +125,13 @@ async function handleThoughtTranslateBinding(session, msg, trustedSource, execut
       force: Boolean(msg.force),
       pluginDataDir: host.PLUGIN_DATA_DIR || host.STATE_DIR,
     });
+    if (!origin.sameWorld() || !isAllowed()) return;
     const { ok, translatedText, provider, modelUsed, cached, latencyMs, fallbackReason, error } = result;
     await reply({ ok, translatedText, provider, modelUsed, cached, latencyMs, fallbackReason, error });
   } catch {
-    await reply({ ok: false, error: 'translate_failed' });
+    if (origin.sameWorld() && isAllowed()) {
+      await reply({ ok: false, error: 'translate_failed' });
+    }
   }
 }
 
@@ -361,8 +375,25 @@ function applyPageScripts(entry, options = {}) {
   return next;
 }
 
+const DRIFT_ALLOWED_READONLY_ACTIONS = new Set([
+  'fileLinkAction',
+  'usageCacheLoad',
+  'listLocalConversations',
+]);
+
+function isDriftAllowedReadOnlyAction(action) {
+  return typeof action === 'string' && DRIFT_ALLOWED_READONLY_ACTIONS.has(action);
+}
+
+function isEntryActiveForBinding(entry, { allowDriftReadOnly = false, stopped = false } = {}) {
+  if (stopped || !entry || entry.session?.closed) return false;
+  if (!entry.retired) return true;
+  return Boolean(allowDriftReadOnly && entry.driftUnregistered && !entry.cleanup);
+}
+
 function retirePageScripts(entry) {
   entry.retired = true;
+  entry.driftUnregistered = false;
   return entry.cleanup ||= removePageScripts(entry, { runRemoveExpression: true });
 }
 
@@ -370,6 +401,7 @@ function retirePageScripts(entry) {
 // WITHOUT running REMOVE_EXPRESSION, so a newly upgraded V2 UI on the page is never wiped.
 function unregisterPageScripts(entry) {
   entry.retired = true;
+  if (!entry.cleanup) entry.driftUnregistered = true;
   return entry.unregister ||= removePageScripts(entry, { runRemoveExpression: false });
 }
 
@@ -730,26 +762,32 @@ async function watch({
       const trustedSource = cdpApi.trackBindingSource(session, page);
       await session.send('Page.enable');
       session.on('Runtime.bindingCalled', async ({ name, payload, executionContextId }) => {
-        if (name !== SETTING_BINDING || entry.retired) return;
+        if (name !== SETTING_BINDING) return;
         try {
           const msg = JSON.parse(payload);
-          if (msg?.action !== 'fileLinkAction' && checkGenerationDrift()) return;
+          const action = msg?.action;
+          const allowDriftReadOnly = isDriftAllowedReadOnlyAction(action);
+          const entryActive = () => isEntryActiveForBinding(entry, { allowDriftReadOnly, stopped: shuttingDown });
+          if (!entryActive()) return;
+          if (!allowDriftReadOnly && checkGenerationDrift()) return;
           if (msg?.action === 'translateText') {
-            await handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId);
-            return;
-          }
-          const fileAction = msg?.action === 'fileLinkAction';
-          if (fileAction) {
-            await cdpApi.handleFileMenuBinding({
-              msg, session, executionContextId, trustedSource, enabled: () => !entry.retired && enabled(),
+            await handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId, cdpApi, {
+              canContinue: () => entryActive() && !checkGenerationDrift() && enabled(),
             });
             return;
           }
-          if (msg?.action === 'usageCacheLoad' || msg?.action === 'usageCacheSave' || msg?.action === 'listLocalConversations') {
+          if (action === 'fileLinkAction') {
+            await cdpApi.handleFileMenuBinding({
+              msg, session, executionContextId, trustedSource, enabled: () => entryActive() && enabled(),
+            });
+            return;
+          }
+          if (action === 'usageCacheLoad' || action === 'usageCacheSave' || action === 'listLocalConversations') {
+            const isReadOnlyUsage = action === 'usageCacheLoad' || action === 'listLocalConversations';
             await cdpApi.handleUsageCacheBinding({
               msg, session, executionContextId, trustedSource,
-              enabled: () => !entry.retired && enabled(),
-              config: () => cdpApi.readConfig(),
+              enabled: () => entryActive() && (isReadOnlyUsage || !checkGenerationDrift()) && enabled(),
+              config: () => (isReadOnlyUsage ? cdpApi.readConfigReadOnly() : cdpApi.readConfig()),
             });
             return;
           }
@@ -1053,6 +1091,8 @@ module.exports = {
   applyPageScripts,
   retirePageScripts,
   unregisterPageScripts,
+  isDriftAllowedReadOnlyAction,
+  isEntryActiveForBinding,
   handleThoughtTranslateBinding,
   updateConfigSetting: cdpApi.updateConfigSetting,
   injectOnce,

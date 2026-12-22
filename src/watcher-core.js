@@ -20,7 +20,14 @@ const {
   REMOVE_EXPRESSION,
   createBackendGenerationGuard,
 } = cdpMod;
-const { applyPageScripts, retirePageScripts, unregisterPageScripts, handleThoughtTranslateBinding } = require('./inject');
+const {
+  applyPageScripts,
+  retirePageScripts,
+  unregisterPageScripts,
+  isDriftAllowedReadOnlyAction,
+  isEntryActiveForBinding,
+  handleThoughtTranslateBinding,
+} = require('./inject');
 let pinnedPeriodicSync = null;
 try {
   pinnedPeriodicSync = require('./periodic-sync.js');
@@ -246,26 +253,32 @@ async function startWatchController(options = {}) {
       const trustedSource = cdpMod.trackBindingSource(session, page);
       await session.send('Page.enable');
       session.on('Runtime.bindingCalled', async ({ name, payload, executionContextId }) => {
-        if (name !== SETTING_BINDING || entry.retired) return;
+        if (name !== SETTING_BINDING) return;
         try {
           const msg = JSON.parse(payload);
-          if (msg?.action !== 'fileLinkAction' && checkGenerationDrift()) return;
+          const action = msg?.action;
+          const allowDriftReadOnly = isDriftAllowedReadOnlyAction(action);
+          const entryActive = () => isEntryActiveForBinding(entry, { allowDriftReadOnly, stopped });
+          if (!entryActive()) return;
+          if (!allowDriftReadOnly && checkGenerationDrift()) return;
           if (msg?.action === 'translateText') {
-            await handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId);
-            return;
-          }
-          const fileAction = msg?.action === 'fileLinkAction';
-          if (fileAction) {
-            await cdpMod.handleFileMenuBinding({
-              msg, session, executionContextId, trustedSource, enabled: () => !entry.retired && enabled(),
+            await handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId, cdpMod, {
+              canContinue: () => entryActive() && !checkGenerationDrift() && enabled(),
             });
             return;
           }
-          if (msg?.action === 'usageCacheLoad' || msg?.action === 'usageCacheSave' || msg?.action === 'listLocalConversations') {
+          if (action === 'fileLinkAction') {
+            await cdpMod.handleFileMenuBinding({
+              msg, session, executionContextId, trustedSource, enabled: () => entryActive() && enabled(),
+            });
+            return;
+          }
+          if (action === 'usageCacheLoad' || action === 'usageCacheSave' || action === 'listLocalConversations') {
+            const isReadOnlyUsage = action === 'usageCacheLoad' || action === 'listLocalConversations';
             await cdpMod.handleUsageCacheBinding({
               msg, session, executionContextId, trustedSource,
-              enabled: () => !entry.retired && enabled(),
-              config: () => cdpMod.readConfig(),
+              enabled: () => entryActive() && (isReadOnlyUsage || !checkGenerationDrift()) && enabled(),
+              config: () => (isReadOnlyUsage ? cdpMod.readConfigReadOnly() : cdpMod.readConfig()),
             });
             return;
           }
