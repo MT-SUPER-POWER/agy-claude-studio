@@ -70,7 +70,7 @@ Each run sends a short conversation digest and title instructions to the lightwe
 | `homeLayout` | `'studio'` \| `'classic'` \| `'off'` | `'studio'` | 新会话首页布局 / New conversation home layout |
 | `homeRipple` | `boolean` | `true` | 首页字符矩阵交互水波纹 / Interactive ASCII wave ripple on home screen |
 | `sidebarRestyle` | `boolean` | `true` | 侧边栏重塑与视觉统一 / Claude-style sidebar restyling |
-| `sidebarPolish` | `boolean` | `false` | 项目树导引线、高亮当前对话所属项目 / Project guides and active project highlight |
+| `sidebarPolish` | `boolean` | `true` | 项目树导引线、高亮当前对话所属项目（位于「细节微调清单」） / Project guides and active project highlight (under Fine-Tuning) |
 | `sidebarEmptyCollapse` | `boolean` | `false` | 启用后空项目占位行默认折叠，点击标题展开 / Hide empty project placeholders until the heading is clicked |
 | `sidebarExtensionsSection` | `boolean` | `false` | 实验室功能：在左侧栏添加 `Chat` 入口，点击用宿主内置浏览器打开 Gemini 网页版 / Labs: add a `Chat` entry in the left sidebar to open Gemini web in the host built-in browser |
 | `sidebarCompact` | `boolean` | `true` | 侧边栏紧凑行距 / Compact sidebar spacing |
@@ -86,7 +86,7 @@ Each run sends a short conversation digest and title instructions to the lightwe
 | `stepTimelineStyle` | `'card'` \| `'guide'` \| `'off'` | `'card'` | 消息流思考与工具步骤视觉风格（卡片 / 导引线 / 原生） / Stream step visual style |
 | `workedForSummary` | `boolean` | `true` | 原生「已运行」折叠头右侧显示进度/工具/思考统计摘要 / Summary counts beside collapsed Worked-for header |
 | `smartRenameMenu` | `boolean` | `true` | 在侧栏对话菜单显示 AI 重命名 / Show AI Rename in sidebar conversation menus |
-| `conversationFork` | `boolean` | `true` | 消息级会话分支按钮与侧栏分支标记（宿主原生启用时自动退让） / Message-level conversation forking & badges |
+| `conversationFork` | `boolean` | `true` | 会话分支增强：补充左侧栏分支标识与 `(Fork)` 命名区分，原生未开放时自动补齐消息分支按钮（位于「细节微调清单」） / Conversation fork enhancements: sidebar lineage badges, `(Fork)` title suffixes, and fallback reply fork button (under Fine-Tuning) |
 | `periodicSelector` | `boolean` | `true` | Gemini 4 元素周期表模型选择器 / Gemini 4 Periodic Table model picker |
 | `orchestratorSwitch` | `boolean` | `true` | 底栏编排模式（Orchestrator）快捷开关 / Composer Orchestrator quick switch |
 | `orchestratorCompactIcon` | `boolean` | `false` | *(需开启编排开关与 Claude 风格输入框)* 底栏折叠编排前缀文字并显示线性轨道图标 / Compact Orchestrator label with orbit icon (requires Orchestrator switch & Claude Composer Style) |
@@ -101,7 +101,7 @@ Each run sends a short conversation digest and title instructions to the lightwe
 | `pluginCardContextMenu` | `boolean` | `true` | 已识别的已安装插件卡片右键菜单 / Recognized installed plugin card menu |
 | `fileTreeContextMenu` | `boolean` | `true` | 已识别的右侧文件树右键菜单 / Recognized right-side file tree menu |
 | `compactChatLayout` | `boolean` | `false` | 缩短对话消息间距，保留列表和代码排版 / Reduce chat spacing without changing lists or code |
-| `windowUnreadBadge` | `boolean` | `false` | 标题栏显示后台完成数，聚焦即清除 / Title count for chats completed in the background |
+| `windowUnreadBadge` | `boolean` | `true` | 标题栏显示后台完成数，聚焦即清除；开启 Windows「合并任务栏按钮并隐藏标签」时任务栏无法显示（位于「细节微调清单」） / Title count for chats completed in the background (hidden in Windows taskbar if "Combine taskbar buttons and hide labels" is enabled; under Fine-Tuning) |
 | `quotaAutoRetry` | `boolean` | `true` | 配额耗尽自动重试（支持退避重试与 Claude 风格限额卡片） / Quota exhaustion auto-retry & unified card |
 | `smoothCaret` | `boolean` | `true` | 中文输入法友好的丝滑打字光标 / CJK-friendly smooth typing caret |
 | `mascot` | `'crab'` \| `'gemini'` \| `'off'` | `'crab'` | 输入框右上角的像素挂件 / Clawd or Gemini above the input |
@@ -132,7 +132,7 @@ Each run sends a short conversation digest and title instructions to the lightwe
 | `hudTopBarQuotaLabel` | `'window'` \| `'reset'` | `'window'` | 顶部配额标签显示周期或重置倒计时（如 `12% 2h12m`）；没有未来重置时间时保留原标签。 / Show the quota window or time until reset in the top HUD. Keep the usual label if no future reset is known. |
 | `hudBottomBar` | `boolean` | `false` | *(需开启总开关)* 底部统计条 / Bottom HUD bar |
 | `hudRimProgress` | `boolean` | `false` | *(需开启总开关)* 顶部环绕进度细条 / Top rim progress bar |
-| `hudPolish` | `boolean` | `false` | *(需开启总开关)* 线性图标底栏统计与徽章图标、75% 压缩刻度与占比底纹 / Linear footer & turn badge icons, 75% `/compact` tick & row fills |
+| `hudPolish` | `boolean` | `true` | *(需开启总开关)* 线性图标底栏统计与徽章图标、75% 压缩刻度与占比底纹（位于「细节微调清单」） / Linear footer & turn badge icons, 75% `/compact` tick & row fills (under Fine-Tuning) |
 
 ### 4. 翻译、更新与运行时 / Translation, Updates & Runtime
 
@@ -176,7 +176,7 @@ Go to **Settings → Motion & Flair → Pixel mascot** and choose **Clawd** (def
 
 ## Claude 语义圆点状态速览 / Claude Working Dots States
 
-可在 **设置 → 基础设置 → Claude 语义圆点**（**Settings → Basic Settings → Claude Working Dots**）开关。圆点挂载在对话流实时运行状态行左侧（与输入框右上角像素挂件 `mascot` 相互独立、默认共存），通过 `seam → out → hub → in → loop` 状态机在不同动作间平滑过渡；对话空闲、窗口隐藏时零 `requestAnimationFrame` 占用，`prefers-reduced-motion` 下退化为静止姿态。参数化模型与过渡状态机改编自 `sentacraft/corner-dots`（MIT License）。
+可在 **设置 → 趣味动效 → Claude 语义圆点**（**Settings → Motion & Flair → Claude Working Dots**）开关。圆点挂载在对话流实时运行状态行左侧（与输入框右上角像素挂件 `mascot` 相互独立、默认共存），通过 `seam → out → hub → in → loop` 状态机在不同动作间平滑过渡；对话空闲、窗口隐藏时零 `requestAnimationFrame` 占用，`prefers-reduced-motion` 下退化为静止姿态。参数化模型与过渡状态机改编自 `sentacraft/corner-dots`（MIT License）。
 
 | 状态 / State | 圆点数 / Dots | 周期 / Period | 动效形态 / Motion | 对应 Antigravity 运行步骤与状态文案 / Triggers |
 | --- | --- | --- | --- | --- |

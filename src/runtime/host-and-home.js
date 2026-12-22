@@ -69,8 +69,8 @@
 
   function teardownWindowUnreadBadge() {
     if (!unread) return;
-    window.removeEventListener('focus', clearUnreadPrefix);
-    document.removeEventListener('visibilitychange', onUnreadVisibility);
+    window?.removeEventListener?.('focus', clearUnreadPrefix);
+    document?.removeEventListener?.('visibilitychange', onUnreadVisibility);
     clearUnreadPrefix();
     unread = null;
     if (globalThis[unreadCleanupKey] === teardownWindowUnreadBadge) delete globalThis[unreadCleanupKey];
@@ -193,8 +193,8 @@
     globalThis[unreadCleanupKey]?.();
     unread = { count: 0 };
     globalThis[unreadCleanupKey] = teardownWindowUnreadBadge;
-    window.addEventListener('focus', clearUnreadPrefix);
-    document.addEventListener('visibilitychange', onUnreadVisibility);
+    window?.addEventListener?.('focus', clearUnreadPrefix);
+    document?.addEventListener?.('visibilitychange', onUnreadVisibility);
     observeUnreadSummaries();
   }
 

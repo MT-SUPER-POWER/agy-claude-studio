@@ -175,14 +175,14 @@ const DEFAULT_CONFIG = {
   hudTopBarQuotaLabel: 'window',
   hudBottomBar: false,
   hudRimProgress: false,
-  hudPolish: false,
+  hudPolish: true,
   effortSliderStyle: 'chatgpt',
   effortDockPill: false,
   effortAccent: true,
   smoothCaret: true,
   sidebarRestyle: true,
   sidebarCompact: true,
-  sidebarPolish: false,
+  sidebarPolish: true,
   sidebarEmptyCollapse: false,
   sidebarExtensionsSection: false,
   placeholderStyle: 'studio',
@@ -199,7 +199,7 @@ const DEFAULT_CONFIG = {
   fileTreeContextMenu: true,
   smartRenameMenu: true,
   compactChatLayout: false,
-  windowUnreadBadge: false,
+  windowUnreadBadge: true,
   conversationFork: true,
   thoughtTranslate: true,
   thoughtAutoTranslate: false,
@@ -441,7 +441,7 @@ function sanitizeConfig(raw) {
   }
   if (
     (!Object.prototype.hasOwnProperty.call(raw, 'turnBadgeHeatBar') || raw.turnBadgeHeatBar === undefined) &&
-    out.hudPolish === true
+    raw.hudPolish === true
   ) {
     out.turnBadgeHeatBar = true;
   }
@@ -473,6 +473,8 @@ function sanitizeConfig(raw) {
   const dormantDefaults = {};
   if (raw.smartRenameMenu === undefined) dormantDefaults.smartRenameMenu = false;
   if (raw.workingDots === undefined) dormantDefaults.workingDots = false;
+  if (raw.sidebarPolish === undefined) dormantDefaults.sidebarPolish = false;
+  if (raw.windowUnreadBadge === undefined) dormantDefaults.windowUnreadBadge = false;
   if (Object.keys(dormantDefaults).length > 0 && isAllFeaturesDisabled({ ...out, ...dormantDefaults })) {
     Object.assign(out, dormantDefaults);
   }
@@ -533,6 +535,8 @@ function upgradePersistedConfig(raw) {
   let migrated =
     (raw?.smartRenameMenu === undefined && config.smartRenameMenu === false) ||
     (raw?.workingDots === undefined && config.workingDots === false) ||
+    (raw?.sidebarPolish === undefined && config.sidebarPolish === false) ||
+    (raw?.windowUnreadBadge === undefined && config.windowUnreadBadge === false) ||
     (raw?.turnBadgeHeatBar === undefined && config.turnBadgeHeatBar === true);
   if (prevSchema < 2) {
     // Schema v2: independent 3-column Claude Studio dock no longer blocks browser/files/terminal,

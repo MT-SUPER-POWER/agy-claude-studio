@@ -329,7 +329,9 @@
       const sec = document.getElementById('notify-section');
       const head = document.getElementById('notify-section-head');
       if (sec && head) {
-        const isCollapsed = collapsedGroups.has('notify');
+        const isCollapsed = typeof isSettingsGroupCollapsed === 'function'
+          ? isSettingsGroupCollapsed('notify')
+          : (Boolean(typeof fineTuneOpen !== 'undefined' && fineTuneOpen) || collapsedGroups.has('notify'));
         sec.classList.toggle('is-collapsed', isCollapsed);
         head.setAttribute('aria-expanded', String(!isCollapsed));
       }

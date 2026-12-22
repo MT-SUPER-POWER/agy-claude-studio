@@ -307,6 +307,7 @@ test('remote (cloud) conversation populates Token HUD, top bar, turn badges, and
         ringMode: 'quota',
         hudTopBar: true,
         hudBottomBar: true,
+        hudPolish: false,
         turnBadges: true,
       }),
       sandbox
@@ -646,7 +647,7 @@ test('fallback to createAgentStateProviderForConvo when getCascadeTrajectory thr
   sandbox.globalThis = sandbox;
 
   try {
-    const res = vm.runInNewContext(cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, ringMode: 'context' }), sandbox);
+    const res = vm.runInNewContext(cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, ringMode: 'context', hudPolish: false }), sandbox);
     assert.equal(res.status, 'ok');
     await new Promise((r) => setTimeout(r, 120));
 

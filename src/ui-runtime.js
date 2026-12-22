@@ -10,6 +10,7 @@
   const RENDERER_DEFAULTS = /*__AG_CS_RENDERER_DEFAULTS__*/ null;
   const STORAGE_SETTINGS_KEY = 'agClaudeStyle.settings.v1';
   const STORAGE_FILE_CFG_KEY = 'agClaudeStyle.lastFileConfig.v1';
+  const STORAGE_DEFAULT_FLIP_KEY = 'agClaudeStyle.defaultFlipDormantV1';
   const TOOLBAR_PLUGIN_ICONS_KEY = 'agCsToolbarPluginIconsV1';
   const TOOLBAR_SIDECAR_ID_RE = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/;
   const NON_LOCAL_SETTINGS = new Set([
@@ -154,6 +155,7 @@
           saved = filterLocalSettings(rawSaved);
         }
       } catch {}
+      const defaultFlipMigrated = localStorage.getItem(STORAGE_DEFAULT_FLIP_KEY) === '1';
       if (prevBaseJson && prevBaseJson !== baseJson) {
         // 3-way diff merge: only keys modified externally in config.json override saved UI state.
         let prevBase = {};
@@ -173,16 +175,25 @@
           return false;
         };
         const merged = { ...saved };
-        // An added default must not wake a previously dormant renderer-local profile.
-        const added = ['smartRenameMenu', 'workingDots'].filter(
-          key => prevBase[key] === undefined && saved[key] === undefined
+        // Added defaults or the one-shot 3-key false -> true default-flip bundle must not wake a dormant local profile,
+        // while an explicit single-key edit before migration still wakes the runtime via normal 3-way merge.
+        const added = ['smartRenameMenu', 'workingDots', 'sidebarPolish', 'windowUnreadBadge'].filter(
+          key => prevBase[key] === undefined && saved[key] !== true && cleanBase[key] === true
         );
-        if (added.length) {
+        const isDefaultFlipBundle = !defaultFlipMigrated
+          && ['sidebarPolish', 'windowUnreadBadge', 'hudPolish'].every(
+            key => prevBase[key] === false && cleanBase[key] === true
+          );
+        const flipped = isDefaultFlipBundle
+          ? ['sidebarPolish', 'windowUnreadBadge'].filter(key => saved[key] !== true)
+          : [];
+        const suppressed = [...new Set([...added, ...flipped])];
+        if (suppressed.length) {
           const legacyBase = { ...prevBase };
-          for (const key of added) legacyBase[key] = false;
+          for (const key of suppressed) legacyBase[key] = false;
           if (!isAllFeaturesDisabled(legacyBase) && isAllFeaturesDisabled({ ...legacyBase, ...saved })) {
-            for (const key of added) {
-              prevBase[key] = true; // A newly introduced default is not an off -> on edit.
+            for (const key of suppressed) {
+              prevBase[key] = true; // A newly introduced or flipped default is not an explicit off -> on edit.
               merged[key] = false;
             }
           }
@@ -197,12 +208,18 @@
           // never leaves lastFileConfig ahead of stale settings on the next identical refresh.
           localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(merged));
           localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
+          if (!defaultFlipMigrated) localStorage.setItem(STORAGE_DEFAULT_FLIP_KEY, '1');
         } catch {}
         return finalize({ ...base, ...merged });
       }
       if (!prevBaseJson) {
         try {
           localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
+        } catch {}
+      }
+      if (!defaultFlipMigrated) {
+        try {
+          localStorage.setItem(STORAGE_DEFAULT_FLIP_KEY, '1');
         } catch {}
       }
       return finalize({ ...base, ...saved });

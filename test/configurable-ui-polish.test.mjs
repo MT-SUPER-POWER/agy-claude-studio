@@ -542,10 +542,12 @@ test('orchestratorCompactIcon defaults off, toggles compact prefix and orbit ico
   }
 });
 
-test('hudPolish defaults off, toggles Lucide inline stats, Lucide turn badge icons, and Context HUD 75% tick cleanly without forcing turn heat bar', async () => {
-  assert.equal(cdp.DEFAULT_CONFIG.hudPolish, false);
+test('hudPolish defaults on without forcing turn heat bar, and toggles Lucide inline stats, Lucide turn badge icons, and Context HUD 75% tick cleanly', async () => {
+  assert.equal(cdp.DEFAULT_CONFIG.hudPolish, true);
   assert.equal(cdp.DEFAULT_CONFIG.turnBadgeHeatBar, false);
   assert.equal(cdp.DEFAULT_CONFIG.turnBadgeHeatMode, 'default');
+  assert.equal(cdp.sanitizeConfig({}).hudPolish, true);
+  assert.equal(cdp.sanitizeConfig({}).turnBadgeHeatBar, false, 'default hudPolish=true must not force turnBadgeHeatBar on new installs');
   const h = createPolishHarness({
     turns: [{ prompt: 'Analyze', model: 'Gemini 4 Neon (High)', input: 40000, cache: 80000, output: 1200, toolCalls: 2, ctxUsed: 120000 }],
   });
