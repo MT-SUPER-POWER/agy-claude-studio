@@ -990,18 +990,75 @@ test('all-off owns no resources; the same controller can wake and sleep repeated
 });
 
 test('an upgraded renderer with a dormant local profile stays asleep until explicitly enabled', () => {
-  const dom = createDomSandbox();
-  const { smartRenameMenu, ...legacy } = ALL_OFF_CONFIG;
-  const { smartRenameMenu: defaultMenu, ...base } = cdp.DEFAULT_CONFIG;
-  dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(legacy));
-  dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(base));
-  try {
-    vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
-    assert.equal(dom.observerConstructions(), 0);
-    dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: false });
-    dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: true });
-    assert.ok(dom.observerConstructions() > 0);
-  } finally { dom.window.__agClaudeStudio?.destroy(); }
+  // 1. Omitted newly default-on keys (smartRenameMenu, workingDots, sidebarPolish, windowUnreadBadge)
+  {
+    const dom = createDomSandbox();
+    const { smartRenameMenu, sidebarPolish, windowUnreadBadge, ...legacy } = ALL_OFF_CONFIG;
+    const { smartRenameMenu: _m, sidebarPolish: _s, windowUnreadBadge: _u, ...base } = cdp.DEFAULT_CONFIG;
+    dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(legacy));
+    dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(base));
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
+      assert.equal(dom.observerConstructions(), 0);
+      dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: false });
+      dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: true });
+      assert.ok(dom.observerConstructions() > 0);
+    } finally { dom.window.__agClaudeStudio?.destroy(); }
+  }
+
+  // 2. Existing keys whose defaults flipped false -> true (sidebarPolish, windowUnreadBadge, hudPolish)
+  {
+    const dom = createDomSandbox();
+    const legacyBase = {
+      ...cdp.DEFAULT_CONFIG,
+      sidebarPolish: false,
+      windowUnreadBadge: false,
+      hudPolish: false,
+    };
+    dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(ALL_OFF_CONFIG));
+    dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(legacyBase));
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
+      assert.equal(dom.observerConstructions(), 0, 'false -> true default flip must not wake dormant local profile');
+      const savedAfter = JSON.parse(dom.window.localStorage.getItem('agClaudeStyle.settings.v1') || '{}');
+      assert.equal(savedAfter.sidebarPolish, false);
+      assert.equal(savedAfter.windowUnreadBadge, false);
+
+      // Re-injecting the same new defaults keeps the profile dormant
+      dom.window.__agClaudeStudio.destroy();
+      vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
+      assert.equal(dom.observerConstructions(), 0, 're-injection after default-flip migration stays dormant');
+
+      // Enabling hudPolish alone while usageStatsEnabled is false stays dormant
+      dom.window.__agClaudeStudio.refreshConfig({ hudPolish: true });
+      assert.equal(dom.observerConstructions(), 0, 'hudPolish alone with usageStatsEnabled=false stays dormant');
+
+      // Explicitly toggling sidebarPolish off -> on after migration wakes the runtime
+      dom.window.__agClaudeStudio.refreshConfig({ sidebarPolish: false });
+      dom.window.__agClaudeStudio.refreshConfig({ sidebarPolish: true });
+      assert.ok(dom.observerConstructions() > 0, 'explicit sidebarPolish=true after migration wakes runtime');
+    } finally { dom.window.__agClaudeStudio?.destroy(); }
+  }
+
+  // 3. Explicit windowUnreadBadge=true after default-flip migration also wakes the runtime
+  {
+    const dom = createDomSandbox();
+    const legacyBase = {
+      ...cdp.DEFAULT_CONFIG,
+      sidebarPolish: false,
+      windowUnreadBadge: false,
+      hudPolish: false,
+    };
+    dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(ALL_OFF_CONFIG));
+    dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(legacyBase));
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
+      assert.equal(dom.observerConstructions(), 0);
+      dom.window.__agClaudeStudio.refreshConfig({ windowUnreadBadge: false });
+      dom.window.__agClaudeStudio.refreshConfig({ windowUnreadBadge: true });
+      assert.ok(dom.observerConstructions() > 0, 'explicit windowUnreadBadge=true after migration wakes runtime');
+    } finally { dom.window.__agClaudeStudio?.destroy(); }
+  }
 });
 
 test('dormancy classification accounts for every default and config validator', () => {

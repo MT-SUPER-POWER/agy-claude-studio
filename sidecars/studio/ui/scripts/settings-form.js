@@ -729,7 +729,9 @@
         const segKey = activeEl.getAttribute?.('data-seg-key');
         const segVal = activeEl.getAttribute?.('data-seg-val');
         const clusterParent = activeEl.closest?.('[data-cluster-parent]')?.getAttribute?.('data-cluster-parent') || '';
-        if (ctxKey) {
+        if (activeEl.id === 'btn-fine-tune-back') {
+          focusTarget = { kind: 'fine-tune-back' };
+        } else if (ctxKey) {
           focusTarget = { kind: 'ctx-pill', key: ctxKey };
         } else if (clusterKey) {
           focusTarget = { kind: 'cluster-toggle', key: clusterKey };
@@ -763,9 +765,9 @@
       container.innerHTML = '';
       for (const group of GROUP_DEFS) {
         const isFineTuneGroup = group.id === FINE_TUNE_GROUP_ID;
-        const isCollapsed = isFineTuneGroup
-          ? !fineTuneOpen
-          : (fineTuneOpen || collapsedGroups.has(group.id));
+        const isCollapsed = typeof isSettingsGroupCollapsed === 'function'
+          ? isSettingsGroupCollapsed(group.id)
+          : (isFineTuneGroup ? !fineTuneOpen : (fineTuneOpen || collapsedGroups.has(group.id)));
         const sec = document.createElement('div');
         sec.className = isCollapsed ? 'section is-collapsed' : 'section';
         sec.setAttribute('data-group-id', group.id);
@@ -1669,7 +1671,9 @@
       }
       if (focusTarget) {
         let restoreEl = null;
-        if (focusTarget.kind === 'ctx-pill') {
+        if (focusTarget.kind === 'fine-tune-back') {
+          restoreEl = fineTuneOpen ? container.querySelector?.('#btn-fine-tune-back') : null;
+        } else if (focusTarget.kind === 'ctx-pill') {
           restoreEl = container.querySelector?.(`button.ctx-menu-pill[data-ctx-key="${focusTarget.key}"]`)
             || container.querySelector?.('[data-row-key="contextMenus"] input[type="checkbox"]')
             || container.querySelector?.('[data-row-key="contextMenus"] input');

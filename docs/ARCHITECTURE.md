@@ -264,8 +264,8 @@ flowchart TD
   - `sidecars/studio/ui/styles/responsive.css` — 窄栏（`~220px`）断点与自适应样式。
 - 脚本（`sidecars/studio/ui/scripts/`，按 `STUDIO_SCRIPT_PARTS` 顺序）：
   - `sidecars/studio/ui/scripts/localization.js` — 控制室多语种 UI 文案字典与切换。
-  - `sidecars/studio/ui/scripts/settings-state.js` — 配置状态缓存、默认值与脏状态跟踪。
-  - `sidecars/studio/ui/scripts/tabs.js` — 三栏主 Tab 切换与面板显隐管理。
+  - `sidecars/studio/ui/scripts/settings-state.js` — 配置状态缓存、分组定义（含非 rail 临时子视图 `fineTune`）、默认值与脏状态跟踪。
+  - `sidecars/studio/ui/scripts/tabs.js` — 三栏主 Tab 切换、左侧设置导航与 `fineTune` 临时子视图状态流（`fineTuneOpen` / `fineTuneReturnGroupId` 不持久化至 `collapsedGroups`，进入时保留当前分组、返回时恢复、切换导航或重置时退出）。
   - `sidecars/studio/ui/scripts/theme.js` — 控制室固定配色、跟随系统明暗与宿主原生模式的切换和渲染。
   - `sidecars/studio/ui/scripts/notifications.js` — 毛玻璃胶囊 Toast 提示与友好项名映射。
   - `sidecars/studio/ui/scripts/smart-rename.js` — 自动整理时机控件与 SDK 认证的手动请求接收端。

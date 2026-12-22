@@ -386,6 +386,12 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
   const backBtnOnOpen = q('[data-group-id="fineTune"] #btn-fine-tune-back');
   assert.equal(ctx.document.activeElement, backBtnOnOpen, 'opening fineTune moves focus to back button');
 
+  // Force re-rendering the form while back button is focused preserves focus on the rebuilt back button
+  ctx.renderForm(ctx.getEffectiveConfig(), { force: true });
+  const rebuiltBackBtn = q('[data-group-id="fineTune"] #btn-fine-tune-back');
+  assert.notEqual(rebuiltBackBtn, backBtnOnOpen, 'force render replaces back button node');
+  assert.equal(ctx.document.activeElement, rebuiltBackBtn, 'force render restores focus to rebuilt back button');
+
   // toggleGroupCollapse('fineTune') is a no-op and never persists 'fineTune' into localStorage
   ctx.toggleGroupCollapse('fineTune', q('[data-group-id="fineTune"]'), fineTuneHead);
   assert.equal(q('[data-group-id="fineTune"]').classList.contains('is-collapsed'), false);
