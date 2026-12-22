@@ -1059,6 +1059,26 @@ test('an upgraded renderer with a dormant local profile stays asleep until expli
       assert.ok(dom.observerConstructions() > 0, 'explicit windowUnreadBadge=true after migration wakes runtime');
     } finally { dom.window.__agClaudeStudio?.destroy(); }
   }
+
+  // 4. Explicit single-key edit BEFORE migration still wakes the runtime instead of being swallowed
+  for (const key of ['sidebarPolish', 'windowUnreadBadge']) {
+    const dom = createDomSandbox();
+    const legacyBase = {
+      ...cdp.DEFAULT_CONFIG,
+      sidebarPolish: false,
+      windowUnreadBadge: false,
+      hudPolish: false,
+    };
+    dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(ALL_OFF_CONFIG));
+    dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(legacyBase));
+    try {
+      const explicitSingleEdit = { ...legacyBase, [key]: true };
+      vm.runInNewContext(cdp.buildInjectExpression(explicitSingleEdit), dom.sandbox);
+      assert.ok(dom.observerConstructions() > 0, `explicit pre-migration ${key}=true must wake runtime`);
+      const savedAfter = JSON.parse(dom.window.localStorage.getItem('agClaudeStyle.settings.v1') || '{}');
+      assert.equal(savedAfter[key], true, `explicit pre-migration ${key}=true persists in local settings`);
+    } finally { dom.window.__agClaudeStudio?.destroy(); }
+  }
 });
 
 test('dormancy classification accounts for every default and config validator', () => {

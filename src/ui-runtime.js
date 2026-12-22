@@ -175,15 +175,18 @@
           return false;
         };
         const merged = { ...saved };
-        // Added defaults or one-shot false -> true default flips must not wake a previously dormant renderer-local profile.
+        // Added defaults or the one-shot 3-key false -> true default-flip bundle must not wake a dormant local profile,
+        // while an explicit single-key edit before migration still wakes the runtime via normal 3-way merge.
         const added = ['smartRenameMenu', 'workingDots', 'sidebarPolish', 'windowUnreadBadge'].filter(
           key => prevBase[key] === undefined && saved[key] !== true && cleanBase[key] === true
         );
-        const flipped = defaultFlipMigrated
-          ? []
-          : ['sidebarPolish', 'windowUnreadBadge'].filter(
-            key => prevBase[key] === false && saved[key] !== true && cleanBase[key] === true
+        const isDefaultFlipBundle = !defaultFlipMigrated
+          && ['sidebarPolish', 'windowUnreadBadge', 'hudPolish'].every(
+            key => prevBase[key] === false && cleanBase[key] === true
           );
+        const flipped = isDefaultFlipBundle
+          ? ['sidebarPolish', 'windowUnreadBadge'].filter(key => saved[key] !== true)
+          : [];
         const suppressed = [...new Set([...added, ...flipped])];
         if (suppressed.length) {
           const legacyBase = { ...prevBase };
