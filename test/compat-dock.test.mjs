@@ -2468,3 +2468,318 @@ test('getStudioCommandFrame accepts live expanded docked slot across conversatio
     for (const id of timers) clearTimeout(id);
   }
 });
+
+test('persistent Studio dock hides duplicate native Studio aux tab and empty-state lone new-tab button, restoring cleanly on teardown', async () => {
+  const fs = await import('node:fs');
+  const timers = new Set();
+  const makeEl = (tag, opts = {}) => {
+    const attrs = new Map(Object.entries(opts.attrs || {}));
+    const classes = new Set(String(opts.className || '').split(/\s+/).filter(Boolean));
+    const styles = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      children: [],
+      parentElement: null,
+      textContent: opts.text || '',
+      get className() { return [...classes].join(' '); },
+      set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, f) => { const on = f === undefined ? !classes.has(c) : Boolean(f); if (on) classes.add(c); else classes.delete(c); return on; },
+        contains: (c) => classes.has(c),
+      },
+      style: {
+        setProperty: (k, v) => styles.set(k, String(v)),
+        getPropertyValue: (k) => styles.get(k) || '',
+        removeProperty: (k) => styles.delete(k),
+      },
+      get isConnected() {
+        let p = this;
+        while (p.parentElement) p = p.parentElement;
+        return p.tagName === 'HTML';
+      },
+      get firstElementChild() { return this.children[0] || null; },
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      getAttributeNames: () => [...attrs.keys()],
+      setAttribute: (k, v) => { attrs.set(k, String(v)); },
+      removeAttribute: (k) => { attrs.delete(k); },
+      hasAttribute: (k) => attrs.has(k),
+      getBoundingClientRect: () => ({ ...(opts.rect || { left: 0, top: 0, width: 1200, height: 900, right: 1200, bottom: 900 }) }),
+      appendChild(c) {
+        if (c.parentElement) c.remove();
+        c.parentElement = this;
+        this.children.push(c);
+        return c;
+      },
+      append(...nodes) { nodes.forEach((n) => this.appendChild(n)); },
+      insertBefore(c, ref) {
+        if (c.parentElement) c.remove();
+        c.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, c);
+        else this.children.push(c);
+        return c;
+      },
+      remove() {
+        if (this.parentElement) {
+          const i = this.parentElement.children.indexOf(this);
+          if (i >= 0) this.parentElement.children.splice(i, 1);
+          this.parentElement = null;
+        }
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener(ev, fn) {
+        const list = listeners.get(ev);
+        if (!list) return;
+        const i = list.indexOf(fn);
+        if (i >= 0) list.splice(i, 1);
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (sel === '.agy-aux-tab' && cur.classList.contains('agy-aux-tab')) return cur;
+          if (sel === '.agy-hover-actions' && cur.classList.contains('agy-hover-actions')) return cur;
+          if (sel === '[data-testid="sidecar-iframe-slot"]' && cur.getAttribute('data-testid') === 'sidecar-iframe-slot') return cur;
+          if (sel === '[data-testid="aux-pane-split"]' && cur.getAttribute('data-testid') === 'aux-pane-split') return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const parts = sel.split(',').map((s) => s.trim());
+        const matchOne = (c, p) => {
+          if (p === 'button') return c.tagName === 'BUTTON';
+          if (p === '[data-tab-id]') return c.hasAttribute('data-tab-id');
+          if (p === '.agy-aux-tab') return c.classList.contains('agy-aux-tab');
+          if (p === '[data-side-panel-strip]') return c.hasAttribute('data-side-panel-strip');
+          if (p === '[data-aux-pane-open]') return c.hasAttribute('data-aux-pane-open');
+          if (p === '[data-testid="aux-pane-split"]') return c.getAttribute('data-testid') === 'aux-pane-split';
+          if (p === '[data-testid="side-panel-new-tab-button"]') return c.getAttribute('data-testid') === 'side-panel-new-tab-button';
+          if (p === '[data-testid="side-panel-pending-terminal-tab"]') return c.getAttribute('data-testid') === 'side-panel-pending-terminal-tab';
+          if (p === '[data-testid="side-panel-custom-extra-header"]') return c.getAttribute('data-testid') === 'side-panel-custom-extra-header';
+          if (p === '[data-testid="side-panel-custom-trailing-tabs"] button') {
+            return c.tagName === 'BUTTON' && Boolean(c.parentElement?.getAttribute?.('data-testid') === 'side-panel-custom-trailing-tabs');
+          }
+          if (p === '[data-ag-cs-dock-hidden-tab]') return c.hasAttribute('data-ag-cs-dock-hidden-tab');
+          if (p === 'iframe[src*="agy-claude-studio--studio"]') return c.tagName === 'IFRAME' && String(c.getAttribute('src') || '').includes('agy-claude-studio--studio');
+          if (p === '[data-testid="sidecar-iframe-slot"] > iframe') {
+            return c.tagName === 'IFRAME' && c.parentElement?.getAttribute?.('data-testid') === 'sidecar-iframe-slot';
+          }
+          return false;
+        };
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (parts.some((p) => matchOne(c, p))) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return el;
+  };
+
+  const cid = '55555555-5555-4555-8555-555555555555';
+  const origin = 'http://127.0.0.1:4412';
+  const src = `${origin}/agy-claude-studio--studio/?conversationId=${cid}`;
+
+  const docEl = makeEl('html');
+  const body = docEl.appendChild(makeEl('body'));
+  const splitRect = { left: 0, top: 0, width: 1400, height: 900, right: 1400, bottom: 900 };
+  const split = body.appendChild(makeEl('div', {
+    attrs: { 'data-testid': 'aux-pane-split' },
+    rect: splitRect,
+  }));
+  split.getBoundingClientRect = () => ({ ...splitRect });
+  const mainPane = split.appendChild(makeEl('div', {
+    attrs: { 'data-testid': 'conversation-view', 'data-cascade-id': cid },
+  }));
+  const auxWrap = split.appendChild(makeEl('div'));
+  const auxPane = auxWrap.appendChild(makeEl('div', { attrs: { 'data-aux-pane-open': 'true' } }));
+  const strip = auxPane.appendChild(makeEl('div', {
+    attrs: { 'data-side-panel-strip': 'true', 'data-active-tab-id': 'newTab__empty' },
+  }));
+  const scroller = strip.appendChild(makeEl('div', { attrs: { 'data-testid': 'side-panel-tab-strip-scroller' } }));
+  const studioWrap = scroller.appendChild(makeEl('div', { className: 'agy-aux-tab group' }));
+  const studioBtn = studioWrap.appendChild(makeEl('button', {
+    text: 'Claude Studio',
+    attrs: { 'data-tab-id': 'sidecar__agy-claude-studio/studio__/' },
+  }));
+  const studioHoverActions = studioWrap.appendChild(makeEl('div', { className: 'agy-hover-actions' }));
+  const studioCloseBtn = studioHoverActions.appendChild(makeEl('button', {
+    attrs: { 'aria-label': 'Close Claude Studio' },
+  }));
+  const newTabBtn = strip.appendChild(makeEl('button', {
+    attrs: { 'data-testid': 'side-panel-new-tab-button', 'aria-label': '新标签页' },
+  }));
+
+  const overlay = body.appendChild(makeEl('div'));
+  const slot = overlay.appendChild(makeEl('div', {
+    attrs: {
+      'data-testid': 'sidecar-iframe-slot',
+      'data-sidecar-id': 'agy-claude-studio/studio',
+      'data-sidecar-url': src,
+      'data-visible': 'false',
+    },
+  }));
+  const frame = slot.appendChild(makeEl('iframe', { attrs: { src } }));
+  frame.contentWindow = { postMessage() {} };
+
+  const doc = {
+    documentElement: docEl,
+    body,
+    createElement: (t) => makeEl(t),
+    querySelector: (s) => docEl.querySelector(s),
+    querySelectorAll: (s) => docEl.querySelectorAll(s),
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const cfg = { ...cdp.DEFAULT_CONFIG, pinRightPane: 'studio', pinnedToolbarPlugins: [] };
+  const runtime = {
+    cfg,
+    destroyed: false,
+    getLang: () => 'zh-CN',
+    getEffectivePalette: () => 'claude',
+    detectHostTheme: () => 'light',
+    saveSetting() {},
+    applyRootAttrs() {},
+    normalizeCascadeId: (s) => String(s || '').trim().toLowerCase(),
+    sameCascadeId: (a, b) => Boolean(a && b && String(a).toLowerCase() === String(b).toLowerCase()),
+    foregroundConversationId: () => cid,
+    findVisibleConversationView: () => mainPane,
+    findHomeRoot: () => null,
+    invalidateEffortCutCache() {},
+    scheduleSync() {},
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timers.add(id); return id; },
+    clearTimeout: (id) => { timers.delete(id); clearTimeout(id); },
+    requestAnimationFrame: (fn) => { const id = setTimeout(() => fn(Date.now()), 5); timers.add(id); return id; },
+    cancelAnimationFrame: (id) => { timers.delete(id); clearTimeout(id); },
+  };
+
+  const storage = new Map();
+  const sandbox = {
+    document: doc,
+    URL,
+    Event: class { constructor(type) { this.type = type; } },
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => { storage.set(k, String(v)); },
+      removeItem: (k) => { storage.delete(k); },
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent: () => true,
+    setTimeout: runtime.setTimeout,
+    clearTimeout: runtime.clearTimeout,
+    requestAnimationFrame: runtime.requestAnimationFrame,
+    cancelAnimationFrame: runtime.cancelAnimationFrame,
+    performance: { now: () => Date.now() },
+    Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, console,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    const cssText = cdp.readCss();
+    assert.match(
+      cssText,
+      /\[data-testid="aux-pane-split"\]\[data-ag-cs-dock-open="1"\]\s+\[data-side-panel-strip\]\s+\[data-ag-cs-dock-hidden-tab="1"\]\s*\{\s*display:\s*none\s*!important;/,
+      'Dock CSS must hide marked redundant aux tab entries via scoped attribute selector'
+    );
+
+    const ctx = vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(new URL('../src/sidecar-core.js', import.meta.url), 'utf8'), ctx);
+    sandbox.module = { exports: {} };
+    vm.runInContext(fs.readFileSync(new URL('../src/runtime/dock.js', import.meta.url), 'utf8'), ctx);
+    const dockApi = sandbox.module.exports(runtime);
+
+    // 1. Blank new-tab page with only hidden Claude Studio tab -> hide Studio .agy-aux-tab wrapper AND lone "+" button
+    dockApi.syncPinnedStudioDock();
+    assert.equal(split.getAttribute('data-ag-cs-dock-open'), '1');
+    assert.equal(studioWrap.getAttribute('data-ag-cs-dock-hidden-tab'), '1', 'Studio .agy-aux-tab wrapper must be hidden');
+    assert.equal(studioBtn.hasAttribute('data-ag-cs-dock-hidden-tab'), false, 'Marker lives on .agy-aux-tab container rather than inner button');
+    assert.equal(studioCloseBtn.hasAttribute('data-ag-cs-dock-hidden-tab'), false, 'Close button inside .agy-hover-actions is hidden via parent wrapper');
+    assert.equal(newTabBtn.getAttribute('data-ag-cs-dock-hidden-tab'), '1', 'Lone "+" button must hide on blank new-tab page');
+
+    // 2. Opening a real non-Studio tab restores "+" button immediately while keeping Studio tab hidden
+    const termWrap = scroller.appendChild(makeEl('div', { className: 'agy-aux-tab' }));
+    termWrap.appendChild(makeEl('button', { text: 'Terminal', attrs: { 'data-tab-id': 'terminal__1' } }));
+    strip.setAttribute('data-active-tab-id', 'terminal__1');
+    dockApi.syncPinnedStudioDock();
+    assert.equal(studioWrap.getAttribute('data-ag-cs-dock-hidden-tab'), '1');
+    assert.equal(termWrap.hasAttribute('data-ag-cs-dock-hidden-tab'), false);
+    assert.equal(newTabBtn.hasAttribute('data-ag-cs-dock-hidden-tab'), false, '"+" button must reappear when another tab is open');
+
+    // 3. Even if activeTabId returns to newTab__empty while another tab stays open, "+" stays visible
+    strip.setAttribute('data-active-tab-id', 'newTab__empty');
+    dockApi.syncPinnedStudioDock();
+    assert.equal(newTabBtn.hasAttribute('data-ag-cs-dock-hidden-tab'), false, '"+" stays visible when non-Studio tab remains in strip');
+
+    // 4. Closing the non-Studio tab returns to empty-state: "+" hides again unless customView menu trigger
+    termWrap.remove();
+    dockApi.syncPinnedStudioDock();
+    assert.equal(newTabBtn.getAttribute('data-ag-cs-dock-hidden-tab'), '1');
+    newTabBtn.setAttribute('aria-haspopup', 'menu');
+    dockApi.syncPinnedStudioDock();
+    assert.equal(newTabBtn.hasAttribute('data-ag-cs-dock-hidden-tab'), false, 'customView dropdown trigger must never be hidden');
+    newTabBtn.removeAttribute('aria-haspopup');
+    dockApi.syncPinnedStudioDock();
+    assert.equal(newTabBtn.getAttribute('data-ag-cs-dock-hidden-tab'), '1');
+
+    // 5. Pending terminal tab counts as visible other tab -> restores "+"
+    const pendingTerm = scroller.appendChild(makeEl('div', { attrs: { 'data-testid': 'side-panel-pending-terminal-tab' } }));
+    dockApi.syncPinnedStudioDock();
+    assert.equal(newTabBtn.hasAttribute('data-ag-cs-dock-hidden-tab'), false);
+    pendingTerm.remove();
+    dockApi.syncPinnedStudioDock();
+    assert.equal(newTabBtn.getAttribute('data-ag-cs-dock-hidden-tab'), '1');
+
+    // 6. Narrow split auto-degrades dock -> immediately clears all hidden markers
+    splitRect.width = 760;
+    dockApi.syncPinnedStudioDock();
+    assert.equal(split.hasAttribute('data-ag-cs-dock-open'), false);
+    assert.equal(studioWrap.hasAttribute('data-ag-cs-dock-hidden-tab'), false, 'Narrow-window fallback must restore native Studio tab');
+    assert.equal(newTabBtn.hasAttribute('data-ag-cs-dock-hidden-tab'), false, 'Narrow-window fallback must restore "+" button');
+
+    // 7. Re-widening restores dock hiding; turning off pinRightPane clears all hidden markers
+    splitRect.width = 1400;
+    dockApi.syncPinnedStudioDock();
+    assert.equal(studioWrap.getAttribute('data-ag-cs-dock-hidden-tab'), '1');
+    assert.equal(newTabBtn.getAttribute('data-ag-cs-dock-hidden-tab'), '1');
+
+    cfg.pinRightPane = 'off';
+    dockApi.syncPinnedStudioDock();
+    assert.equal(studioWrap.hasAttribute('data-ag-cs-dock-hidden-tab'), false, 'Disabling persistent dock must restore native Studio tab');
+    assert.equal(newTabBtn.hasAttribute('data-ag-cs-dock-hidden-tab'), false, 'Disabling persistent dock must restore "+" button');
+
+    // 8. REMOVE_EXPRESSION / clearRuntimeDom sweeps orphaned data-ag-cs-dock-hidden-tab markers cleanly
+    studioWrap.setAttribute('data-ag-cs-dock-hidden-tab', '1');
+    newTabBtn.setAttribute('data-ag-cs-dock-hidden-tab', '1');
+    vm.runInContext(cdp.REMOVE_EXPRESSION, ctx);
+    assert.equal(studioWrap.hasAttribute('data-ag-cs-dock-hidden-tab'), false, 'REMOVE_EXPRESSION must clear hidden-tab marker on Studio tab');
+    assert.equal(newTabBtn.hasAttribute('data-ag-cs-dock-hidden-tab'), false, 'REMOVE_EXPRESSION must clear hidden-tab marker on "+" button');
+  } finally {
+    for (const id of timers) clearTimeout(id);
+  }
+});
