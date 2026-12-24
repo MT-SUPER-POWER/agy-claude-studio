@@ -404,6 +404,8 @@
       'Render per-turn token telemetry badges in conversation.',
       '各 AI 応答の下部にコンテキスト増分・出力・速度バッジを表示します。',
     ],
+    setHudTopBarTitle: ['输入框顶部 HUD 进度条', '輸入框頂部 HUD 進度條', '輸入框頂部 HUD 進度條', 'Composer Top HUD Bar', '入力欄上部 HUD バー'],
+    setHudTopBarDesc: ['在输入框顶部显示轻量上下文占用分段条。', '在輸入框頂部顯示輕量上下文佔用分段條。', '喺輸入框頂部顯示輕量上下文用量分段條。', 'Show context progress bar above composer.', '入力欄の上部にコンテキスト進捗バーを表示します。'],
     setHudBottomBarTitle: ['输入框底部 HUD 统计栏', '輸入框底部 HUD 統計列', '輸入框底部 HUD 統計欄', 'Composer Bottom HUD Bar', '入力欄下部 HUD バー'],
     setHudBottomBarDesc: ['在输入框外下方显示详细上下文与配额统计条。', '在輸入框外下方顯示詳細上下文與配額統計列。', '喺輸入框下面顯示詳細上下文同配額統計欄。', 'Show detailed HUD telemetry bar below composer.', '入力欄の下部に詳細な統計バーを表示します。'],
     setHudRimTitle: ['输入框流光边框进度', '輸入框流光邊框進度', '輸入框流光邊框進度', 'Composer Rim Progress', '入力欄リム進捗ライン'],
