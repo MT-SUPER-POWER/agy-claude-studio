@@ -437,7 +437,7 @@ test('new conversation renders bottom-right ring and inline tokens info on home 
     assert.equal(res.status, 'ok');
     await new Promise((r) => setTimeout(r, 60));
 
-    // On .agy-home before sending, ring shows quota (42%) and inline stats are mounted (retired top bar & convo-only compact pill stay absent)
+    // On .agy-home before sending, ring shows quota (42%) and inline stats + surround HUDs are mounted!
     const statsBtn = footer.querySelector('.ag-cs-inline-stats');
     const ringBtn = footer.querySelector('.ag-cs-context-ring');
     const chip = footer.querySelector('.ag-cs-hud-footer-chip');
@@ -445,8 +445,7 @@ test('new conversation renders bottom-right ring and inline tokens info on home 
     assert.ok(statsBtn, 'Expected inline tokens info on new conversation home view');
     assert.ok(ringBtn, 'Expected bottom-right ring on new conversation home view');
     assert.equal(chip, null, 'Removed footer quota chip must not be mounted');
-    assert.equal(topBar, null, 'Retired top HUD bar must not be mounted');
-    assert.equal(footer.querySelector('.ag-cs-compact-pill'), null, 'Standalone /compact pill must not mount on home view');
+    assert.ok(topBar, 'Expected optional top HUD bar when enabled on new conversation');
     assert.equal(statsBtn.textContent, '0 轮 0 步 · 0 tok · 0% 缓存');
     assert.equal(ringBtn.getAttribute('data-ring-mode'), 'quota');
     assert.equal(ringBtn.querySelector('span')?.textContent, '42%');

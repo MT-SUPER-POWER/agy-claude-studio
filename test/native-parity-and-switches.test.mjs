@@ -35,6 +35,9 @@ const ALL_OFF_CONFIG = {
   ringMode: 'off',
   nativeContextRing: 'auto',
   turnBadges: false,
+  hudTopBar: false,
+  hudTopBarQuota: false,
+  hudTopBarQuotaLabel: 'reset', // A non-default label must not wake the HUD.
   hudBottomBar: false,
   hudRimProgress: false,
   hudPolish: false,
@@ -49,7 +52,6 @@ const ALL_OFF_CONFIG = {
   sidebarCompact: false,
   placeholderStyle: 'host',
   compactEnhance: false,
-  compactPill: true, // Intentionally true to verify runtime guard when compactEnhance=false
   compactPreset: 'clean', // Intentionally non-empty to verify runtime guard when compactEnhance=false
   periodicSelector: false,
   orchestratorSwitch: false,
@@ -623,8 +625,8 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     assert.equal(api.isRowDimmed(key, { [parent]: on }), false);
   }
   for (const subKey of [
-    'sidebarGlassOpacity', 'effortDockPill', 'orchestratorCompactIcon', 'compactPill', 'compactPreset',
-    'ringMode', 'nativeContextRing', 'thoughtAutoExpand',
+    'sidebarGlassOpacity', 'effortDockPill', 'orchestratorCompactIcon', 'compactPreset',
+    'ringMode', 'nativeContextRing', 'hudTopBarMode', 'hudTopBarQuota', 'thoughtAutoExpand',
   ]) {
     assert.equal(api.ATTACHED_SUB_KEYS.has(subKey), true, `${subKey} must be styled as attached sub-item`);
   }
@@ -654,10 +656,11 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
   assert.equal(api.isRowCollapsedByParent('hudPolish', { usageStatsEnabled: false }), false, 'cross-tab hudPolish stays visible and dimmed in fineTune');
   assert.equal(api.isRowDimmed('hudPolish', { usageStatsEnabled: false }), true);
   assert.equal(api.isRowDimmed('hudPolish', { usageStatsEnabled: true }), false);
-  assert.equal(api.isRowCollapsedByParent('compactPill', { compactEnhance: false }), true);
-  assert.equal(api.isRowCollapsedByParent('compactPill', { compactEnhance: true }), false);
   assert.equal(api.isRowCollapsedByParent('compactPreset', { compactEnhance: false }), true);
   assert.equal(api.isRowCollapsedByParent('compactPreset', { compactEnhance: true }), false);
+  assert.equal(api.isRowCollapsedByParent('hudTopBarMode', { usageStatsEnabled: true, hudTopBar: false }), true);
+  assert.equal(api.isRowCollapsedByParent('hudTopBarQuota', { usageStatsEnabled: true, hudTopBar: false }), true);
+  assert.equal(api.isRowCollapsedByParent('hudTopBarMode', { usageStatsEnabled: true, hudTopBar: true }), false);
   assert.equal(api.isRowCollapsedByParent('inlineStats', { usageStatsEnabled: false }), true);
   assert.equal(api.isRowCollapsedByParent('ringMode', { usageStatsEnabled: true, inlineStats: false }), true);
   assert.equal(api.isRowCollapsedByParent('thoughtAutoExpand', { thoughtTranslate: true, thoughtAutoTranslate: false }), true);
@@ -1085,7 +1088,7 @@ test('dormancy classification accounts for every default and config validator', 
   const disabled = vm.runInNewContext(`(${RUNTIME.slice(a, b)})`);
   const passive = ['configSchemaVersion', 'pollIntervalMs', 'autoRelaunchWithCdp', 'exitOnHostClose',
     'paletteFollowSystem', 'sidebarGlassOpacity', 'homeRipple', 'placeholderStyle', 'effortDockPill', 'effortAccent',
-    'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'turnBadgeHeatBar', 'turnBadgeHeatMode', 'hudBottomBar', 'hudRimProgress', 'hudPolish',
+    'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'turnBadgeHeatBar', 'turnBadgeHeatMode', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish',
     'orchestratorCompactIcon', 'compactPill', 'compactPreset', 'compactCustomText',
     'pluginPageTranslate', 'translationDepth', 'i18nIgnoreSelectors', 'pinnedToolbarPlugins', 'receivePrerelease',
     'thoughtAutoTranslate', 'thoughtAutoExpand'];

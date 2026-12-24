@@ -439,11 +439,11 @@ function createCompactPillEnv({
   return { sandbox, doc, docEl, body, card, footer, ed, insertedTexts, setUserDraft, cleanup, makeEl };
 }
 
-test('hudTopBar keys are cleanly retired with full legacy config tolerance, migration stripping, dormancy safety, and delta budget compliance', () => {
-  for (const retiredKey of ['hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel']) {
-    assert.equal(Object.prototype.hasOwnProperty.call(cdp.DEFAULT_CONFIG, retiredKey), false, `${retiredKey} removed from DEFAULT_CONFIG`);
-    assert.equal(Object.prototype.hasOwnProperty.call(cdp.CONFIG_VALIDATORS, retiredKey), false, `${retiredKey} removed from CONFIG_VALIDATORS`);
-    assert.equal(Object.prototype.hasOwnProperty.call(cdp.RENDERER_DEFAULTS, retiredKey), false, `${retiredKey} removed from RENDERER_DEFAULTS`);
+test('hudTopBar stays intact while /compact pill is cleanly decoupled with schema validation and delta budget compliance', () => {
+  for (const keptKey of ['hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(cdp.DEFAULT_CONFIG, keptKey), true, `${keptKey} preserved in DEFAULT_CONFIG`);
+    assert.equal(Object.prototype.hasOwnProperty.call(cdp.CONFIG_VALIDATORS, keptKey), true, `${keptKey} preserved in CONFIG_VALIDATORS`);
+    assert.equal(Object.prototype.hasOwnProperty.call(cdp.RENDERER_DEFAULTS, keptKey), true, `${keptKey} preserved in RENDERER_DEFAULTS`);
   }
 
   assert.equal(cdp.DEFAULT_CONFIG.compactPill, true);
@@ -456,53 +456,7 @@ test('hudTopBar keys are cleanly retired with full legacy config tolerance, migr
 
   const example = JSON.parse(read('config.example.json'));
   assert.equal(example.compactPill, true);
-  for (const retiredKey of ['hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel']) {
-    assert.equal(Object.prototype.hasOwnProperty.call(example, retiredKey), false);
-  }
-
-  // Legacy config.json containing retired hudTopBar* keys sanitizes cleanly and strips them on upgrade
-  const legacyRaw = {
-    configSchemaVersion: 3,
-    language: 'en',
-    hudTopBar: true,
-    hudTopBarMode: 'used',
-    hudTopBarQuota: false,
-    hudTopBarQuotaLabel: 'reset',
-    customFutureThirdPartyKey: 'keep-me',
-  };
-  const sanitized = cdp.sanitizeConfig(legacyRaw);
-  assert.equal(sanitized.language, 'en');
-  assert.equal(sanitized.compactPill, true);
-  assert.equal('hudTopBar' in sanitized, false);
-
-  const upgraded = cdp.upgradePersistedConfig(legacyRaw);
-  assert.equal(upgraded.migrated, true, 'legacy hudTopBar keys trigger clean migration');
-  assert.equal(upgraded.futureSchema, false);
-
-  // Real persisted readConfig() strips all 4 retired hudTopBar* keys while preserving unknown non-legacy keys
-  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-compact-pill-cfg-')));
-  try {
-    const tmpCfgPath = path.join(tmpDir, 'config.json');
-    fs.writeFileSync(tmpCfgPath, JSON.stringify(legacyRaw, null, 2), 'utf8');
-    const readBack = cdp.readConfig(tmpCfgPath);
-    assert.equal(readBack.language, 'en');
-    assert.equal(readBack.compactPill, true);
-    const persistedOnDisk = JSON.parse(fs.readFileSync(tmpCfgPath, 'utf8'));
-    for (const retiredKey of ['hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel']) {
-      assert.equal(Object.prototype.hasOwnProperty.call(persistedOnDisk, retiredKey), false, `persisted config strips ${retiredKey}`);
-    }
-    assert.equal(persistedOnDisk.customFutureThirdPartyKey, 'keep-me', 'unknown non-legacy keys stay preserved on disk');
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-
-  // Re-running upgradePersistedConfig on the migrated config is a no-op
-  assert.equal(cdp.upgradePersistedConfig(upgraded.config).migrated, false);
-
-  // Future schema config is never mutated even if it contains legacy keys
-  const futureRes = cdp.upgradePersistedConfig({ ...legacyRaw, configSchemaVersion: 99 });
-  assert.equal(futureRes.futureSchema, true);
-  assert.equal(futureRes.migrated, false);
+  assert.equal(Object.prototype.hasOwnProperty.call(example, 'hudTopBar'), true);
 
   // Delta config script stays well under 3072 UTF-8 byte budget
   const hash = cdp.computeHash(cdp.readRuntimeBundle());
@@ -539,8 +493,32 @@ test('standalone /compact pill mounts cleanly in conversation footer, works with
     const pill = env.footer.querySelector('.ag-cs-compact-pill');
     assert.ok(pill, 'Standalone /compact pill mounts even when usageStatsEnabled & composerRestyle are false');
     assert.equal(pill.getAttribute('data-compact-pill'), '1');
+    assert.equal(pill.querySelector('.ag-cs-compact-pill-lbl'), null, 'Icon-only /compact button omits visible label text');
+    assert.ok(pill.querySelector('.ag-cs-compact-pill-ico'), 'Icon-only /compact button renders compression SVG icon');
     assert.equal(pill.getAttribute('data-ctx-low'), null, 'Calm state when usageStatsEnabled is false');
     assert.equal(env.footer.getAttribute('data-ag-cs-has-compact-pill'), '1');
+
+    // Enabling hudTopBar renders the top bar cleanly WITHOUT any coupled .ag-cs-hud-compact-btn
+    const topBarEnv = createCompactPillEnv({ usedTokens: 50000, maxTokens: 200000 });
+    try {
+      vm.runInNewContext(
+        cdp.buildInjectExpression({
+          ...cdp.DEFAULT_CONFIG,
+          mascot: 'off',
+          usageStatsEnabled: true,
+          hudTopBar: true,
+          compactEnhance: true,
+          compactPill: true,
+        }),
+        topBarEnv.sandbox
+      );
+      const topBar = topBarEnv.card.querySelector('.ag-cs-hud-top-bar');
+      assert.ok(topBar, 'hudTopBar remains intact when enabled');
+      assert.equal(topBar.querySelector('[data-hud-compact-btn], .ag-cs-hud-compact-btn'), null, 'hudTopBar no longer embeds coupled /compact button');
+      assert.ok(topBarEnv.footer.querySelector('.ag-cs-compact-pill'), 'Standalone icon-only /compact button renders independently');
+    } finally {
+      topBarEnv.cleanup();
+    }
 
     // Toggle compactPill OFF via delta -> clean removal
     const hash = cdp.computeHash(cdp.readRuntimeBundle());
@@ -692,14 +670,15 @@ test('5-locale tooltip copy, Studio UI settings, and CSS guardrails hold for sta
   }
 
   const studioHtml = readStudioHtml();
-  assert.equal(studioHtml.includes('hudTopBarControls'), false, 'Studio UI removes retired hudTopBarControls');
+  assert.ok(studioHtml.includes('hudTopBar'), 'Studio UI preserves hudTopBar settings');
   assert.ok(studioHtml.includes('compactPill'), 'Studio UI exposes compactPill setting');
 
   const composerCss = read('src/styles/composer.css');
   const tokenHudCss = read('src/styles/token-hud.css');
-  assert.doesNotMatch(tokenHudCss, /\.ag-cs-hud-top-bar\b/, 'Retired .ag-cs-hud-top-bar CSS removed from token-hud.css');
-  assert.doesNotMatch(tokenHudCss, /\.ag-cs-hud-compact-btn\b/, 'Retired .ag-cs-hud-compact-btn CSS removed from token-hud.css');
+  assert.match(tokenHudCss, /\.ag-cs-hud-top-bar\b/, 'hudTopBar CSS preserved in token-hud.css');
+  assert.doesNotMatch(tokenHudCss, /\.ag-cs-hud-compact-btn\b/, 'Decoupled .ag-cs-hud-compact-btn CSS removed from token-hud.css');
   const pillCss = composerCss.slice(composerCss.indexOf('.ag-cs-compact-pill {'));
+  assert.match(pillCss, /\.ag-cs-compact-pill\s*\{[^}]*order:\s*3;/s, 'Icon-only /compact button is positioned at bottom-left (order: 3)');
   assert.doesNotMatch(pillCss, /:has\(/i, 'Standalone /compact pill CSS never uses :has()');
   assert.doesNotMatch(pillCss, /scrollbar-width/i, 'Standalone /compact pill CSS never sets scrollbar-width');
   // P1 cascade guard: transient pulsing/blocked states must follow all [data-ctx-low] warn/danger rules
@@ -722,8 +701,7 @@ test('5-locale tooltip copy, Studio UI settings, and CSS guardrails hold for sta
     'danger breathe animation yields while transient compact-state is active'
   );
   assert.match(pillCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, 'Reduced motion disables /compact pill animations');
-  assert.match(pillCss, /@container\s+input-footer\s*\(max-width:\s*400px\)/, 'Narrow footer collapses pill label gracefully');
   assert.ok(cdp.REMOVE_EXPRESSION.includes('.ag-cs-compact-pill'), 'REMOVE_EXPRESSION sweeps .ag-cs-compact-pill');
-  assert.ok(cdp.REMOVE_EXPRESSION.includes('.ag-cs-hud-top-bar'), 'REMOVE_EXPRESSION retains legacy .ag-cs-hud-top-bar sweep');
+  assert.ok(cdp.REMOVE_EXPRESSION.includes('.ag-cs-hud-top-bar'), 'REMOVE_EXPRESSION sweeps .ag-cs-hud-top-bar');
   assert.ok(cdp.REMOVE_EXPRESSION.includes('data-ag-cs-has-compact-pill'), 'REMOVE_EXPRESSION strips data-ag-cs-has-compact-pill');
 });

@@ -94,7 +94,7 @@ Each run sends a short conversation digest and title instructions to the lightwe
 | `effortDockPill` | `boolean` | `false` | *(需开启滑块与输入框重排)* 将思考等级停靠为独立胶囊，保持原生模型名干净 / Dock reasoning effort as a separate pill |
 | `effortAccent` | `boolean` | `true` | 思考强度滑块色阶高亮 / Effort slider accent color scale |
 | `compactEnhance` | `boolean` | `true` | `/compact` 与 `/btw` 增强开关 / Enable `/compact` presets & `/btw` token swaps |
-| `compactPill` | `boolean` | `true` | *(需开启 `/compact` 增强)* 对话输入框底栏独立动效 `/compact` 快捷胶囊（开启用量统计后在高上下文占比 ≥75% / ≥90% 时呈现柔和呼吸提示） / Standalone animated `/compact` pill in the conversation composer footer (with high-context cues at >=75% / >=90% when usage stats are enabled) |
+| `compactPill` | `boolean` | `true` | *(需开启 `compactEnhance`)* 在对话输入框左下角显示独立的纯图标动效 `/compact` 按钮（与顶部上下文条解耦） / Standalone animated icon-only `/compact` button at bottom-left of composer footer (decoupled from top HUD bar) |
 | `compactPreset` | `'empty'` \| `'clean'` \| `'dev'` \| `'continue'` \| `'handoff'` \| `'ai'` \| `'custom'` | `'clean'` | `/compact` 默认预设指令（`'ai'` 先由当前模型生成定制方案并由确认卡片触发 `/compact`，会额外消耗一轮对话 Token；其余直接填入输入框，不自动发送） / Default `/compact` preset (`'ai'` drafts a tailored plan with the active model first, using an extra turn of tokens) |
 | `compactCustomText` | `string` | `''` | `compactPreset` 为 `'custom'` 时填入的自定义指令文本 / Custom `/compact` prompt text |
 | `fileLinkContextMenu` | `boolean` | `true` | 对话本地文件链接右键菜单（打开 / 资源管理器定位 / 复制路径） / Chat file-link right-click menu |
@@ -127,6 +127,10 @@ Each run sends a short conversation digest and title instructions to the lightwe
 | `turnBadges` | `boolean` | `true` | *(需开启总开关)* 对话轮次 `#T` 徽章 / Conversation turn badges |
 | `turnBadgeHeatBar` | `boolean` | `false` | *(需开启 `#T` 徽章)* 在每轮 `#T` 徽章底部显示 2px 热力条（升级前已开启 `hudPolish` 且未显式配置此键时自动保留开启） / Show a 2px bottom heat bar under `#T` badges (legacy `hudPolish: true` configs preserve `true` on upgrade) |
 | `turnBadgeHeatMode` | `'default'` \| `'context'` | `'default'` | *(需开启轮次热力条)* 热力条计算方式：`default`（本轮相对消耗权重）或 `context`（本轮累计上下文占模型窗口上限比例） / Heat bar formula: `default` (relative turn load) or `context` (context window share) |
+| `hudTopBar` | `boolean` | `true` | *(需开启总开关)* 顶部精简上下文/配额状态条 / Top HUD bar |
+| `hudTopBarMode` | `'remaining'` \| `'used'` | `'remaining'` | 顶部 HUD 百分比展示口径（剩余 / 已用） / Top HUD percentage mode |
+| `hudTopBarQuota` | `boolean` | `true` | 顶部 HUD 同步显示 5h / 7d 配额胶囊 / Show 5h / 7d quota pills in top HUD |
+| `hudTopBarQuotaLabel` | `'window'` \| `'reset'` | `'window'` | 顶部配额标签显示周期或重置倒计时（如 `12% 2h12m`）；没有未来重置时间时保留原标签。 / Show the quota window or time until reset in the top HUD. Keep the usual label if no future reset is known. |
 | `hudBottomBar` | `boolean` | `false` | *(需开启总开关)* 底部统计条 / Bottom HUD bar |
 | `hudRimProgress` | `boolean` | `false` | *(需开启总开关)* 顶部环绕进度细条 / Top rim progress bar |
 | `hudPolish` | `boolean` | `true` | *(需开启总开关)* 线性图标底栏统计与徽章图标、75% 压缩刻度与占比底纹（位于「细节微调清单」） / Linear footer & turn badge icons, 75% `/compact` tick & row fills (under Fine-Tuning) |

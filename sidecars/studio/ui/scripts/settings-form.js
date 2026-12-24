@@ -195,8 +195,8 @@
       if (
         key === 'glassEffect' || key === 'orchestratorSwitch' || key === 'pluginPageTranslate' ||
         key === 'thoughtTranslate' || key === 'toolbarPluginPin' || key === 'workedForSummary' ||
-        key === 'conversationFork' || key === 'quotaAutoRetry' || key === 'compactEnhance' || key === 'compactPill' ||
-        key === 'geminiLoader' || key === 'workingDots' || key === 'turnBadges' ||
+        key === 'conversationFork' || key === 'quotaAutoRetry' || key === 'compactEnhance' ||
+        key === 'geminiLoader' || key === 'workingDots' || key === 'turnBadges' || key === 'hudTopBarQuota' ||
         key === 'smartRenameMenu' || key === 'hudPolish' || key === 'sidebarPolish' || key === 'windowUnreadBadge'
       ) return cfg[key] !== false;
       if (key === 'pinRightPane') return getEffectivePinRightPane(cfg) === 'studio';
@@ -214,6 +214,8 @@
       if (key === 'footerLayout') return cfg.footerLayout === 'centered' ? 'centered' : 'compact';
       if (key === 'ringOrder') return cfg.ringOrder === 'studio-left' ? 'studio-left' : 'native-left';
       if (key === 'quotaCycleMode') return ['auto', '5h', 'weekly'].includes(cfg.quotaCycleMode) ? cfg.quotaCycleMode : 'auto';
+      if (key === 'hudTopBarMode') return cfg.hudTopBarMode || 'remaining';
+      if (key === 'hudTopBarQuotaLabel') return cfg.hudTopBarQuotaLabel === 'reset' ? 'reset' : 'window';
       if (key === 'turnBadgeHeatMode') return cfg.turnBadgeHeatMode === 'context' ? 'context' : 'default';
       if (key === 'ringMode') {
         return ['quota', 'quota-used', 'context', 'context-used', 'off'].includes(cfg.ringMode) ? cfg.ringMode : 'quota';
@@ -1200,10 +1202,6 @@
                 }
                 cluster.appendChild(mainRow);
               }
-              if (!isRowCollapsedByParent('compactPill', cfg)) {
-                const pillRow = buildStandardRow('compactPill', cfg, t, statsOn, { attached: true, smallSwitch: true });
-                if (pillRow) cluster.appendChild(pillRow);
-              }
               cluster.appendChild(
                 buildClusterSummaryBtn(
                   'compactEnhance',
@@ -1216,6 +1214,8 @@
               if (isOpen) {
                 const drawer = document.createElement('div');
                 drawer.className = 'cluster-drawer';
+                const pillRow = buildStandardRow('compactPill', cfg, t, statsOn, { attached: true, smallSwitch: true });
+                if (pillRow) drawer.appendChild(pillRow);
                 const presetRow = buildStandardRow('compactPreset', cfg, t, statsOn, { attached: true });
                 if (presetRow) drawer.appendChild(presetRow);
                 if (cfg.compactPreset === 'ai') {
@@ -1382,6 +1382,113 @@
             } else {
               expandedClusters.delete('turnBadges');
               if (mainRow) body.appendChild(mainRow);
+            }
+            continue;
+          }
+
+          if (key === 'hudTopBar') {
+            consumedKeys.add('hudTopBarMode');
+            consumedKeys.add('hudTopBarQuota');
+            consumedKeys.add('hudTopBarQuotaLabel');
+            const mainRow = buildStandardRow('hudTopBar', cfg, t, statsOn);
+            if (cfg.hudTopBar === true) {
+              const cluster = createClusterWrapper('hudTopBar');
+              if (mainRow) cluster.appendChild(mainRow);
+
+              const subRow = document.createElement('div');
+              subRow.className = 'row is-stacked is-attached-sub';
+              subRow.setAttribute('data-row-key', 'hudTopBarControls');
+
+              const chipRow = document.createElement('div');
+              chipRow.className = 'sub-chip-row';
+              chipRow.setAttribute('role', 'group');
+              chipRow.setAttribute('aria-label', labelText);
+
+              // Chip 1: Cycle hudTopBarMode (remaining <-> used)
+              const curMode = cfg.hudTopBarMode === 'used' ? 'used' : 'remaining';
+              const modeDef = t.items?.hudTopBarMode;
+              const modeTitle = modeDef?.[0] || 'hudTopBarMode';
+              const modeDesc = modeDef?.[1] || '';
+              const modeBtn = document.createElement('button');
+              modeBtn.type = 'button';
+              modeBtn.className = 'sub-chip-btn is-cycle';
+              modeBtn.setAttribute('data-sub-key', 'hudTopBarMode');
+              modeBtn.setAttribute('aria-label', `${modeTitle}: ${getOptionLabel(t.items, 'hudTopBarMode', curMode)}`);
+              modeBtn.title = modeDesc ? `${modeTitle} — ${modeDesc}` : modeTitle;
+              const modeLbl = document.createElement('span');
+              modeLbl.className = 'sub-chip-lbl';
+              modeLbl.textContent = subT.topBarModeShort?.[curMode] || getOptionLabel(t.items, 'hudTopBarMode', curMode);
+              modeBtn.appendChild(modeLbl);
+              const modeIcon = document.createElement('span');
+              modeIcon.setAttribute('aria-hidden', 'true');
+              modeIcon.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>';
+              modeBtn.appendChild(modeIcon);
+              modeBtn.addEventListener('click', () => {
+                const latestCfg = typeof getEffectiveConfig === 'function' ? getEffectiveConfig() : currentConfig;
+                const latestMode = latestCfg?.hudTopBarMode === 'used' ? 'used' : 'remaining';
+                void saveOne('hudTopBarMode', latestMode === 'used' ? 'remaining' : 'used');
+              });
+              chipRow.appendChild(modeBtn);
+
+              // Chip 2: Toggle hudTopBarQuota
+              const quotaOn = cfg.hudTopBarQuota !== false;
+              const quotaDef = t.items?.hudTopBarQuota;
+              const quotaTitle = quotaDef?.[0] || 'hudTopBarQuota';
+              const quotaDesc = quotaDef?.[1] || '';
+              const quotaBtn = document.createElement('button');
+              quotaBtn.type = 'button';
+              quotaBtn.className = 'sub-chip-btn is-toggle' + (quotaOn ? ' is-on' : '');
+              quotaBtn.setAttribute('role', 'switch');
+              quotaBtn.setAttribute('aria-checked', String(quotaOn));
+              quotaBtn.setAttribute('data-sub-key', 'hudTopBarQuota');
+              quotaBtn.title = quotaDesc ? `${quotaTitle} — ${quotaDesc}` : quotaTitle;
+              const qDot = document.createElement('span');
+              qDot.className = 'sub-chip-dot';
+              qDot.setAttribute('aria-hidden', 'true');
+              const qLbl = document.createElement('span');
+              qLbl.className = 'sub-chip-lbl';
+              qLbl.textContent = subT.topBarQuotaShort || quotaTitle;
+              quotaBtn.append(qDot, qLbl);
+              quotaBtn.addEventListener('click', () => {
+                const latestCfg = typeof getEffectiveConfig === 'function' ? getEffectiveConfig() : currentConfig;
+                const nextQuotaOn = !(latestCfg?.hudTopBarQuota !== false);
+                void saveOne('hudTopBarQuota', nextQuotaOn);
+              });
+              chipRow.appendChild(quotaBtn);
+
+              // Chip 3: Cycle hudTopBarQuotaLabel (window <-> reset) when top bar quota is enabled
+              if (!isRowCollapsedByParent('hudTopBarQuotaLabel', cfg)) {
+                const curLabel = cfg.hudTopBarQuotaLabel === 'reset' ? 'reset' : 'window';
+                const labelDef = t.items?.hudTopBarQuotaLabel;
+                const labelTitle = labelDef?.[0] || 'hudTopBarQuotaLabel';
+                const labelDesc = labelDef?.[1] || '';
+                const labelBtn = document.createElement('button');
+                labelBtn.type = 'button';
+                labelBtn.className = 'sub-chip-btn is-cycle';
+                labelBtn.setAttribute('data-sub-key', 'hudTopBarQuotaLabel');
+                labelBtn.setAttribute('aria-label', `${labelTitle}: ${getOptionLabel(t.items, 'hudTopBarQuotaLabel', curLabel)}`);
+                labelBtn.title = labelDesc ? `${labelTitle} — ${labelDesc}` : labelTitle;
+                const qLabelSpan = document.createElement('span');
+                qLabelSpan.className = 'sub-chip-lbl';
+                qLabelSpan.textContent = subT.topBarQuotaLabelShort?.[curLabel] || getOptionLabel(t.items, 'hudTopBarQuotaLabel', curLabel);
+                labelBtn.appendChild(qLabelSpan);
+                const qLabelIcon = document.createElement('span');
+                qLabelIcon.setAttribute('aria-hidden', 'true');
+                qLabelIcon.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>';
+                labelBtn.appendChild(qLabelIcon);
+                labelBtn.addEventListener('click', () => {
+                  const latestCfg = typeof getEffectiveConfig === 'function' ? getEffectiveConfig() : currentConfig;
+                  const latestLabel = latestCfg?.hudTopBarQuotaLabel === 'reset' ? 'reset' : 'window';
+                  void saveOne('hudTopBarQuotaLabel', latestLabel === 'reset' ? 'window' : 'reset');
+                });
+                chipRow.appendChild(labelBtn);
+              }
+
+              subRow.appendChild(chipRow);
+              cluster.appendChild(subRow);
+              body.appendChild(cluster);
+            } else if (mainRow) {
+              body.appendChild(mainRow);
             }
             continue;
           }
@@ -1578,6 +1685,7 @@
             || container.querySelector?.(`[data-row-key="${focusTarget.key}"] input`);
         } else if (focusTarget.kind === 'sub-chip') {
           restoreEl = container.querySelector?.(`button.sub-chip-btn[data-sub-key="${focusTarget.key}"]`)
+            || (focusTarget.key === 'hudTopBarQuotaLabel' ? container.querySelector?.('button.sub-chip-btn[data-sub-key="hudTopBarQuota"]') : null)
             || (focusTarget.parentKey ? container.querySelector?.(`[data-row-key="${focusTarget.parentKey}"] input`) : null);
         } else if (focusTarget.kind === 'sub-seg') {
           restoreEl = container.querySelector?.(`button.sub-seg-btn[data-seg-key="${focusTarget.key}"][data-seg-val="${focusTarget.val}"]`)

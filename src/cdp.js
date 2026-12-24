@@ -169,6 +169,10 @@ const DEFAULT_CONFIG = {
   turnBadges: true,
   turnBadgeHeatBar: false,
   turnBadgeHeatMode: 'default',
+  hudTopBar: true,
+  hudTopBarMode: 'remaining',
+  hudTopBarQuota: true,
+  hudTopBarQuotaLabel: 'window',
   hudBottomBar: false,
   hudRimProgress: false,
   hudPolish: true,
@@ -240,6 +244,10 @@ const CONFIG_VALIDATORS = {
   turnBadges: 'boolean',
   turnBadgeHeatBar: 'boolean',
   turnBadgeHeatMode: ['default', 'context'],
+  hudTopBar: 'boolean',
+  hudTopBarMode: ['remaining', 'used'],
+  hudTopBarQuota: 'boolean',
+  hudTopBarQuotaLabel: ['window', 'reset'],
   hudBottomBar: 'boolean',
   hudRimProgress: 'boolean',
   hudPolish: 'boolean',
@@ -503,10 +511,6 @@ const LEGACY_MIGRATED_CONFIG_KEYS = new Set([
   'pinUsageMonitorPane',
   'usageMonitorCompat',
   'paletteEnabled',
-  'hudTopBar',
-  'hudTopBarMode',
-  'hudTopBarQuota',
-  'hudTopBarQuotaLabel',
 ]);
 
 function extractUnknownConfigKeys(raw, { excludeLegacy = false } = {}) {
@@ -530,18 +534,7 @@ function upgradePersistedConfig(raw) {
       ? raw.configSchemaVersion
       : 1;
   const config = sanitizeConfig(raw);
-  const hasLegacyHudTopBar = Boolean(
-    raw &&
-    typeof raw === 'object' &&
-    (
-      Object.prototype.hasOwnProperty.call(raw, 'hudTopBar') ||
-      Object.prototype.hasOwnProperty.call(raw, 'hudTopBarMode') ||
-      Object.prototype.hasOwnProperty.call(raw, 'hudTopBarQuota') ||
-      Object.prototype.hasOwnProperty.call(raw, 'hudTopBarQuotaLabel')
-    )
-  );
   let migrated =
-    hasLegacyHudTopBar ||
     (raw?.smartRenameMenu === undefined && config.smartRenameMenu === false) ||
     (raw?.workingDots === undefined && config.workingDots === false) ||
     (raw?.sidebarPolish === undefined && config.sidebarPolish === false) ||

@@ -420,11 +420,7 @@
     ico.className = 'ag-cs-compact-pill-ico';
     ico.setAttribute('aria-hidden', 'true');
     ico.innerHTML = COMPACT_PILL_ICON_SVG;
-    const lbl = document.createElement('span');
-    lbl.className = 'ag-cs-compact-pill-lbl';
-    lbl.textContent = '/compact';
     btn.appendChild(ico);
-    btn.appendChild(lbl);
     btn._agCsPulseTimer = null;
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();

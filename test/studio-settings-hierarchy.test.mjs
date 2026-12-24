@@ -315,14 +315,12 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
 
   // Efficiency clusters
   assert.ok(q('[data-cluster-parent="contextMenus"] [data-row-key="contextMenuTypes"]'));
-  assert.ok(q('[data-cluster-parent="compactEnhance"] [data-row-key="compactPill"] .switch.is-sub-sm'));
   assert.ok(q('[data-cluster-parent="compactEnhance"] button.cluster-summary-btn[data-cluster-key="compactEnhance"]'));
 
-  // Telemetry clusters (retired hudTopBar is absent)
+  // Telemetry clusters
   assert.ok(q('[data-cluster-parent="inlineStats"] button.cluster-summary-btn[data-cluster-key="inlineStats"]'));
   assert.ok(q('[data-cluster-parent="turnBadges"] button.cluster-summary-btn[data-cluster-key="turnBadges"]'));
-  assert.equal(q('[data-cluster-parent="hudTopBar"]'), null, 'retired hudTopBar cluster must not render');
-  assert.equal(q('[data-group-id="telemetry"] [data-row-key="hudTopBar"]'), null, 'retired hudTopBar row must not render');
+  assert.ok(q('[data-cluster-parent="hudTopBar"] [data-row-key="hudTopBarControls"] .sub-chip-row'));
   assert.equal(q('[data-group-id="telemetry"] [data-row-key="hudPolish"]'), null, 'hudPolish moved to fineTune');
 
   // Thought auto mode cluster
@@ -531,31 +529,49 @@ test('inlineStats & compactEnhance collapsible summaries stay collapsed by defau
   assert.equal(compactSummary().getAttribute('aria-expanded'), 'false');
 });
 
-test('compactPill toggle inside compactEnhance cluster and placeholderStyle 2-state segmented control update state and restore focus', async () => {
+test('hudTopBar 1-line chips and placeholderStyle 2-state segmented control update state and restore focus', async () => {
   const { sectionsEl, docRef, apiCalls, flush } = createStudioSettingsHarness({
     composerRestyle: true,
     placeholderStyle: 'studio',
-    compactEnhance: true,
-    compactPill: true,
+    usageStatsEnabled: true,
+    hudTopBar: true,
+    hudTopBarMode: 'remaining',
+    hudTopBarQuota: true,
   });
 
-  // 1. compactPill small switch inside compactEnhance cluster updates state and restores focus
-  const pillCb = () => sectionsEl.querySelector('[data-cluster-parent="compactEnhance"] [data-row-key="compactPill"] input');
-  assert.equal(pillCb().checked, true);
-  pillCb().focus();
-  pillCb().checked = false;
-  pillCb().fire('change');
-  await flush();
-  assert.deepEqual(apiCalls.at(-1).payload, { key: 'compactPill', value: false });
-  assert.equal(pillCb().checked, false);
-  assert.equal(docRef.activeElement, pillCb());
+  // 1. hudTopBar cycle chips & toggle chip (including hudTopBarQuotaLabel)
+  const modeChip = () => sectionsEl.querySelector('button.sub-chip-btn[data-sub-key="hudTopBarMode"]');
+  const quotaChip = () => sectionsEl.querySelector('button.sub-chip-btn[data-sub-key="hudTopBarQuota"]');
+  const labelChip = () => sectionsEl.querySelector('button.sub-chip-btn[data-sub-key="hudTopBarQuotaLabel"]');
 
-  // Turning compactEnhance OFF collapses compactPill cleanly
-  const parentCb = sectionsEl.querySelector('[data-row-key="compactEnhance"] input');
-  parentCb.checked = false;
-  parentCb.fire('change');
+  assert.equal(modeChip().querySelector('.sub-chip-lbl').textContent, '剩余 %');
+  assert.equal(quotaChip().getAttribute('role'), 'switch');
+  assert.equal(quotaChip().getAttribute('aria-checked'), 'true');
+  assert.equal(quotaChip().classList.contains('is-on'), true);
+  assert.equal(labelChip().querySelector('.sub-chip-lbl').textContent, '周期');
+
+  modeChip().focus();
+  modeChip().fire('click');
   await flush();
-  assert.equal(sectionsEl.querySelector('[data-row-key="compactPill"]'), null, 'compactPill hides when compactEnhance is disabled');
+  assert.deepEqual(apiCalls.at(-1).payload, { key: 'hudTopBarMode', value: 'used' });
+  assert.equal(modeChip().querySelector('.sub-chip-lbl').textContent, '已用 %');
+  assert.equal(docRef.activeElement, modeChip());
+
+  labelChip().focus();
+  labelChip().fire('click');
+  await flush();
+  assert.deepEqual(apiCalls.at(-1).payload, { key: 'hudTopBarQuotaLabel', value: 'reset' });
+  assert.equal(labelChip().querySelector('.sub-chip-lbl').textContent, '倒计时');
+  assert.equal(docRef.activeElement, labelChip());
+
+  quotaChip().focus();
+  quotaChip().fire('click');
+  await flush();
+  assert.deepEqual(apiCalls.at(-1).payload, { key: 'hudTopBarQuota', value: false });
+  assert.equal(quotaChip().getAttribute('aria-checked'), 'false');
+  assert.equal(quotaChip().classList.contains('is-on'), false);
+  assert.equal(labelChip(), null, 'hudTopBarQuotaLabel chip hides when hudTopBarQuota is disabled');
+  assert.equal(docRef.activeElement, quotaChip());
 
   // 2. placeholderStyle 2-state segmented pill
   const hostSeg = () => sectionsEl.querySelector('button.sub-seg-btn[data-seg-key="placeholderStyle"][data-seg-val="host"]');
@@ -591,14 +607,19 @@ test('All 5 locales define subCluster copy and Studio CSS keeps performance guar
   for (const lang of ['zh-CN', 'zh-TW', 'yue', 'en', 'ja']) {
     const subT = TEXTS[lang]?.subCluster;
     assert.ok(subT?.configure && subT?.edit && subT?.collapse && subT?.presetPrefix, `${lang} defines subCluster action labels`);
-    assert.ok(subT?.nativeRingShort, `${lang} defines subCluster.nativeRingShort`);
+    assert.ok(subT?.nativeRingShort && subT?.topBarQuotaShort, `${lang} defines subCluster short toggle labels`);
     for (const rm of ['quota', 'quota-used', 'context', 'context-used', 'off']) {
       assert.ok(subT.ringModeShort?.[rm], `${lang} defines ringModeShort.${rm}`);
     }
     for (const qs of ['claude', 'apple']) {
       assert.ok(subT.quotaStyleShort?.[qs], `${lang} defines quotaStyleShort.${qs}`);
     }
-    assert.ok(TEXTS[lang]?.items?.compactPill?.[0] && TEXTS[lang]?.items?.compactPill?.[1], `${lang} defines items.compactPill`);
+    for (const tm of ['remaining', 'used']) {
+      assert.ok(subT.topBarModeShort?.[tm], `${lang} defines topBarModeShort.${tm}`);
+    }
+    for (const ql of ['window', 'reset']) {
+      assert.ok(subT.topBarQuotaLabelShort?.[ql], `${lang} defines topBarQuotaLabelShort.${ql}`);
+    }
     assert.ok(subT?.turnBadgeHeatShort, `${lang} defines subCluster.turnBadgeHeatShort`);
     assert.ok(subT?.turnBadgeHeatOff, `${lang} defines subCluster.turnBadgeHeatOff`);
     for (const hm of ['default', 'context']) {
@@ -758,7 +779,7 @@ test('Precise subtitle deduplication hides redundant .row-desc (preserving hover
     'pinRightPane', 'palette', 'homeLayout', 'sidebarCompact',
     'glassEffect', 'sidebarGlassOpacity', 'composerRestyle', 'placeholderStyle',
     'effortSliderStyle', 'effortAccent', 'language', 'translationDepth',
-    'hudBottomBar', 'hudRimProgress', 'thoughtAutoExpand',
+    'hudTopBar', 'hudBottomBar', 'hudRimProgress', 'thoughtAutoExpand',
   ]) {
     const r = row(key);
     assert.ok(r, `${key} row exists`);

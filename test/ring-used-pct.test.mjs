@@ -13,11 +13,11 @@ const cdp = require(path.join(ROOT, 'src', 'cdp.js'));
 const usageCore = require(path.join(ROOT, 'src', 'usage-core.js'));
 const i18nLocales = require(path.join(ROOT, 'src', 'i18n-locales.js'));
 
-test('config schema accepts 5 ringMode values (quota/quota-used/context/context-used/off) with quota default and retires hudTopBarMode', () => {
+test('config schema accepts 5 ringMode values (quota/quota-used/context/context-used/off) with quota default and validates hudTopBarMode', () => {
   assert.equal(cdp.DEFAULT_CONFIG.ringMode, 'quota');
-  assert.equal('hudTopBarMode' in cdp.DEFAULT_CONFIG, false);
+  assert.equal(cdp.DEFAULT_CONFIG.hudTopBarMode, 'remaining');
   assert.deepEqual(cdp.CONFIG_VALIDATORS.ringMode, ['quota', 'quota-used', 'context', 'context-used', 'off']);
-  assert.equal('hudTopBarMode' in cdp.CONFIG_VALIDATORS, false);
+  assert.deepEqual(cdp.CONFIG_VALIDATORS.hudTopBarMode, ['remaining', 'used']);
 
   for (const mode of ['quota', 'quota-used', 'context', 'context-used', 'off']) {
     assert.equal(cdp.validateConfigSetting('ringMode', mode), true);
@@ -25,6 +25,13 @@ test('config schema accepts 5 ringMode values (quota/quota-used/context/context-
   }
   assert.equal(cdp.validateConfigSetting('ringMode', 'bad-mode'), false);
   assert.equal(cdp.sanitizeConfig({ ringMode: 'bad-mode' }).ringMode, 'quota');
+
+  for (const mode of ['remaining', 'used']) {
+    assert.equal(cdp.validateConfigSetting('hudTopBarMode', mode), true);
+    assert.equal(cdp.sanitizeConfig({ hudTopBarMode: mode }).hudTopBarMode, mode);
+  }
+  assert.equal(cdp.validateConfigSetting('hudTopBarMode', 'invalid'), false);
+  assert.equal(cdp.sanitizeConfig({ hudTopBarMode: 'invalid' }).hudTopBarMode, 'remaining');
 });
 
 test('computeRingTelemetry supports context/quota remaining and used modes with headroom-based severity colors', () => {
@@ -457,16 +464,20 @@ test('ui-runtime renders ringMode (context/context-used/quota/quota-used), hudTo
 
     const ringBtn = footer.querySelector('.ag-cs-context-ring');
     const inlineBtn = footer.querySelector('.ag-cs-inline-stats');
+    const topBar = card.querySelector('.ag-cs-hud-top-bar');
     const rimFill = card.querySelector('.ag-cs-hud-rim-fill');
     assert.ok(ringBtn, 'Expected bottom-right ring');
     assert.ok(inlineBtn, 'Expected inline stats chip');
-    assert.equal(card.querySelector('.ag-cs-hud-top-bar'), null, 'Retired top context bar must not render');
+    assert.ok(topBar, 'Expected top context bar');
     assert.ok(rimFill, 'Expected rim progress fill');
 
     assert.equal(quotaCalls, 0, 'quota ringMode must read host quota cache passively without auto RPC');
     assert.equal(ringBtn.getAttribute('data-ring-mode'), 'quota');
     assert.equal(ringBtn.getAttribute('data-ring-display'), 'remaining');
     assert.equal(ringBtn.querySelector('span')?.textContent, '80%');
+    const remTxt = topBar.querySelector('.ag-cs-hud-rem')?.textContent?.trim();
+    assert.equal(remTxt, '剩余 93% (475.8K / 512.0K)');
+    assert.ok(topBar.textContent.includes('已用 36.2K'));
     assert.equal(rimFill.style.width, '7.1%');
 
     // 2. Switch to ringMode='quota-used' & hudTopBarMode='used' -> displays 20% used, opens 'quotas' tab on ring click
@@ -490,6 +501,8 @@ test('ui-runtime renders ringMode (context/context-used/quota/quota-used), hudTo
     assert.equal(ringBtn.querySelector('.ag-cs-ring-fill')?.getAttribute('stroke'), '#257de0');
     assert.equal(ringBtn.querySelector('.ag-cs-ring-fill')?.getAttribute('stroke-opacity'), '1');
     assert.ok(ringBtn.getAttribute('title').includes('配额已用 20.0% (剩余 80.0%)'), `Unexpected title: ${ringBtn.getAttribute('title')}`);
+    assert.equal(topBar.querySelector('.ag-cs-hud-rem')?.textContent?.trim(), '已用 7% (36.2K / 512.0K)');
+    assert.ok(topBar.textContent.includes('剩余 475.8K'));
     // Rim progress MUST remain 7.1% (used), NOT inverted to 92.9%!
     assert.equal(rimFill.style.width, '7.1%');
 
@@ -577,6 +590,7 @@ test('ui-runtime renders ringMode (context/context-used/quota/quota-used), hudTo
     assert.equal(ringBtn.getAttribute('data-ring-mode'), 'quota');
     assert.equal(ringBtn.getAttribute('data-ring-display'), 'remaining');
     assert.equal(ringBtn.querySelector('span')?.textContent, '80%');
+    assert.equal(topBar.querySelector('.ag-cs-hud-rem')?.textContent?.trim(), '剩余 93% (475.8K / 512.0K)');
 
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox);
   } finally {
@@ -584,7 +598,7 @@ test('ui-runtime renders ringMode (context/context-used/quota/quota-used), hudTo
   }
 });
 
-test('Studio settings UI exposes 5-option ringMode, host path hint for nativeContextRing, and compactPill across all 5 languages', () => {
+test('Studio settings UI exposes 5-option ringMode, host path hint for nativeContextRing, and hudTopBarMode sub-option across all 5 languages', () => {
   const html = readStudioHtml();
   const i18nStart = html.indexOf('const PALETTE_OPTS =');
   const groupEnd = html.indexOf('const ALL_SETTINGS_GROUP_IDS =');
@@ -619,19 +633,25 @@ test('Studio settings UI exposes 5-option ringMode, host path hint for nativeCon
       items.nativeContextRing[1].includes(expectedHostPaths[lang]),
       `${lang} nativeContextRing description must mention host setting path: ${expectedHostPaths[lang]}`,
     );
-    assert.equal(items.hudTopBar, undefined, `${lang} retired hudTopBar must be removed from Studio UI`);
-    assert.equal(items.hudTopBarMode, undefined, `${lang} retired hudTopBarMode must be removed from Studio UI`);
-    assert.ok(items.compactPill?.[0] && items.compactPill?.[1], `${lang} compactPill must define label and description`);
+    assert.deepEqual(
+      Array.from(items.hudTopBarMode[2], ([v]) => v),
+      ['remaining', 'used'],
+      `${lang} hudTopBarMode must offer remaining and used options`,
+    );
   }
 
   const telemetry = api.GROUP_DEFS.find((g) => g.id === 'telemetry');
   assert.ok(telemetry);
-  assert.equal(telemetry.keys.includes('hudTopBar'), false, 'retired hudTopBar must be removed from telemetry group');
-  assert.equal(telemetry.keys.includes('hudTopBarMode'), false, 'retired hudTopBarMode must be removed from telemetry group');
+  const topBarIdx = telemetry.keys.indexOf('hudTopBar');
+  assert.ok(topBarIdx >= 0);
+  assert.equal(telemetry.keys[topBarIdx + 1], 'hudTopBarMode', 'hudTopBarMode must sit immediately beneath hudTopBar');
+  assert.equal(api.HUD_CHILD_KEYS.has('hudTopBarMode'), true);
+  assert.equal(api.SUB_ROW_KEYS.has('hudTopBarMode'), false, 'hudTopBarMode must use flat full-width Claude style like ringMode (no indented left border)');
   assert.equal(html.includes('.row.is-sub-row'), false, 'indented .row.is-sub-row styling must be removed');
 
-  assert.equal(api.isRowDimmed('compactPill', { compactEnhance: true }), false);
-  assert.equal(api.isRowDimmed('compactPill', { compactEnhance: false }), true);
+  assert.equal(api.isRowDimmed('hudTopBarMode', { usageStatsEnabled: true, hudTopBar: true }), false);
+  assert.equal(api.isRowDimmed('hudTopBarMode', { usageStatsEnabled: true, hudTopBar: false }), true);
+  assert.equal(api.isRowDimmed('hudTopBarMode', { usageStatsEnabled: false, hudTopBar: true }), true);
   assert.equal(api.isRowDimmed('ringMode', { usageStatsEnabled: true, inlineStats: true }), false);
   assert.equal(api.isRowDimmed('ringMode', { usageStatsEnabled: true, inlineStats: false }), true);
   assert.equal(api.isRowDimmed('nativeContextRing', { usageStatsEnabled: true, inlineStats: true, ringMode: 'quota' }), false);

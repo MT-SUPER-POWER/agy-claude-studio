@@ -907,6 +907,7 @@ test('clicking official close ×, disabling quotaAutoRetry, and destroy()/REMOVE
   // CSS & REMOVE_EXPRESSION invariants
   const css = cdp.readCss();
   assert.ok(css.includes('[data-ag-cs-quota-slim-active="1"] .ag-cs-crab'), 'Slim banner must hide Clawd crab');
+  assert.ok(css.includes('[data-ag-cs-quota-slim-active="1"] .ag-cs-hud-top-bar'), 'Slim banner must hide top context HUD bar');
   assert.ok(css.includes('[data-ag-cs-quota-slim-active="1"] .ag-cs-hud-rim-progress'), 'Slim banner must hide rim progress line');
   assert.ok(css.includes('[data-ag-cs-quota-slim-active="1"] [data-ag-cs-rim="1"]'), 'Slim banner must hide rim border shadow');
   const quotaSection = css.slice(css.indexOf('/* ── Quota Exhausted Banner Auto-Retry Checkbox'));
