@@ -384,11 +384,116 @@
     }
   }
 
+  function clearCompactDockCloseTimer(btn) {
+    if (!btn) return;
+    if (btn._agCsDockCloseTimer !== null && btn._agCsDockCloseTimer !== undefined) {
+      runtime.clearTimeout?.(btn._agCsDockCloseTimer);
+      btn._agCsDockCloseTimer = null;
+    }
+  }
+
+  function detachCompactDockAnchor(btn) {
+    if (!btn) return;
+    clearCompactDockCloseTimer(btn);
+    const prevAnchor = btn._agCsDockAnchor;
+    const prevHandlers = btn._agCsDockAnchorHandlers;
+    if (prevAnchor && prevHandlers) {
+      try {
+        prevAnchor.removeEventListener?.('pointerenter', prevHandlers.onEnter);
+        prevAnchor.removeEventListener?.('pointerleave', prevHandlers.onLeave);
+        prevAnchor.removeEventListener?.('focus', prevHandlers.onEnter);
+        prevAnchor.removeEventListener?.('blur', prevHandlers.onLeave);
+      } catch {}
+    }
+    if (prevAnchor) removeAttrIfPresent(prevAnchor, 'data-ag-cs-ctx-dock');
+    btn._agCsDockAnchor = null;
+    btn._agCsDockAnchorHandlers = null;
+    btn._agCsDockHovered = false;
+    removeAttrIfPresent(btn, 'data-ag-cs-ctx-dock');
+  }
+
+  function syncCompactDockOpenState(btn) {
+    if (!btn || btn.isConnected === false) return;
+    const mode = btn.getAttribute?.('data-ag-cs-compact-dock') || 'standalone';
+    const anchor = btn._agCsDockAnchor;
+    if (mode === 'standalone' || !anchor || anchor.isConnected === false) {
+      if (anchor) removeAttrIfPresent(anchor, 'data-ag-cs-ctx-dock');
+      removeAttrIfPresent(btn, 'data-ag-cs-ctx-dock');
+      return;
+    }
+    const pinnedOpen = Boolean(
+      btn._agCsDockHovered ||
+      btn.hasAttribute?.('data-ctx-low') ||
+      btn.hasAttribute?.('data-ag-cs-compact-state')
+    );
+    if (pinnedOpen) {
+      setAttrIfChanged(anchor, 'data-ag-cs-ctx-dock', 'open');
+      setAttrIfChanged(btn, 'data-ag-cs-ctx-dock', 'open');
+    } else {
+      removeAttrIfPresent(anchor, 'data-ag-cs-ctx-dock');
+      removeAttrIfPresent(btn, 'data-ag-cs-ctx-dock');
+    }
+  }
+
+  function attachCompactDockAnchor(btn, anchor, mode) {
+    if (!btn) return;
+    setAttrIfChanged(btn, 'data-ag-cs-compact-dock', mode);
+    if (mode === 'standalone' || !anchor) {
+      detachCompactDockAnchor(btn);
+      return;
+    }
+    if (btn._agCsDockAnchor === anchor) {
+      syncCompactDockOpenState(btn);
+      return;
+    }
+    detachCompactDockAnchor(btn);
+    const onEnter = () => {
+      clearCompactDockCloseTimer(btn);
+      btn._agCsDockHovered = true;
+      syncCompactDockOpenState(btn);
+    };
+    const onLeave = () => {
+      clearCompactDockCloseTimer(btn);
+      btn._agCsDockCloseTimer = runtime.setTimeout(() => {
+        btn._agCsDockCloseTimer = null;
+        btn._agCsDockHovered = false;
+        syncCompactDockOpenState(btn);
+      }, 200);
+    };
+    anchor.addEventListener?.('pointerenter', onEnter);
+    anchor.addEventListener?.('pointerleave', onLeave);
+    anchor.addEventListener?.('focus', onEnter);
+    anchor.addEventListener?.('blur', onLeave);
+    btn._agCsDockAnchor = anchor;
+    btn._agCsDockAnchorHandlers = { onEnter, onLeave };
+    syncCompactDockOpenState(btn);
+  }
+
+  function resolveCompactDockTarget(footer) {
+    if (!footer || runtime.cfg.composerRestyle === false) {
+      return { anchor: null, mode: 'standalone' };
+    }
+    const nativeHidden = document.documentElement?.getAttribute?.('data-ag-cs-native-ctx-ring') === 'hide';
+    const nativeInd = !nativeHidden ? footer.querySelector?.('[data-testid="context-usage-indicator"]') : null;
+    if (nativeInd && nativeInd.isConnected !== false) {
+      return { anchor: nativeInd, mode: 'native' };
+    }
+    const studioRing = footer.querySelector?.('.ag-cs-context-ring');
+    if (studioRing && studioRing.isConnected !== false) {
+      return { anchor: studioRing, mode: 'studio' };
+    }
+    return { anchor: null, mode: 'standalone' };
+  }
+
   function removeCompactPill(card, footer) {
     if (card) {
       card.querySelectorAll('.ag-cs-compact-pill').forEach((btn) => {
         clearCompactPillPulseTimer(btn);
+        detachCompactDockAnchor(btn);
         btn.remove();
+      });
+      card.querySelectorAll('[data-ag-cs-ctx-dock]').forEach((el) => {
+        removeAttrIfPresent(el, 'data-ag-cs-ctx-dock');
       });
     }
     if (footer) removeAttrIfPresent(footer, 'data-ag-cs-has-compact-pill');
@@ -398,15 +503,20 @@
     clearCompactPillPulseTimer(btn);
     if (typeof runtime.motionReduced === 'function' && runtime.motionReduced()) {
       removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
+      syncCompactDockOpenState(btn);
       return;
     }
     const hadState = Boolean(btn.hasAttribute?.('data-ag-cs-compact-state'));
     removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
     if (hadState) void btn.offsetWidth;
     setAttrIfChanged(btn, 'data-ag-cs-compact-state', state);
+    syncCompactDockOpenState(btn);
     btn._agCsPulseTimer = runtime.setTimeout(() => {
       btn._agCsPulseTimer = null;
-      if (btn.isConnected !== false) removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
+      if (btn.isConnected !== false) {
+        removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
+        syncCompactDockOpenState(btn);
+      }
     }, durationMs);
   }
 
@@ -422,6 +532,27 @@
     ico.innerHTML = COMPACT_PILL_ICON_SVG;
     btn.appendChild(ico);
     btn._agCsPulseTimer = null;
+    btn._agCsDockCloseTimer = null;
+    btn._agCsDockAnchor = null;
+    btn._agCsDockAnchorHandlers = null;
+    btn._agCsDockHovered = false;
+    const onSelfEnter = () => {
+      clearCompactDockCloseTimer(btn);
+      btn._agCsDockHovered = true;
+      syncCompactDockOpenState(btn);
+    };
+    const onSelfLeave = () => {
+      clearCompactDockCloseTimer(btn);
+      btn._agCsDockCloseTimer = runtime.setTimeout(() => {
+        btn._agCsDockCloseTimer = null;
+        btn._agCsDockHovered = false;
+        syncCompactDockOpenState(btn);
+      }, 200);
+    };
+    btn.addEventListener('pointerenter', onSelfEnter);
+    btn.addEventListener('pointerleave', onSelfLeave);
+    btn.addEventListener('focus', onSelfEnter);
+    btn.addEventListener('blur', onSelfLeave);
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       if (runtime.destroyed || runtime.cfg.compactEnhance === false || runtime.cfg.compactPill === false) return;
@@ -459,6 +590,7 @@
       // Remove any stray pill outside footer before mounting inside footer
       card.querySelectorAll('.ag-cs-compact-pill').forEach((stale) => {
         clearCompactPillPulseTimer(stale);
+        detachCompactDockAnchor(stale);
         stale.remove();
       });
       btn = buildCompactPill(card);
@@ -487,6 +619,8 @@
       setAttrIfChanged(btn, 'title', tip);
       setAttrIfChanged(btn, 'aria-label', tip);
     }
+    const dockTarget = resolveCompactDockTarget(footer);
+    attachCompactDockAnchor(btn, dockTarget.anchor, dockTarget.mode);
     setAttrIfChanged(footer, 'data-ag-cs-has-compact-pill', '1');
   }
 

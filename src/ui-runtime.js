@@ -264,7 +264,7 @@
       data-ag-cs-glass-search data-ag-cs-has-compact-pill data-ag-cs-has-effort data-ag-cs-has-glyph data-ag-cs-has-hud-widgets
       data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-orch-compact data-ag-cs-orch-trigger-icon data-ag-cs-orch-menu-icon data-ag-cs-orch-menu-item data-ag-cs-orch-icon data-ag-cs-effort-docked data-ag-cs-effort-dock-hidden data-ag-cs-effort-tier data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
       data-ag-cs-home-ripple data-ag-cs-home-sheet data-ag-cs-host-theme data-ag-cs-hud-compact data-ag-cs-hud-polish data-ag-cs-turn-heat
-      data-ag-cs-compact-key data-ag-cs-compact-state
+      data-ag-cs-compact-key data-ag-cs-compact-state data-ag-cs-compact-dock data-ag-cs-ctx-dock
       data-ag-cs-i18n-ignore data-ag-cs-i18n-yield data-ag-cs-in-home data-ag-cs-inline-model-wrap data-ag-cs-lang
       data-ag-cs-logo-ink data-ag-cs-native-quiet data-ag-cs-native-ctx-pct data-ag-cs-native-ctx-level data-ag-cs-native-ctx-ring data-ag-cs-quota-ring-style data-ag-cs-palette data-ag-cs-periodic
       data-ag-cs-periodic-open data-ag-cs-pin-sidecar data-ag-cs-placeholder data-ag-cs-pt-key

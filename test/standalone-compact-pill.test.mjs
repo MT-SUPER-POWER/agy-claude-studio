@@ -678,7 +678,8 @@ test('5-locale tooltip copy, Studio UI settings, and CSS guardrails hold for sta
   assert.match(tokenHudCss, /\.ag-cs-hud-top-bar\b/, 'hudTopBar CSS preserved in token-hud.css');
   assert.doesNotMatch(tokenHudCss, /\.ag-cs-hud-compact-btn\b/, 'Decoupled .ag-cs-hud-compact-btn CSS removed from token-hud.css');
   const pillCss = composerCss.slice(composerCss.indexOf('.ag-cs-compact-pill {'));
-  assert.match(pillCss, /\.ag-cs-compact-pill\s*\{[^}]*order:\s*12;/s, 'Icon-only /compact button is positioned at bottom-right (order: 12)');
+  assert.match(pillCss, /\[data-ag-cs-compact-dock="native"\]/, 'Supports unified docked capsule with native context ring');
+  assert.match(pillCss, /\[data-ag-cs-ctx-dock="open"\]/, 'Slides out into a unified capsule on hover/focus/high-context');
   assert.doesNotMatch(pillCss, /:has\(/i, 'Standalone /compact pill CSS never uses :has()');
   assert.doesNotMatch(pillCss, /scrollbar-width/i, 'Standalone /compact pill CSS never sets scrollbar-width');
   // P1 cascade guard: transient pulsing/blocked states must follow all [data-ctx-low] warn/danger rules
@@ -704,4 +705,59 @@ test('5-locale tooltip copy, Studio UI settings, and CSS guardrails hold for sta
   assert.ok(cdp.REMOVE_EXPRESSION.includes('.ag-cs-compact-pill'), 'REMOVE_EXPRESSION sweeps .ag-cs-compact-pill');
   assert.ok(cdp.REMOVE_EXPRESSION.includes('.ag-cs-hud-top-bar'), 'REMOVE_EXPRESSION sweeps .ag-cs-hud-top-bar');
   assert.ok(cdp.REMOVE_EXPRESSION.includes('data-ag-cs-has-compact-pill'), 'REMOVE_EXPRESSION strips data-ag-cs-has-compact-pill');
+  assert.ok(cdp.REMOVE_EXPRESSION.includes('data-ag-cs-ctx-dock'), 'REMOVE_EXPRESSION strips data-ag-cs-ctx-dock');
+});
+
+test('compact pill docks onto native context ring, opens unified capsule on hover/high-context, and cleans up anchor attributes', async () => {
+  const env = createCompactPillEnv({ usedTokens: 40000, maxTokens: 200000 });
+  const nativeInd = env.makeEl('button', {
+    attrs: { 'data-testid': 'context-usage-indicator', type: 'button', 'aria-label': 'Context 20%' },
+  });
+  env.footer.appendChild(nativeInd);
+  try {
+    vm.runInNewContext(
+      cdp.buildInjectExpression({
+        ...cdp.DEFAULT_CONFIG,
+        language: 'zh-CN',
+        mascot: 'off',
+        composerRestyle: true,
+        usageStatsEnabled: true,
+        compactEnhance: true,
+        compactPill: true,
+      }),
+      env.sandbox
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    const pill = env.footer.querySelector('.ag-cs-compact-pill');
+    assert.ok(pill);
+    assert.equal(pill.getAttribute('data-ag-cs-compact-dock'), 'native', 'Docks onto visible native context ring');
+    assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), null, 'Resting capsule stays collapsed at normal context');
+    assert.equal(pill.getAttribute('data-ag-cs-ctx-dock'), null);
+
+    // Hovering native context ring opens unified capsule on both elements
+    nativeInd.dispatch('pointerenter');
+    assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), 'open');
+    assert.equal(pill.getAttribute('data-ag-cs-ctx-dock'), 'open');
+
+    // Moving cursor onto pill keeps capsule open across leave delay
+    nativeInd.dispatch('pointerleave');
+    pill.dispatch('pointerenter');
+    await new Promise((r) => setTimeout(r, 240));
+    assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), 'open', 'Capsule stays open while hovering compact wing');
+
+    // Leaving pill closes unified capsule after gentle 200ms debounce
+    pill.dispatch('pointerleave');
+    await new Promise((r) => setTimeout(r, 240));
+    assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), null);
+    assert.equal(pill.getAttribute('data-ag-cs-ctx-dock'), null);
+
+    // Clean teardown removes dock attributes even if open
+    nativeInd.dispatch('pointerenter');
+    assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), 'open');
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, env.sandbox);
+    assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), null, 'REMOVE_EXPRESSION clears anchor dock attribute');
+  } finally {
+    env.cleanup();
+  }
 });
