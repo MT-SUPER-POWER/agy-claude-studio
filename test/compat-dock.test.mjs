@@ -940,11 +940,12 @@ test('disabling composerRestyle keeps HUD stats active and places periodic/orche
     assert.equal(orchBtn.parentElement, flexRow, 'Orchestrator switch must mount in flex row, not inside block modelWrap');
     assert.deepEqual(flexRow.children, [modelWrap, orchBtn], 'Inline order must be [Model] [协作] on one row');
 
-    // Disabling composerRestyle must NOT disable HUD stats!
-    assert.ok(card.querySelector('.ag-cs-hud-top-bar'), 'Top HUD bar must stay mounted when composerRestyle is false');
+    // Disabling composerRestyle must NOT disable HUD stats or standalone /compact pill!
+    assert.equal(card.querySelector('.ag-cs-hud-top-bar'), null, 'Retired top HUD bar must not mount');
     assert.ok(card.querySelector('.ag-cs-hud-bottom-bar'), 'Bottom HUD bar must stay mounted when composerRestyle is false');
     assert.ok(footer.querySelector('.ag-cs-inline-stats'), 'Inline stats must stay mounted when composerRestyle is false');
     assert.ok(footer.querySelector('.ag-cs-context-ring'), 'Context ring must stay mounted when composerRestyle is false');
+    assert.ok(footer.querySelector('.ag-cs-compact-pill'), 'Standalone /compact pill must stay mounted when composerRestyle is false');
 
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox);
   } finally {

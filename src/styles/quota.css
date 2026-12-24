@@ -108,9 +108,8 @@ html[data-ag-cs-style] [data-testid="agent-input-box"] > [data-ag-cs-quota-slot=
   gap: 6px !important;
 }
 
-/* While bottom slim quota banner is shown, temporarily hide Clawd crab, top context bar, and rim progress line without touching user switches */
+/* While bottom slim quota banner is shown, temporarily hide Clawd crab and rim progress line without touching user switches */
 html[data-ag-cs-style] [data-testid="agent-input-box"][data-ag-cs-quota-slim-active="1"] .ag-cs-crab,
-html[data-ag-cs-style] [data-testid="agent-input-box"][data-ag-cs-quota-slim-active="1"] .ag-cs-hud-top-bar,
 html[data-ag-cs-style] [data-testid="agent-input-box"][data-ag-cs-quota-slim-active="1"] .ag-cs-hud-rim-progress {
   display: none !important;
 }

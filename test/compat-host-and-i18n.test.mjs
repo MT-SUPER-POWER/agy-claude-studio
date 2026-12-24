@@ -368,30 +368,30 @@ test('usageStatsEnabled defaults to false, controls all in-chat HUD without muta
     assert.equal(cdp.sanitizeConfig({ usageMonitorCompat: false }).usageStatsEnabled, true, 'Legacy usageMonitorCompat:false maps to usageStatsEnabled:true');
 
     vm.runInNewContext(
-      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, inlineStats: true, hudTopBar: true }),
+      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, inlineStats: true, hudBottomBar: true }),
       sandbox
     );
     assert.ok(footer.querySelector('.ag-cs-context-ring'), 'Ring should render when usageStatsEnabled is true');
     assert.ok(footer.querySelector('.ag-cs-inline-stats'), 'Inline stats should render when usageStatsEnabled is true');
-    assert.ok(card.querySelector('.ag-cs-hud-top-bar'), 'Top HUD bar should render when usageStatsEnabled is true');
+    assert.ok(card.querySelector('.ag-cs-hud-bottom-bar'), 'Bottom HUD bar should render when usageStatsEnabled is true');
+    assert.equal(card.querySelector('.ag-cs-hud-top-bar'), null, 'Retired top HUD bar must not render');
 
     vm.runInNewContext(
-      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: false, inlineStats: true, hudTopBar: true }),
+      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: false, inlineStats: true, hudBottomBar: true }),
       sandbox
     );
     assert.equal(footer.querySelector('.ag-cs-context-ring'), null, 'Ring must hide when usageStatsEnabled is false');
     assert.equal(footer.querySelector('.ag-cs-inline-stats'), null, 'Inline stats must hide when usageStatsEnabled is false');
-    assert.equal(card.querySelector('.ag-cs-hud-top-bar'), null, 'Top HUD bar must hide when usageStatsEnabled is false');
+    assert.equal(card.querySelector('.ag-cs-hud-bottom-bar'), null, 'Bottom HUD bar must hide when usageStatsEnabled is false');
     const st = sandbox.window.__agClaudeStudio.getState();
     assert.equal(st.cfg.inlineStats, true, 'Saved inlineStats preference must remain intact');
-    assert.equal(st.cfg.hudTopBar, true, 'Saved hudTopBar preference must remain intact');
+    assert.equal(st.cfg.hudBottomBar, true, 'Saved hudBottomBar preference must remain intact');
 
     vm.runInNewContext(
       cdp.buildInjectExpression({
         ...cdp.DEFAULT_CONFIG,
         usageStatsEnabled: true,
         inlineStats: false,
-        hudTopBar: true,
         hudBottomBar: true,
         hudRimProgress: true,
       }),
@@ -399,17 +399,17 @@ test('usageStatsEnabled defaults to false, controls all in-chat HUD without muta
     );
     assert.equal(footer.querySelector('.ag-cs-context-ring'), null, 'Ring must hide when inlineStats is false');
     assert.equal(footer.querySelector('.ag-cs-inline-stats'), null, 'Inline stats must hide when inlineStats is false');
-    assert.ok(card.querySelector('.ag-cs-hud-top-bar'), 'Top HUD bar must stay active when inlineStats is false');
+    assert.equal(card.querySelector('.ag-cs-hud-top-bar'), null, 'Retired top HUD bar must not render');
     assert.ok(card.querySelector('.ag-cs-hud-bottom-bar'), 'Bottom HUD bar must stay active when inlineStats is false');
     assert.ok(card.querySelector('.ag-cs-hud-rim-progress'), 'Rim progress must stay active when inlineStats is false');
     assert.equal(footer.querySelector('.ag-cs-hud-footer-chip'), null, 'Removed footer quota chip must not mount');
 
     vm.runInNewContext(
-      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, inlineStats: true, hudTopBar: true }),
+      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, inlineStats: true, hudBottomBar: true }),
       sandbox
     );
     assert.ok(footer.querySelector('.ag-cs-context-ring'), 'Ring should restore after turning inlineStats back on');
-    assert.ok(card.querySelector('.ag-cs-hud-top-bar'), 'Top HUD bar should restore after turning usageStatsEnabled on');
+    assert.ok(card.querySelector('.ag-cs-hud-bottom-bar'), 'Bottom HUD bar should restore after turning usageStatsEnabled on');
 
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox);
   } finally {

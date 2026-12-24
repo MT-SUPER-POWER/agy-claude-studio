@@ -494,13 +494,13 @@ test('ui-runtime clicks inner mention row (not outer option) when filling /compa
 
   try {
     vm.runInNewContext(
-      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, language: 'zh-CN', usageStatsEnabled: true, hudTopBar: true }),
+      cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, language: 'zh-CN', usageStatsEnabled: true, compactEnhance: true, compactPill: true }),
       sandbox
     );
 
-    const hudCompactBtn = card.querySelector('[data-hud-compact-btn]');
-    assert.ok(hudCompactBtn, 'Top HUD bar /compact button must be rendered');
-    hudCompactBtn.click();
+    const compactPill = card.querySelector('[data-compact-pill="1"]');
+    assert.ok(compactPill, 'Standalone /compact pill must be rendered in conversation footer');
+    compactPill.click();
 
     await new Promise((r) => setTimeout(r, 260));
 
@@ -758,9 +758,9 @@ test('compactPreset config validation, sanitization, and auto-fill after /compac
       sandbox
     );
 
-    const hudCompactBtn = card.querySelector('[data-hud-compact-btn]');
-    assert.ok(hudCompactBtn, 'Top HUD bar /compact button must be rendered');
-    hudCompactBtn.click();
+    const compactPill = card.querySelector('[data-compact-pill="1"]');
+    assert.ok(compactPill, 'Standalone /compact pill must be rendered in conversation footer');
+    compactPill.click();
 
     await new Promise((r) => setTimeout(r, 240));
 
@@ -776,7 +776,7 @@ test('compactPreset config validation, sanitization, and auto-fill after /compac
     ed.textContent = '';
     lexNodes = [];
     sandbox.window.__agClaudeStudio.refreshConfig({ compactPreset: 'handoff' });
-    hudCompactBtn.click();
+    compactPill.click();
     await new Promise((r) => setTimeout(r, 240));
     assert.equal(insertedTexts[0], '/compact');
     assert.ok(

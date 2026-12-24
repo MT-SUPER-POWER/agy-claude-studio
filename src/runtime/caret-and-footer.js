@@ -395,7 +395,7 @@
     for (let i = beforeShell.length - 1; i >= 0; i--) {
       const ch = beforeShell[i];
       if (ch === card) continue;
-      if (ch.classList && (ch.classList.contains('ag-cs-hud-top-bar') || ch.classList.contains('ag-cs-hud-bottom-bar'))) {
+      if (ch.classList && ch.classList.contains('ag-cs-hud-bottom-bar')) {
         continue;
       }
       const isQuotaSlot = slimStyleActive && ch.getAttribute?.('data-ag-cs-quota-slot') === '1';

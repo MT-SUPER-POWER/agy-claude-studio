@@ -404,8 +404,6 @@
       'Render per-turn token telemetry badges in conversation.',
       '各 AI 応答の下部にコンテキスト増分・出力・速度バッジを表示します。',
     ],
-    setHudTopBarTitle: ['输入框顶部 HUD 进度条', '輸入框頂部 HUD 進度條', '輸入框頂部 HUD 進度條', 'Composer Top HUD Bar', '入力欄上部 HUD バー'],
-    setHudTopBarDesc: ['在输入框顶部显示轻量上下文占用分段条。', '在輸入框頂部顯示輕量上下文佔用分段條。', '喺輸入框頂部顯示輕量上下文用量分段條。', 'Show context progress bar above composer.', '入力欄の上部にコンテキスト進捗バーを表示します。'],
     setHudBottomBarTitle: ['输入框底部 HUD 统计栏', '輸入框底部 HUD 統計列', '輸入框底部 HUD 統計欄', 'Composer Bottom HUD Bar', '入力欄下部 HUD バー'],
     setHudBottomBarDesc: ['在输入框外下方显示详细上下文与配额统计条。', '在輸入框外下方顯示詳細上下文與配額統計列。', '喺輸入框下面顯示詳細上下文同配額統計欄。', 'Show detailed HUD telemetry bar below composer.', '入力欄の下部に詳細な統計バーを表示します。'],
     setHudRimTitle: ['输入框流光边框进度', '輸入框流光邊框進度', '輸入框流光邊框進度', 'Composer Rim Progress', '入力欄リム進捗ライン'],
@@ -597,6 +595,32 @@
     for (const key in UI_TABLE) {
       out[key] = pick(lang, UI_TABLE[key]);
     }
+    out.compactPillTitle = (usedPct, level) => {
+      const pct = Number.isFinite(Number(usedPct)) ? Math.max(0, Math.min(100, Math.round(Number(usedPct)))) : null;
+      if (level === 'danger' && pct !== null) {
+        return lang === 'zh-CN'
+          ? `上下文已用 ${pct}% — 建议立即压缩（点击填入 /compact）`
+          : lang === 'zh-TW'
+          ? `上下文已用 ${pct}% — 建議立即壓縮（點擊填入 /compact）`
+          : lang === 'yue'
+          ? `上下文已用 ${pct}% — 建議即刻壓縮（撳入去填入 /compact）`
+          : lang === 'ja'
+          ? `コンテキスト使用率 ${pct}% — 早めの圧縮を推奨（クリックで /compact を入力）`
+          : `Context ${pct}% used — compact recommended now (click to fill /compact)`;
+      }
+      if (level === 'warn' && pct !== null) {
+        return lang === 'zh-CN'
+          ? `上下文已用 ${pct}% — 建议适时压缩（点击填入 /compact）`
+          : lang === 'zh-TW'
+          ? `上下文已用 ${pct}% — 建議適時壓縮（點擊填入 /compact）`
+          : lang === 'yue'
+          ? `上下文已用 ${pct}% — 建議適時壓縮（撳入去填入 /compact）`
+          : lang === 'ja'
+          ? `コンテキスト使用率 ${pct}% — 圧縮の目安（クリックで /compact を入力）`
+          : `Context ${pct}% used — good time to compact (click to fill /compact)`;
+      }
+      return out.compactBtnTitle;
+    };
     out.forkedFromTitle = (title) =>
       lang === 'zh-CN' || lang === 'zh-TW' || lang === 'yue'
         ? `分支自：${title}`

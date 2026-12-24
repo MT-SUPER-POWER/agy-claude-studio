@@ -382,18 +382,16 @@ test('remote (cloud) conversation populates Token HUD, top bar, turn badges, and
 
     const statsBtn = footer.querySelector('.ag-cs-inline-stats');
     const ringBtn = footer.querySelector('.ag-cs-context-ring');
-    const topBar = card.querySelector('.ag-cs-hud-top-bar');
+    const compactPill = footer.querySelector('.ag-cs-compact-pill');
     const botBar = card.querySelector('.ag-cs-hud-bottom-bar');
-    assert.ok(statsBtn && ringBtn && topBar && botBar);
+    assert.ok(statsBtn && ringBtn && compactPill && botBar);
+    assert.equal(card.querySelector('.ag-cs-hud-top-bar'), null, 'Retired top HUD bar must not mount');
 
     // Inline stats reflects real remote calls, steps, speed, total tokens & cache hit
     assert.match(statsBtn.textContent, /^2 轮 5 步 · 200 tok\/s · 101\.4k tok · 80% 缓存$/);
-    // Ring stays in quota mode (72%) while Top HUD bar consistently shows context % & 1.05M window!
+    // Ring stays in quota mode (72%) while tooltip & popover reflect context 95% remaining & 1.05M window!
     assert.equal(ringBtn.querySelector('span')?.textContent, '72%');
-    assert.ok(topBar.innerHTML.includes('剩余 95%'), `Expected top bar context remaining 95%, got ${topBar.innerHTML}`);
-    assert.ok(topBar.innerHTML.includes('/ 1.05M'), `Expected top bar 1.05M window, got ${topBar.innerHTML}`);
-    assert.ok(topBar.innerHTML.includes('已用 54.3K'), `Expected top bar used 54.3K, got ${topBar.innerHTML}`);
-    assert.ok(topBar.innerHTML.includes('缓存 80%'), `Expected top bar cache 80%, got ${topBar.innerHTML}`);
+    assert.ok(ringBtn.getAttribute('title')?.includes('1.05M'), `Expected ring title 1.05M window, got ${ringBtn.getAttribute('title')}`);
 
     // Per-turn badges mount on BOTH turns even with prefixed v1/default/jetski_remote_agents_3p/ Fiber cascadeId!
     const bar1 = r1Wrap.querySelector('.ag-cs-turn-bar');
@@ -922,12 +920,14 @@ test('hudBottomBar reads passive host quota cache in context mode without auto R
     const botBar = card.querySelector('.ag-cs-hud-bottom-bar');
     assert.ok(botBar && botBar.innerHTML.includes('65%'), `Expected bottom HUD bar to render 65% quota, got ${botBar?.innerHTML}`);
 
-    // 2. Low context (12% remaining <= 20%) flags context ring, top bar & /compact button
+    // 2. Low context (12% remaining <= 20%) flags context ring & standalone /compact pill (retired top bar stays absent)
     const ringBtn = footer.querySelector('.ag-cs-context-ring');
-    const topBar = card.querySelector('.ag-cs-hud-top-bar');
+    const compactPill = footer.querySelector('.ag-cs-compact-pill');
     assert.ok(ringBtn);
+    assert.ok(compactPill);
+    assert.equal(card.querySelector('.ag-cs-hud-top-bar'), null);
     assert.equal(ringBtn?.getAttribute('data-ctx-low'), 'warn');
-    assert.equal(topBar?.getAttribute('data-ctx-low'), 'warn');
+    assert.equal(compactPill?.getAttribute('data-ctx-low'), 'warn');
 
     // 3. Clicking context ring opens breakdown popover with low-ctx banner & working Copy button
     ringBtn.dispatch('click');
@@ -945,9 +945,7 @@ test('hudBottomBar reads passive host quota cache in context mode without auto R
     assert.doesNotMatch(copiedText, /参考 API|费用/);
 
     // 4. Scoped /compact fills activeEd ONLY and leaves otherEd untouched
-    const compactBtn = topBar.querySelector('[data-hud-compact-btn="1"]');
-    assert.ok(compactBtn);
-    compactBtn.dispatch('click');
+    compactPill.dispatch('click');
     assert.equal(activeEd.textContent, '/compact');
     assert.equal(otherEd.textContent, 'untouched other composer');
 

@@ -5,10 +5,9 @@
   const {
     usageCore, mascotCore, crabAssets, geminiMascotAssets, cornerDotsCore, isUsageStatsEnabled, setTimeout, clearTimeout,
     requestAnimationFrame, cancelAnimationFrame, getLang,
-    uiText, fmtBucketReset, fmtBucketResetCompact, sameCascadeId, motionReduced, activeTrajCache,
+    uiText, sameCascadeId, motionReduced, activeTrajCache,
     getKnownMaxContextForCard, createEmptyConvoData, resolveCardConvoData, closeContextPopover,
-    formatCompactK, escapeHtml, getRingTelemetryForCard, fillCompactCommand, ringDasharray,
-    singleRingSvg, dualRingSvg, quotaTag, quotaBucketLabelHtml, compactQuotaHtml, openContextPopover,
+    formatCompactK, escapeHtml, getRingTelemetryForCard, compactQuotaHtml, openContextPopover,
     getDomConvoSignal, scheduleSync, normalizeCascadeId,
   } = runtime;
 
@@ -1925,13 +1924,16 @@
   }
 
   function hasAnySurroundHudEnabled() {
-    return runtime.cfg.hudTopBar === true || runtime.cfg.hudBottomBar === true || runtime.cfg.hudRimProgress === true;
+    return runtime.cfg.hudBottomBar === true || runtime.cfg.hudRimProgress === true;
   }
 
   function hideQuotaTip(owner) {
     if (owner && owner !== runtime.quotaTipOwner) return;
     runtime.quotaTip?.remove();
     runtime.quotaTip = runtime.quotaTipOwner = null;
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+      document.querySelectorAll('.ag-cs-quota-floating-tip').forEach((n) => n.remove());
+    }
   }
 
   function closeDetachedHudOverlays() {
@@ -1939,178 +1941,15 @@
     if (runtime.quotaTipOwner && !runtime.quotaTipOwner.isConnected) hideQuotaTip();
   }
 
-  function showQuotaTip(btn) {
-    const text = btn.getAttribute('data-quota-tip');
-    if (!text || !btn.isConnected || runtime.destroyed) return;
-    if (!runtime.quotaTip) {
-      runtime.quotaTip = document.createElement('div');
-      runtime.quotaTip.className = 'ag-cs-quota-floating-tip';
-      runtime.quotaTip.setAttribute('data-ag-no-i18n', '');
-      runtime.quotaTip.setAttribute('aria-hidden', 'true'); // The button already names both windows.
-      document.body.appendChild(runtime.quotaTip);
-    }
-    runtime.quotaTipOwner = btn;
-    runtime.quotaTip.textContent = text;
-    const anchor = btn.getBoundingClientRect();
-    const box = runtime.quotaTip.getBoundingClientRect();
-    const above = anchor.top - box.height - 5 >= 8;
-    runtime.quotaTip.style.bottom = above ? window.innerHeight - anchor.top + 5 + 'px' : 'auto';
-    runtime.quotaTip.style.top = above ? 'auto' : Math.max(8, Math.min(window.innerHeight - 8 - box.height, anchor.bottom + 5)) + 'px';
-    runtime.quotaTip.style.setProperty('--ag-cs-tip-mid', (anchor.left + anchor.width / 2 - 8) + 'px');
-  }
-
-  function createTopHud(card) {
-    const bar = document.createElement('div');
-    bar.className = 'ag-cs-hud-top-bar';
-    bar.setAttribute('data-ag-no-i18n', '');
-    function add(parent, tag, cls) {
-      const el = document.createElement(tag);
-      if (cls) el.className = cls;
-      return parent.appendChild(el);
-    }
-    const track = add(bar, 'div', 'ag-cs-hud-top-track');
-    const segments = ['#3b82f6', '#a855f7', '#10b981', '#f59e0b', '#64748b', '#ec4899'].map(color => {
-      const segment = add(track, 'span');
-      segment.style.background = color;
-      return segment;
-    });
-    const row = add(bar, 'div', 'ag-cs-hud-top-row');
-    const primary = add(row, 'span', 'ag-cs-hud-rem');
-    const secondary = add(row, 'span'), cache = add(row, 'span'), speed = add(row, 'span');
-    const compact = add(row, 'button', 'ag-cs-hud-compact-btn');
-    compact.setAttribute('type', 'button');
-    compact.setAttribute('data-hud-compact-btn', '1');
-    compact.textContent = '/compact';
-    compact.addEventListener('click', ev => { ev.stopPropagation(); fillCompactCommand(card); });
-    bar.addEventListener('click', ev => {
-      if (ev.target?.closest?.('[data-hud-quota-btn], [data-hud-compact-btn]')) return;
-      ev.stopPropagation();
-      openContextPopover(bar, resolveCardConvoData(card), 'breakdown');
-    });
-    bar._agCsHud = { row, segments, primary, secondary, cache, speed, compact, quota: null };
-    if (typeof card.insertBefore === 'function') card.insertBefore(bar, card.firstChild);
-    else card.appendChild(bar);
-    return bar;
-  }
-
-  function isQuotaPillIntact(btn, buckets, quotaLabelMode) {
-    const arcs = btn.querySelectorAll('circle[data-quota-level]');
-    const labels = btn.querySelectorAll('span[data-quota-level]');
-    if (arcs.length !== buckets.length || labels.length !== buckets.length) return false;
-    for (let i = 0; i < buckets.length; i++) {
-      const b = buckets[i];
-      const label = labels[i];
-      if (quotaLabelMode === 'reset' && b.resetCompact) {
-        if (!label.querySelector('.ag-cs-quota-reset') || label.firstChild?.nodeType !== 3) return false;
-      }
-    }
-    return true;
-  }
-
-  function resolveQuotaTipFreshnessLine(ui, lang) {
-    const updatedAt = Number(runtime.quotaCacheUpdatedAt || 0);
-    if (!(updatedAt > 0) || typeof usageCore?.fmtQuotaAge !== 'function') return '';
-    const src = runtime.quotaCacheSource;
-    const nowMs = Date.now();
-    const showLine = src === 'snapshot' || src === 'manual' || (nowMs - updatedAt >= 120000);
-    if (!showLine) return '';
-    const age = usageCore.fmtQuotaAge(updatedAt, nowMs, lang);
-    if (!age) return '';
-    const label =
-      src === 'manual'
-        ? ui.quotaSourceManual || 'Refreshed'
-        : src === 'snapshot'
-        ? ui.quotaSourceSnapshot || 'Cached'
-        : ui.quotaSourceHost || 'Local cache';
-    return `${label} · ${age}`;
-  }
-
-  function syncTopQuota(hud, card, buckets, windows, ui, quotaLabelMode, key, freshLine = '') {
-    let btn = hud.quota;
-    if (!buckets.length) {
-      if (btn) {
-        hideQuotaTip(btn);
-        if (runtime.openPopoverAnchor === btn) closeContextPopover();
-        btn.remove();
-        hud.quota = null;
-        hud.row.removeAttribute('data-hud-quota');
-      }
-      return;
-    }
-    if (!btn) {
-      btn = hud.quota = document.createElement('button');
-      btn.className = 'ag-cs-hud-quota-pill';
-      btn.setAttribute('type', 'button');
-      btn.setAttribute('data-hud-quota-btn', '1');
-      btn.addEventListener('mouseenter', () => showQuotaTip(btn));
-      btn.addEventListener('focus', () => showQuotaTip(btn));
-      btn.addEventListener('mouseleave', () => hideQuotaTip(btn));
-      btn.addEventListener('blur', () => hideQuotaTip(btn));
-      btn.addEventListener('keydown', ev => { if (ev.key === 'Escape') hideQuotaTip(btn); });
-      btn.addEventListener('click', ev => {
-        ev.stopPropagation();
-        hideQuotaTip(btn);
-        if (!btn.isConnected || runtime.destroyed) return;
-        openContextPopover(btn, resolveCardConvoData(card), 'quotas');
-      });
-      hud.row.insertBefore(btn, hud.compact);
-      hud.row.setAttribute('data-hud-quota', '1');
-    }
-    const ringStyle = runtime.cfg?.quotaRingStyle === 'apple' ? 'apple' : 'claude';
-    const fullKey = `${key}|${ringStyle}|${quotaLabelMode}|${freshLine}`;
-    const intact = isQuotaPillIntact(btn, buckets, quotaLabelMode);
-    if (btn._agCsQuotaKey === fullKey && intact) return;
-    const tipLines = buckets.map(b => ui.quotaTipRow(b));
-    if (freshLine) tipLines.push(freshLine);
-    const tip = tipLines.join('\n');
-    btn.setAttribute('data-quota-tip', tip);
-    btn.setAttribute('aria-label', ui.tabQuotas + ': ' + tip);
-    if (runtime.quotaTipOwner === btn && runtime.quotaTip.textContent !== tip) runtime.quotaTip.textContent = tip;
-    const ringSig = `${buckets.length}|${ringStyle}`;
-    const arcs = btn.querySelectorAll('circle[data-quota-level]');
-    const labels = btn.querySelectorAll('span[data-quota-level]');
-    if (btn._agCsRingCount !== ringSig || arcs.length !== buckets.length || labels.length !== buckets.length) {
-      btn._agCsRingCount = ringSig;
-      btn.innerHTML = (windows?.isDual ? dualRingSvg(windows) : singleRingSvg(buckets[0].remainingPct, buckets[0].color, buckets[0]))
-        + `<span>${compactQuotaHtml(buckets, ui, quotaLabelMode)}</span>`;
-      btn._agCsQuotaKey = fullKey;
-      return;
-    }
-    arcs.forEach((arc, i) => {
-      const b = buckets[buckets.length - 1 - i]; // SVG paints weekly first; labels start with 5h.
-      arc.setAttribute('stroke', b.color);
-      arc.setAttribute('stroke-opacity', b.remainingPct > 0 ? '1' : '0');
-      arc.setAttribute('stroke-dasharray', ringDasharray(arc.getAttribute('r'), b.remainingPct));
-      arc.setAttribute('data-quota-level', b.level);
-      arc.setAttribute('data-ring-window', b.window);
-    });
-    labels.forEach((label, i) => {
-      const b = buckets[i];
-      runtime.setAttrIfChanged(label, 'data-quota-level', b.level);
-      const em = label.querySelector('.ag-cs-quota-reset');
-      const pct = Math.round(b.remainingPct) + '%';
-      if (quotaLabelMode === 'reset' && b.resetCompact) {
-        if (!em || label.firstChild?.nodeType !== 3) {
-          label.innerHTML = quotaBucketLabelHtml(b, ui, quotaLabelMode);
-        } else {
-          if (label.firstChild.data !== pct + ' ') label.firstChild.data = pct + ' ';
-          if (em.textContent !== b.resetCompact) em.textContent = b.resetCompact;
-        }
-      } else {
-        const text = quotaTag(b, ui) + ' ' + pct;
-        if (em || label.textContent !== text) label.textContent = text;
-      }
-    });
-    btn._agCsQuotaKey = fullKey;
-  }
-
   function syncSurroundHud(card, footer, data, precomputedTelemetry = null) {
     const inputBox = card?.closest?.('[data-testid="agent-input-box"]');
     const composerShell = card?.closest?.('#antigravity\\.agentSidePanelInputBox') || card?.parentElement;
     if (!inputBox || !card) return;
+    // Sweep any legacy retired top HUD bar left over from a previous version.
+    card.querySelectorAll('.ag-cs-hud-top-bar').forEach((n) => n.remove());
     if (!isUsageStatsEnabled() || !hasAnySurroundHudEnabled()) {
       card
-        .querySelectorAll('.ag-cs-hud-top-bar, .ag-cs-hud-bottom-bar, .ag-cs-hud-rim-progress, .ag-cs-hud-footer-chip')
+        .querySelectorAll('.ag-cs-hud-bottom-bar, .ag-cs-hud-rim-progress, .ag-cs-hud-footer-chip')
         .forEach((n) => n.remove());
       if (footer) {
         const legacyChip = footer.querySelector('.ag-cs-hud-footer-chip');
@@ -2125,72 +1964,9 @@
     const d = data || createEmptyConvoData('', getKnownMaxContextForCard(card, data));
     const lang = getLang();
     const ui = uiText(lang);
-    const { ring, draftEst, activeQuota } = precomputedTelemetry || getRingTelemetryForCard(card, d);
-    const totalW = ring.maxTokens || 256000;
-    const pctOf = (v) => Math.max(0, Math.min(100, ((Number(v) || 0) / totalW) * 100)).toFixed(2);
-    const chatMsgs =
-      d.chatMsgTokens != null ? d.chatMsgTokens : Math.max(0, Number(d.msgTokens || 0) - Number(d.toolResultsTokens || 0));
-    const topSpeed = Number(d.displaySpeed || d.lastSpeed || 0);
+    const { ring, activeQuota } = precomputedTelemetry || getRingTelemetryForCard(card, d);
 
-    // 1. Top HUD Bar (.ag-cs-hud-top-bar)
-    let topBar = card.querySelector('.ag-cs-hud-top-bar');
-    if (runtime.cfg.hudTopBar === true) {
-      if (!topBar) topBar = createTopHud(card);
-      const topBarMode = runtime.cfg.hudTopBarMode === 'used' ? 'used' : 'remaining';
-      const ctxRemPctRound = Math.round(ring.contextRemainingPct);
-      const ctxUsedPctRound = Math.round(ring.contextUsedPct);
-      const isLowCtx = Boolean((d.calls > 0 || ring.usedTokens > 0) && ring.contextRemainingPct <= 20);
-      const lowCtxAttr = isLowCtx ? (ring.contextRemainingPct <= 10 ? 'danger' : 'warn') : '';
-      if (lowCtxAttr) runtime.setAttrIfChanged(topBar, 'data-ctx-low', lowCtxAttr);
-      else runtime.removeAttrIfPresent(topBar, 'data-ctx-low');
-      const ctxColor = ctxRemPctRound <= 10 ? '#dc3c3d' : ctxRemPctRound <= 30 ? 'var(--ag-cs-warn-fg, #9a5b13)' : '#257de0';
-      const windows = ring.dualQuota;
-      const buckets = [];
-      const remaining = activeQuota?.effectiveRemainingPct;
-      if (runtime.cfg.hudTopBarQuota !== false && typeof remaining === 'number') {
-        if (windows?.inner) buckets.push(windows.inner);
-        if (windows?.outer) buckets.push(windows.outer);
-        if (!buckets.length) {
-          const level = remaining <= 10 ? 'danger' : remaining <= 30 ? 'warn' : 'ok';
-          const source = { resetSeconds: activeQuota.effectiveResetSeconds };
-          buckets.push({ window: 'unknown', remainingPct: remaining, level,
-            color: level === 'danger' ? '#dc3c3d' : level === 'warn' ? '#fbb315' : '#257de0',
-            resetIn: fmtBucketReset(source, lang), resetCompact: fmtBucketResetCompact(source) });
-        }
-      }
-      const quotaLabelMode = runtime.cfg?.hudTopBarQuotaLabel === 'reset' ? 'reset' : 'window';
-      const freshLine = buckets.length ? resolveQuotaTipFreshnessLine(ui, lang) : '';
-      const quotaKey = buckets.map(b => `${b.window}:${b.remainingPct}:${b.resetIn}:${b.resetCompact}:${b.deltaPct ?? ''}`).join('|');
-      const ringStyle = runtime.cfg.quotaRingStyle === 'apple' ? 'apple' : 'claude';
-      const topKey = `${topBarMode}|${ctxRemPctRound}|${ctxUsedPctRound}|${lowCtxAttr}|${ring.remainingTokens}|${totalW}|${ring.usedTokens}|${d.sysTokens || 0}|${d.toolsTokens || 0}|${chatMsgs}|${d.toolResultsTokens || 0}|${d.overheadTokens || 0}|${draftEst.tokens}|${Math.round(d.cacheHitPct || 0)}|${topSpeed}|${lang}|${runtime.cfg.hudTopBarQuota}|${remaining}|${quotaKey}|${ringStyle}|${quotaLabelMode}|${freshLine}`;
-      if (topBar.getAttribute('data-ag-cs-top-key') !== topKey) {
-        topBar.setAttribute('data-ag-cs-top-key', topKey);
-        const hud = topBar._agCsHud;
-        const draftSuffix = draftEst.tokens > 0 ? ` +${formatCompactK(draftEst.tokens)}` : '';
-        const used = topBarMode === 'used';
-        const remLabel = ui.remShort || 'Rem', usedLabel = ui.usedWord || 'Used';
-        hud.primary.textContent = used
-          ? `${usedLabel} ${ctxUsedPctRound}% (${formatCompactK(ring.usedTokens)}${draftSuffix} / ${formatCompactK(totalW)})`
-          : `${remLabel} ${ctxRemPctRound}% (${formatCompactK(ring.remainingTokens)} / ${formatCompactK(totalW)})`;
-        hud.primary.style.color = ctxColor;
-        hud.secondary.textContent = used ? `${remLabel} ${formatCompactK(ring.remainingTokens)}` : `${usedLabel} ${formatCompactK(ring.usedTokens)}${draftSuffix}`;
-        hud.cache.textContent = `${ui.cacheShort || 'Cache'} ${Math.round(d.cacheHitPct || 0)}%`;
-        hud.speed.hidden = !(topSpeed > 0);
-        hud.speed.textContent = topSpeed > 0 ? `⚡ ${topSpeed} tok/s` : '';
-        [d.sysTokens, d.toolsTokens, chatMsgs, d.toolResultsTokens, d.overheadTokens, draftEst.tokens].forEach((value, i) => {
-          hud.segments[i].style.width = pctOf(value) + '%';
-        });
-        if (lowCtxAttr) runtime.setAttrIfChanged(hud.compact, 'data-ctx-low', lowCtxAttr);
-        else runtime.removeAttrIfPresent(hud.compact, 'data-ctx-low');
-        syncTopQuota(hud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey, freshLine);
-      } else if (buckets.length > 0 && topBar._agCsHud?.quota && !isQuotaPillIntact(topBar._agCsHud.quota, buckets, quotaLabelMode)) {
-        syncTopQuota(topBar._agCsHud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey, freshLine);
-      }
-    } else if (topBar) {
-      topBar.remove();
-    }
-
-    // 2. Bottom HUD Bar (.ag-cs-hud-bottom-bar)
+    // 1. Bottom HUD Bar (.ag-cs-hud-bottom-bar)
     let botBar = card.querySelector('.ag-cs-hud-bottom-bar');
     if (runtime.cfg.hudBottomBar === true) {
       if (!botBar) {
@@ -2203,10 +1979,11 @@
         });
         card.appendChild(botBar);
       }
+      const singleBucket = ring.dualQuota?.inner || ring.dualQuota?.outer;
       const qPct = ring.dualQuota?.isDual
         ? compactQuotaHtml([ring.dualQuota.inner, ring.dualQuota.outer], ui)
-        : ring.dualQuota?.inner
-        ? compactQuotaHtml([ring.dualQuota.inner], ui)
+        : singleBucket
+        ? compactQuotaHtml([singleBucket], ui)
         : activeQuota && typeof activeQuota.effectiveRemainingPct === 'number'
         ? `${Math.round(activeQuota.effectiveRemainingPct)}%`
         : '';

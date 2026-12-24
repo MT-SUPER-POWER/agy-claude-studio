@@ -35,9 +35,6 @@ const ALL_OFF_CONFIG = {
   ringMode: 'off',
   nativeContextRing: 'auto',
   turnBadges: false,
-  hudTopBar: false,
-  hudTopBarQuota: false,
-  hudTopBarQuotaLabel: 'reset', // A non-default label must not wake the HUD.
   hudBottomBar: false,
   hudRimProgress: false,
   hudPolish: false,
@@ -52,6 +49,7 @@ const ALL_OFF_CONFIG = {
   sidebarCompact: false,
   placeholderStyle: 'host',
   compactEnhance: false,
+  compactPill: true, // Intentionally true to verify runtime guard when compactEnhance=false
   compactPreset: 'clean', // Intentionally non-empty to verify runtime guard when compactEnhance=false
   periodicSelector: false,
   orchestratorSwitch: false,
@@ -583,6 +581,7 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     'pluginCardContextMenu',
     'fileTreeContextMenu',
     'compactEnhance',
+    'compactPill',
     'compactPreset',
     'smartRenameMenu',
   ]);
@@ -624,8 +623,8 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     assert.equal(api.isRowDimmed(key, { [parent]: on }), false);
   }
   for (const subKey of [
-    'sidebarGlassOpacity', 'effortDockPill', 'orchestratorCompactIcon', 'compactPreset',
-    'ringMode', 'nativeContextRing', 'hudTopBarMode', 'hudTopBarQuota', 'thoughtAutoExpand',
+    'sidebarGlassOpacity', 'effortDockPill', 'orchestratorCompactIcon', 'compactPill', 'compactPreset',
+    'ringMode', 'nativeContextRing', 'thoughtAutoExpand',
   ]) {
     assert.equal(api.ATTACHED_SUB_KEYS.has(subKey), true, `${subKey} must be styled as attached sub-item`);
   }
@@ -655,11 +654,10 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
   assert.equal(api.isRowCollapsedByParent('hudPolish', { usageStatsEnabled: false }), false, 'cross-tab hudPolish stays visible and dimmed in fineTune');
   assert.equal(api.isRowDimmed('hudPolish', { usageStatsEnabled: false }), true);
   assert.equal(api.isRowDimmed('hudPolish', { usageStatsEnabled: true }), false);
+  assert.equal(api.isRowCollapsedByParent('compactPill', { compactEnhance: false }), true);
+  assert.equal(api.isRowCollapsedByParent('compactPill', { compactEnhance: true }), false);
   assert.equal(api.isRowCollapsedByParent('compactPreset', { compactEnhance: false }), true);
   assert.equal(api.isRowCollapsedByParent('compactPreset', { compactEnhance: true }), false);
-  assert.equal(api.isRowCollapsedByParent('hudTopBarMode', { usageStatsEnabled: true, hudTopBar: false }), true);
-  assert.equal(api.isRowCollapsedByParent('hudTopBarQuota', { usageStatsEnabled: true, hudTopBar: false }), true);
-  assert.equal(api.isRowCollapsedByParent('hudTopBarMode', { usageStatsEnabled: true, hudTopBar: true }), false);
   assert.equal(api.isRowCollapsedByParent('inlineStats', { usageStatsEnabled: false }), true);
   assert.equal(api.isRowCollapsedByParent('ringMode', { usageStatsEnabled: true, inlineStats: false }), true);
   assert.equal(api.isRowCollapsedByParent('thoughtAutoExpand', { thoughtTranslate: true, thoughtAutoTranslate: false }), true);
@@ -870,7 +868,7 @@ test('style.css has zero unguarded host visual rules active when all switches ar
     if (/\[data-ag-cs-(?:tree-row="1"|project-active="1"|empty-placeholder="hidden")\]/.test(sel)) return true;
     // Only the open conversation menu can be marked while AI Rename has focus.
     if (/\[role="menu"\]\[data-ag-cs-smart-rename-current\]/.test(sel)) return true;
-    if (/data-ag-cs-(dock-open|dock-solo|dock-inset|dock-dragging|dock-hidden|docked-slot|dock-aux-max|periodic-open|glass-search|caret-host|caret-typing|caret-visible|convo-crab|crab-anchor|crab-tucked|crab-lifted|home-crab-tips|home-sheet|in-home|inline-model-wrap|has-effort|has-hud-widgets|has-periodic|has-pin|has-glyph|takeover|thought-scroll|queued|quota-retry|quota-banner|quota-slot|quota-slim-active|quota-head|quota-head-has-close|quota-unwrap|quota-title|quota-no-icon|quota-body|quota-summary|quota-actions|quota-plans-hidden|quota-close|quota-trim-turn|quota-typea-hidden|gemini-loader-host|working-dots-host|hud-compact|cjk|placeholder|rim|smooth-caret)/.test(sel)) return true;
+    if (/data-ag-cs-(dock-open|dock-solo|dock-inset|dock-dragging|dock-hidden|docked-slot|dock-aux-max|periodic-open|glass-search|caret-host|caret-typing|caret-visible|convo-crab|crab-anchor|crab-tucked|crab-lifted|home-crab-tips|home-sheet|in-home|inline-model-wrap|has-compact-pill|has-effort|has-hud-widgets|has-periodic|has-pin|has-glyph|takeover|thought-scroll|queued|quota-retry|quota-banner|quota-slot|quota-slim-active|quota-head|quota-head-has-close|quota-unwrap|quota-title|quota-no-icon|quota-body|quota-summary|quota-actions|quota-plans-hidden|quota-close|quota-trim-turn|quota-typea-hidden|gemini-loader-host|working-dots-host|hud-compact|cjk|placeholder|rim|smooth-caret)/.test(sel)) return true;
     if (/\.ag-cs-|#ag-cs-/.test(sel)) return true;
     // Pure variable definitions on html[data-ag-cs-style] / palette="host" (no visual property mutations on host elements)
     if (/^html\[data-ag-cs-style\](?:\[data-ag-cs-palette="host"\])?(?:\[data-ag-cs-host-theme="(?:light|dark)"\])?(?:\[data-ag-cs-quota-ring-style="(?:claude|apple)"\])?(?:\s*>\s*body\.(?:theme-light|light-theme|light))?$/.test(sel)) return true;
@@ -1087,8 +1085,8 @@ test('dormancy classification accounts for every default and config validator', 
   const disabled = vm.runInNewContext(`(${RUNTIME.slice(a, b)})`);
   const passive = ['configSchemaVersion', 'pollIntervalMs', 'autoRelaunchWithCdp', 'exitOnHostClose',
     'paletteFollowSystem', 'sidebarGlassOpacity', 'homeRipple', 'placeholderStyle', 'effortDockPill', 'effortAccent',
-    'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'turnBadgeHeatBar', 'turnBadgeHeatMode', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish',
-    'orchestratorCompactIcon', 'compactPreset', 'compactCustomText',
+    'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'turnBadgeHeatBar', 'turnBadgeHeatMode', 'hudBottomBar', 'hudRimProgress', 'hudPolish',
+    'orchestratorCompactIcon', 'compactPill', 'compactPreset', 'compactCustomText',
     'pluginPageTranslate', 'translationDepth', 'i18nIgnoreSelectors', 'pinnedToolbarPlugins', 'receivePrerelease',
     'thoughtAutoTranslate', 'thoughtAutoExpand'];
   assert.equal(cdp.sanitizeConfig({ sidebarExtensionsSection: true }).sidebarExtensionsSection, true, 'unlocked Labs Chat toggle preserves true');

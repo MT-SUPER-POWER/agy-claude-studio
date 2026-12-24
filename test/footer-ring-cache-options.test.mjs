@@ -426,45 +426,42 @@ test('computeRingTelemetry keeps shared dualQuota and effective pct intact acros
   vm.runInContext(cdp.buildInjectExpression(baseCfg), ctx);
   await new Promise((r) => setTimeout(r, 15));
 
-  const topQuotaText = () => env.card.querySelector('.ag-cs-hud-top-bar .ag-cs-hud-quota-pill')?.textContent || '';
   const botText = () => env.card.querySelector('.ag-cs-hud-bottom-bar')?.textContent || '';
   const footerRing = () => env.footer.querySelector('.ag-cs-context-ring');
 
-  // Row 1: auto + single -> footer 40% (hover keeps both 5h & 7d), top HUD 5h 40% · 7d 82%
+  // Row 1: auto + single -> footer 40% (hover keeps both 5h & 7d), bottom HUD 5h 40% · 7d 82%, retired top HUD absent
+  assert.equal(env.card.querySelector('.ag-cs-hud-top-bar'), null);
   assert.equal(footerRing().querySelector('span').textContent, '40%');
   assert.equal(footerRing().hasAttribute('data-ring-dual'), false);
   assert.match(footerRing().getAttribute('title'), /5 hours.*40%/);
   assert.match(footerRing().getAttribute('title'), /Weekly.*82%/);
-  assert.match(topQuotaText(), /5h 40%.*7d 82%/);
   assert.match(botText(), /5h 40%.*7d 82%/);
 
-  // Row 2: weekly + single -> footer 82% · Weekly only, top HUD & bottom HUD STILL 5h 40% · 7d 82%
+  // Row 2: weekly + single -> footer 82% · Weekly only, bottom HUD STILL 5h 40% · 7d 82%
   env.sandbox.window.__agClaudeStudio.refreshConfig({ ...baseCfg, quotaCycleMode: 'weekly', quotaRingStyle: 'single' });
   assert.equal(footerRing().querySelector('span').textContent, '82%');
   assert.equal(footerRing().hasAttribute('data-ring-dual'), false);
   assert.match(footerRing().getAttribute('title'), /Quota Rem 82\.0% · Weekly only/);
-  assert.match(topQuotaText(), /5h 40%.*7d 82%/);
   assert.match(botText(), /5h 40%.*7d 82%/);
 
-  // Row 3: weekly + inlineStats: false -> footer removed, top HUD STILL 5h 40% · 7d 82%
+  // Row 3: weekly + inlineStats: false -> footer removed, bottom HUD STILL 5h 40% · 7d 82%
   env.sandbox.window.__agClaudeStudio.refreshConfig({ ...baseCfg, quotaCycleMode: 'weekly', inlineStats: false });
   assert.equal(footerRing(), null);
   assert.equal(env.footer.querySelector('.ag-cs-inline-stats'), null);
-  assert.match(topQuotaText(), /5h 40%.*7d 82%/);
   assert.match(botText(), /5h 40%.*7d 82%/);
 
-  // Row 4: weekly + context -> context ring, hover Quota Rem 40.0% (NOT 82%), top HUD STILL 5h 40% · 7d 82%
+  // Row 4: weekly + context -> context ring, hover Quota Rem 40.0% (NOT 82%), bottom HUD STILL 5h 40% · 7d 82%
   env.sandbox.window.__agClaudeStudio.refreshConfig({ ...baseCfg, quotaCycleMode: 'weekly', ringMode: 'context', inlineStats: true });
   assert.equal(footerRing().getAttribute('data-ring-mode'), 'context');
   assert.match(footerRing().getAttribute('title'), /Quota Rem 40\.0%/);
   assert.doesNotMatch(footerRing().getAttribute('title'), /82\.0%|Weekly only/);
-  assert.match(topQuotaText(), /5h 40%.*7d 82%/);
+  assert.match(botText(), /5h 40%.*7d 82%/);
 
-  // Row 5: auto + context -> context ring, hover Quota Rem 40.0%, top HUD 5h 40% · 7d 82%
+  // Row 5: auto + context -> context ring, hover Quota Rem 40.0%, bottom HUD 5h 40% · 7d 82%
   env.sandbox.window.__agClaudeStudio.refreshConfig({ ...baseCfg, quotaCycleMode: 'auto', ringMode: 'context', inlineStats: true });
   assert.equal(footerRing().getAttribute('data-ring-mode'), 'context');
   assert.match(footerRing().getAttribute('title'), /Quota Rem 40\.0%/);
-  assert.match(topQuotaText(), /5h 40%.*7d 82%/);
+  assert.match(botText(), /5h 40%.*7d 82%/);
 
   env.sandbox.window.__agClaudeStudio.destroy();
   env.cleanup();

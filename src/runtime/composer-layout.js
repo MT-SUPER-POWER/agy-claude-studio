@@ -362,15 +362,147 @@
     }
   }
 
+  const COMPACT_PILL_ICON_SVG =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path class="ag-cs-cp-top" d="M5 2.75 8 5.75 11 2.75"/>' +
+    '<path class="ag-cs-cp-mid" d="M3.25 8h9.5"/>' +
+    '<path class="ag-cs-cp-bot" d="M5 13.25 8 10.25 11 13.25"/>' +
+    '</svg>';
+
+  function isCompactPillEnabledForCard(card, footer) {
+    if (runtime.cfg.compactEnhance === false || runtime.cfg.compactPill === false) return false;
+    if (!card || !footer || !footer.classList?.contains?.('agy-composer-footer')) return false;
+    if (isHomeComposer(card) || isCollapsedComposerPill(card, card.parentElement)) return false;
+    return true;
+  }
+
+  function clearCompactPillPulseTimer(btn) {
+    if (!btn) return;
+    if (btn._agCsPulseTimer !== null && btn._agCsPulseTimer !== undefined) {
+      runtime.clearTimeout?.(btn._agCsPulseTimer);
+      btn._agCsPulseTimer = null;
+    }
+  }
+
+  function removeCompactPill(card, footer) {
+    if (card) {
+      card.querySelectorAll('.ag-cs-compact-pill').forEach((btn) => {
+        clearCompactPillPulseTimer(btn);
+        btn.remove();
+      });
+    }
+    if (footer) removeAttrIfPresent(footer, 'data-ag-cs-has-compact-pill');
+  }
+
+  function triggerCompactPillFeedback(btn, state, durationMs) {
+    clearCompactPillPulseTimer(btn);
+    if (typeof runtime.motionReduced === 'function' && runtime.motionReduced()) {
+      removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
+      return;
+    }
+    removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
+    setAttrIfChanged(btn, 'data-ag-cs-compact-state', state);
+    btn._agCsPulseTimer = runtime.setTimeout(() => {
+      btn._agCsPulseTimer = null;
+      if (btn.isConnected !== false) removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
+    }, durationMs);
+  }
+
+  function buildCompactPill(card) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ag-cs-compact-pill';
+    btn.setAttribute('data-ag-no-i18n', '');
+    btn.setAttribute('data-compact-pill', '1');
+    const ico = document.createElement('span');
+    ico.className = 'ag-cs-compact-pill-ico';
+    ico.setAttribute('aria-hidden', 'true');
+    ico.innerHTML = COMPACT_PILL_ICON_SVG;
+    const lbl = document.createElement('span');
+    lbl.className = 'ag-cs-compact-pill-lbl';
+    lbl.textContent = '/compact';
+    btn.appendChild(ico);
+    btn.appendChild(lbl);
+    btn._agCsPulseTimer = null;
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (runtime.destroyed || runtime.cfg.compactEnhance === false || runtime.cfg.compactPill === false) return;
+      let settled = false;
+      const started = runtime.fillCompactCommand(card, {
+        onResult: (res) => {
+          settled = true;
+          if (runtime.destroyed || btn.isConnected === false) return;
+          if (res?.ok) {
+            if (btn.getAttribute('data-ag-cs-compact-state') !== 'pulsing') {
+              triggerCompactPillFeedback(btn, 'pulsing', 520);
+            }
+          } else if (res?.reason === 'draft') {
+            triggerCompactPillFeedback(btn, 'blocked', 360);
+          }
+        },
+      });
+      if (!settled) {
+        if (started) triggerCompactPillFeedback(btn, 'pulsing', 520);
+        else triggerCompactPillFeedback(btn, 'blocked', 360);
+      }
+    });
+    return btn;
+  }
+
+  function syncCompactPill(card, footer, data, precomputedTelemetry = null) {
+    if (!isCompactPillEnabledForCard(card, footer)) {
+      removeCompactPill(card, footer);
+      return;
+    }
+    const lang = getLang();
+    const ui = uiText(lang);
+    let btn = footer.querySelector('.ag-cs-compact-pill');
+    if (!btn) {
+      // Remove any stray pill outside footer before mounting inside footer
+      card.querySelectorAll('.ag-cs-compact-pill').forEach((stale) => {
+        clearCompactPillPulseTimer(stale);
+        stale.remove();
+      });
+      btn = buildCompactPill(card);
+      footer.appendChild(btn);
+    }
+    let lowLevel = '';
+    let usedPct = null;
+    if (isUsageStatsEnabled() && precomputedTelemetry?.ring) {
+      const ring = precomputedTelemetry.ring;
+      const hasUsage = Boolean((data?.calls > 0) || ring.usedTokens > 0);
+      if (hasUsage && Number.isFinite(ring.contextRemainingPct)) {
+        usedPct = Math.round(ring.contextUsedPct);
+        if (ring.contextRemainingPct <= 10) lowLevel = 'danger';
+        else if (ring.contextRemainingPct <= 25) lowLevel = 'warn';
+      }
+    }
+    const tip =
+      typeof ui.compactPillTitle === 'function'
+        ? ui.compactPillTitle(usedPct, lowLevel)
+        : ui.compactBtnTitle || 'Fill /compact into composer';
+    const compactKey = `${lowLevel}|${usedPct ?? ''}|${lang}|${tip}`;
+    if (btn.getAttribute('data-ag-cs-compact-key') !== compactKey) {
+      btn.setAttribute('data-ag-cs-compact-key', compactKey);
+      if (lowLevel) setAttrIfChanged(btn, 'data-ctx-low', lowLevel);
+      else removeAttrIfPresent(btn, 'data-ctx-low');
+      setAttrIfChanged(btn, 'title', tip);
+      setAttrIfChanged(btn, 'aria-label', tip);
+    }
+    setAttrIfChanged(footer, 'data-ag-cs-has-compact-pill', '1');
+  }
+
   function commitComposerHud(card, footer, data, { isPrimary = false, turnBadgeData = undefined } = {}) {
     const d = data || createEmptyConvoData('', getKnownMaxContextForCard(card, data));
     const needInlineStats = runtime.cfg.inlineStats !== false;
     const needSurroundHud = hasAnySurroundHudEnabled();
+    const needCompactPill = isCompactPillEnabledForCard(card, footer);
     const sharedTelemetry =
-      isUsageStatsEnabled() && (needInlineStats || needSurroundHud)
+      isUsageStatsEnabled() && (needInlineStats || needSurroundHud || needCompactPill)
         ? getRingTelemetryForCard(card, d)
         : null;
     updateFooterWidgets(card, footer, d, sharedTelemetry);
+    syncCompactPill(card, footer, d, sharedTelemetry);
     syncSurroundHud(card, footer, d, sharedTelemetry);
     if (isPrimary && turnBadgeData !== undefined) {
       syncTurnBadges(turnBadgeData);
@@ -866,6 +998,7 @@
         if (footer?.hasAttribute?.('data-ag-cs-has-hud-widgets')) {
           footer.removeAttribute('data-ag-cs-has-hud-widgets');
         }
+        syncCompactPill(card, isHomeCard ? null : footer, null, null);
         const composerShell = card.closest?.('#antigravity\\.agentSidePanelInputBox') || card.parentElement;
         if (composerShell) removeAttrIfPresent(composerShell, 'data-ag-cs-rim');
         if (hudSuppressed) {
