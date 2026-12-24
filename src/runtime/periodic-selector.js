@@ -1857,18 +1857,142 @@
       }
       execSec.appendChild(gridEl);
 
-      const hint = createEl(
-        'div',
-        'ag-cs-ps-orch-settings-hint',
-        ui.psOrchExecutorsSettingsHint || 'Managed as read-only by the host. Adjust executor settings in Antigravity Settings.'
-      );
+      const hint = createEl('div', 'ag-cs-ps-orch-settings-hint');
       hint.setAttribute('data-ps-orch-settings-hint', '1');
+      hint.appendChild(
+        createEl(
+          'span',
+          'ag-cs-ps-orch-settings-hint-text',
+          ui.psOrchExecutorsSettingsHint || 'Managed as read-only by the host. Adjust in Antigravity Settings.'
+        )
+      );
+      const settingsBtn = createEl(
+        'button',
+        'ag-cs-ps-orch-settings-link',
+        ui.psOrchOpenExecutorSettings || 'Open Settings ↗'
+      );
+      settingsBtn.type = 'button';
+      settingsBtn.setAttribute('data-ps-open-setting', NATIVE_EXECUTOR_SETTING_ID);
+      settingsBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        const anchor = openPsModelBtn || openPsTrigger;
+        closePeriodicSelector();
+        openHostNativeSetting(NATIVE_EXECUTOR_SETTING_ID, NATIVE_EXECUTOR_SETTING_SCREEN, anchor);
+      });
+      hint.appendChild(settingsBtn);
       execSec.appendChild(hint);
 
       panel.appendChild(execSec);
     }
 
     contentEl.appendChild(panel);
+  }
+
+  const NATIVE_EXECUTOR_SETTING_ID = 'models-executor-model';
+  const NATIVE_EXECUTOR_SETTING_SCREEN = 'Models';
+  const SAFE_SETTING_URL_PROTOCOLS = new Set(['http:', 'https:', 'file:', 'vscode-file:']);
+
+  function extractStepOpenSetting(candidate) {
+    if (!candidate || (typeof candidate !== 'object' && typeof candidate !== 'function')) return null;
+    try {
+      const sh = candidate.stepHandler;
+      if (sh && (typeof sh === 'object' || typeof sh === 'function') && typeof sh.openSetting === 'function') {
+        return { handler: sh, openSetting: sh.openSetting };
+      }
+    } catch {}
+    return null;
+  }
+
+  function findHostStepOpenSetting(anchorEl) {
+    const direct = extractStepOpenSetting(window);
+    if (direct) return direct;
+
+    const checkFiber = (fiber) => {
+      if (!fiber || typeof fiber !== 'object') return null;
+      const p = fiber.memoizedProps;
+      let found = extractStepOpenSetting(p) || extractStepOpenSetting(p?.value);
+      if (found) return found;
+      let dep = fiber.dependencies?.firstContext;
+      let depGuard = 0;
+      while (dep && depGuard < 24) {
+        found = extractStepOpenSetting(dep.memoizedValue) || extractStepOpenSetting(dep.context?._currentValue);
+        if (found) return found;
+        dep = dep.next;
+        depGuard += 1;
+      }
+      return null;
+    };
+
+    if (anchorEl && typeof anchorEl === 'object') {
+      const fk = Object.keys(anchorEl).find((k) => k.startsWith('__reactFiber$'));
+      let cur = fk ? anchorEl[fk] : null;
+      let hops = 0;
+      while (cur && hops < 80) {
+        const found = checkFiber(cur);
+        if (found) return found;
+        cur = cur.return;
+        hops += 1;
+      }
+    }
+
+    const root = document.getElementById?.('root') || document.body;
+    if (!root || typeof root !== 'object') return null;
+    const rfk = Object.keys(root).find((k) => k.startsWith('__reactContainer$') || k.startsWith('__reactFiber$'));
+    if (!rfk || !root[rfk]) return null;
+    const seen = new Set();
+    const queue = [root[rfk]];
+    let head = 0;
+    while (head < queue.length && seen.size < 4000) {
+      const f = queue[head++];
+      if (!f || seen.has(f)) continue;
+      seen.add(f);
+      const found = checkFiber(f);
+      if (found) return found;
+      if (f.child) queue.push(f.child);
+      if (f.sibling) queue.push(f.sibling);
+    }
+    return null;
+  }
+
+  function openHostNativeSetting(settingId, fallbackScreen, anchorEl) {
+    const id = String(settingId || '').trim();
+    if (id !== NATIVE_EXECUTOR_SETTING_ID) return false;
+    if (typeof runtime.openNativeSetting === 'function') {
+      try {
+        const delegated = runtime.openNativeSetting(id);
+        if (delegated) return true;
+      } catch {}
+    }
+    const target = findHostStepOpenSetting(anchorEl);
+    if (target) {
+      try {
+        const ret = target.openSetting.call(target.handler, { settingId: id });
+        if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+        return true;
+      } catch {}
+    }
+    try {
+      const href = String(window.location?.href || '').trim();
+      if (!href) return false;
+      const parsed = new URL(href);
+      if (!SAFE_SETTING_URL_PROTOCOLS.has(String(parsed.protocol || '').toLowerCase())) return false;
+      parsed.searchParams.set('settingsOpen', 'true');
+      parsed.searchParams.set('settingsScreen', String(fallbackScreen || NATIVE_EXECUTOR_SETTING_SCREEN));
+      parsed.searchParams.set('settingsSection', id);
+      if (typeof window.history?.pushState === 'function') {
+        window.history.pushState(null, '', parsed.toString());
+        if (typeof window.dispatchEvent === 'function' && typeof PopStateEvent === 'function') {
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }
+        return true;
+      }
+      if (typeof window.location?.assign === 'function') {
+        window.location.assign(parsed.toString());
+        return true;
+      }
+    } catch {}
+    return false;
   }
 
   function renderPeriodicContentArea(contentEl, grouped, fiberProps, curEffortId, ui) {

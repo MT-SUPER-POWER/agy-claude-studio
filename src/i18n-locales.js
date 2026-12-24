@@ -495,11 +495,18 @@
     psOrchExecutorsTitle: ['执行模型池', '執行模型池', '執行模型池', 'Executor pool', '実行モデルプール'],
     psOrchReadonlyBadge: ['只读', '唯讀', '唯讀', 'Read-only', '読み取り専用'],
     psOrchExecutorsSettingsHint: [
-      '执行模型池由宿主只读管理，如需调整请前往 Antigravity 原生设置。',
-      '執行模型池由宿主唯讀管理，如需調整請前往 Antigravity 原生設定。',
-      '執行模型池由宿主唯讀管理，想調整嘅話請去 Antigravity 原生設定。',
-      'Managed as read-only by the host. Adjust executor settings in Antigravity Settings.',
-      '実行モデルプールはホスト側で読み取り専用管理されています。変更は Antigravity の設定から行えます。',
+      '执行模型池由宿主只读管理，可一键直达原生设置调整。',
+      '執行模型池由宿主唯讀管理，可一鍵直達原生設定調整。',
+      '執行模型池由宿主唯讀管理，可以一鍵直達原生設定調整。',
+      'Managed as read-only by the host. Adjust in Antigravity Settings.',
+      '実行モデルプールはホスト側で読み取り専用管理されています。設定から変更できます。',
+    ],
+    psOrchOpenExecutorSettings: [
+      '前往原生设置 ↗',
+      '前往原生設定 ↗',
+      '去原生設定 ↗',
+      'Open Settings ↗',
+      '設定を開く ↗',
     ],
 
     // ── Chat File Link Context Menu ──────────────────────────────────────────

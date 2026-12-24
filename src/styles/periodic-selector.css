@@ -1146,8 +1146,43 @@
   align-items: center;
 }
 .ag-cs-ps-orch-settings-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   font-size: 11.5px;
   line-height: 1.45;
   color: var(--ps-text-var);
   padding: 2px 2px 0;
+}
+.ag-cs-ps-orch-settings-hint-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.ag-cs-ps-orch-settings-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--ps-accent) 34%, var(--ps-outline-var));
+  background: color-mix(in srgb, var(--ps-accent) 7%, transparent);
+  color: var(--ps-accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.ag-cs-ps-orch-settings-link:hover {
+  background: color-mix(in srgb, var(--ps-accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--ps-accent) 55%, var(--ps-outline-var));
+}
+.ag-cs-ps-orch-settings-link:focus-visible {
+  outline: 2px solid var(--ps-accent);
+  outline-offset: 2px;
 }

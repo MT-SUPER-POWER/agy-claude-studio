@@ -2298,11 +2298,15 @@ test('periodic selector Orchestrator tab switches planners via orchestratorPick,
     const execSec = orchPanel.querySelector('[data-ps-orch-section="executors"]');
     assert.ok(execSec, 'Executors section present');
     assert.equal(execSec.getAttribute('data-ps-readonly'), '1', 'Executors section marked read-only');
-    assert.equal(execSec.querySelectorAll('button').length, 0, 'Executors section must not forge clickable buttons');
+    const execGrid = execSec.querySelector('.ag-cs-ps-orch-exec-grid');
+    assert.ok(execGrid, 'Executors grid present');
+    assert.equal(execGrid.querySelectorAll('button').length, 0, 'Executors cards must not forge clickable buttons');
     assert.equal(execSec.querySelectorAll('[role="switch"]').length, 0, 'Executors section must not forge switches');
     assert.equal(execSec.querySelectorAll('[data-ps-exec-family]').length, 4, 'All 4 executor families rendered');
     assert.ok(execSec.textContent.includes('(15)'), 'Executor pool header shows total 15 executor variants');
     assert.ok(execSec.querySelector('[data-ps-orch-settings-hint="1"]'), 'Native settings hint rendered');
+    const openExecSettingBtn = execSec.querySelector('[data-ps-open-setting="models-executor-model"]');
+    assert.ok(openExecSettingBtn, 'Executor pool settings deep-link button rendered');
 
     // Select Claude Opus 5.5 (High) while in standard mode -> selects planner 1402 AND switches into Orchestrator mode
     const opusHighBtn = orchPanel.querySelector('[data-ps-planner-value="1402"]');
@@ -2713,6 +2717,57 @@ test('unified Orchestrator preserves Carbon planner when pick.model lags at 0, r
     );
     assert.equal(s2.fiberProps.orchestratorPick.model, 1427);
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, s2.sandbox);
+
+    // 3. Clicking executor settings button invokes host stepHandler.openSetting({ settingId: 'models-executor-model' })
+    const s3 = createSession(neonHigh, false);
+    s3.fiberProps.orchestratorExecutors = [
+      { label: 'Gemini Helium (High)', value: 1521, disabled: false, modelId: 'gemini-4-helium-high' },
+    ];
+    const openedSettings = [];
+    s3.modelBtn.__reactFiber$test.return = {
+      memoizedProps: {
+        stepHandler: {
+          openSetting(arg) {
+            openedSettings.push(arg);
+          },
+        },
+      },
+      return: null,
+    };
+    s3.sandbox.window.__agClaudeStudio.openPeriodicSelector(null, s3.modelBtn);
+    const drawer3 = s3.body.querySelector('.ag-cs-ps-drawer');
+    drawer3.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    const settingBtn3 = drawer3.querySelector('[data-ps-open-setting="models-executor-model"]');
+    assert.ok(settingBtn3, 'Executor native settings button rendered');
+    settingBtn3.dispatch('click');
+    assert.equal(openedSettings.length, 1, 'Calls host stepHandler.openSetting once');
+    assert.equal(openedSettings[0]?.settingId, 'models-executor-model', 'Calls host stepHandler.openSetting with models-executor-model');
+    assert.equal(s3.sandbox.window.__agClaudeStudio.getState().hasPeriodicSelector, false, 'Closes periodic drawer on settings jump');
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, s3.sandbox);
+
+    // 4. Without stepHandler.openSetting, falls back safely to URL query navigation
+    const s4 = createSession(neonHigh, false);
+    s4.fiberProps.orchestratorExecutors = [
+      { label: 'Gemini Helium (High)', value: 1521, disabled: false, modelId: 'gemini-4-helium-high' },
+    ];
+    const pushedUrls = [];
+    s4.sandbox.location = { href: 'http://127.0.0.1:2654/c/test-convo', pathname: '/c/test-convo' };
+    s4.sandbox.history = {
+      pushState(_state, _title, url) {
+        pushedUrls.push(String(url));
+      },
+    };
+    s4.sandbox.URL = URL;
+    s4.sandbox.window.__agClaudeStudio.openPeriodicSelector(null, s4.modelBtn);
+    const drawer4 = s4.body.querySelector('.ag-cs-ps-drawer');
+    drawer4.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    drawer4.querySelector('[data-ps-open-setting="models-executor-model"]').dispatch('click');
+    assert.equal(pushedUrls.length, 1, 'Falls back to URL query navigation');
+    const fallbackUrl = new URL(pushedUrls[0]);
+    assert.equal(fallbackUrl.searchParams.get('settingsOpen'), 'true');
+    assert.equal(fallbackUrl.searchParams.get('settingsScreen'), 'Models');
+    assert.equal(fallbackUrl.searchParams.get('settingsSection'), 'models-executor-model');
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, s4.sandbox);
   } finally {
     for (const id of timers) clearTimeout(id);
   }
