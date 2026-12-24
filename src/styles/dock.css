@@ -54,6 +54,11 @@ html[data-ag-cs-style] .agy-sheet [data-testid="aux-pane-split"][data-split-root
   padding-right: max(8px, calc(var(--ag-cs-dock-solo-pr, 80px) - var(--ag-cs-dock-w, 310px))) !important;
 }
 
+/* Hide redundant native Claude Studio tab (and empty-state lone "+" button) in the middle aux strip while persistent Dock is active */
+[data-testid="aux-pane-split"][data-ag-cs-dock-open="1"] [data-side-panel-strip] [data-ag-cs-dock-hidden-tab="1"] {
+  display: none !important;
+}
+
 [data-testid="aux-pane-split"][data-ag-cs-dock-open="1"] .ag-cs-pinned-dock.is-collapsed {
   padding-top: 48px;
 }
