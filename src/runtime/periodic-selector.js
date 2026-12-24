@@ -1162,6 +1162,10 @@
   }
 
   function commitPeriodicModelOption(fiberProps, option) {
+    if (openPsModelBtn && isModelButtonLocked(openPsModelBtn)) {
+      closePeriodicSelector();
+      return;
+    }
     const liveFp = (openPsModelBtn ? getModelFiberProps(openPsModelBtn) : null) || fiberProps;
     const isNonSel = (opt) =>
       typeof periodicCore?.isNonSelectableModelOption === 'function'
@@ -1194,6 +1198,99 @@
     try {
       liveFp.setSelectedModel(commitOpt);
     } catch {}
+    closePeriodicSelector();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => scheduleSync());
+    } else {
+      scheduleSync();
+    }
+  }
+
+  function commitOrchestratorPlanner(fiberProps, plannerOption) {
+    if (openPsModelBtn && isModelButtonLocked(openPsModelBtn)) {
+      closePeriodicSelector();
+      return;
+    }
+    const liveFp = (openPsModelBtn ? getModelFiberProps(openPsModelBtn) : null) || fiberProps;
+    if (
+      !plannerOption ||
+      !liveFp ||
+      typeof liveFp.orchestratorPick?.select !== 'function' ||
+      !Array.isArray(liveFp.orchestratorPlanners)
+    ) {
+      openPsDrawer?._agCsRefreshContent?.();
+      return;
+    }
+
+    const livePlanner =
+      typeof periodicCore?.findLiveSelectablePlanner === 'function'
+        ? periodicCore.findLiveSelectablePlanner(liveFp.orchestratorPlanners, plannerOption)
+        : null;
+    if (!livePlanner) {
+      openPsDrawer?._agCsRefreshContent?.();
+      return;
+    }
+
+    const orchState = periodicCore.resolveOrchestratorState(
+      liveFp.modelOptions,
+      liveFp.selectedModel,
+      runtime.lastStandardModelMeta?.effortId || ''
+    );
+    const targetOrchOpt =
+      typeof periodicCore?.resolveOrchestratorOptionForPlanner === 'function'
+        ? periodicCore.resolveOrchestratorOptionForPlanner(liveFp.modelOptions, liveFp.selectedModel, livePlanner)
+        : orchState.matchingOrchestratorOption;
+
+    const sameOption = (a, b) =>
+      typeof periodicCore?.isSameOption === 'function'
+        ? periodicCore.isSameOption(a, b)
+        : Boolean(a && b && (a === b || (a.value !== undefined && a.value === b.value) || (a.modelId && a.modelId === b.modelId)));
+
+    const needModeSwitch = Boolean(
+      !orchState.isOrchestrator ||
+        (targetOrchOpt && liveFp.selectedModel && !sameOption(targetOrchOpt, liveFp.selectedModel))
+    );
+
+    let liveOrchOpt = null;
+    if (needModeSwitch) {
+      if (typeof liveFp.setSelectedModel !== 'function' || !targetOrchOpt) {
+        if (!orchState.isOrchestrator) {
+          openPsDrawer?._agCsRefreshContent?.();
+          return;
+        }
+      } else {
+        liveOrchOpt = Array.isArray(liveFp.modelOptions)
+          ? typeof periodicCore?.findLiveSelectableOption === 'function'
+            ? periodicCore.findLiveSelectableOption(liveFp.modelOptions, targetOrchOpt)
+            : targetOrchOpt
+          : targetOrchOpt;
+        if (!liveOrchOpt && !orchState.isOrchestrator) {
+          openPsDrawer?._agCsRefreshContent?.();
+          return;
+        }
+      }
+    }
+
+    let selectOk = false;
+    try {
+      liveFp.orchestratorPick.select(livePlanner.value);
+      selectOk = true;
+    } catch {}
+    if (!selectOk) {
+      openPsDrawer?._agCsRefreshContent?.();
+      return;
+    }
+
+    rememberOrchestratorPlanner(livePlanner);
+    if (needModeSwitch && liveOrchOpt && typeof liveFp.setSelectedModel === 'function') {
+      if (!orchState.isOrchestrator && liveFp.selectedModel) {
+        rememberStandardModel(liveFp.selectedModel);
+      }
+      try {
+        liveFp.setSelectedModel(liveOrchOpt);
+      } catch {}
+    }
+
     closePeriodicSelector();
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => scheduleSync());
@@ -1471,6 +1568,404 @@
     previewEl.appendChild(drawerBody);
   }
 
+  function renderOrchestratorTabContent(contentEl, orchModel, fiberProps, curEffortId, ui) {
+    const query = psQuery.trim();
+    const plannerList = periodicCore.filterModelFamilies(orchModel.plannerFamilies || [], 'all', psQuery);
+    const lockedPlanners = periodicCore.filterModelFamilies(orchModel.lockedPlannerFamilies || [], 'all', psQuery);
+    const executorList = periodicCore.filterModelFamilies(orchModel.executorFamilies || [], 'all', psQuery);
+
+    if (query && plannerList.length === 0 && lockedPlanners.length === 0 && executorList.length === 0) {
+      contentEl.appendChild(createEl('div', 'ag-cs-ps-empty', ui.psNoResults || 'No matching models'));
+      return;
+    }
+
+    const panel = createEl('div', 'ag-cs-ps-orch-panel');
+    panel.setAttribute('data-ps-orch-enhanced', '1');
+
+    if (!query) {
+      const statusEl = createEl('div', `ag-cs-ps-orch-status${orchModel.isOrchestratorActive ? ' is-active' : ''}`);
+      statusEl.setAttribute('data-ps-orch-active', orchModel.isOrchestratorActive ? '1' : '0');
+
+      const main = createEl('div', 'ag-cs-ps-orch-status-main');
+      const icoWrap = createEl('span', 'ag-cs-ps-orch-status-ico');
+      icoWrap.innerHTML = ORCHESTRATOR_ICON_SVG;
+      main.appendChild(icoWrap);
+
+      const textWrap = createEl('div', 'ag-cs-ps-orch-status-text');
+      const titleRow = createEl('div', 'ag-cs-ps-orch-status-title-row');
+      titleRow.appendChild(
+        createEl(
+          'span',
+          'ag-cs-ps-orch-status-title',
+          orchModel.isOrchestratorActive
+            ? ui.psOrchActive || 'Orchestrator active'
+            : ui.psOrchInactive || 'Orchestrator inactive'
+        )
+      );
+      if (orchModel.isOrchestratorActive && orchModel.activePlanner?.label) {
+        titleRow.appendChild(createEl('span', 'ag-cs-ps-badge is-active-orch', orchModel.activePlanner.label));
+      }
+      textWrap.appendChild(titleRow);
+      textWrap.appendChild(
+        createEl(
+          'div',
+          'ag-cs-ps-orch-status-sub',
+          orchModel.isOrchestratorActive
+            ? ui.psOrchActiveSub || 'Planner coordinates tasks across the executor pool below'
+            : ui.psOrchInactiveSub || 'Select a planner below to switch into Orchestrator mode'
+        )
+      );
+      main.appendChild(textWrap);
+      statusEl.appendChild(main);
+
+      const statusActions = createEl('div', 'ag-cs-ps-orch-status-actions');
+
+      const settingsBtn = createEl(
+        'button',
+        'ag-cs-ps-orch-settings-link',
+        ui.psOrchOpenExecutorSettings || 'Open Settings ↗'
+      );
+      settingsBtn.type = 'button';
+      settingsBtn.setAttribute('data-ps-open-setting', NATIVE_EXECUTOR_SETTING_ID);
+      settingsBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        const anchor = openPsModelBtn || openPsTrigger;
+        closePeriodicSelector();
+        openHostNativeSetting(NATIVE_EXECUTOR_SETTING_ID, NATIVE_EXECUTOR_SETTING_SCREEN, anchor);
+      });
+      statusActions.appendChild(settingsBtn);
+
+      if (orchModel.isOrchestratorActive) {
+        const togglePreview = periodicCore.computeOrchestratorToggleTarget(
+          fiberProps?.modelOptions,
+          fiberProps?.selectedModel,
+          runtime.lastStandardModelMeta?.effortId || curEffortId,
+          runtime.lastStandardModelMeta,
+          orchModel.activePlanner
+        );
+        if (togglePreview?.available && !togglePreview.nextOrchestrator && togglePreview.targetOption) {
+          const exitBtn = createEl('button', 'ag-cs-ps-orch-mode-btn', ui.psOrchExitBtn || 'Exit');
+          exitBtn.type = 'button';
+          exitBtn.setAttribute('data-ps-orch-action', 'exit');
+          exitBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const liveFp = (openPsModelBtn ? getModelFiberProps(openPsModelBtn) : null) || fiberProps;
+            if (!liveFp) return;
+            const livePlanner =
+              typeof periodicCore.resolveOrchestratorPlanner === 'function' && Array.isArray(liveFp.orchestratorPlanners)
+                ? periodicCore.resolveOrchestratorPlanner(
+                    liveFp.orchestratorPlanners,
+                    liveFp.orchestratorPick,
+                    liveFp.orchestratorDefaultPlanner,
+                    readOrchestratorPrefHint(liveFp, openPsModelBtn)
+                  )
+                : null;
+            const liveToggle = periodicCore.computeOrchestratorToggleTarget(
+              liveFp.modelOptions,
+              liveFp.selectedModel,
+              runtime.lastStandardModelMeta?.effortId || curEffortId,
+              runtime.lastStandardModelMeta,
+              livePlanner
+            );
+            if (liveToggle?.available && !liveToggle.nextOrchestrator && liveToggle.targetOption) {
+              commitPeriodicModelOption(liveFp, liveToggle.targetOption);
+            } else {
+              openPsDrawer?._agCsRefreshContent?.();
+            }
+          });
+          statusActions.appendChild(exitBtn);
+        }
+      }
+
+      statusEl.appendChild(statusActions);
+      panel.appendChild(statusEl);
+    }
+
+    if (plannerList.length > 0 || lockedPlanners.length > 0) {
+      const plannerSec = createEl('div', 'ag-cs-ps-orch-section');
+      plannerSec.setAttribute('data-ps-orch-section', 'planners');
+      const secHdr = createEl('div', 'ag-cs-ps-orch-sec-hdr');
+      secHdr.appendChild(createEl('span', 'ag-cs-ps-orch-sec-title', ui.psOrchPlannersTitle || 'Planner models'));
+      secHdr.appendChild(createEl('span', 'ag-cs-ps-orch-sec-meta', ui.psOrchPlannersMeta || 'Selectable for this chat'));
+      plannerSec.appendChild(secHdr);
+
+      const listEl = createEl('div', 'ag-cs-ps-list');
+      const preferredPlannerEffort =
+        (orchModel.activePlanner && periodicCore.parseOptionEffort(orchModel.activePlanner.label || '').effortId) ||
+        runtime.lastStandardModelMeta?.effortId ||
+        curEffortId ||
+        'high';
+
+      for (const fam of plannerList) {
+        const isCardActive = Boolean(orchModel.isOrchestratorActive && fam.isSelected);
+        const card = createEl('div', `ag-cs-ps-list-card${isCardActive ? ' is-selected' : ''}`);
+        card.setAttribute('data-ps-family', fam.id);
+        card.setAttribute('data-ps-planner-family', fam.id);
+
+        const top = createEl('div', 'ag-cs-ps-list-top');
+        const titleWrap = createEl('div', 'ag-cs-ps-list-title-wrap');
+        titleWrap.appendChild(createEl('span', 'ag-cs-ps-preview-title', fam.baseName));
+        if (fam.modelIdBase) {
+          titleWrap.appendChild(createEl('span', 'ag-cs-ps-preview-slug', fam.modelIdBase));
+        }
+        if (isCardActive) {
+          titleWrap.appendChild(createEl('span', 'ag-cs-ps-badge is-active-orch', ui.psOrchCurrentBadge || 'Active'));
+        } else if (fam.isDefault) {
+          titleWrap.appendChild(createEl('span', 'ag-cs-ps-badge', ui.psOrchDefaultBadge || 'Default'));
+        } else if (!orchModel.isOrchestratorActive && fam.isSelected && !orchModel.isUsingDefaultPlanner) {
+          titleWrap.appendChild(createEl('span', 'ag-cs-ps-badge', ui.psOrchStandbyBadge || 'Selected'));
+        }
+        if (fam.tagTitle) {
+          const badgeCls = fam.tagTitle.toLowerCase() === 'new' ? 'ag-cs-ps-badge is-new' : 'ag-cs-ps-badge';
+          titleWrap.appendChild(createEl('span', badgeCls, fam.tagTitle));
+        }
+        top.appendChild(titleWrap);
+        card.appendChild(top);
+
+        const desc = fam.spec?.desc || fam.tagDescription || '';
+        if (desc) {
+          card.appendChild(createEl('p', 'ag-cs-ps-preview-desc', desc));
+        }
+
+        const metaRow = createEl('div', 'ag-cs-ps-chips-row');
+        metaRow.style.paddingTop = '0';
+        if (fam.spec?.context) metaRow.appendChild(createEl('span', 'ag-cs-ps-meta-chip', fam.spec.context));
+        if (fam.spec?.pricing) metaRow.appendChild(createEl('span', 'ag-cs-ps-meta-chip', fam.spec.pricing));
+        const quotaTxt = resolveQuotaBadgeText(fam.baseName, ui);
+        if (quotaTxt) metaRow.appendChild(createEl('span', 'ag-cs-ps-meta-chip', quotaTxt));
+        if (metaRow.childElementCount > 0) card.appendChild(metaRow);
+
+        if (fam.variants.length > 0) {
+          const effRow = createEl('div', 'ag-cs-ps-effort-row');
+          for (const v of fam.variants) {
+            const isEffortActive = Boolean(orchModel.isOrchestratorActive && v.isActive);
+            const isEffortStandby = Boolean(!orchModel.isOrchestratorActive && v.isActive);
+            const cls = `ag-cs-ps-effort-btn${isEffortActive ? ' is-active' : isEffortStandby ? ' is-standby' : ''}`;
+            const eb = createEl('button', cls, v.effortDisplay || v.label);
+            eb.type = 'button';
+            if (v.value !== undefined && v.value !== null) {
+              eb.setAttribute('data-ps-planner-value', String(v.value));
+            }
+            eb.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              commitOrchestratorPlanner(fiberProps, v.option);
+            });
+            effRow.appendChild(eb);
+          }
+          card.appendChild(effRow);
+        }
+
+        card.addEventListener('click', () => {
+          const preferred = periodicCore.pickPreferredVariant(fam, preferredPlannerEffort);
+          if (preferred?.option) {
+            commitOrchestratorPlanner(fiberProps, preferred.option);
+          }
+        });
+        listEl.appendChild(card);
+      }
+
+      if (lockedPlanners.length > 0) {
+        const commonDesc =
+          lockedPlanners[0]?.tagDescription && lockedPlanners.every((f) => f.tagDescription === lockedPlanners[0].tagDescription)
+            ? lockedPlanners[0].tagDescription
+            : '';
+        listEl.appendChild(
+          createEl('div', 'ag-cs-ps-list-section-hdr', commonDesc || ui.psSubscriptionLocked || 'Unavailable on current plan')
+        );
+        for (const fam of lockedPlanners) {
+          const card = createEl('div', 'ag-cs-ps-list-card is-locked');
+          card.setAttribute('data-ps-family', fam.id);
+          card.setAttribute('data-ps-planner-family', fam.id);
+          card.setAttribute('data-ps-locked', '1');
+          card.setAttribute('aria-disabled', 'true');
+
+          const top = createEl('div', 'ag-cs-ps-list-top');
+          const titleWrap = createEl('div', 'ag-cs-ps-list-title-wrap');
+          titleWrap.appendChild(createEl('span', 'ag-cs-ps-preview-title', fam.baseName));
+          if (fam.modelIdBase) {
+            titleWrap.appendChild(createEl('span', 'ag-cs-ps-preview-slug', fam.modelIdBase));
+          }
+          const lockLabel = fam.tagTitle || ui.psSubscriptionLocked || 'Unavailable on current plan';
+          titleWrap.appendChild(createEl('span', 'ag-cs-ps-badge is-locked', lockLabel));
+          top.appendChild(titleWrap);
+          card.appendChild(top);
+
+          const desc = (!commonDesc && fam.tagDescription) || fam.spec?.desc || '';
+          if (desc) {
+            card.appendChild(createEl('p', 'ag-cs-ps-preview-desc', desc));
+          }
+          listEl.appendChild(card);
+        }
+      }
+
+      plannerSec.appendChild(listEl);
+      panel.appendChild(plannerSec);
+    }
+
+    if (executorList.length > 0) {
+      const execSec = createEl('div', 'ag-cs-ps-orch-section is-readonly');
+      execSec.setAttribute('data-ps-orch-section', 'executors');
+      execSec.setAttribute('data-ps-readonly', '1');
+
+      const visibleExecCount = executorList.reduce(
+        (sum, fam) => sum + (Array.isArray(fam.variants) ? fam.variants.length : 0),
+        0
+      );
+      const secHdr = createEl('div', 'ag-cs-ps-orch-sec-hdr');
+      secHdr.appendChild(
+        createEl(
+          'span',
+          'ag-cs-ps-orch-sec-title',
+          `${ui.psOrchExecutorsTitle || 'Executor pool'} (${visibleExecCount})`
+        )
+      );
+      secHdr.appendChild(createEl('span', 'ag-cs-ps-badge', ui.psOrchReadonlyBadge || 'Read-only'));
+      execSec.appendChild(secHdr);
+
+      const gridEl = createEl('div', 'ag-cs-ps-orch-exec-grid');
+      for (const fam of executorList) {
+        const item = createEl('div', 'ag-cs-ps-orch-exec-item');
+        item.setAttribute('data-ps-exec-family', fam.id);
+
+        const head = createEl('div', 'ag-cs-ps-orch-exec-head');
+        head.appendChild(createEl('span', 'ag-cs-ps-orch-exec-name', fam.baseName));
+        if (fam.tagTitle && fam.tagTitle.toLowerCase() === 'new') {
+          head.appendChild(createEl('span', 'ag-cs-ps-badge is-new', fam.tagTitle));
+        }
+        item.appendChild(head);
+
+        if (Array.isArray(fam.variants) && fam.variants.length > 0) {
+          const tiers = createEl('div', 'ag-cs-ps-orch-exec-tiers');
+          for (const v of fam.variants) {
+            tiers.appendChild(createEl('span', 'ag-cs-ps-orch-exec-tier', v.effortDisplay || v.label));
+          }
+          item.appendChild(tiers);
+        }
+        gridEl.appendChild(item);
+      }
+      execSec.appendChild(gridEl);
+
+      const hint = createEl(
+        'div',
+        'ag-cs-ps-orch-settings-hint',
+        ui.psOrchExecutorsSettingsHint || 'Managed as read-only by the host. Adjust in Antigravity Settings.'
+      );
+      hint.setAttribute('data-ps-orch-settings-hint', '1');
+      execSec.appendChild(hint);
+
+      panel.appendChild(execSec);
+    }
+
+    contentEl.appendChild(panel);
+  }
+
+  const NATIVE_EXECUTOR_SETTING_ID = 'orchestratorExecutorModel';
+  const NATIVE_EXECUTOR_SETTING_SCREEN = 'Models';
+  const SAFE_SETTING_URL_PROTOCOLS = new Set(['http:', 'https:', 'file:', 'vscode-file:']);
+
+  function extractStepOpenSetting(candidate) {
+    if (!candidate || (typeof candidate !== 'object' && typeof candidate !== 'function')) return null;
+    try {
+      const sh = candidate.stepHandler;
+      if (sh && (typeof sh === 'object' || typeof sh === 'function') && typeof sh.openSetting === 'function') {
+        return { handler: sh, openSetting: sh.openSetting };
+      }
+    } catch {}
+    return null;
+  }
+
+  function findHostStepOpenSetting(anchorEl) {
+    const direct = extractStepOpenSetting(window);
+    if (direct) return direct;
+
+    const checkFiber = (fiber) => {
+      if (!fiber || typeof fiber !== 'object') return null;
+      const p = fiber.memoizedProps;
+      let found = extractStepOpenSetting(p) || extractStepOpenSetting(p?.value);
+      if (found) return found;
+      let dep = fiber.dependencies?.firstContext;
+      let depGuard = 0;
+      while (dep && depGuard < 24) {
+        found = extractStepOpenSetting(dep.memoizedValue) || extractStepOpenSetting(dep.context?._currentValue);
+        if (found) return found;
+        dep = dep.next;
+        depGuard += 1;
+      }
+      return null;
+    };
+
+    if (anchorEl && typeof anchorEl === 'object') {
+      const fk = Object.keys(anchorEl).find((k) => k.startsWith('__reactFiber$'));
+      let cur = fk ? anchorEl[fk] : null;
+      let hops = 0;
+      while (cur && hops < 80) {
+        const found = checkFiber(cur);
+        if (found) return found;
+        cur = cur.return;
+        hops += 1;
+      }
+    }
+
+    const root = document.getElementById?.('root') || document.body;
+    if (!root || typeof root !== 'object') return null;
+    const rfk = Object.keys(root).find((k) => k.startsWith('__reactContainer$') || k.startsWith('__reactFiber$'));
+    if (!rfk || !root[rfk]) return null;
+    const seen = new Set();
+    const queue = [root[rfk]];
+    let head = 0;
+    while (head < queue.length && seen.size < 8000) {
+      const f = queue[head++];
+      if (!f || seen.has(f)) continue;
+      seen.add(f);
+      const found = checkFiber(f);
+      if (found) return found;
+      if (f.child) queue.push(f.child);
+      if (f.sibling) queue.push(f.sibling);
+    }
+    return null;
+  }
+
+  function openHostNativeSetting(settingId, fallbackScreen, anchorEl) {
+    const id = String(settingId || '').trim();
+    if (id !== NATIVE_EXECUTOR_SETTING_ID) return false;
+    if (typeof runtime.openNativeSetting === 'function') {
+      try {
+        const delegated = runtime.openNativeSetting(id);
+        if (delegated) return true;
+      } catch {}
+    }
+    const target = findHostStepOpenSetting(anchorEl);
+    if (target) {
+      try {
+        const ret = target.openSetting.call(target.handler, { settingId: id });
+        if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+        return true;
+      } catch {}
+    }
+    try {
+      const href = String(window.location?.href || '').trim();
+      if (!href) return false;
+      const parsed = new URL(href);
+      if (!SAFE_SETTING_URL_PROTOCOLS.has(String(parsed.protocol || '').toLowerCase())) return false;
+      parsed.searchParams.set('settingsOpen', 'true');
+      parsed.searchParams.set('settingsScreen', String(fallbackScreen || NATIVE_EXECUTOR_SETTING_SCREEN));
+      parsed.searchParams.set('settingsSection', id);
+      if (typeof window.history?.pushState === 'function') {
+        window.history.pushState(null, '', parsed.toString());
+        if (typeof window.dispatchEvent === 'function' && typeof PopStateEvent === 'function') {
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }
+        return true;
+      }
+      if (typeof window.location?.assign === 'function') {
+        window.location.assign(parsed.toString());
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
   function renderPeriodicContentArea(contentEl, grouped, fiberProps, curEffortId, ui) {
     if (!contentEl) return;
     contentEl.textContent = '';
@@ -1635,6 +2130,21 @@
     }
 
     const effectiveTab = psTab === 'periodic' ? 'all' : psTab;
+    if (effectiveTab === 'orchestrator' && typeof periodicCore?.resolveOrchestratorTabModel === 'function') {
+      const orchStatePreview =
+        typeof periodicCore.resolveOrchestratorState === 'function'
+          ? periodicCore.resolveOrchestratorState(fiberProps?.modelOptions, fiberProps?.selectedModel)
+          : null;
+      const orchPrefHint = readOrchestratorPrefHint(
+        fiberProps,
+        orchStatePreview?.isOrchestrator ? openPsModelBtn : null
+      );
+      const orchModel = periodicCore.resolveOrchestratorTabModel(fiberProps, orchPrefHint);
+      if (orchModel && orchModel.enhanced) {
+        renderOrchestratorTabContent(contentEl, orchModel, fiberProps, curEffortId, ui);
+        return;
+      }
+    }
     const list = periodicCore.filterModelFamilies(grouped.families, effectiveTab, psQuery);
     const lockedList = periodicCore.filterModelFamilies(grouped.lockedFamilies || [], effectiveTab, psQuery);
     if (list.length === 0 && lockedList.length === 0) {

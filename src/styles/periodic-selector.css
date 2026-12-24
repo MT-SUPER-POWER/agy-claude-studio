@@ -964,3 +964,222 @@
   color: var(--ps-text-var);
   font-size: 13px;
 }
+
+/* Enhanced Orchestrator Tab (Planners + Read-only Executor Pool) */
+.ag-cs-ps-orch-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ag-cs-ps-orch-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--ps-outline-var);
+  background: var(--ps-surface-container);
+}
+.ag-cs-ps-orch-status.is-active {
+  border-color: color-mix(in srgb, var(--ps-accent) 45%, var(--ps-outline-var));
+  background: color-mix(in srgb, var(--ps-accent) 6%, var(--ps-surface-container));
+}
+.ag-cs-ps-orch-status-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.ag-cs-ps-orch-status-ico {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--ps-text-var);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ag-cs-ps-orch-status.is-active .ag-cs-ps-orch-status-ico {
+  color: var(--ps-accent);
+}
+.ag-cs-ps-orch-status-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.ag-cs-ps-orch-status-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ag-cs-ps-orch-status-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ps-text);
+  line-height: 1.3;
+}
+.ag-cs-ps-orch-status-sub {
+  font-size: 11.5px;
+  color: var(--ps-text-var);
+  line-height: 1.4;
+}
+.ag-cs-ps-orch-status-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ag-cs-ps-orch-mode-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--ps-outline);
+  background: transparent;
+  color: var(--ps-text-var);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.ag-cs-ps-orch-mode-btn:hover {
+  background: var(--ps-hover);
+  border-color: var(--ps-accent);
+  color: var(--ps-text);
+}
+.ag-cs-ps-orch-mode-btn.is-primary {
+  border-color: color-mix(in srgb, var(--ps-accent) 55%, transparent);
+  background: color-mix(in srgb, var(--ps-accent) 12%, transparent);
+  color: var(--ps-text);
+}
+.ag-cs-ps-orch-mode-btn.is-primary:hover {
+  background: color-mix(in srgb, var(--ps-accent) 20%, transparent);
+}
+.ag-cs-ps-orch-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ag-cs-ps-orch-section.is-readonly {
+  padding-top: 10px;
+  border-top: 1px solid var(--ps-outline-var);
+}
+.ag-cs-ps-orch-sec-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+.ag-cs-ps-orch-sec-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ps-text);
+}
+.ag-cs-ps-orch-sec-meta {
+  font-size: 11px;
+  color: var(--ps-text-var);
+}
+.ag-cs-ps-badge.is-active-orch {
+  color: var(--ps-accent);
+  background: color-mix(in srgb, var(--ps-accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--ps-accent) 28%, transparent);
+}
+.ag-cs-ps-effort-btn.is-standby {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--ps-accent) 55%, var(--ps-outline));
+  color: var(--ps-text);
+}
+.ag-cs-ps-orch-exec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 520px) {
+  .ag-cs-ps-orch-exec-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.ag-cs-ps-orch-exec-item {
+  border: 1px solid var(--ps-outline-var);
+  background: var(--ps-surface);
+  border-radius: 9px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: default;
+  user-select: text;
+}
+.ag-cs-ps-orch-exec-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.ag-cs-ps-orch-exec-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ps-text);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ag-cs-ps-orch-exec-tiers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.ag-cs-ps-orch-exec-tier {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--ps-text-var);
+  background: var(--ps-surface-container);
+  border: 1px solid var(--ps-outline-var);
+  display: inline-flex;
+  align-items: center;
+}
+.ag-cs-ps-orch-settings-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ps-text-var);
+  padding: 2px 2px 0;
+}
+.ag-cs-ps-orch-settings-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--ps-accent) 36%, var(--ps-outline-var));
+  background: color-mix(in srgb, var(--ps-accent) 8%, transparent);
+  color: var(--ps-accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.ag-cs-ps-orch-settings-link:hover {
+  background: color-mix(in srgb, var(--ps-accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--ps-accent) 55%, var(--ps-outline-var));
+}
+.ag-cs-ps-orch-settings-link:focus-visible {
+  outline: 2px solid var(--ps-accent);
+  outline-offset: 2px;
+}

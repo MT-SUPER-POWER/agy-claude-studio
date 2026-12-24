@@ -491,3 +491,183 @@ test('built-in Carbon/Neon descriptions align with AI Studio docs/models and Tit
   assert.equal(tiTileOther.isSelected, false);
   assert.equal(periodicCore.pickPreferredVariant(tiTileOther.family, 'medium').option.value, 1801);
 });
+
+test('Orchestrator tab model groups v2.43.0 planners by index order, groups read-only executors, validates live planners, and falls back on legacy hosts', () => {
+  const i18nLocales = require('../src/i18n-locales.js');
+  const unifiedOrch = { label: 'Orchestrator', value: 1537, disabled: false, modelId: 'gemini-pro-orchestrator-neon' };
+  const standardHelium = { label: 'Gemini Helium (High)', value: 1701, disabled: false, modelId: 'gemini-helium-high' };
+  const standardNeon = { label: 'Gemini Neon (High)', value: 1532, disabled: false, modelId: 'gemini-4-neon-high' };
+
+  const planners = [
+    { label: 'Gemini Neon (XHigh)', value: 1535, disabled: false, tagTitle: 'New', modelId: 'gemini-4-neon-xhigh' },
+    { label: 'Gemini Neon (High)', value: 1532, disabled: false, tagTitle: 'New', modelId: 'gemini-4-neon-high' },
+    { label: 'Gemini Neon (Medium)', value: 1533, disabled: false, tagTitle: 'New', modelId: 'gemini-4-neon-medium' },
+    { label: 'Gemini Neon (Low)', value: 1534, disabled: false, tagTitle: 'New', modelId: 'gemini-4-neon-low' },
+    // Duplicate entry must be deduplicated cleanly
+    { label: 'Gemini Neon (High)', value: 1532, disabled: false, tagTitle: 'New', modelId: 'gemini-4-neon-high' },
+    { label: 'Gemini Carbon (High)', value: 1427, disabled: false, modelId: 'gemini-4-carbon-high' },
+    { label: 'Gemini Carbon (Low)', value: 1429, disabled: false, modelId: 'gemini-4-carbon-low' },
+    { label: 'Claude Opus 5.5 (High)', value: 1402, disabled: false, tagTitle: 'New', modelId: 'claude-opus-5-5-high' },
+    { label: 'Claude Opus 5.5 (XHigh)', value: 1403, disabled: false, tagTitle: 'New', modelId: 'claude-opus-5-5-xhigh' },
+    { label: 'Claude Opus 5.5 (Medium)', value: 1401, disabled: false, tagTitle: 'New', modelId: 'claude-opus-5-5-medium' },
+    { label: 'Claude Opus 5.5 (Low)', value: 1400, disabled: false, tagTitle: 'New', modelId: 'claude-opus-5-5-low' },
+    // Plan-locked planner must stay non-selectable
+    { label: 'Gemini Titanium (High)', value: 1802, disabled: true, tagTitle: 'AI Ultra', tagDescription: 'Available on AI Ultra', modelId: 'gemini-titanium-high' },
+    // Zero-value or ordinary disabled planner must be ignored
+    { label: 'Broken Planner (High)', value: 0, disabled: false, modelId: 'broken-high' },
+  ];
+
+  const executors = [
+    { label: 'Gemini Neon (Low)', value: 1534, disabled: false, modelId: 'gemini-4-neon-low' },
+    { label: 'Gemini Neon (Medium)', value: 1533, disabled: false, modelId: 'gemini-4-neon-medium' },
+    { label: 'Gemini Neon (High)', value: 1532, disabled: false, modelId: 'gemini-4-neon-high' },
+    { label: 'Gemini Neon (XHigh)', value: 1535, disabled: false, modelId: 'gemini-4-neon-xhigh' },
+    { label: 'Gemini Helium (Low)', value: 1700, disabled: false, modelId: 'gemini-helium-low' },
+    { label: 'Gemini Helium (Medium)', value: 1703, disabled: false, modelId: 'gemini-helium-medium' },
+    { label: 'Gemini Helium (High)', value: 1701, disabled: false, modelId: 'gemini-helium-high' },
+    { label: 'Gemini Helium (XHigh)', value: 1702, disabled: false, modelId: 'gemini-helium-xhigh' },
+    { label: 'Gemini Hydrogen (Low)', value: 1527, disabled: false, modelId: 'gemini-4-hydrogen-low' },
+    { label: 'Gemini Hydrogen (Medium)', value: 1526, disabled: false, modelId: 'gemini-4-hydrogen-medium' },
+    { label: 'Gemini Hydrogen (High)', value: 1525, disabled: false, modelId: 'gemini-4-hydrogen-high' },
+    { label: 'Gemini Hydrogen (XHigh)', value: 1528, disabled: false, modelId: 'gemini-4-hydrogen-xhigh' },
+    { label: 'Claude Sonnet 5.5 (Low)', value: 1405, disabled: false, modelId: 'claude-sonnet-5-5-low' },
+    { label: 'Claude Sonnet 5.5 (Medium)', value: 1404, disabled: false, modelId: 'claude-sonnet-5-5-medium' },
+    { label: 'Claude Sonnet 5.5 (High)', value: 1406, disabled: false, modelId: 'claude-sonnet-5-5-high' },
+  ];
+
+  const plannerIndex = new Map([
+    ['claude-opus-5-5', {}],
+    ['gemini-4-carbon', {}],
+    ['gemini-4-neon', {}],
+  ]);
+
+  const fpDefault = {
+    modelOptions: [standardHelium, standardNeon, unifiedOrch],
+    selectedModel: standardHelium,
+    orchestratorPlanners: planners,
+    orchestratorExecutors: executors,
+    orchestratorPlannerIndex: plannerIndex,
+    orchestratorDefaultPlanner: planners[0], // Gemini Neon (XHigh)
+    orchestratorPick: { model: 0, select() {} },
+  };
+
+  const tabDefault = periodicCore.resolveOrchestratorTabModel(fpDefault);
+  assert.equal(tabDefault.enhanced, true);
+  assert.equal(tabDefault.isOrchestratorActive, false);
+  assert.equal(tabDefault.canEnterOrchestrator, true);
+  assert.equal(tabDefault.isUsingDefaultPlanner, true);
+  assert.equal(tabDefault.activePlanner.value, 1535);
+  // Follows orchestratorPlannerIndex Map order
+  assert.deepEqual(
+    tabDefault.plannerFamilies.map((f) => f.baseName),
+    ['Claude Opus 5.5', 'Gemini Carbon', 'Gemini Neon']
+  );
+  assert.deepEqual(
+    tabDefault.plannerFamilies[0].variants.map((v) => v.effortId),
+    ['low', 'medium', 'high', 'xhigh']
+  );
+  assert.equal(tabDefault.plannerFamilies[2].isDefault, true);
+  assert.equal(tabDefault.plannerFamilies[2].isSelected, true);
+  assert.deepEqual(
+    tabDefault.lockedPlannerFamilies.map((f) => [f.baseName, f.tagTitle, f.isPlanLocked]),
+    [['Gemini Titanium', 'AI Ultra', true]]
+  );
+  // 15 executors grouped into 4 families
+  assert.equal(tabDefault.executorCount, 15);
+  assert.deepEqual(
+    tabDefault.executorFamilies.map((f) => [f.baseName, f.variants.length]),
+    [
+      ['Gemini Neon', 4],
+      ['Gemini Helium', 4],
+      ['Gemini Hydrogen', 4],
+      ['Claude Sonnet 5.5', 3],
+    ]
+  );
+
+  // Explicit pick on Claude Opus 5.5 (High) while in Orchestrator mode
+  const fpPicked = {
+    ...fpDefault,
+    selectedModel: unifiedOrch,
+    orchestratorPick: { model: 1402, select() {} },
+  };
+  const tabPicked = periodicCore.resolveOrchestratorTabModel(fpPicked);
+  assert.equal(tabPicked.isOrchestratorActive, true);
+  assert.equal(tabPicked.isUsingDefaultPlanner, false);
+  assert.equal(tabPicked.activePlanner.value, 1402);
+  assert.equal(tabPicked.plannerFamilies[0].isSelected, true);
+  assert.equal(tabPicked.plannerFamilies[0].selectedEffortId, 'high');
+
+  // findLiveSelectablePlanner validates live object and rejects locked/zero-value entries
+  assert.equal(periodicCore.findLiveSelectablePlanner(planners, { modelId: 'claude-opus-5-5-high' }), planners[7]);
+  assert.equal(periodicCore.findLiveSelectablePlanner(planners, planners[11]), null);
+  assert.equal(periodicCore.findLiveSelectablePlanner(planners, planners[12]), null);
+
+  // resolveOrchestratorOptionForPlanner handles both unified and multi-option hybrid hosts
+  assert.equal(
+    periodicCore.resolveOrchestratorOptionForPlanner(fpDefault.modelOptions, standardHelium, planners[7]),
+    unifiedOrch
+  );
+  const hybridOrchCarbon = { label: 'Orchestrator (Carbon)', value: 1667, disabled: false, modelId: 'gemini-pro-orchestrator-carbon' };
+  const hybridOrchNeon = { label: 'Orchestrator (Neon)', value: 1537, disabled: false, modelId: 'gemini-pro-orchestrator-neon' };
+  assert.equal(
+    periodicCore.resolveOrchestratorOptionForPlanner([standardHelium, hybridOrchNeon, hybridOrchCarbon], hybridOrchNeon, planners[5]),
+    hybridOrchCarbon
+  );
+  assert.equal(
+    periodicCore.resolveOrchestratorOptionForPlanner([standardHelium, standardNeon], standardHelium, planners[7]),
+    null
+  );
+
+  // Legacy host fallback (no orchestratorPlanners or no select fn)
+  assert.equal(
+    periodicCore.resolveOrchestratorTabModel({
+      modelOptions: [standardNeon, hybridOrchNeon, hybridOrchCarbon],
+      selectedModel: standardNeon,
+    }).enhanced,
+    false
+  );
+  assert.equal(
+    periodicCore.resolveOrchestratorTabModel({
+      modelOptions: [standardNeon, unifiedOrch],
+      selectedModel: standardNeon,
+      orchestratorPlanners: planners,
+      orchestratorPick: { model: 1532 },
+    }).enhanced,
+    false
+  );
+
+  // Array passed as orchestratorPlannerIndex must not be treated as a Map and preserves planner order
+  const arrayIndexRes = periodicCore.groupOrchestratorModels(planners, {
+    indexMap: ['claude-opus-5-5', 'gemini-4-carbon', 'gemini-4-neon'],
+    requireValue: true,
+  });
+  assert.deepEqual(
+    arrayIndexRes.families.map((f) => f.baseName),
+    ['Gemini Neon', 'Gemini Carbon', 'Claude Opus 5.5']
+  );
+
+  // All 5 languages contain complete non-empty Orchestrator tab copy
+  const orchUiKeys = [
+    'psOrchActive',
+    'psOrchInactive',
+    'psOrchActiveSub',
+    'psOrchInactiveSub',
+    'psOrchEnableBtn',
+    'psOrchExitBtn',
+    'psOrchPlannersTitle',
+    'psOrchPlannersMeta',
+    'psOrchDefaultBadge',
+    'psOrchCurrentBadge',
+    'psOrchStandbyBadge',
+    'psOrchExecutorsTitle',
+    'psOrchReadonlyBadge',
+    'psOrchExecutorsSettingsHint',
+  ];
+  for (const lang of ['zh-CN', 'zh-TW', 'yue', 'en', 'ja']) {
+    const ui = i18nLocales.getUiStrings(lang);
+    for (const key of orchUiKeys) {
+      assert.equal(typeof ui[key], 'string', `${lang}.${key} must be a string`);
+      assert.ok(ui[key].trim().length > 0, `${lang}.${key} must be non-empty`);
+    }
+  }
+});
