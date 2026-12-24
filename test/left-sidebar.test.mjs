@@ -853,3 +853,61 @@ test('Chat waits for active Gemini tab before maximizing and restores left sideb
   assert.equal(maxClicks2, 1, 'must maximize once active tab switches to Gemini browser');
   assert.equal(auxHost2.getAttribute('data-split-overlaid'), 'true');
 });
+
+test('Chat mounts above hairline divider in virtualized sidebar with Pinned section above Projects or scrolled-out Projects', () => {
+  const f = fixture();
+  // Replace legacy children of f.left with modern virtualized sidebar layout
+  while (f.left.children.length) f.left.children[0].remove();
+  const col = f.el('div', f.left, { className: 'h-full w-full flex flex-col pb-2 bg-sidebar' });
+  const topSpacer = f.el('div', col, { className: 'shrink-0 flex items-center pr-2' });
+  const navOuter = f.el('div', col, { className: 'px-2' });
+  const navItems = f.el('div', navOuter, { ...f.tid('sidebar-navigation-items'), className: 'flex flex-col gap-1' });
+  f.el('a', navItems, f.tid('new-conversation-button'));
+  f.el('button', navItems, f.tid('automations-button'));
+  const plugWrap = f.el('div', navItems);
+  f.el('a', plugWrap, f.tid('plugins-button'));
+  const divider = f.el('div', col, { className: 'mt-3 h-px shrink-0' });
+  const scrollWrap = f.el('div', col, { className: 'relative flex-1 min-h-0 overflow-y-auto flex flex-col py-3' });
+  const listWrap = f.el('div', scrollWrap, f.tid('conversation-list-sidebar'));
+  const vList = f.el('div', listWrap);
+
+  // Pinned section appears BEFORE Projects inside conversation-list-sidebar
+  const pinnedSec = f.el('div', vList, f.tid('section-header'));
+  const pinnedInner = f.el('div', pinnedSec, f.tid('pinned-section-header'));
+  f.el('h2', pinnedInner, {}, '已置顶');
+  const projSec = f.el('div', vList, f.tid('section-header'));
+  f.el('h2', projSec, {}, '项目');
+
+  const bottomDivider = f.el('div', col, { className: 'mx-2 h-px shrink-0' });
+  const footer = f.el('div', col, { className: 'flex flex-col gap-px pt-2 px-2' });
+
+  f.sync();
+  f.sync();
+  const sec = f.section();
+  assert.ok(sec, 'Chat entry must mount when Pinned section precedes Projects');
+  assert.deepEqual(
+    col.children,
+    [topSpacer, navOuter, sec, divider, scrollWrap, bottomDivider, footer],
+    'inserts between nav wrapper and hairline divider'
+  );
+
+  // Virtualized scroll: even when Projects & Pinned headers scroll out of DOM, Chat stays mounted
+  pinnedSec.remove();
+  projSec.remove();
+  f.sync();
+  assert.equal(f.section(), sec, 'Chat entry must stay mounted when section headers are virtualized out');
+  assert.deepEqual(col.children, [topSpacer, navOuter, sec, divider, scrollWrap, bottomDivider, footer]);
+
+  // Moving nav after conversation-list-sidebar invalidates the mount point
+  col.appendChild(navOuter);
+  f.sync();
+  assert.equal(f.section(), null, 'navigation after conversation-list-sidebar is not a valid mount point');
+
+  // Restore order and verify sweep restores original host DOM cleanly
+  col.insertBefore(navOuter, divider);
+  f.sync();
+  assert.ok(f.section());
+  f.sweep();
+  assert.equal(f.section(), null);
+  assert.deepEqual(col.children, [topSpacer, navOuter, divider, scrollWrap, bottomDivider, footer]);
+});
