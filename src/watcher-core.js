@@ -168,6 +168,9 @@ async function startWatchController(options = {}) {
     driftUnregisterStarted = true;
     const activeEntries = Array.from(attached.values()).filter((e) => e && e.session && !e.session.closed);
     if (activeEntries.length) {
+      for (const e of activeEntries) {
+        cancelSessionThoughtTranslates(e.session, 'generation_drift');
+      }
       void Promise.allSettled(activeEntries.map((e) => unregisterPageScripts(e)));
     }
   }

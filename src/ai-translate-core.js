@@ -570,12 +570,51 @@ function extractAnswerTextFromParts(parts) {
   return nonThought;
 }
 
+const GEMINI_400_ERROR_MAX_BYTES = 16 * 1024;
+const GEMINI_400_NON_RETRYABLE_RE =
+  /location is not supported|api[_ ]key[_ ]invalid|api key not valid|permission[_ ]denied|billing/i;
+const GEMINI_400_THINKING_RETRYABLE_RE =
+  /thinkingConfig|thinkingLevel|thinkingBudget|thinking_config|thinking_level|thinking_budget|generationConfig|generation_config|unknown name|invalid json payload|cannot find field/i;
+
+async function shouldRetryGemini400WithoutThinkingConfig(res, signal = null) {
+  if (!res || signal?.aborted) return false;
+  if (!res.body && typeof res.json !== 'function') {
+    return true;
+  }
+  let data = null;
+  try {
+    data = await readBoundedJsonResponse(res, GEMINI_400_ERROR_MAX_BYTES);
+  } catch (err) {
+    cancelResponseBody(res);
+    if (signal?.aborted) throw createCancelledError();
+    if (err?.message === 'oversize') return false;
+    return true;
+  }
+  const errObj = data && typeof data === 'object' ? data.error : null;
+  if (!errObj || typeof errObj !== 'object') {
+    return true;
+  }
+  const errStatus = typeof errObj.status === 'string' ? errObj.status : '';
+  const errMessage = typeof errObj.message === 'string' ? errObj.message : '';
+  const detailReasons = Array.isArray(errObj.details)
+    ? errObj.details.map((d) => (d && typeof d.reason === 'string' ? d.reason : '')).filter(Boolean).join(' ')
+    : '';
+  const combined = `${errStatus} ${errMessage} ${detailReasons}`.trim();
+  if (!combined) return true;
+  if (errStatus === 'FAILED_PRECONDITION' || GEMINI_400_NON_RETRYABLE_RE.test(combined)) {
+    return false;
+  }
+  return GEMINI_400_THINKING_RETRYABLE_RE.test(combined);
+}
+
 async function callGeminiModel({ modelId, apiKey, prompt, fetchImpl, timeoutMs, signal = null }) {
   if (signal?.aborted) throw createCancelledError();
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
   const thinkingConfig = buildThinkingConfigForModel(modelId);
+  const effectiveTimeoutMs = Math.max(250, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
+  const deadline = Date.now() + effectiveTimeoutMs;
 
-  const sendOnce = async (withThinkingConfig) => {
+  const sendOnce = async (withThinkingConfig, budgetMs) => {
     if (signal?.aborted) throw createCancelledError();
     const generationConfig = { temperature: 0.2 };
     if (withThinkingConfig && thinkingConfig) {
@@ -600,16 +639,25 @@ async function callGeminiModel({ modelId, apiKey, prompt, fetchImpl, timeoutMs, 
           generationConfig,
         }),
       },
-      timeoutMs,
+      budgetMs,
       signal
     );
   };
 
-  let res = await sendOnce(true);
+  let res = await sendOnce(true, effectiveTimeoutMs);
   if (res && res.status === 400 && thinkingConfig && !signal?.aborted) {
+    const shouldRetry = await shouldRetryGemini400WithoutThinkingConfig(res, signal);
     cancelResponseBody(res);
-    // Graceful retry without thinkingConfig if a model endpoint rejects thinkingLevel/thinkingBudget.
-    res = await sendOnce(false);
+    if (shouldRetry && !signal?.aborted) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        const err = new Error('timeout');
+        err.reason = 'timeout';
+        throw err;
+      }
+      // Graceful retry without thinkingConfig if a model endpoint rejects thinkingLevel/thinkingBudget.
+      res = await sendOnce(false, remainingMs);
+    }
   }
 
   if (signal?.aborted) {

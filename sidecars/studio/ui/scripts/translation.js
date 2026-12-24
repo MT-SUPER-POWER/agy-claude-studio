@@ -1537,7 +1537,11 @@
         fetchBtn.addEventListener('click', () => {
           if (aiTrState.fetchingModels) return;
           if (hasCachedModelsForUrl()) {
+            const prevTarget = aiTrState.openaiModelsTarget || '';
             const willOpen = !(aiTrState.openaiModelsOpen && (aiTrState.openaiModelsTarget || 'short') === 'short');
+            if (willOpen && prevTarget !== 'short') {
+              aiTrState.openaiModelsFilter = '';
+            }
             aiTrState.openaiModelsOpen = willOpen;
             aiTrState.openaiModelsTarget = willOpen ? 'short' : '';
             syncModelPickerUi();
@@ -1552,7 +1556,11 @@
         longFetchBtn.addEventListener('click', () => {
           if (aiTrState.fetchingModels) return;
           if (hasCachedModelsForUrl()) {
-            const willOpen = !(aiTrState.openaiModelsOpen && aiTrState.openaiModelsTarget === 'long');
+            const prevTarget = aiTrState.openaiModelsTarget || '';
+            const willOpen = !(aiTrState.openaiModelsOpen && prevTarget === 'long');
+            if (willOpen && prevTarget !== 'long') {
+              aiTrState.openaiModelsFilter = '';
+            }
             aiTrState.openaiModelsOpen = willOpen;
             aiTrState.openaiModelsTarget = willOpen ? 'long' : '';
             syncModelPickerUi();

@@ -1035,10 +1035,17 @@ test('long thought sends scene: thought-long with extended dynamic timeout, prop
     assert.equal(btn.textContent, '请求限流');
     assert.match(btn.title, /429/);
 
-    // Clear tip timer and verify truncated translation renders explicit truncation notice
-    env.advanceMs(3000);
+    // Clear tip timer and verify retry during the 2.8s error tip window clears _agCsTipTimer cleanly
+    // First click immediately while still in the error tip window (after 500ms < 2800ms)
+    env.advanceMs(500);
     btn.click();
     await flushMicrotasks(6);
+    assert.equal(btn.classList.contains('is-loading'), true, 'immediate retry during tip window must enter loading');
+    assert.equal(btn.disabled, true);
+    // Advance past the original 2800ms tip timer expiry — loading state must NOT be overwritten back to idle
+    env.advanceMs(2500);
+    assert.equal(btn.classList.contains('is-loading'), true, 'stale tip timer must not overwrite active loading state');
+    assert.equal(btn.disabled, true);
     const req3 = sentActions.filter((m) => m.action === 'translateText').at(-1);
     env.sandbox.window.__agClaudeStudio.onAiTranslateResult({
       requestId: req3.requestId,
@@ -1051,6 +1058,7 @@ test('long thought sends scene: thought-long with extended dynamic timeout, prop
       translatedLength: 12000,
     });
     await flushMicrotasks(8);
+    assert.equal(btn.classList.contains('is-active'), true, 'completed retry must remain in active state');
     const truncNote = env.doc.querySelector('.ag-cs-thought-tr-trunc-note');
     assert.ok(truncNote, 'truncated translation must mount explicit truncation notice');
     assert.match(truncNote.textContent, /14,500/);

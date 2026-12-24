@@ -839,6 +839,10 @@
 
   function setThoughtBtnVisual(btn, state, tipText, tipTitle) {
     if (!btn) return;
+    if (state !== 'tip' && btn._agCsTipTimer) {
+      clearTimeout(btn._agCsTipTimer);
+      btn._agCsTipTimer = null;
+    }
     const s = getThoughtTranslateStrings(getLang());
     btn.classList.toggle('is-loading', state === 'loading');
     btn.classList.toggle('is-active', state === 'active');

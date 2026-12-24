@@ -1704,3 +1704,128 @@ test('error attribution classifies timeout, 429, auth, 5xx, network, config, emp
     'zh-TW and yue long model notes should be distinct'
   );
 });
+
+test('callGeminiModel skips redundant 400 retry on region/auth errors and enforces remaining deadline budget on thinkingConfig retry', async () => {
+  const dir = makeTempDir();
+  try {
+    aiTranslateCore.clearTranslateCache();
+    aiTranslateCore.writeAiTranslateConfig(dir, {
+      apiKey: 'AIzaSyRegion400Test1234',
+      model: 'gemma-4-26b-a4b-it',
+      fallbackModel: 'gemma-4-31b-it',
+      longTextModel: 'gemini-3.5-flash-lite',
+    });
+
+    // 1. FAILED_PRECONDITION / location unsupported 400 must call each Gemini model strictly once (no blind retry)
+    const geminiCalls = [];
+    const mockFetchRegion = async (url) => {
+      const u = String(url);
+      if (u.includes('generativelanguage.googleapis.com')) {
+        geminiCalls.push(u);
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({
+            error: {
+              code: 400,
+              message: 'User location is not supported for the API use.',
+              status: 'FAILED_PRECONDITION',
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => [[['回退译文', 'src']]] };
+    };
+
+    const resRegion = await aiTranslateCore.translateText({
+      text: 'Checking Gemini 400 non-retryable location error handling.',
+      targetLang: 'zh-CN',
+      scene: 'thought',
+      pluginDataDir: dir,
+      fetchImpl: mockFetchRegion,
+      force: true,
+    });
+    assert.equal(resRegion.ok, true);
+    assert.equal(resRegion.provider, 'google-gtx');
+    assert.equal(
+      geminiCalls.length,
+      2,
+      `each model in 2-model chain must be called once on FAILED_PRECONDITION 400, got ${geminiCalls.length}`
+    );
+
+    // 2. API_KEY_INVALID 400 must also skip redundant thinkingConfig retry
+    geminiCalls.length = 0;
+    const mockFetchInvalidKey = async (url) => {
+      const u = String(url);
+      if (u.includes('generativelanguage.googleapis.com')) {
+        geminiCalls.push(u);
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({
+            error: {
+              code: 400,
+              message: 'API key not valid. Please pass a valid API key.',
+              status: 'INVALID_ARGUMENT',
+              details: [{ reason: 'API_KEY_INVALID' }],
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => [[['回退译文2', 'src']]] };
+    };
+
+    const resKey = await aiTranslateCore.translateText({
+      text: 'Checking Gemini 400 API_KEY_INVALID non-retryable handling.',
+      targetLang: 'zh-CN',
+      scene: 'thought',
+      pluginDataDir: dir,
+      fetchImpl: mockFetchInvalidKey,
+      force: true,
+    });
+    assert.equal(resKey.ok, true);
+    assert.equal(geminiCalls.length, 2, 'API_KEY_INVALID 400 must not double-request each model');
+
+    // 3. Slow thinkingConfig 400 that exhausts attempt timeout must NOT start an over-budget second request
+    geminiCalls.length = 0;
+    const mockFetchExhausted = async (url) => {
+      const u = String(url);
+      if (u.includes('generativelanguage.googleapis.com')) {
+        geminiCalls.push(u);
+        await new Promise((r) => setTimeout(r, 560));
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({
+            error: {
+              code: 400,
+              message: 'Unknown name "thinkingLevel" at generationConfig.thinkingConfig',
+              status: 'INVALID_ARGUMENT',
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => [[['预算超时后回退', 'src']]] };
+    };
+
+    const resExhausted = await aiTranslateCore.translateText({
+      text: 'Checking remaining deadline budget on slow thinkingConfig 400.',
+      targetLang: 'zh-CN',
+      scene: 'thought',
+      pluginDataDir: dir,
+      fetchImpl: mockFetchExhausted,
+      timeoutMs: 2500,
+      attemptTimeoutMs: 500,
+      force: true,
+    });
+    assert.equal(resExhausted.ok, true);
+    assert.equal(resExhausted.provider, 'google-gtx');
+    assert.equal(
+      geminiCalls.length,
+      2,
+      `slow thinkingConfig 400 exceeding attempt budget must not launch extra retries, got ${geminiCalls.length}`
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
