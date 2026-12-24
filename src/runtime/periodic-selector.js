@@ -1162,6 +1162,10 @@
   }
 
   function commitPeriodicModelOption(fiberProps, option) {
+    if (openPsModelBtn && isModelButtonLocked(openPsModelBtn)) {
+      closePeriodicSelector();
+      return;
+    }
     const liveFp = (openPsModelBtn ? getModelFiberProps(openPsModelBtn) : null) || fiberProps;
     const isNonSel = (opt) =>
       typeof periodicCore?.isNonSelectableModelOption === 'function'

@@ -640,7 +640,7 @@
 
   function readPlannerIndexOrder(indexMap) {
     const order = new Map();
-    if (!indexMap || typeof indexMap !== 'object') return order;
+    if (!indexMap || typeof indexMap !== 'object' || Array.isArray(indexMap)) return order;
     let idx = 0;
     if (typeof indexMap.keys === 'function') {
       for (const rawKey of indexMap.keys()) {
@@ -650,7 +650,7 @@
           idx += 1;
         }
       }
-    } else if (!Array.isArray(indexMap)) {
+    } else {
       for (const rawKey of Object.keys(indexMap)) {
         const key = String(rawKey || '').trim().toLowerCase();
         if (key && !order.has(key)) {

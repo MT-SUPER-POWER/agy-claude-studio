@@ -636,6 +636,16 @@ test('Orchestrator tab model groups v2.43.0 planners by index order, groups read
     false
   );
 
+  // Array passed as orchestratorPlannerIndex must not be treated as a Map and preserves planner order
+  const arrayIndexRes = periodicCore.groupOrchestratorModels(planners, {
+    indexMap: ['claude-opus-5-5', 'gemini-4-carbon', 'gemini-4-neon'],
+    requireValue: true,
+  });
+  assert.deepEqual(
+    arrayIndexRes.families.map((f) => f.baseName),
+    ['Gemini Neon', 'Gemini Carbon', 'Claude Opus 5.5']
+  );
+
   // All 5 languages contain complete non-empty Orchestrator tab copy
   const orchUiKeys = [
     'psOrchActive',

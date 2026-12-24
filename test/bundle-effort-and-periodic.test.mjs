@@ -2418,3 +2418,302 @@ test('periodic selector Orchestrator tab switches planners via orchestratorPick,
     for (const id of timers) clearTimeout(id);
   }
 });
+
+test('unified Orchestrator preserves Carbon planner when pick.model lags at 0, restores Carbon across restart, and guards locked trigger on exit/enable', () => {
+  const timers = new Set();
+  function makeEl(tag, opts = {}) {
+    const attrs = new Map(Object.entries(opts.attrs || {}));
+    const listeners = new Map();
+    const children = [];
+    const classes = new Set((opts.className || '').split(/\s+/).filter(Boolean));
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: opts.id || '',
+      value: '',
+      disabled: false,
+      style: {
+        _props: {},
+        setProperty(k, v) { this._props[k] = String(v); },
+        getPropertyValue(k) { return this._props[k] || ''; },
+        removeProperty(k) { delete this._props[k]; },
+      },
+      classList: {
+        contains: (c) => classes.has(c),
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, f) => {
+          const on = f === undefined ? !classes.has(c) : Boolean(f);
+          if (on) classes.add(c);
+          else classes.delete(c);
+          return on;
+        },
+      },
+      get className() { return Array.from(classes).join(' '); },
+      set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      children,
+      parentElement: null,
+      parentNode: null,
+      isConnected: true,
+      _text: opts.text || '',
+      get textContent() { return children.length ? children.map((c) => c.textContent).join('') : this._text; },
+      set textContent(v) { children.length = 0; this._text = String(v); },
+      set innerHTML(html) { children.length = 0; this._html = html; },
+      get innerHTML() { return this._html || ''; },
+      get childElementCount() { return children.length; },
+      get nextSibling() {
+        if (!this.parentElement) return null;
+        const idx = this.parentElement.children.indexOf(this);
+        return idx >= 0 ? this.parentElement.children[idx + 1] || null : null;
+      },
+      get lastElementChild() { return children[children.length - 1] || null; },
+      clientWidth: 900,
+      clientHeight: 700,
+      appendChild(ch) {
+        ch.parentElement = this;
+        ch.parentNode = this;
+        children.push(ch);
+        return ch;
+      },
+      insertBefore(ch, ref) {
+        ch.parentElement = this;
+        ch.parentNode = this;
+        const idx = ref ? children.indexOf(ref) : -1;
+        if (idx >= 0) children.splice(idx, 0, ch);
+        else children.push(ch);
+        return ch;
+      },
+      removeChild(ch) {
+        const idx = children.indexOf(ch);
+        if (idx >= 0) children.splice(idx, 1);
+        ch.parentElement = null;
+        ch.parentNode = null;
+        return ch;
+      },
+      remove() {
+        if (this.parentElement) this.parentElement.removeChild(this);
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'id') this.id = String(v); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(ev, cb) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(cb);
+      },
+      removeEventListener() {},
+      dispatch(ev, payload = {}) {
+        for (const fn of [...(listeners.get(ev) || [])]) fn({ type: ev, stopPropagation() {}, preventDefault() {}, ...payload });
+      },
+      getContext() { return null; },
+      getBoundingClientRect() { return { left: 0, top: 0, right: 480, bottom: 300, width: 480, height: 300 }; },
+      animate() { return { cancel() {}, finished: Promise.resolve() }; },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (matches(cur, sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (matches(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  }
+  function matchesSimple(node, simple) {
+    let rest = simple.trim();
+    if (!rest) return false;
+    const tagMatch = /^[a-zA-Z0-9_-]+/.exec(rest);
+    if (tagMatch) {
+      if (node.tagName !== tagMatch[0].toUpperCase()) return false;
+      rest = rest.slice(tagMatch[0].length);
+    }
+    while (rest.length > 0) {
+      if (rest[0] === '#') {
+        const m = /^#([a-zA-Z0-9_-]+)/.exec(rest);
+        if (!m || node.id !== m[1]) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '.') {
+        const m = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
+        if (!m || !node.classList.contains(m[1])) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '[') {
+        const m = /^\[([^\]=]+)(?:="([^"]*)")?\]/.exec(rest);
+        if (!m) return false;
+        const ok = m[2] === undefined ? node.hasAttribute(m[1]) : node.getAttribute(m[1]) === m[2];
+        if (!ok) return false;
+        rest = rest.slice(m[0].length);
+      } else return false;
+    }
+    return true;
+  }
+  function matches(node, selector) {
+    return selector.split(',').some((part) => {
+      const tokens = part.trim().split(/\s+/).filter(Boolean);
+      if (tokens.length === 0 || !matchesSimple(node, tokens[tokens.length - 1])) return false;
+      let cur = node.parentElement;
+      let idx = tokens.length - 2;
+      while (cur && idx >= 0) {
+        if (matchesSimple(cur, tokens[idx])) idx--;
+        cur = cur.parentElement;
+      }
+      return idx < 0;
+    });
+  }
+
+  const sharedStorage = {};
+  const neonHigh = { label: 'Gemini Neon (High)', value: 1532, disabled: false, modelId: 'gemini-4-neon-high' };
+  const carbonHigh = { label: 'Gemini Carbon (High)', value: 1427, disabled: false, modelId: 'gemini-4-carbon-high' };
+  // Real v2.43.0 unified Orchestrator entry still carries modelId 'gemini-pro-orchestrator-neon'
+  const unifiedOrch = { label: 'Orchestrator', value: 1537, disabled: false, modelId: 'gemini-pro-orchestrator-neon' };
+  const planners = [
+    { label: 'Gemini Neon (High)', value: 1532, disabled: false, modelId: 'gemini-4-neon-high' },
+    { label: 'Gemini Neon (XHigh)', value: 1535, disabled: false, modelId: 'gemini-4-neon-xhigh' },
+    { label: 'Gemini Carbon (High)', value: 1427, disabled: false, modelId: 'gemini-4-carbon-high' },
+  ];
+
+  function createSession(initialSelectedModel, lagPickModelAtZero) {
+    const html = makeEl('html');
+    const head = makeEl('head');
+    const body = makeEl('body', { className: 'theme-dark' });
+    html.appendChild(head);
+    html.appendChild(body);
+
+    const inputBox = makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+    const card = makeEl('div', { className: 'surface-composer-card' });
+    const editor = makeEl('div', { attrs: { contenteditable: 'true' } });
+    const footer = makeEl('div', { className: 'agy-composer-footer' });
+    const modelBtn = makeEl('button', { attrs: { 'data-testid': 'model-selector-trigger' } });
+    const modelText = makeEl('span', { text: initialSelectedModel.label });
+    modelBtn.appendChild(modelText);
+
+    const callLog = [];
+    const rafQueue = [];
+    const fiberProps = {
+      selectedModel: initialSelectedModel,
+      modelOptions: [neonHigh, carbonHigh, unifiedOrch],
+      orchestratorPlanners: planners,
+      orchestratorExecutors: [],
+      orchestratorDefaultPlanner: planners[1], // Neon XHigh
+      orchestratorPick: {
+        model: 0,
+        select(modelValue) {
+          callLog.push({ type: 'pick', value: modelValue });
+          if (!lagPickModelAtZero) fiberProps.orchestratorPick.model = modelValue;
+        },
+      },
+      setSelectedModel(opt) {
+        callLog.push({ type: 'model', opt });
+        fiberProps.selectedModel = opt;
+        modelText.textContent = opt.label;
+      },
+    };
+    modelBtn.__reactFiber$test = { memoizedProps: fiberProps, return: null };
+
+    footer.appendChild(modelBtn);
+    card.appendChild(editor);
+    card.appendChild(footer);
+    inputBox.appendChild(card);
+    body.appendChild(inputBox);
+
+    const doc = {
+      documentElement: html,
+      head,
+      body,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => html.querySelector(`#${id}`),
+      querySelector: (sel) => html.querySelector(sel),
+      querySelectorAll: (sel) => html.querySelectorAll(sel),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const sandbox = {
+      window: null,
+      globalThis: null,
+      document: doc,
+      navigator: { language: 'zh-CN' },
+      location: { pathname: '/' },
+      localStorage: {
+        getItem(k) { return Object.prototype.hasOwnProperty.call(sharedStorage, k) ? sharedStorage[k] : null; },
+        setItem(k, v) { sharedStorage[k] = String(v); },
+        removeItem(k) { delete sharedStorage[k]; },
+      },
+      getComputedStyle: () => ({ getPropertyValue: () => '' }),
+      matchMedia: () => ({ matches: false }),
+      MutationObserver: class { observe() {} disconnect() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      requestAnimationFrame: (fn) => {
+        rafQueue.push(fn);
+        return rafQueue.length;
+      },
+      cancelAnimationFrame() {},
+      setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timers.add(id); return id; },
+      clearTimeout: (id) => { timers.delete(id); clearTimeout(id); },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      performance: { now: () => Date.now() },
+      Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl,
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    const res = vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), sandbox);
+    assert.equal(res.status, 'ok');
+    return { sandbox, body, modelBtn, fiberProps, callLog, rafQueue };
+  }
+
+  try {
+    // 1. Standard Gemini Neon -> open Orchestrator tab -> click Gemini Carbon (High) while pick.model stays 0 (async host lag)
+    const s1 = createSession(neonHigh, true);
+    s1.sandbox.window.__agClaudeStudio.openPeriodicSelector(null, s1.modelBtn);
+    const drawer1 = s1.body.querySelector('.ag-cs-ps-drawer');
+    drawer1.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    drawer1.querySelector('[data-ps-planner-value="1427"]').dispatch('click');
+
+    // Flush queued rAF syncs while orchestratorPick.model is still 0
+    while (s1.rafQueue.length) {
+      const fn = s1.rafQueue.shift();
+      fn(Date.now());
+    }
+    assert.deepEqual(
+      s1.callLog.map((c) => (c.type === 'pick' ? `pick:${c.value}` : `model:${c.opt.value}`)),
+      ['pick:1427', 'model:1537'],
+      'syncOrRestoreOrchestratorPlanner must NOT overwrite newly selected Carbon (1427) back to Neon when pick.model lags at 0'
+    );
+
+    // Locked trigger guard on exitBtn (and commitPeriodicModelOption): when agent is running, clicking exit closes drawer without mutating host
+    s1.sandbox.window.__agClaudeStudio.openPeriodicSelector(null, s1.modelBtn);
+    const drawerLocked = s1.body.querySelector('.ag-cs-ps-drawer');
+    drawerLocked.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    const exitBtn = drawerLocked.querySelector('[data-ps-orch-action="exit"]');
+    assert.ok(exitBtn, 'Exit button present while Orchestrator is active');
+    s1.modelBtn.setAttribute('aria-disabled', 'true');
+    s1.callLog.length = 0;
+    exitBtn.dispatch('click');
+    assert.equal(s1.callLog.length, 0, 'Locked model trigger must block exitBtn from calling setSelectedModel');
+    assert.equal(s1.sandbox.window.__agClaudeStudio.getState().hasPeriodicSelector, false, 'Drawer closes on locked trigger');
+
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, s1.sandbox);
+
+    // 2. Restart session directly in unified Orchestrator mode with pick.model === 0 -> restores Carbon (1427) from localStorage
+    const s2 = createSession(unifiedOrch, false);
+    assert.deepEqual(
+      s2.callLog.map((c) => (c.type === 'pick' ? `pick:${c.value}` : `model:${c.opt.value}`)),
+      ['pick:1427'],
+      'Restart in unified Orchestrator restores saved Carbon (1427) planner despite unified option modelId containing neon'
+    );
+    assert.equal(s2.fiberProps.orchestratorPick.model, 1427);
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, s2.sandbox);
+  } finally {
+    for (const id of timers) clearTimeout(id);
+  }
+});
