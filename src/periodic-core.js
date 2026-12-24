@@ -608,6 +608,317 @@
     };
   }
 
+  function hasValidPlannerValue(opt) {
+    if (!opt || typeof opt !== 'object') return false;
+    const v = opt.value;
+    if (v === undefined || v === null || v === 0) return false;
+    return String(v).trim() !== '';
+  }
+
+  function findLiveSelectablePlanner(orchestratorPlanners, targetPlanner) {
+    if (!targetPlanner || typeof targetPlanner !== 'object' || isNonSelectableModelOption(targetPlanner)) {
+      return null;
+    }
+    const matched = findLiveSelectableOption(orchestratorPlanners, targetPlanner);
+    if (!matched || !hasValidPlannerValue(matched)) return null;
+    return matched;
+  }
+
+  function resolveOrchestratorOptionForPlanner(modelOptions, selectedModel, plannerOption) {
+    const state = resolveOrchestratorState(modelOptions, selectedModel);
+    if (!state.available) return null;
+    if (plannerOption && typeof plannerOption === 'object') {
+      const parsed = parseOptionEffort(plannerOption.label || plannerOption.modelId || '');
+      const el = matchGemini4Element(parsed.base || plannerOption.label || '', plannerOption.modelId || '');
+      if (el && state.bySymbol[el.symbol]) {
+        return state.bySymbol[el.symbol].option;
+      }
+    }
+    if (state.isOrchestrator && state.activeOption) return state.activeOption;
+    return state.defaultOption;
+  }
+
+  function readPlannerIndexOrder(indexMap) {
+    const order = new Map();
+    if (!indexMap || typeof indexMap !== 'object') return order;
+    let idx = 0;
+    if (typeof indexMap.keys === 'function') {
+      for (const rawKey of indexMap.keys()) {
+        const key = String(rawKey || '').trim().toLowerCase();
+        if (key && !order.has(key)) {
+          order.set(key, idx);
+          idx += 1;
+        }
+      }
+    } else if (!Array.isArray(indexMap)) {
+      for (const rawKey of Object.keys(indexMap)) {
+        const key = String(rawKey || '').trim().toLowerCase();
+        if (key && !order.has(key)) {
+          order.set(key, idx);
+          idx += 1;
+        }
+      }
+    }
+    return order;
+  }
+
+  function groupOrchestratorModels(options, opts = {}) {
+    const list = Array.isArray(options) ? options : [];
+    const activeOption = opts.activeOption || null;
+    const defaultOption = opts.defaultOption || null;
+    const requireValue = opts.requireValue === true;
+    const orderMap = readPlannerIndexOrder(opts.indexMap);
+
+    const familyMap = new Map();
+    const families = [];
+    const availableModelIds = new Set();
+    const rawLockedCandidates = [];
+    let totalSelectableCount = 0;
+
+    for (const opt of list) {
+      if (!opt || typeof opt !== 'object') continue;
+      const label = String(opt.label || opt.modelId || '').trim();
+      if (!label) continue;
+      const parsed = parseOptionEffort(label);
+      const baseName = parsed.base || label;
+      if (isNonSelectableModelOption(opt) || (requireValue && !hasValidPlannerValue(opt))) {
+        if (isPlanLockedOption(opt)) {
+          rawLockedCandidates.push({ opt, baseName });
+        }
+        continue;
+      }
+
+      const midLower = String(opt.modelId || '').trim().toLowerCase();
+      if (midLower) availableModelIds.add(midLower);
+
+      const key = baseName.toLowerCase();
+      let fam = familyMap.get(key);
+      if (!fam) {
+        const elementEl = matchGemini4Element(baseName, opt.modelId || '');
+        const elementSymbol = elementEl ? elementEl.symbol : '';
+        const spec = elementSymbol ? getSpec(elementSymbol) : null;
+        fam = {
+          id: slugFromBaseName(baseName) || key,
+          baseName,
+          category: classifyCategory(baseName, elementEl),
+          elementSymbol,
+          variants: [],
+          isSelected: false,
+          selectedEffortId: '',
+          selectedOption: null,
+          isDefault: false,
+          defaultEffortId: '',
+          defaultOption: null,
+          tagTitle: String(opt.tagTitle || '').trim(),
+          tagDescription: String(opt.tagDescription || '').trim(),
+          modelIdBase: spec?.slug || slugFromBaseName(baseName),
+          spec,
+          inAntigravity: true,
+          _seenVariantKeys: new Set(),
+        };
+        familyMap.set(key, fam);
+        families.push(fam);
+      }
+
+      if (!fam.tagTitle && opt.tagTitle) fam.tagTitle = String(opt.tagTitle).trim();
+      if (!fam.tagDescription && opt.tagDescription) fam.tagDescription = String(opt.tagDescription).trim();
+
+      const variantKey = hasValidPlannerValue(opt)
+        ? `v:${opt.value}`
+        : midLower
+        ? `m:${midLower}`
+        : `l:${label.toLowerCase()}`;
+      if (fam._seenVariantKeys.has(variantKey)) continue;
+      fam._seenVariantKeys.add(variantKey);
+
+      const isActive = Boolean(activeOption && isSameOption(opt, activeOption));
+      const isDefault = Boolean(defaultOption && isSameOption(opt, defaultOption));
+      const variant = {
+        effortId: parsed.effortId || 'default',
+        effortDisplay: parsed.effortDisplay || '',
+        label,
+        modelId: String(opt.modelId || ''),
+        value: opt.value,
+        option: opt,
+        isActive,
+        isDefault,
+      };
+      fam.variants.push(variant);
+      totalSelectableCount += 1;
+
+      if (isActive) {
+        fam.isSelected = true;
+        fam.selectedEffortId = variant.effortId;
+        fam.selectedOption = opt;
+      }
+      if (isDefault) {
+        fam.isDefault = true;
+        fam.defaultEffortId = variant.effortId;
+        fam.defaultOption = opt;
+      }
+    }
+
+    for (const fam of families) {
+      delete fam._seenVariantKeys;
+      fam.variants.sort((a, b) => {
+        const oa = Object.prototype.hasOwnProperty.call(EFFORT_ORDER, a.effortId) ? EFFORT_ORDER[a.effortId] : 99;
+        const ob = Object.prototype.hasOwnProperty.call(EFFORT_ORDER, b.effortId) ? EFFORT_ORDER[b.effortId] : 99;
+        return oa - ob;
+      });
+    }
+
+    if (orderMap.size > 0 && families.length > 1) {
+      const rankOf = (fam, fallbackIdx) => {
+        const byBase = orderMap.get(String(fam.modelIdBase || '').toLowerCase());
+        if (byBase !== undefined) return byBase;
+        const byId = orderMap.get(String(fam.id || '').toLowerCase());
+        if (byId !== undefined) return byId;
+        for (const [k, rank] of orderMap.entries()) {
+          if (
+            fam.variants.some((v) => {
+              const mid = String(v.modelId || '').toLowerCase();
+              return mid === k || mid.startsWith(`${k}-`);
+            })
+          ) {
+            return rank;
+          }
+        }
+        return orderMap.size + fallbackIdx;
+      };
+      const indexed = families.map((fam, idx) => ({ fam, rank: rankOf(fam, idx), idx }));
+      indexed.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+      families.splice(0, families.length, ...indexed.map((entry) => entry.fam));
+    }
+
+    const lockedFamilyMap = new Map();
+    const lockedModelIds = new Set();
+    const lockedFamilies = [];
+    for (const { opt, baseName } of rawLockedCandidates) {
+      const key = baseName.toLowerCase();
+      const midLower = String(opt.modelId || '').trim().toLowerCase();
+      if (familyMap.has(key)) continue;
+      if (midLower && availableModelIds.has(midLower)) continue;
+      if (midLower && lockedModelIds.has(midLower)) continue;
+      if (midLower) lockedModelIds.add(midLower);
+      let fam = lockedFamilyMap.get(key);
+      if (!fam) {
+        const elementEl = matchGemini4Element(baseName, opt.modelId || '');
+        const elementSymbol = elementEl ? elementEl.symbol : '';
+        const spec = elementSymbol ? getSpec(elementSymbol) : null;
+        fam = {
+          id: slugFromBaseName(baseName) || key,
+          baseName,
+          category: classifyCategory(baseName, elementEl),
+          elementSymbol,
+          variants: [],
+          isSelected: false,
+          selectedEffortId: '',
+          selectedOption: null,
+          isDefault: false,
+          defaultEffortId: '',
+          defaultOption: null,
+          tagTitle: String(opt.tagTitle || '').trim(),
+          tagDescription: String(opt.tagDescription || '').trim(),
+          modelIdBase: spec?.slug || slugFromBaseName(baseName),
+          spec,
+          inAntigravity: true,
+          disabled: true,
+          isPlanLocked: true,
+        };
+        lockedFamilyMap.set(key, fam);
+        lockedFamilies.push(fam);
+      } else {
+        if (!fam.tagTitle && opt.tagTitle) fam.tagTitle = String(opt.tagTitle).trim();
+        if (!fam.tagDescription && opt.tagDescription) fam.tagDescription = String(opt.tagDescription).trim();
+      }
+    }
+
+    return {
+      families,
+      lockedFamilies,
+      totalSelectableCount,
+      totalLockedCount: lockedFamilies.length,
+    };
+  }
+
+  function resolveOrchestratorTabModel(fiberProps, hostPrefHint) {
+    const orchState = resolveOrchestratorState(fiberProps?.modelOptions, fiberProps?.selectedModel);
+    const rawPlanners = Array.isArray(fiberProps?.orchestratorPlanners) ? fiberProps.orchestratorPlanners : [];
+    const rawExecutors = Array.isArray(fiberProps?.orchestratorExecutors) ? fiberProps.orchestratorExecutors : [];
+    const hasSelectFn = typeof fiberProps?.orchestratorPick?.select === 'function';
+
+    if (!rawPlanners.length || !hasSelectFn) {
+      return {
+        enhanced: false,
+        orchState,
+        isOrchestratorActive: orchState.isOrchestrator,
+        canEnterOrchestrator: Boolean(orchState.available),
+        activePlanner: null,
+        defaultPlanner: null,
+        isUsingDefaultPlanner: false,
+        plannerFamilies: [],
+        lockedPlannerFamilies: [],
+        executorFamilies: [],
+        executorCount: 0,
+      };
+    }
+
+    const selectableRawPlanners = rawPlanners.filter((p) => !isNonSelectableModelOption(p) && hasValidPlannerValue(p));
+    const defaultPlanner =
+      fiberProps?.orchestratorDefaultPlanner && !isNonSelectableModelOption(fiberProps.orchestratorDefaultPlanner)
+        ? fiberProps.orchestratorDefaultPlanner
+        : null;
+    const activePlanner = resolveOrchestratorPlanner(
+      selectableRawPlanners,
+      fiberProps.orchestratorPick,
+      defaultPlanner,
+      hostPrefHint
+    );
+    const plannersGrouped = groupOrchestratorModels(rawPlanners, {
+      activeOption: activePlanner,
+      defaultOption: defaultPlanner,
+      indexMap: fiberProps.orchestratorPlannerIndex,
+      requireValue: true,
+    });
+
+    if (plannersGrouped.families.length === 0 && plannersGrouped.lockedFamilies.length === 0) {
+      return {
+        enhanced: false,
+        orchState,
+        isOrchestratorActive: orchState.isOrchestrator,
+        canEnterOrchestrator: Boolean(orchState.available),
+        activePlanner: null,
+        defaultPlanner: null,
+        isUsingDefaultPlanner: false,
+        plannerFamilies: [],
+        lockedPlannerFamilies: [],
+        executorFamilies: [],
+        executorCount: 0,
+      };
+    }
+
+    const executorsGrouped = groupOrchestratorModels(rawExecutors, { requireValue: false });
+    const pickVal = fiberProps?.orchestratorPick?.model;
+    const isExplicitPick = pickVal !== undefined && pickVal !== null && pickVal !== 0;
+    const isUsingDefaultPlanner = Boolean(
+      activePlanner && defaultPlanner && isSameOption(activePlanner, defaultPlanner) && !isExplicitPick
+    );
+
+    return {
+      enhanced: true,
+      orchState,
+      isOrchestratorActive: orchState.isOrchestrator,
+      canEnterOrchestrator: Boolean(orchState.available),
+      activePlanner,
+      defaultPlanner,
+      isUsingDefaultPlanner,
+      plannerFamilies: plannersGrouped.families,
+      lockedPlannerFamilies: plannersGrouped.lockedFamilies,
+      executorFamilies: executorsGrouped.families,
+      executorCount: executorsGrouped.totalSelectableCount,
+    };
+  }
+
   function classifyCategory(baseName, elementEl) {
     if (elementEl) return 'gemini4';
     const lower = String(baseName || '').toLowerCase();
@@ -936,12 +1247,17 @@
     matchGemini4Element,
     isNonSelectableModelOption,
     isPlanLockedOption,
+    isSameOption,
     findLiveSelectableOption,
+    findLiveSelectablePlanner,
     collectPlanLockedOptions,
     parseOrchestratorOption,
     resolveOrchestratorState,
     resolveOrchestratorPlanner,
     findMatchingOrchestratorPlanner,
+    resolveOrchestratorOptionForPlanner,
+    groupOrchestratorModels,
+    resolveOrchestratorTabModel,
     computeOrchestratorToggleTarget,
     groupModelOptions,
     pickPreferredVariant,
