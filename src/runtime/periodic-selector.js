@@ -1889,7 +1889,7 @@
     contentEl.appendChild(panel);
   }
 
-  const NATIVE_EXECUTOR_SETTING_ID = 'models-executor-model';
+  const NATIVE_EXECUTOR_SETTING_ID = 'orchestratorExecutorModel';
   const NATIVE_EXECUTOR_SETTING_SCREEN = 'Models';
   const SAFE_SETTING_URL_PROTOCOLS = new Set(['http:', 'https:', 'file:', 'vscode-file:']);
 
@@ -1943,7 +1943,7 @@
     const seen = new Set();
     const queue = [root[rfk]];
     let head = 0;
-    while (head < queue.length && seen.size < 4000) {
+    while (head < queue.length && seen.size < 8000) {
       const f = queue[head++];
       if (!f || seen.has(f)) continue;
       seen.add(f);
