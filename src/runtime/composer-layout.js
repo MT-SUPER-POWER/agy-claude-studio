@@ -384,31 +384,11 @@
     }
   }
 
-  function clearCompactDockCloseTimer(btn) {
-    if (!btn) return;
-    if (btn._agCsDockCloseTimer !== null && btn._agCsDockCloseTimer !== undefined) {
-      runtime.clearTimeout?.(btn._agCsDockCloseTimer);
-      btn._agCsDockCloseTimer = null;
-    }
-  }
-
   function detachCompactDockAnchor(btn) {
     if (!btn) return;
-    clearCompactDockCloseTimer(btn);
     const prevAnchor = btn._agCsDockAnchor;
-    const prevHandlers = btn._agCsDockAnchorHandlers;
-    if (prevAnchor && prevHandlers) {
-      try {
-        prevAnchor.removeEventListener?.('pointerenter', prevHandlers.onEnter);
-        prevAnchor.removeEventListener?.('pointerleave', prevHandlers.onLeave);
-        prevAnchor.removeEventListener?.('focus', prevHandlers.onEnter);
-        prevAnchor.removeEventListener?.('blur', prevHandlers.onLeave);
-      } catch {}
-    }
     if (prevAnchor) removeAttrIfPresent(prevAnchor, 'data-ag-cs-ctx-dock');
     btn._agCsDockAnchor = null;
-    btn._agCsDockAnchorHandlers = null;
-    btn._agCsDockHovered = false;
     removeAttrIfPresent(btn, 'data-ag-cs-ctx-dock');
   }
 
@@ -421,18 +401,8 @@
       removeAttrIfPresent(btn, 'data-ag-cs-ctx-dock');
       return;
     }
-    const pinnedOpen = Boolean(
-      btn._agCsDockHovered ||
-      btn.hasAttribute?.('data-ctx-low') ||
-      btn.hasAttribute?.('data-ag-cs-compact-state')
-    );
-    if (pinnedOpen) {
-      setAttrIfChanged(anchor, 'data-ag-cs-ctx-dock', 'open');
-      setAttrIfChanged(btn, 'data-ag-cs-ctx-dock', 'open');
-    } else {
-      removeAttrIfPresent(anchor, 'data-ag-cs-ctx-dock');
-      removeAttrIfPresent(btn, 'data-ag-cs-ctx-dock');
-    }
+    setAttrIfChanged(anchor, 'data-ag-cs-ctx-dock', 'open');
+    setAttrIfChanged(btn, 'data-ag-cs-ctx-dock', 'open');
   }
 
   function attachCompactDockAnchor(btn, anchor, mode) {
@@ -442,30 +412,10 @@
       detachCompactDockAnchor(btn);
       return;
     }
-    if (btn._agCsDockAnchor === anchor) {
-      syncCompactDockOpenState(btn);
-      return;
+    if (btn._agCsDockAnchor !== anchor) {
+      detachCompactDockAnchor(btn);
+      btn._agCsDockAnchor = anchor;
     }
-    detachCompactDockAnchor(btn);
-    const onEnter = () => {
-      clearCompactDockCloseTimer(btn);
-      btn._agCsDockHovered = true;
-      syncCompactDockOpenState(btn);
-    };
-    const onLeave = () => {
-      clearCompactDockCloseTimer(btn);
-      btn._agCsDockCloseTimer = runtime.setTimeout(() => {
-        btn._agCsDockCloseTimer = null;
-        btn._agCsDockHovered = false;
-        syncCompactDockOpenState(btn);
-      }, 200);
-    };
-    anchor.addEventListener?.('pointerenter', onEnter);
-    anchor.addEventListener?.('pointerleave', onLeave);
-    anchor.addEventListener?.('focus', onEnter);
-    anchor.addEventListener?.('blur', onLeave);
-    btn._agCsDockAnchor = anchor;
-    btn._agCsDockAnchorHandlers = { onEnter, onLeave };
     syncCompactDockOpenState(btn);
   }
 
@@ -503,19 +453,16 @@
     clearCompactPillPulseTimer(btn);
     if (typeof runtime.motionReduced === 'function' && runtime.motionReduced()) {
       removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
-      syncCompactDockOpenState(btn);
       return;
     }
     const hadState = Boolean(btn.hasAttribute?.('data-ag-cs-compact-state'));
     removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
     if (hadState) void btn.offsetWidth;
     setAttrIfChanged(btn, 'data-ag-cs-compact-state', state);
-    syncCompactDockOpenState(btn);
     btn._agCsPulseTimer = runtime.setTimeout(() => {
       btn._agCsPulseTimer = null;
       if (btn.isConnected !== false) {
         removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
-        syncCompactDockOpenState(btn);
       }
     }, durationMs);
   }
@@ -532,27 +479,7 @@
     ico.innerHTML = COMPACT_PILL_ICON_SVG;
     btn.appendChild(ico);
     btn._agCsPulseTimer = null;
-    btn._agCsDockCloseTimer = null;
     btn._agCsDockAnchor = null;
-    btn._agCsDockAnchorHandlers = null;
-    btn._agCsDockHovered = false;
-    const onSelfEnter = () => {
-      clearCompactDockCloseTimer(btn);
-      btn._agCsDockHovered = true;
-      syncCompactDockOpenState(btn);
-    };
-    const onSelfLeave = () => {
-      clearCompactDockCloseTimer(btn);
-      btn._agCsDockCloseTimer = runtime.setTimeout(() => {
-        btn._agCsDockCloseTimer = null;
-        btn._agCsDockHovered = false;
-        syncCompactDockOpenState(btn);
-      }, 200);
-    };
-    btn.addEventListener('pointerenter', onSelfEnter);
-    btn.addEventListener('pointerleave', onSelfLeave);
-    btn.addEventListener('focus', onSelfEnter);
-    btn.addEventListener('blur', onSelfLeave);
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       if (runtime.destroyed || runtime.cfg.compactEnhance === false || runtime.cfg.compactPill === false) return;
