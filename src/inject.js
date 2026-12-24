@@ -89,6 +89,86 @@ function shortTitle(page) {
   return t.length > 60 ? t.slice(0, 57) + '...' : t;
 }
 
+// Track active thought-translation AbortControllers per CDP session so renderer timeouts,
+// teardown, or session close immediately abort in-flight upstream requests in Node.
+const activeThoughtTranslateControllers = new WeakMap();
+
+function getSessionTranslateMap(session) {
+  if (!session || typeof session !== 'object') return null;
+  let map = activeThoughtTranslateControllers.get(session);
+  if (!map) {
+    map = new Map();
+    activeThoughtTranslateControllers.set(session, map);
+  }
+  return map;
+}
+
+function cancelSessionThoughtTranslates(session, reason = 'session_closed') {
+  const map = session && typeof session === 'object' ? activeThoughtTranslateControllers.get(session) : null;
+  if (!map) return 0;
+  let count = 0;
+  for (const [reqId, rec] of Array.from(map.entries())) {
+    map.delete(reqId);
+    try {
+      rec?.controller?.abort?.(reason);
+      count += 1;
+    } catch {}
+  }
+  return count;
+}
+
+async function handleCancelThoughtTranslateBinding(
+  session,
+  msg,
+  trustedSource,
+  executionContextId
+) {
+  const map = session && typeof session === 'object' ? activeThoughtTranslateControllers.get(session) : null;
+  if (!map || map.size === 0) return 0;
+  const requestId = typeof msg?.requestId === 'string' ? msg.requestId.slice(0, 100) : '';
+  const cancelAll = msg?.all === true && !requestId;
+  if (!requestId && !cancelAll) return 0;
+
+  const callerToken = typeof trustedSource?.contextToken === 'function'
+    ? trustedSource.contextToken(executionContextId)
+    : null;
+  let verifiedFallback = null;
+  const isAuthorizedFor = async (rec) => {
+    if (rec.contextToken) {
+      return Boolean(callerToken && rec.contextToken === callerToken);
+    }
+    if (verifiedFallback === null) {
+      verifiedFallback = typeof trustedSource === 'function'
+        ? Boolean(await trustedSource(executionContextId, true))
+        : false;
+    }
+    return verifiedFallback;
+  };
+
+  let cancelled = 0;
+  if (requestId) {
+    const rec = map.get(requestId);
+    if (!rec) return 0;
+    if (!await isAuthorizedFor(rec)) return 0;
+    map.delete(requestId);
+    try {
+      rec.controller.abort('client_cancelled');
+      cancelled = 1;
+    } catch {}
+    return cancelled;
+  }
+
+  for (const [id, rec] of Array.from(map.entries())) {
+    if (!await isAuthorizedFor(rec)) continue;
+    map.delete(id);
+    try {
+      rec.controller.abort('client_cancelled');
+      cancelled += 1;
+    } catch {}
+  }
+  return cancelled;
+}
+
 // Both standalone --watch and the MCP watcher use this bridge. Provider settings stay in Node.
 async function handleThoughtTranslateBinding(
   session,
@@ -108,29 +188,69 @@ async function handleThoughtTranslateBinding(
     const result = await origin.evaluate(expression);
     return !!result && !result.exceptionDetails && result.result?.value !== false && await origin.current();
   };
+  const sessionMap = getSessionTranslateMap(session);
+  const controller = new AbortController();
+  const contextToken = typeof trustedSource?.contextToken === 'function'
+    ? trustedSource.contextToken(executionContextId)
+    : null;
+  let registered = false;
   try {
     const readCfg = typeof host.readConfigReadOnly === 'function' ? host.readConfigReadOnly : host.readConfig;
     const cfg = readCfg();
-    if (!host.isThoughtTranslateAllowed(cfg)) return reply({ ok: false, error: 'thought_translate_disabled' });
+    if (!host.isThoughtTranslateAllowed(cfg)) return reply({ ok: false, error: 'thought_translate_disabled', errorCategory: 'cancelled' });
     if (!isAllowed()) return;
+
+    if (sessionMap) {
+      const prev = sessionMap.get(requestId);
+      if (prev && prev.controller) {
+        try { prev.controller.abort('superseded'); } catch {}
+      }
+      sessionMap.set(requestId, { controller, contextToken });
+      registered = true;
+    }
+
     if (!await reply({ ack: true })) return;
-    if (!origin.sameWorld() || !isAllowed()) return;
+    if (controller.signal.aborted || !origin.sameWorld() || !isAllowed()) return;
     // Only accept translation input from the host. Ignore any renderer-supplied endpoint or key.
     const aiCore = pinnedAiTranslateCore || require('./ai-translate-core.js');
+    const rawText = typeof msg.text === 'string' ? msg.text : '';
+    const maxLen = Number(aiCore.MAX_TRANSLATE_TEXT_LEN) || 12000;
+    const boundedText = rawText.length > maxLen + 1 ? rawText.slice(0, maxLen + 1) : rawText;
+    const normalizedScene = msg.scene === 'long'
+      ? 'long'
+      : msg.scene === 'thought-long'
+        ? 'thought-long'
+        : 'thought';
+
     const result = await aiCore.translateText({
-      text: typeof msg.text === 'string' ? msg.text.slice(0, 12000) : '',
+      text: boundedText,
+      originalLength: rawText.length,
       targetLang: typeof msg.targetLang === 'string' && msg.targetLang.trim()
         ? msg.targetLang.trim().slice(0, 32) : cfg.language || 'zh-CN',
-      scene: msg.scene === 'long' ? 'long' : 'thought',
+      scene: normalizedScene,
       force: Boolean(msg.force),
+      signal: controller.signal,
       pluginDataDir: host.PLUGIN_DATA_DIR || host.STATE_DIR,
     });
-    if (!origin.sameWorld() || !isAllowed()) return;
-    const { ok, translatedText, provider, modelUsed, cached, latencyMs, fallbackReason, error } = result;
-    await reply({ ok, translatedText, provider, modelUsed, cached, latencyMs, fallbackReason, error });
+    if (controller.signal.aborted || result?.cancelled || !origin.sameWorld() || !isAllowed()) return;
+    const {
+      ok, translatedText, provider, modelUsed, cached, latencyMs, fallbackReason,
+      error, errorCategory, truncated, originalLength, translatedLength, chunkCount,
+    } = result;
+    await reply({
+      ok, translatedText, provider, modelUsed, cached, latencyMs, fallbackReason,
+      error, errorCategory, truncated, originalLength, translatedLength, chunkCount,
+    });
   } catch {
-    if (origin.sameWorld() && isAllowed()) {
-      await reply({ ok: false, error: 'translate_failed' });
+    if (!controller.signal.aborted && origin.sameWorld() && isAllowed()) {
+      await reply({ ok: false, error: 'translate_failed', errorCategory: 'unknown' });
+    }
+  } finally {
+    if (registered && sessionMap) {
+      const cur = sessionMap.get(requestId);
+      if (cur && cur.controller === controller) {
+        sessionMap.delete(requestId);
+      }
     }
   }
 }
@@ -642,6 +762,9 @@ async function watch({
     driftUnregisterStarted = true;
     const activeEntries = Array.from(attached.values()).filter((e) => e && e.session && !e.session.closed);
     if (activeEntries.length) {
+      for (const e of activeEntries) {
+        cancelSessionThoughtTranslates(e.session, 'generation_drift');
+      }
       void Promise.allSettled(activeEntries.map((e) => unregisterPageScripts(e)));
     }
   }
@@ -670,6 +793,7 @@ async function watch({
   function closeAllSessions() {
     for (const entry of attached.values()) {
       if (entry && entry.session) {
+        cancelSessionThoughtTranslates(entry.session, 'watcher_shutdown');
         try {
           entry.session.onClose = null;
           entry.session.close();
@@ -755,6 +879,7 @@ async function watch({
       const entry = { session, bootstrapScriptId: null, configScriptId: null };
       attached.set(page.id, entry);
       session.onClose = () => {
+        cancelSessionThoughtTranslates(session, 'session_closed');
         attached.delete(page.id);
         log(`[-] 窗口已关闭: ${shortTitle(page)}`);
       };
@@ -774,6 +899,10 @@ async function watch({
             await handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId, cdpApi, {
               canContinue: () => entryActive() && !checkGenerationDrift() && enabled(),
             });
+            return;
+          }
+          if (msg?.action === 'cancelTranslateText') {
+            await handleCancelThoughtTranslateBinding(session, msg, trustedSource, executionContextId);
             return;
           }
           if (action === 'fileLinkAction') {
@@ -1094,6 +1223,8 @@ module.exports = {
   isDriftAllowedReadOnlyAction,
   isEntryActiveForBinding,
   handleThoughtTranslateBinding,
+  handleCancelThoughtTranslateBinding,
+  cancelSessionThoughtTranslates,
   updateConfigSetting: cdpApi.updateConfigSetting,
   injectOnce,
   launchWithCdp,

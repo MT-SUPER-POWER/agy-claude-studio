@@ -13,7 +13,13 @@
   const THOUGHT_TR_BTN_CLS = 'ag-cs-thought-tr-btn';
   const THOUGHT_TR_BOX_CLS = 'ag-cs-thought-tr-box';
   const THOUGHT_TR_ORIG_HIDDEN_CLS = 'ag-cs-thought-orig-hidden';
-  const THOUGHT_TR_TIMEOUT_MS = 16000;
+  const THOUGHT_TR_LONG_THRESHOLD_CHARS = 1500;
+  const THOUGHT_TR_CHUNK_THRESHOLD_CHARS = 4200;
+  const THOUGHT_TR_MAX_CHARS = 12000;
+  const THOUGHT_TR_BASE_TIMEOUT_MS = 12000;
+  const THOUGHT_TR_MAX_ATTEMPT_TIMEOUT_MS = 32000;
+  const THOUGHT_TR_MAX_TOTAL_TIMEOUT_MS = 90000;
+  const THOUGHT_TR_FRONTEND_BUFFER_MS = 2500;
   const THOUGHT_TR_CACHE_LIMIT = 200;
   const THOUGHT_TR_STORAGE_KEY = 'ag-cs-thought-tr-cache-v1';
   const THOUGHT_TR_STORAGE_LIMIT = 80;
@@ -234,6 +240,35 @@
     }
   }
 
+  function computeThoughtTimeoutMs(textLength) {
+    const effectiveLen = Math.min(Math.max(0, Math.trunc(Number(textLength) || 0)), THOUGHT_TR_MAX_CHARS);
+    const estimatedChunks = effectiveLen > THOUGHT_TR_CHUNK_THRESHOLD_CHARS
+      ? Math.ceil(effectiveLen / 3600)
+      : 1;
+    const chunkLen = estimatedChunks > 1
+      ? Math.min(THOUGHT_TR_CHUNK_THRESHOLD_CHARS, Math.ceil(effectiveLen / estimatedChunks))
+      : effectiveLen;
+    const attemptTimeoutMs = Math.min(
+      THOUGHT_TR_MAX_ATTEMPT_TIMEOUT_MS,
+      Math.max(THOUGHT_TR_BASE_TIMEOUT_MS, Math.round(THOUGHT_TR_BASE_TIMEOUT_MS + Math.max(0, chunkLen - 600) * 5.5))
+    );
+    const waves = Math.ceil(estimatedChunks / 2);
+    const singleChunkMaxTotalMs = 55000;
+    const totalTimeoutMs = estimatedChunks > 1
+      ? Math.min(THOUGHT_TR_MAX_TOTAL_TIMEOUT_MS, Math.max(singleChunkMaxTotalMs, Math.round(attemptTimeoutMs * waves * 1.45)))
+      : Math.min(singleChunkMaxTotalMs, Math.max(22000, Math.round(attemptTimeoutMs * 1.8)));
+    return totalTimeoutMs + THOUGHT_TR_FRONTEND_BUFFER_MS;
+  }
+
+  function formatCharCount(n) {
+    const num = Math.max(0, Math.trunc(Number(n) || 0));
+    try {
+      return num.toLocaleString('en-US');
+    } catch {
+      return String(num);
+    }
+  }
+
   function getThoughtTranslateStrings(lang = getLang()) {
     if (lang === 'zh-TW') {
       return {
@@ -249,6 +284,22 @@
         cachedTag: '快取',
         suffixTr: '譯文',
         errorTip: '翻譯失敗',
+        errorTitle: '翻譯失敗，請稍後重試',
+        errTimeout: '翻譯逾時',
+        errTimeoutTitle: '翻譯逾時，可稍後重試或在設定中配置長文模型',
+        errRateLimit: '請求限流',
+        errRateLimitTitle: '介面觸發頻率限制 (429)，請稍後再試',
+        errAuth: '驗證失敗',
+        errAuthTitle: 'API Key 無效或無權限，請在 Studio 設定中檢查',
+        errNetwork: '網路中斷',
+        errNetworkTitle: '網路連線異常，請檢查網路或代理設定',
+        errUpstream: '服務繁忙',
+        errUpstreamTitle: '上游模型服務暫時不可用 (5xx)，請稍後重試',
+        errConfig: '設定異常',
+        errConfigTitle: '翻譯服務設定不完整，請在 Studio 設定中檢查',
+        errEmpty: '譯文為空',
+        errEmptyTitle: '模型未回傳有效譯文，可重試或切換模型',
+        truncatedNote: (orig, tr) => `內容較長（共 ${formatCharCount(orig)} 字），已翻譯前 ${formatCharCount(tr)} 字；點擊右上角「原文」可查看完整內容`,
         emptyTip: '無可翻譯內容',
       };
     }
@@ -266,6 +317,22 @@
         cachedTag: '快取',
         suffixTr: '譯文',
         errorTip: '翻譯失敗',
+        errorTitle: '翻譯失敗，請遲啲再試',
+        errTimeout: '翻譯超時',
+        errTimeoutTitle: '翻譯超時，可以遲啲再試或者喺設定揀長文模型',
+        errRateLimit: '請求限流',
+        errRateLimitTitle: '介面觸發頻率限制 (429)，請稍後再試',
+        errAuth: '驗證失敗',
+        errAuthTitle: 'API Key 無效或者冇權限，請喺 Studio 設定檢查',
+        errNetwork: '網絡中斷',
+        errNetworkTitle: '網絡連線異常，請檢查網絡或者代理設定',
+        errUpstream: '服務繁忙',
+        errUpstreamTitle: '上游模型服務暫時唔可用 (5xx)，請稍後再試',
+        errConfig: '設定異常',
+        errConfigTitle: '翻譯服務設定唔完整，請喺 Studio 設定檢查',
+        errEmpty: '譯文為空',
+        errEmptyTitle: '模型冇返回有效譯文，可以重試或者換個模型',
+        truncatedNote: (orig, tr) => `內容較長（共 ${formatCharCount(orig)} 字），已翻譯前 ${formatCharCount(tr)} 字；撳右上角「原文」可以睇完整內容`,
         emptyTip: '冇嘢好譯',
       };
     }
@@ -283,6 +350,22 @@
         cachedTag: 'キャッシュ',
         suffixTr: '訳文',
         errorTip: '翻訳失敗',
+        errorTitle: '翻訳に失敗しました。しばらくしてから再試行してください',
+        errTimeout: 'タイムアウト',
+        errTimeoutTitle: '翻訳がタイムアウトしました。再試行するか長文モデルを設定してください',
+        errRateLimit: '回数制限',
+        errRateLimitTitle: 'レート制限 (429) に達しました。少し待ってから再試行してください',
+        errAuth: '認証エラー',
+        errAuthTitle: 'API キーが無効または権限不足です。Studio 設定を確認してください',
+        errNetwork: '通信エラー',
+        errNetworkTitle: 'ネットワーク接続に失敗しました。回線やプロキシをご確認ください',
+        errUpstream: 'サービス混雑',
+        errUpstreamTitle: '翻訳サービス側で一時的なエラー (5xx) が発生しました',
+        errConfig: '設定エラー',
+        errConfigTitle: '翻訳サービスの設定が不完全です。Studio 設定を確認してください',
+        errEmpty: '空の応答',
+        errEmptyTitle: '有効な訳文が返されませんでした。再試行またはモデル切替をお試しください',
+        truncatedNote: (orig, tr) => `長文のため（全 ${formatCharCount(orig)} 文字）、先頭 ${formatCharCount(tr)} 文字を翻訳しました。「原文」で全文を確認できます。`,
         emptyTip: '翻訳対象なし',
       };
     }
@@ -300,6 +383,22 @@
         cachedTag: 'cached',
         suffixTr: 'Translation',
         errorTip: 'Failed',
+        errorTitle: 'Translation failed. Please try again.',
+        errTimeout: 'Timed out',
+        errTimeoutTitle: 'Translation timed out. Retry or configure a long-text model in Studio settings.',
+        errRateLimit: 'Rate limited',
+        errRateLimitTitle: 'Provider rate limit reached (429). Please try again shortly.',
+        errAuth: 'Auth failed',
+        errAuthTitle: 'API key is invalid or unauthorized. Check your translation settings in Studio.',
+        errNetwork: 'Network err',
+        errNetworkTitle: 'Network connection interrupted. Check your connection or proxy settings.',
+        errUpstream: 'Service busy',
+        errUpstreamTitle: 'Upstream provider returned a 5xx error. Please retry shortly.',
+        errConfig: 'Config error',
+        errConfigTitle: 'Translation settings are incomplete. Check Studio settings.',
+        errEmpty: 'Empty reply',
+        errEmptyTitle: 'Model returned an empty translation. Retry or switch models.',
+        truncatedNote: (orig, tr) => `Long thought (${formatCharCount(orig)} chars): translated the first ${formatCharCount(tr)} chars. Click Orig to view full text.`,
         emptyTip: 'No content',
       };
     }
@@ -316,6 +415,22 @@
       cachedTag: '缓存',
       suffixTr: '译文',
       errorTip: '翻译失败',
+      errorTitle: '翻译失败，请稍后重试',
+      errTimeout: '翻译超时',
+      errTimeoutTitle: '翻译超时，可稍后重试或在设置中配置长文模型',
+      errRateLimit: '请求限流',
+      errRateLimitTitle: '接口触发频率限制 (429)，请稍后再试',
+      errAuth: '鉴权失败',
+      errAuthTitle: 'API Key 无效或无权限，请在 Studio 设置中检查',
+      errNetwork: '网络中断',
+      errNetworkTitle: '网络连接异常，请检查网络或代理设置',
+      errUpstream: '服务繁忙',
+      errUpstreamTitle: '上游模型服务暂时不可用 (5xx)，请稍后重试',
+      errConfig: '配置异常',
+      errConfigTitle: '翻译服务配置不完整，请在 Studio 设置中检查',
+      errEmpty: '译文为空',
+      errEmptyTitle: '模型未返回有效译文，可重试或切换模型',
+      truncatedNote: (orig, tr) => `内容较长（共 ${formatCharCount(orig)} 字），已翻译前 ${formatCharCount(tr)} 字；点击右上角「原文」可查看完整内容`,
       emptyTip: '无可翻译内容',
     };
   }
@@ -356,6 +471,9 @@
             cached: true,
             latencyMs: Number(entry.latencyMs || 0),
             fallbackReason: entry.fallbackReason || '',
+            truncated: Boolean(entry.truncated),
+            originalLength: Number(entry.originalLength || 0),
+            translatedLength: Number(entry.translatedLength || 0),
           });
         }
         if (ui && typeof ui === 'object' && !thoughtTranslateUiState.has(k)) {
@@ -386,6 +504,9 @@
             translatedText: String(entry?.translatedText || '').slice(0, 16000),
             provider: entry?.provider || 'google-gtx',
             modelUsed: entry?.modelUsed || entry?.provider || 'google-gtx',
+            truncated: Boolean(entry?.truncated),
+            originalLength: Number(entry?.originalLength || 0),
+            translatedLength: Number(entry?.translatedLength || 0),
           },
           ui
             ? {
@@ -595,6 +716,51 @@
     }
   }
 
+  function sendCancelThoughtTranslation(requestId, { all = false } = {}) {
+    try {
+      const bindingName = runtime.cfg.binding || '__agClaudeStudioSetting';
+      const bindingFn = window[bindingName];
+      if (typeof bindingFn !== 'function') return;
+      const payload = all
+        ? { action: 'cancelTranslateText', all: true }
+        : { action: 'cancelTranslateText', requestId: String(requestId || '') };
+      if (!all && !payload.requestId) return;
+      bindingFn(JSON.stringify(payload));
+    } catch {}
+  }
+
+  function classifyThoughtClientErrorCategory(err) {
+    const direct = String(err?.errorCategory || '').trim().toLowerCase();
+    if (direct) return direct;
+    const code = String(err?.errorCode || err?.message || '').trim().toLowerCase();
+    if (code === 'timeout' || code === 'gtx_timeout') return 'timeout';
+    if (code === 'http_429' || code === 'gtx_http_429') return 'rate_limit';
+    if (code === 'http_401' || code === 'http_403' || code === 'gtx_http_401' || code === 'gtx_http_403') return 'auth';
+    if (/^(?:gtx_)?http_5\d\d$/.test(code)) return 'upstream_5xx';
+    if (code === 'network_error' || code === 'fetch_unavailable' || code === 'watcher_no_ack' || code === 'binding_unavailable') {
+      return 'network';
+    }
+    if (code.startsWith('invalid_openai_') || code === 'invalid_provider' || code === 'invalid_translate_config') {
+      return 'config';
+    }
+    if (code === 'empty_response' || code === 'empty_translation' || code === 'gtx_empty_response' || code === 'invalid_response') {
+      return 'empty';
+    }
+    return 'unknown';
+  }
+
+  function resolveThoughtErrorTip(err, s) {
+    const category = classifyThoughtClientErrorCategory(err);
+    if (category === 'timeout') return { label: s.errTimeout || s.errorTip, title: s.errTimeoutTitle || s.errorTitle || s.errorTip };
+    if (category === 'rate_limit') return { label: s.errRateLimit || s.errorTip, title: s.errRateLimitTitle || s.errorTitle || s.errorTip };
+    if (category === 'auth') return { label: s.errAuth || s.errorTip, title: s.errAuthTitle || s.errorTitle || s.errorTip };
+    if (category === 'network') return { label: s.errNetwork || s.errorTip, title: s.errNetworkTitle || s.errorTitle || s.errorTip };
+    if (category === 'upstream_5xx') return { label: s.errUpstream || s.errorTip, title: s.errUpstreamTitle || s.errorTitle || s.errorTip };
+    if (category === 'config') return { label: s.errConfig || s.errorTip, title: s.errConfigTitle || s.errorTitle || s.errorTip };
+    if (category === 'empty') return { label: s.errEmpty || s.errorTip, title: s.errEmptyTitle || s.errorTitle || s.errorTip };
+    return { label: s.errorTip, title: s.errorTitle || s.errorTip };
+  }
+
   async function requestThoughtTranslation(text, targetLang, { force = false, gen = thoughtTranslateGen } = {}) {
     if (!isThoughtTranslateGenValid(gen)) {
       throw createThoughtCancelledError('disabled');
@@ -603,8 +769,15 @@
     const bindingFn = window[bindingName];
     // Only the watcher knows the configured provider. Even on timeout, never send
     // a thought to a different service from the renderer.
-    if (typeof bindingFn !== 'function') throw new Error('binding_unavailable');
+    if (typeof bindingFn !== 'function') {
+      const err = new Error('binding_unavailable');
+      err.errorCode = 'binding_unavailable';
+      err.errorCategory = 'network';
+      throw err;
+    }
     const requestId = `tr_${Date.now().toString(36)}_${++thoughtTrSeq}`;
+    const timeoutMs = computeThoughtTimeoutMs(text.length);
+    const scene = text.length >= THOUGHT_TR_LONG_THRESHOLD_CHARS ? 'thought-long' : 'thought';
     const res = await new Promise((resolve, reject) => {
       const entry = {
         resolve,
@@ -615,13 +788,21 @@
       entry.ackTimer = setTimeout(() => {
         if (entry.timer) clearTimeout(entry.timer);
         pendingThoughtTranslates.delete(requestId);
-        reject(new Error('watcher_no_ack'));
+        sendCancelThoughtTranslation(requestId);
+        const err = new Error('watcher_no_ack');
+        err.errorCode = 'watcher_no_ack';
+        err.errorCategory = 'network';
+        reject(err);
       }, 1200);
       entry.timer = setTimeout(() => {
         if (entry.ackTimer) clearTimeout(entry.ackTimer);
         pendingThoughtTranslates.delete(requestId);
-        reject(new Error('timeout'));
-      }, THOUGHT_TR_TIMEOUT_MS);
+        sendCancelThoughtTranslation(requestId);
+        const err = new Error('timeout');
+        err.errorCode = 'timeout';
+        err.errorCategory = 'timeout';
+        reject(err);
+      }, timeoutMs);
       pendingThoughtTranslates.set(requestId, entry);
       try {
         bindingFn(
@@ -630,7 +811,7 @@
             requestId,
             text,
             targetLang,
-            scene: 'thought',
+            scene,
             force: Boolean(force),
           })
         );
@@ -644,17 +825,24 @@
     if (!isThoughtTranslateGenValid(gen)) {
       throw createThoughtCancelledError('stale_gen');
     }
-    if (res?.cancelled === true || res?.error === 'thought_translate_disabled') {
+    if (res?.cancelled === true || res?.error === 'thought_translate_disabled' || res?.error === 'cancelled') {
       throw createThoughtCancelledError(res?.error || 'cancelled');
     }
     if (res && res.ok && typeof res.translatedText === 'string' && res.translatedText.trim()) {
       return res;
     }
-    throw new Error('translation_failed');
+    const err = new Error(res?.error || 'translation_failed');
+    err.errorCode = typeof res?.error === 'string' ? res.error : 'translation_failed';
+    err.errorCategory = typeof res?.errorCategory === 'string' ? res.errorCategory : '';
+    throw err;
   }
 
-  function setThoughtBtnVisual(btn, state, tipText) {
+  function setThoughtBtnVisual(btn, state, tipText, tipTitle) {
     if (!btn) return;
+    if (state !== 'tip' && btn._agCsTipTimer) {
+      clearTimeout(btn._agCsTipTimer);
+      btn._agCsTipTimer = null;
+    }
     const s = getThoughtTranslateStrings(getLang());
     btn.classList.toggle('is-loading', state === 'loading');
     btn.classList.toggle('is-active', state === 'active');
@@ -665,7 +853,7 @@
       btn.title = s.btnTitle;
     } else if (state === 'tip' && tipText) {
       btn.textContent = tipText;
-      btn.title = tipText;
+      btn.title = tipTitle || tipText;
     } else if (state === 'active') {
       btn.textContent = s.btnOrig;
       btn.title = s.btnOrigTitle;
@@ -675,19 +863,19 @@
     }
   }
 
-  function flashThoughtBtnTip(btn, tipText, restoreState) {
+  function flashThoughtBtnTip(btn, tipText, restoreState, { title = '', durationMs = 1800 } = {}) {
     if (!btn) return;
     if (btn._agCsTipTimer) {
       clearTimeout(btn._agCsTipTimer);
       btn._agCsTipTimer = null;
     }
-    setThoughtBtnVisual(btn, 'tip', tipText);
+    setThoughtBtnVisual(btn, 'tip', tipText, title || tipText);
     btn._agCsTipTimer = setTimeout(() => {
       btn._agCsTipTimer = null;
       if (btn.isConnected) {
         setThoughtBtnVisual(btn, restoreState || 'idle');
       }
-    }, 1800);
+    }, Math.max(800, Number(durationMs) || 1800));
   }
 
   function waitForThoughtMarkdownRoot(triggerBtn, maxMs = 500) {
@@ -862,6 +1050,16 @@
       appendThoughtParagraphs(body, trParas, 'ag-cs-thought-tr-p');
     }
 
+    if (entry?.truncated) {
+      const s = getThoughtTranslateStrings(getLang());
+      const note = document.createElement('div');
+      note.className = 'ag-cs-thought-tr-trunc-note';
+      const origLen = Number(entry.originalLength || 0) || THOUGHT_TR_MAX_CHARS;
+      const trLen = Number(entry.translatedLength || 0) || THOUGHT_TR_MAX_CHARS;
+      note.textContent = typeof s.truncatedNote === 'function' ? s.truncatedNote(origLen, trLen) : '';
+      if (note.textContent) body.appendChild(note);
+    }
+
     box.append(body);
     box.classList.toggle('is-hidden', !uiState.visible);
     mdRoot.classList.toggle(THOUGHT_TR_ORIG_HIDDEN_CLS, Boolean(uiState.visible));
@@ -978,6 +1176,9 @@
         cached: Boolean(res.cached),
         latencyMs: Number(res.latencyMs || 0),
         fallbackReason: res.fallbackReason || '',
+        truncated: Boolean(res.truncated || sourceText.length > THOUGHT_TR_MAX_CHARS),
+        originalLength: Number(res.originalLength || sourceText.length),
+        translatedLength: Number(res.translatedLength || Math.min(sourceText.length, THOUGHT_TR_MAX_CHARS)),
       };
       if (!isThoughtTranslateGenValid(myGen)) return;
       // Persist translation into cache & UI state BEFORE checking DOM connectedness (but only while current gen is still active),
@@ -1019,7 +1220,8 @@
     } catch (err) {
       if (isThoughtCancelledError(err) || !isThoughtTranslateGenValid(myGen)) return;
       if (btn.isConnected) {
-        flashThoughtBtnTip(btn, s.errorTip, 'idle');
+        const tip = resolveThoughtErrorTip(err, s);
+        flashThoughtBtnTip(btn, tip.label, 'idle', { title: tip.title, durationMs: 2800 });
       }
     }
   }
@@ -1327,9 +1529,10 @@
     thoughtAutoQueued.clear();
     thoughtAutoAttempts.clear();
     inFlightThoughtRequests.clear();
-    for (const pending of pendingThoughtTranslates.values()) {
+    for (const [reqId, pending] of pendingThoughtTranslates.entries()) {
       if (pending.ackTimer) clearTimeout(pending.ackTimer);
       if (pending.timer) clearTimeout(pending.timer);
+      sendCancelThoughtTranslation(reqId);
       try {
         pending.reject(createThoughtCancelledError('teardown'));
       } catch {}

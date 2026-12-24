@@ -54,6 +54,16 @@
     }
 
     const OPENAI_REASONING_EFFORT_VALUES = ['', 'none', 'minimal', 'low', 'medium', 'high'];
+    const AI_TR_DEFAULT_LONG_THRESHOLD = 1500;
+
+    function formatAiTrCount(n) {
+      const num = Math.max(0, Math.trunc(Number(n) || AI_TR_DEFAULT_LONG_THRESHOLD));
+      try {
+        return num.toLocaleString('en-US');
+      } catch {
+        return String(num);
+      }
+    }
 
     const aiTrState = {
       loaded: false,
@@ -65,9 +75,12 @@
       dirty: false,
       savedConfig: null,
       apiKeyInput: '',
+      longThoughtThresholdChars: AI_TR_DEFAULT_LONG_THRESHOLD,
       openaiModels: [],
       openaiModelsUrl: '',
       openaiModelsOpen: false,
+      openaiModelsTarget: '',
+      openaiModelsNoteTarget: 'short',
       openaiModelsFilter: '',
       fetchingModels: false,
       fetchModelsSeq: 0,
@@ -85,6 +98,7 @@
         provider: 'ai-studio',
         openaiBaseUrl: '',
         openaiModel: '',
+        openaiLongTextModel: '',
         openaiReasoningEffort: '',
       },
       models: AI_TR_DEFAULT_MODELS.slice(),
@@ -95,6 +109,8 @@
       aiTrState.openaiModels = [];
       aiTrState.openaiModelsUrl = '';
       aiTrState.openaiModelsOpen = false;
+      aiTrState.openaiModelsTarget = '';
+      aiTrState.openaiModelsNoteTarget = 'short';
       aiTrState.openaiModelsFilter = '';
       aiTrState.fetchingModels = false;
       aiTrState.fetchModelsSeq += 1;
@@ -111,6 +127,9 @@
           customProvider: 'OpenAI-compatible',
           endpoint: 'Base URL or endpoint',
           customModel: 'Model name',
+          customLongModel: 'Long-text model',
+          customLongModelPlaceholder: 'Leave blank to reuse default model',
+          customLongModelNote: (n) => `Used automatically for thoughts ≥ ${formatAiTrCount(n)} chars; leave blank to reuse the model above.`,
           noKey: 'No key',
           invalidEndpoint: 'Use an HTTPS URL, or HTTP on a local address, without credentials, a query or a fragment.',
           invalidModel: 'Enter the model name from your service (up to 256 characters).',
@@ -133,6 +152,10 @@
           errInvalidTranslateConfig: 'Translation settings are incomplete. Check the endpoint URL and model name.',
           errEmptyResponse: 'The model returned an empty translation. Check the model name or reasoning effort.',
           errResponseTooLarge: 'response too large',
+          errAuth: 'API key is invalid or unauthorized (401/403).',
+          errRateLimit: 'Rate limit reached (429). Please try again shortly.',
+          errUpstream5xx: (code) => `Upstream service temporarily unavailable (HTTP ${code}).`,
+          errCancelled: 'Request cancelled.',
           fallbackLabel: 'Fallback: ',
           fallbackReasoningNoneToMinimal: 'Endpoint does not support none; fell back to minimal',
           fallbackReasoningOmitted: 'Endpoint does not support this reasoning level; fell back to default',
@@ -159,8 +182,10 @@
           fallbackModel: 'Fallback Model',
           fallbackNone: 'None (Google Translate)',
           longTextModel: 'Long-Text Model',
-          longTextHint: 'Changelogs',
+          longTextHint: (n) => `Used automatically for thoughts ≥ ${formatAiTrCount(n)} chars`,
           chainLabel: 'Fallback: ',
+          chainShortLabel: 'Short: ',
+          chainLongLabel: (n) => `Long (≥${formatAiTrCount(n)} chars): `,
           chainGoogle: 'Google Translate',
           customPromptLabel: 'Style Prompt',
           customPromptHint: 'Optional',
@@ -191,6 +216,9 @@
           customProvider: 'OpenAI 互換',
           endpoint: 'ベース URL またはエンドポイント',
           customModel: 'モデル名',
+          customLongModel: '長文モデル',
+          customLongModelPlaceholder: '空欄時は上のモデルを使用',
+          customLongModelNote: (n) => `${formatAiTrCount(n)} 文字以上の思考サマリーで自動使用。空欄時は上のモデルを使用します。`,
           noKey: 'キーなし',
           invalidEndpoint: 'HTTPS またはローカルの HTTP URL を入力してください。認証情報、クエリ、フラグメントは使えません。',
           invalidModel: 'サービス側のモデル名を 256 文字以内で入力してください。',
@@ -213,6 +241,10 @@
           errInvalidTranslateConfig: '翻訳設定が不完全です。エンドポイント URL とモデル名をご確認ください。',
           errEmptyResponse: 'モデルから有効な訳文が返されませんでした。モデル名や思考の深さをご確認ください。',
           errResponseTooLarge: '応答サイズが大きすぎます',
+          errAuth: 'API キーが無効または権限不足です (401/403)。',
+          errRateLimit: 'レート制限に達しました (429)。少し待ってから再試行してください。',
+          errUpstream5xx: (code) => `翻訳サービスが一時的に利用できません (HTTP ${code})。`,
+          errCancelled: 'リクエストがキャンセルされました。',
           fallbackLabel: 'フォールバック：',
           fallbackReasoningNoneToMinimal: 'オフ非対応のため最小（minimal）へ自動フォールバックしました',
           fallbackReasoningOmitted: '選択した思考の深さに非対応のため既定送信へ自動フォールバックしました',
@@ -239,8 +271,10 @@
           fallbackModel: '代替モデル',
           fallbackNone: 'なし（Google 翻訳へ）',
           longTextModel: '長文モデル',
-          longTextHint: '更新履歴向け',
+          longTextHint: (n) => `${formatAiTrCount(n)} 文字以上の思考サマリーで自動使用`,
           chainLabel: 'フォールバック：',
+          chainShortLabel: '通常：',
+          chainLongLabel: (n) => `長文 (${formatAiTrCount(n)}文字以上)：`,
           chainGoogle: 'Google 翻訳',
           customPromptLabel: '翻訳スタイル',
           customPromptHint: '任意',
@@ -271,6 +305,9 @@
           customProvider: 'OpenAI 相容',
           endpoint: '基礎網址或端點',
           customModel: '模型名稱',
+          customLongModel: '長文模型',
+          customLongModelPlaceholder: '留空則沿用上方模型',
+          customLongModelNote: (n) => `思考摘要 ≥ ${formatAiTrCount(n)} 字時自動使用；留空則沿用上方模型。`,
           noKey: '無 Key',
           invalidEndpoint: '請填寫 HTTPS 或本機／區網 HTTP 網址，不含登入資訊、查詢參數或片段。',
           invalidModel: '請填寫服務提供的模型名稱，最多 256 個字元。',
@@ -293,6 +330,10 @@
           errInvalidTranslateConfig: '翻譯服務設定不完整，請檢查介面網址與模型名稱。',
           errEmptyResponse: '模型未回傳有效譯文，請檢查模型名稱或思考強度設定。',
           errResponseTooLarge: '回應內容過大',
+          errAuth: 'API Key 無效或無存取權限 (401/403)。',
+          errRateLimit: '請求過於頻繁 (429)，請稍後再試。',
+          errUpstream5xx: (code) => `上游模型服務暫時不可用 (HTTP ${code})。`,
+          errCancelled: '請求已取消。',
           fallbackLabel: '回退：',
           fallbackReasoningNoneToMinimal: '介面不支援關閉思考，已自動回退為極低（minimal）',
           fallbackReasoningOmitted: '介面不支援所選思考強度，已自動回退為預設傳送',
@@ -319,8 +360,10 @@
           fallbackModel: '備選模型',
           fallbackNone: '不設 AI 備選',
           longTextModel: '長文模型',
-          longTextHint: '更新日誌',
+          longTextHint: (n) => `思考摘要 ≥ ${formatAiTrCount(n)} 字時自動使用`,
           chainLabel: '回退順序：',
+          chainShortLabel: '常規：',
+          chainLongLabel: (n) => `長文 (≥${formatAiTrCount(n)}字)：`,
           chainGoogle: 'Google 翻譯',
           customPromptLabel: '風格提示',
           customPromptHint: '可選',
@@ -351,6 +394,9 @@
           customProvider: 'OpenAI 相容',
           endpoint: '基礎網址或端點',
           customModel: '模型名稱',
+          customLongModel: '長文模型',
+          customLongModelPlaceholder: '留空就沿用上面嘅模型',
+          customLongModelNote: (n) => `思考摘要 ≥ ${formatAiTrCount(n)} 字時自動用呢個模型；留空就沿用上面嘅模型。`,
           noKey: '無 Key',
           invalidEndpoint: '請填寫 HTTPS 或本機／區網 HTTP 網址，不含登入資訊、查詢參數或片段。',
           invalidModel: '請填寫服務提供嘅模型名稱，最多 256 個字元。',
@@ -373,6 +419,10 @@
           errInvalidTranslateConfig: '翻譯服務設定唔完整，請檢查介面網址同模型名稱。',
           errEmptyResponse: '模型未返回有效譯文，請檢查模型名稱或者思考強度設定。',
           errResponseTooLarge: '回應內容過大',
+          errAuth: 'API Key 無效或者冇權限 (401/403)。',
+          errRateLimit: '請求太頻密 (429)，請遲啲再試。',
+          errUpstream5xx: (code) => `上游模型服務暫時唔可用 (HTTP ${code})。`,
+          errCancelled: '請求已取消。',
           fallbackLabel: '回退：',
           fallbackReasoningNoneToMinimal: '介面唔支援關閉思考，已自動回退做極低（minimal）',
           fallbackReasoningOmitted: '介面唔支援所揀思考強度，已自動回退做預設發送',
@@ -399,8 +449,10 @@
           fallbackModel: '備選模型',
           fallbackNone: '不設 AI 備選',
           longTextModel: '長文模型',
-          longTextHint: '更新日誌',
+          longTextHint: (n) => `思考摘要 ≥ ${formatAiTrCount(n)} 字時自動使用`,
           chainLabel: '回退順序：',
+          chainShortLabel: '常規：',
+          chainLongLabel: (n) => `長文 (≥${formatAiTrCount(n)}字)：`,
           chainGoogle: 'Google 翻譯',
           customPromptLabel: '風格提示',
           customPromptHint: '可選',
@@ -430,6 +482,9 @@
         customProvider: 'OpenAI 兼容',
         endpoint: '基础 URL 或端点',
         customModel: '模型名称',
+        customLongModel: '长文模型',
+        customLongModelPlaceholder: '留空则沿用上方模型',
+        customLongModelNote: (n) => `思考摘要 ≥ ${formatAiTrCount(n)} 字时自动使用；留空则沿用上方模型。`,
         noKey: '无 Key',
         invalidEndpoint: '请输入 HTTPS 或本机／局域网 HTTP 地址，不含登录信息、查询参数或片段。',
         invalidModel: '请输入服务提供的模型名称，最多 256 个字符。',
@@ -452,6 +507,10 @@
         errInvalidTranslateConfig: '翻译服务配置不完整，请检查接口地址与模型名称。',
         errEmptyResponse: '模型未返回有效译文，请检查模型名称或思考强度设置。',
         errResponseTooLarge: '响应内容过大',
+        errAuth: 'API Key 无效或无访问权限 (401/403)。',
+        errRateLimit: '请求过于频繁 (429)，请稍后再试。',
+        errUpstream5xx: (code) => `上游模型服务暂时不可用 (HTTP ${code})。`,
+        errCancelled: '请求已取消。',
         fallbackLabel: '回退：',
         fallbackReasoningNoneToMinimal: '接口不支持关闭思考，已自动回退为极低（minimal）',
         fallbackReasoningOmitted: '接口不支持所选思考强度，已自动回退为默认发送',
@@ -478,8 +537,10 @@
         fallbackModel: '备选模型',
         fallbackNone: '不设 AI 备选',
         longTextModel: '长文模型',
-        longTextHint: '更新日志',
+        longTextHint: (n) => `思考摘要 ≥ ${formatAiTrCount(n)} 字时自动使用`,
         chainLabel: '回退顺序：',
+        chainShortLabel: '常规：',
+        chainLongLabel: (n) => `长文 (≥${formatAiTrCount(n)}字)：`,
         chainGoogle: 'Google 翻译',
         customPromptLabel: '风格提示',
         customPromptHint: '可选',
@@ -592,6 +653,9 @@
         if (Array.isArray(data?.models) && data.models.length) {
           aiTrState.models = normalizeAiTrModels(data.models);
         }
+        if (Number.isInteger(data?.longThoughtThresholdChars) && data.longThoughtThresholdChars > 0) {
+          aiTrState.longThoughtThresholdChars = data.longThoughtThresholdChars;
+        }
         aiTrState.loaded = true;
         aiTrState.readFailed = false;
       } catch (err) {
@@ -613,6 +677,7 @@
       if (cfg.provider === 'openai-compatible') {
         payload.openaiBaseUrl = cfg.openaiBaseUrl.trim();
         payload.openaiModel = cfg.openaiModel.trim();
+        payload.openaiLongTextModel = String(cfg.openaiLongTextModel || '').trim();
         payload.openaiReasoningEffort = OPENAI_REASONING_EFFORT_VALUES.includes(cfg.openaiReasoningEffort)
           ? cfg.openaiReasoningEffort
           : '';
@@ -633,11 +698,16 @@
       if (c === 'invalid_openai_reasoning_effort') return copy.invalidReasoningEffort;
       if (c === 'fetch_unavailable') return copy.errFetchUnavailable;
       if (c === 'invalid_translate_config') return copy.errInvalidTranslateConfig;
-      if (c === 'empty_response') return copy.errEmptyResponse;
+      if (c === 'empty_response' || c === 'gtx_empty_response') return copy.errEmptyResponse;
       if (c === 'response_too_large') return copy.errResponseTooLarge;
-      if (c === 'timeout') return copy.modelsErrTimeout;
+      if (c === 'timeout' || c === 'gtx_timeout') return copy.modelsErrTimeout;
       if (c === 'network_error') return copy.modelsErrNetwork;
       if (c === 'invalid_response') return copy.modelsErrInvalidResponse;
+      if (c === 'cancelled') return copy.errCancelled || c;
+      if (c === 'http_401' || c === 'http_403' || c === 'gtx_http_401' || c === 'gtx_http_403') return copy.errAuth || c;
+      if (c === 'http_429' || c === 'gtx_http_429') return copy.errRateLimit || c;
+      const m5 = /^(?:gtx_)?http_(5\d\d)$/.exec(c);
+      if (m5 && typeof copy.errUpstream5xx === 'function') return copy.errUpstream5xx(m5[1]);
       return c;
     }
 
@@ -679,12 +749,15 @@
       return copy.modelsFetchErr(aiTrErrorText(c || 'unknown', copy));
     }
 
-    async function fetchOpenaiModels(onUiSync) {
+    async function fetchOpenaiModels(onUiSync, target = 'short') {
+      const targetKey = target === 'long' ? 'long' : 'short';
+      aiTrState.openaiModelsNoteTarget = targetKey;
       const baseUrl = String(aiTrState.config.openaiBaseUrl || '').trim();
       if (!baseUrl) {
         aiTrState.openaiModelsStatus = 'error';
         aiTrState.openaiModelsError = 'missing_url';
         aiTrState.openaiModelsOpen = false;
+        aiTrState.openaiModelsTarget = '';
         if (typeof onUiSync === 'function') onUiSync({ focusFilterOnOpen: false });
         return;
       }
@@ -707,6 +780,7 @@
           aiTrState.openaiModels = [];
           aiTrState.openaiModelsUrl = '';
           aiTrState.openaiModelsOpen = false;
+          aiTrState.openaiModelsTarget = '';
           aiTrState.openaiModelsFilter = '';
           aiTrState.openaiModelsTruncated = false;
           aiTrState.openaiModelsStatus = 'error';
@@ -729,6 +803,7 @@
           aiTrState.openaiModels = [];
           aiTrState.openaiModelsUrl = '';
           aiTrState.openaiModelsOpen = false;
+          aiTrState.openaiModelsTarget = '';
           aiTrState.openaiModelsFilter = '';
           aiTrState.openaiModelsTruncated = false;
           aiTrState.openaiModelsStatus = 'error';
@@ -742,6 +817,7 @@
           aiTrState.openaiModels = [];
           aiTrState.openaiModelsUrl = '';
           aiTrState.openaiModelsOpen = false;
+          aiTrState.openaiModelsTarget = '';
           aiTrState.openaiModelsFilter = '';
           aiTrState.openaiModelsTruncated = false;
           aiTrState.openaiModelsStatus = 'error';
@@ -752,6 +828,7 @@
           aiTrState.openaiModels = [];
           aiTrState.openaiModelsUrl = '';
           aiTrState.openaiModelsOpen = false;
+          aiTrState.openaiModelsTarget = '';
           aiTrState.openaiModelsFilter = '';
           aiTrState.openaiModelsTruncated = false;
           aiTrState.openaiModelsStatus = 'error';
@@ -766,10 +843,12 @@
         aiTrState.openaiModelsTruncated = Boolean(data.truncated);
         if (models.length === 0) {
           aiTrState.openaiModelsOpen = false;
+          aiTrState.openaiModelsTarget = '';
           aiTrState.openaiModelsStatus = 'empty';
           aiTrState.openaiModelsError = '';
         } else {
           aiTrState.openaiModelsOpen = true;
+          aiTrState.openaiModelsTarget = targetKey;
           openedList = true;
           aiTrState.openaiModelsStatus = data.truncated ? 'truncated' : 'ok';
           aiTrState.openaiModelsError = '';
@@ -779,6 +858,7 @@
         aiTrState.openaiModels = [];
         aiTrState.openaiModelsUrl = '';
         aiTrState.openaiModelsOpen = false;
+        aiTrState.openaiModelsTarget = '';
         aiTrState.openaiModelsFilter = '';
         aiTrState.openaiModelsTruncated = false;
         aiTrState.openaiModelsStatus = 'error';
@@ -786,7 +866,7 @@
       } finally {
         if (seq === aiTrState.fetchModelsSeq) {
           aiTrState.fetchingModels = false;
-          if (typeof onUiSync === 'function') onUiSync({ focusFilterOnOpen: openedList });
+          if (typeof onUiSync === 'function') onUiSync({ focusFilterOnOpen: openedList, target: targetKey });
         }
       }
     }
@@ -810,6 +890,9 @@
         if (data.config) {
           aiTrState.savedConfig = data.config;
           if (!clearKey || !aiTrState.dirty) aiTrState.config = { ...aiTrState.config, ...data.config };
+        }
+        if (Number.isInteger(data?.longThoughtThresholdChars) && data.longThoughtThresholdChars > 0) {
+          aiTrState.longThoughtThresholdChars = data.longThoughtThresholdChars;
         }
         const nextSavedUrl = String(data.config?.openaiBaseUrl || aiTrState.config.openaiBaseUrl || '').trim();
         const urlChanged = Boolean(
@@ -883,7 +966,7 @@
         });
       };
 
-      const buildModelField = (id, labelText, currentVal, onChange, { allowEmpty = false, emptyLabel = '' } = {}) => {
+      const buildModelField = (id, labelText, currentVal, onChange, { allowEmpty = false, emptyLabel = '', subNote = '' } = {}) => {
         let selectedVal = String(currentVal || '');
         const f = document.createElement('div');
         f.className = 'ai-tr-field';
@@ -993,6 +1076,12 @@
 
         picker.append(trigger, menu);
         f.append(fh, picker);
+        if (subNote) {
+          const noteEl = document.createElement('div');
+          noteEl.className = 'ai-tr-inline-note';
+          noteEl.textContent = subNote;
+          f.appendChild(noteEl);
+        }
         return f;
       };
 
@@ -1004,19 +1093,39 @@
         return hit ? hit.label : modelId;
       };
 
+      const threshold = aiTrState.longThoughtThresholdChars || AI_TR_DEFAULT_LONG_THRESHOLD;
+
       const updateChainPreview = () => {
         const primary = aiTrState.config.model || 'gemma-4-26b-a4b-it';
+        const longModel = aiTrState.config.longTextModel || 'gemini-3.5-flash-lite';
         const fb = typeof aiTrState.config.fallbackModel === 'string' ? aiTrState.config.fallbackModel.trim() : '';
-        const steps = [getModelDisplayLabel(primary)];
-        if (fb && fb !== primary) steps.push(getModelDisplayLabel(fb));
-        steps.push(copy.chainGoogle);
-        chainBox.textContent = copy.chainLabel + steps.join(' → ');
+        const shortSteps = [getModelDisplayLabel(primary)];
+        if (fb && fb !== primary) shortSteps.push(getModelDisplayLabel(fb));
+        shortSteps.push(copy.chainGoogle);
+        const longSteps = [getModelDisplayLabel(longModel)];
+        if (fb && fb !== longModel) longSteps.push(getModelDisplayLabel(fb));
+        longSteps.push(copy.chainGoogle);
+        const shortLine = (copy.chainShortLabel || copy.chainLabel) + shortSteps.join(' → ');
+        const longPrefix = typeof copy.chainLongLabel === 'function' ? copy.chainLongLabel(threshold) : '';
+        const longLine = longPrefix + longSteps.join(' → ');
+        chainBox.textContent = longPrefix ? `${shortLine}\n${longLine}` : shortLine;
       };
+
+      const longHintText = typeof copy.longTextHint === 'function' ? copy.longTextHint(threshold) : String(copy.longTextHint || '');
 
       modelGrid.append(
         buildModelField('ai-tr-model-primary', copy.primaryModel, aiTrState.config.model, (val) => {
           aiTrState.config.model = val;
         }),
+        buildModelField(
+          'ai-tr-model-long',
+          copy.longTextModel,
+          aiTrState.config.longTextModel || 'gemini-3.5-flash-lite',
+          (val) => {
+            aiTrState.config.longTextModel = val;
+          },
+          { subNote: longHintText }
+        ),
         buildModelField(
           'ai-tr-model-fallback',
           copy.fallbackModel,
@@ -1186,7 +1295,60 @@
         modelListWrap.append(modelFilter, modelList);
         model.field.append(modelsNote, modelListWrap);
 
+        // Optional independent long-text model for OpenAI-compatible APIs (falls back to openaiModel when blank)
+        const threshold = aiTrState.longThoughtThresholdChars || AI_TR_DEFAULT_LONG_THRESHOLD;
+        const longModel = makeField(
+          'ai-tr-custom-long-model',
+          copy.customLongModel,
+          'text',
+          String(cfg.openaiLongTextModel || ''),
+          copy.customLongModelPlaceholder
+        );
+        longModel.input.maxLength = 256;
+
+        const longModelActions = document.createElement('div');
+        longModelActions.className = 'ai-tr-field-actions';
+
+        const longFetchBtn = document.createElement('button');
+        longFetchBtn.type = 'button';
+        longFetchBtn.id = 'ai-tr-fetch-long-models';
+        longFetchBtn.className = 'ai-tr-inline-action';
+        longModelActions.appendChild(longFetchBtn);
+        longModel.fieldHead.appendChild(longModelActions);
+
+        const longModelNote = document.createElement('div');
+        longModelNote.id = 'ai-tr-long-model-note';
+        longModelNote.className = 'ai-tr-inline-note';
+        longModelNote.textContent = typeof copy.customLongModelNote === 'function' ? copy.customLongModelNote(threshold) : '';
+
+        const longModelsStatusNote = document.createElement('div');
+        longModelsStatusNote.id = 'ai-tr-long-models-note';
+        longModelsStatusNote.className = 'ai-tr-inline-note';
+        longModelsStatusNote.hidden = true;
+
+        const longModelListWrap = document.createElement('div');
+        longModelListWrap.id = 'ai-tr-long-model-list-wrap';
+        longModelListWrap.className = 'ai-tr-model-list-wrap';
+        longModelListWrap.hidden = true;
+
+        const longModelFilter = document.createElement('input');
+        longModelFilter.type = 'search';
+        longModelFilter.id = 'ai-tr-long-model-filter';
+        longModelFilter.className = 'ai-tr-model-filter';
+        longModelFilter.spellcheck = false;
+        longModelFilter.autocomplete = 'off';
+        longModelFilter.placeholder = copy.modelsFilterPlaceholder;
+        longModelFilter.setAttribute('aria-label', copy.modelsFilterPlaceholder);
+        longModelFilter.value = aiTrState.openaiModelsFilter;
+
+        const longModelList = document.createElement('div');
+        longModelList.className = 'ai-tr-model-list';
+        longModelList.setAttribute('role', 'listbox');
+        longModelListWrap.append(longModelFilter, longModelList);
+        longModel.field.append(longModelNote, longModelsStatusNote, longModelListWrap);
+
         let renderedModelOpts = [];
+        let renderedLongModelOpts = [];
 
         const hasCachedModelsForUrl = () => {
           const curUrl = String(cfg.openaiBaseUrl || '').trim();
@@ -1195,18 +1357,26 @@
 
         const closeModelList = (restoreFocusTo = null) => {
           aiTrState.openaiModelsOpen = false;
+          aiTrState.openaiModelsTarget = '';
           syncModelPickerUi();
           if (restoreFocusTo && typeof restoreFocusTo.focus === 'function') {
             restoreFocusTo.focus();
           }
         };
 
-        const renderModelListItems = () => {
-          modelList.innerHTML = '';
-          if (Array.isArray(modelList.children)) modelList.children.length = 0;
-          renderedModelOpts = [];
+        const renderModelListForTarget = (targetKey) => {
+          const isLong = targetKey === 'long';
+          const listEl = isLong ? longModelList : modelList;
+          const filterInput = isLong ? longModelFilter : modelFilter;
+          const triggerBtn = isLong ? longFetchBtn : fetchBtn;
+          const targetInput = isLong ? longModel.input : model.input;
+          listEl.innerHTML = '';
+          if (Array.isArray(listEl.children)) listEl.children.length = 0;
+          const optsStore = [];
+          if (isLong) renderedLongModelOpts = optsStore;
+          else renderedModelOpts = optsStore;
           const q = String(aiTrState.openaiModelsFilter || '').trim().toLowerCase();
-          const currentModel = String(cfg.openaiModel || '').trim();
+          const currentModel = String(isLong ? (cfg.openaiLongTextModel || '') : (cfg.openaiModel || '')).trim();
           const filtered = q
             ? aiTrState.openaiModels.filter((m) => m.toLowerCase().includes(q))
             : aiTrState.openaiModels;
@@ -1214,7 +1384,7 @@
             const emptyEl = document.createElement('div');
             emptyEl.className = 'ai-tr-model-empty';
             emptyEl.textContent = copy.modelsNoMatch;
-            modelList.appendChild(emptyEl);
+            listEl.appendChild(emptyEl);
             return;
           }
           filtered.forEach((m, idx) => {
@@ -1237,90 +1407,125 @@
               optBtn.appendChild(chk);
             }
             optBtn.addEventListener('click', () => {
-              cfg.openaiModel = m;
-              model.input.value = m;
+              if (isLong) {
+                cfg.openaiLongTextModel = m;
+              } else {
+                cfg.openaiModel = m;
+              }
+              targetInput.value = m;
               markDirty();
-              closeModelList(model.input);
+              closeModelList(targetInput);
             });
             optBtn.addEventListener('keydown', (ev) => {
               if (ev.key === 'Escape') {
                 ev.preventDefault();
                 ev.stopPropagation();
-                closeModelList(fetchBtn);
+                closeModelList(triggerBtn);
               } else if (ev.key === 'ArrowDown') {
                 ev.preventDefault();
-                const next = renderedModelOpts[idx + 1] || renderedModelOpts[0];
+                const next = optsStore[idx + 1] || optsStore[0];
                 if (next && typeof next.focus === 'function') next.focus();
               } else if (ev.key === 'ArrowUp') {
                 ev.preventDefault();
                 if (idx === 0) {
-                  if (typeof modelFilter.focus === 'function') modelFilter.focus();
+                  if (typeof filterInput.focus === 'function') filterInput.focus();
                 } else {
-                  const prev = renderedModelOpts[idx - 1];
+                  const prev = optsStore[idx - 1];
                   if (prev && typeof prev.focus === 'function') prev.focus();
                 }
               }
             });
-            renderedModelOpts.push(optBtn);
-            modelList.appendChild(optBtn);
+            optsStore.push(optBtn);
+            listEl.appendChild(optBtn);
           });
         };
 
         const syncModelPickerUi = () => {
           const hasCached = hasCachedModelsForUrl();
-          const isOpen = Boolean(hasCached && aiTrState.openaiModelsOpen);
-          fetchBtn.disabled = aiTrState.fetchingModels || aiTrState.saving || aiTrState.testing;
-          refreshBtn.disabled = aiTrState.fetchingModels || aiTrState.saving || aiTrState.testing;
+          const activeTarget = aiTrState.openaiModelsTarget || 'short';
+          const isShortOpen = Boolean(hasCached && aiTrState.openaiModelsOpen && activeTarget === 'short');
+          const isLongOpen = Boolean(hasCached && aiTrState.openaiModelsOpen && activeTarget === 'long');
+          const isAnyOpen = isShortOpen || isLongOpen;
+          const busy = aiTrState.fetchingModels || aiTrState.saving || aiTrState.testing;
+          fetchBtn.disabled = busy;
+          longFetchBtn.disabled = busy;
+          refreshBtn.disabled = busy;
           if (aiTrState.fetchingModels) {
             fetchBtn.textContent = copy.fetchingModels;
             fetchBtn.className = 'ai-tr-inline-action';
             fetchBtn.setAttribute('aria-expanded', 'false');
+            longFetchBtn.textContent = copy.fetchingModels;
+            longFetchBtn.className = 'ai-tr-inline-action';
+            longFetchBtn.setAttribute('aria-expanded', 'false');
             refreshBtn.hidden = true;
           } else if (hasCached) {
-            fetchBtn.textContent = isOpen ? copy.hideModels : copy.chooseModels(aiTrState.openaiModels.length);
-            fetchBtn.className = 'ai-tr-inline-action' + (isOpen ? ' is-active' : '');
-            fetchBtn.setAttribute('aria-expanded', String(isOpen));
+            fetchBtn.textContent = isShortOpen ? copy.hideModels : copy.chooseModels(aiTrState.openaiModels.length);
+            fetchBtn.className = 'ai-tr-inline-action' + (isShortOpen ? ' is-active' : '');
+            fetchBtn.setAttribute('aria-expanded', String(isShortOpen));
+            longFetchBtn.textContent = isLongOpen ? copy.hideModels : copy.chooseModels(aiTrState.openaiModels.length);
+            longFetchBtn.className = 'ai-tr-inline-action' + (isLongOpen ? ' is-active' : '');
+            longFetchBtn.setAttribute('aria-expanded', String(isLongOpen));
             refreshBtn.hidden = false;
           } else {
             fetchBtn.textContent = copy.fetchModels;
             fetchBtn.className = 'ai-tr-inline-action';
             fetchBtn.setAttribute('aria-expanded', 'false');
+            longFetchBtn.textContent = copy.fetchModels;
+            longFetchBtn.className = 'ai-tr-inline-action';
+            longFetchBtn.setAttribute('aria-expanded', 'false');
             refreshBtn.hidden = true;
           }
 
-          modelListWrap.hidden = !isOpen;
-          if (isOpen) {
+          modelListWrap.hidden = !isShortOpen;
+          longModelListWrap.hidden = !isLongOpen;
+          if (isShortOpen) {
             modelFilter.value = aiTrState.openaiModelsFilter;
-            renderModelListItems();
+            renderModelListForTarget('short');
+          }
+          if (isLongOpen) {
+            longModelFilter.value = aiTrState.openaiModelsFilter;
+            renderModelListForTarget('long');
           }
 
+          const noteTarget = isLongOpen
+            ? 'long'
+            : isShortOpen
+              ? 'short'
+              : (aiTrState.openaiModelsNoteTarget === 'long' ? 'long' : 'short');
+          const activeNoteEl = noteTarget === 'long' ? longModelsStatusNote : modelsNote;
+          const inactiveNoteEl = noteTarget === 'long' ? modelsNote : longModelsStatusNote;
+          inactiveNoteEl.className = 'ai-tr-inline-note';
+          inactiveNoteEl.textContent = '';
+          inactiveNoteEl.hidden = true;
+
           if (aiTrState.openaiModelsStatus === 'error') {
-            modelsNote.className = 'ai-tr-inline-note is-err';
-            modelsNote.textContent = aiTrModelsErrorText(aiTrState.openaiModelsError, copy);
-            modelsNote.hidden = false;
+            activeNoteEl.className = 'ai-tr-inline-note is-err';
+            activeNoteEl.textContent = aiTrModelsErrorText(aiTrState.openaiModelsError, copy);
+            activeNoteEl.hidden = false;
           } else if (aiTrState.openaiModelsStatus === 'empty') {
-            modelsNote.className = 'ai-tr-inline-note';
-            modelsNote.textContent = copy.modelsEmpty;
-            modelsNote.hidden = false;
-          } else if (isOpen && aiTrState.openaiModelsTruncated) {
-            modelsNote.className = 'ai-tr-inline-note';
-            modelsNote.textContent = copy.modelsTruncated(aiTrState.openaiModels.length);
-            modelsNote.hidden = false;
+            activeNoteEl.className = 'ai-tr-inline-note';
+            activeNoteEl.textContent = copy.modelsEmpty;
+            activeNoteEl.hidden = false;
+          } else if (isAnyOpen && aiTrState.openaiModelsTruncated) {
+            activeNoteEl.className = 'ai-tr-inline-note';
+            activeNoteEl.textContent = copy.modelsTruncated(aiTrState.openaiModels.length);
+            activeNoteEl.hidden = false;
           } else {
-            modelsNote.className = 'ai-tr-inline-note';
-            modelsNote.textContent = '';
-            modelsNote.hidden = true;
+            activeNoteEl.className = 'ai-tr-inline-note';
+            activeNoteEl.textContent = '';
+            activeNoteEl.hidden = true;
           }
         };
 
-        const syncModelPickerAsync = ({ focusFilterOnOpen = false } = {}) => {
+        const syncModelPickerAsync = ({ focusFilterOnOpen = false, target = 'short' } = {}) => {
           if (model.field.isConnected === false) {
             refreshAiTranslateCardInPlace();
             return;
           }
           syncModelPickerUi();
-          if (focusFilterOnOpen && aiTrState.openaiModelsOpen && hasCachedModelsForUrl() && typeof modelFilter.focus === 'function') {
-            modelFilter.focus();
+          const filterToFocus = target === 'long' ? longModelFilter : modelFilter;
+          if (focusFilterOnOpen && aiTrState.openaiModelsOpen && hasCachedModelsForUrl() && typeof filterToFocus.focus === 'function') {
+            filterToFocus.focus();
           }
         };
 
@@ -1332,19 +1537,44 @@
         fetchBtn.addEventListener('click', () => {
           if (aiTrState.fetchingModels) return;
           if (hasCachedModelsForUrl()) {
-            aiTrState.openaiModelsOpen = !aiTrState.openaiModelsOpen;
+            const prevTarget = aiTrState.openaiModelsTarget || '';
+            const willOpen = !(aiTrState.openaiModelsOpen && (aiTrState.openaiModelsTarget || 'short') === 'short');
+            if (willOpen && prevTarget !== 'short') {
+              aiTrState.openaiModelsFilter = '';
+            }
+            aiTrState.openaiModelsOpen = willOpen;
+            aiTrState.openaiModelsTarget = willOpen ? 'short' : '';
             syncModelPickerUi();
-            if (aiTrState.openaiModelsOpen && typeof modelFilter.focus === 'function') {
+            if (willOpen && typeof modelFilter.focus === 'function') {
               modelFilter.focus();
             }
             return;
           }
-          void fetchOpenaiModels(syncModelPickerAsync);
+          void fetchOpenaiModels(syncModelPickerAsync, 'short');
+        });
+
+        longFetchBtn.addEventListener('click', () => {
+          if (aiTrState.fetchingModels) return;
+          if (hasCachedModelsForUrl()) {
+            const prevTarget = aiTrState.openaiModelsTarget || '';
+            const willOpen = !(aiTrState.openaiModelsOpen && prevTarget === 'long');
+            if (willOpen && prevTarget !== 'long') {
+              aiTrState.openaiModelsFilter = '';
+            }
+            aiTrState.openaiModelsOpen = willOpen;
+            aiTrState.openaiModelsTarget = willOpen ? 'long' : '';
+            syncModelPickerUi();
+            if (willOpen && typeof longModelFilter.focus === 'function') {
+              longModelFilter.focus();
+            }
+            return;
+          }
+          void fetchOpenaiModels(syncModelPickerAsync, 'long');
         });
 
         refreshBtn.addEventListener('click', () => {
           if (aiTrState.fetchingModels) return;
-          void fetchOpenaiModels(syncModelPickerAsync);
+          void fetchOpenaiModels(syncModelPickerAsync, aiTrState.openaiModelsTarget || 'short');
         });
 
         modelListWrap.addEventListener('keydown', (ev) => {
@@ -1354,9 +1584,16 @@
           }
         });
 
+        longModelListWrap.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            closeModelList(longFetchBtn);
+          }
+        });
+
         modelFilter.addEventListener('input', () => {
           aiTrState.openaiModelsFilter = modelFilter.value;
-          renderModelListItems();
+          renderModelListForTarget('short');
         });
         modelFilter.addEventListener('keydown', (ev) => {
           if (ev.key === 'Escape') {
@@ -1377,6 +1614,29 @@
           }
         });
 
+        longModelFilter.addEventListener('input', () => {
+          aiTrState.openaiModelsFilter = longModelFilter.value;
+          renderModelListForTarget('long');
+        });
+        longModelFilter.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            closeModelList(longFetchBtn);
+          } else if (ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            if (renderedLongModelOpts.length && typeof renderedLongModelOpts[0].focus === 'function') {
+              renderedLongModelOpts[0].focus();
+            }
+          } else if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            if (renderedLongModelOpts.length) {
+              const last = renderedLongModelOpts[renderedLongModelOpts.length - 1];
+              if (typeof last.focus === 'function') last.focus();
+            }
+          }
+        });
+
         url.input.addEventListener('input', () => {
           cfg.openaiBaseUrl = url.input.value;
           // A replacement credential typed for another URL must not travel with it.
@@ -1390,8 +1650,16 @@
         model.input.addEventListener('input', () => {
           cfg.openaiModel = model.input.value;
           markDirty();
-          if (aiTrState.openaiModelsOpen && hasCachedModelsForUrl()) {
-            renderModelListItems();
+          if (aiTrState.openaiModelsOpen && (aiTrState.openaiModelsTarget || 'short') === 'short' && hasCachedModelsForUrl()) {
+            renderModelListForTarget('short');
+          }
+        });
+
+        longModel.input.addEventListener('input', () => {
+          cfg.openaiLongTextModel = longModel.input.value;
+          markDirty();
+          if (aiTrState.openaiModelsOpen && aiTrState.openaiModelsTarget === 'long' && hasCachedModelsForUrl()) {
+            renderModelListForTarget('long');
           }
         });
 
@@ -1446,7 +1714,7 @@
         });
 
         effortField.append(effortHead, effortSelect, effortNote);
-        body.append(url.field, model.field, effortField);
+        body.append(url.field, model.field, longModel.field, effortField);
       }
       if (!custom) {
         // As before, reveal only what the user typed, never the stored credential.

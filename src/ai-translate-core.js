@@ -8,9 +8,15 @@ const path = require('node:path');
 const cdp = require('./cdp.js');
 
 const MAX_TRANSLATE_TEXT_LEN = 12000;
+const LONG_THOUGHT_THRESHOLD_CHARS = 1500;
+const CHUNK_SPLIT_THRESHOLD_CHARS = 4200;
+const CHUNK_CONCURRENCY_LIMIT = 2;
 const MAX_CUSTOM_PROMPT_LEN = 500;
 const TRANSLATE_CACHE_MAX = 200;
-const DEFAULT_TIMEOUT_MS = 9500;
+const DEFAULT_TIMEOUT_MS = 12000;
+const MAX_ATTEMPT_TIMEOUT_MS = 32000;
+const MAX_TOTAL_TIMEOUT_MS = 90000;
+const FRONTEND_TIMEOUT_BUFFER_MS = 2500;
 const MAX_OPENAI_RESPONSE_BYTES = 512 * 1024;
 const MAX_OPENAI_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_OPENAI_MODELS_COUNT = 1000;
@@ -52,6 +58,7 @@ const DEFAULT_AI_TRANSLATE_CONFIG = {
   provider: 'ai-studio',
   openaiBaseUrl: '',
   openaiModel: '',
+  openaiLongTextModel: '',
   openaiApiKey: '',
   openaiReasoningEffort: '',
   apiKey: '',
@@ -165,6 +172,11 @@ function customModel(raw) {
   return model;
 }
 
+function optionalCustomModel(raw) {
+  if (raw === '' || raw === null || raw === undefined) return '';
+  return customModel(raw);
+}
+
 function sanitizeOpenAiReasoningEffort(raw) {
   if (raw === '' || raw === null) return '';
   if (typeof raw !== 'string') throw new Error('invalid_openai_reasoning_effort');
@@ -194,6 +206,7 @@ function sanitizeAiTranslateConfig(raw, base = DEFAULT_AI_TRANSLATE_CONFIG) {
     provider: safeBase.provider ?? 'ai-studio',
     openaiBaseUrl: normalizeOpenAiBaseUrl(safeBase.openaiBaseUrl ?? ''),
     openaiModel: customModel(safeBase.openaiModel ?? ''),
+    openaiLongTextModel: optionalCustomModel(safeBase.openaiLongTextModel ?? ''),
     openaiApiKey: sanitizeApiKey(safeBase.openaiApiKey),
     openaiReasoningEffort: sanitizeOpenAiReasoningEffort(safeBase.openaiReasoningEffort ?? ''),
     apiKey: sanitizeApiKey(safeBase.apiKey),
@@ -214,6 +227,7 @@ function sanitizeAiTranslateConfig(raw, base = DEFAULT_AI_TRANSLATE_CONFIG) {
   }
   if (Object.hasOwn(raw, 'openaiApiKey')) out.openaiApiKey = sanitizeApiKey(raw.openaiApiKey);
   if (Object.hasOwn(raw, 'openaiModel')) out.openaiModel = customModel(raw.openaiModel);
+  if (Object.hasOwn(raw, 'openaiLongTextModel')) out.openaiLongTextModel = optionalCustomModel(raw.openaiLongTextModel);
   if (Object.hasOwn(raw, 'openaiReasoningEffort')) {
     out.openaiReasoningEffort = sanitizeOpenAiReasoningEffort(raw.openaiReasoningEffort);
   }
@@ -329,6 +343,7 @@ function toPublicAiTranslateConfig(config, env = process.env) {
     provider: safe.provider,
     openaiBaseUrl: safe.openaiBaseUrl,
     openaiModel: safe.openaiModel,
+    openaiLongTextModel: safe.openaiLongTextModel,
     openaiReasoningEffort: safe.openaiReasoningEffort,
     openaiKeyMasked: maskApiKey(safe.openaiApiKey),
     aiStudioKeyMasked: maskApiKey(studioKey.apiKey),
@@ -343,12 +358,59 @@ function toPublicAiTranslateConfig(config, env = process.env) {
   };
 }
 
-function buildModelChain(config, scene = 'thought') {
+function resolveTranslationRoute(text, scene = 'thought') {
+  const len = typeof text === 'number' ? Math.max(0, text) : String(text || '').length;
+  const promptScene = scene === 'long' ? 'long' : 'thought';
+  const isLongModel = scene === 'long' || scene === 'thought-long' || len >= LONG_THOUGHT_THRESHOLD_CHARS;
+  return {
+    promptScene,
+    modelScene: isLongModel ? 'long' : 'thought',
+    isLong: isLongModel,
+  };
+}
+
+function computeAttemptTimeoutForChars(charLen) {
+  const safeLen = Math.min(Math.max(0, Math.trunc(Number(charLen) || 0)), CHUNK_SPLIT_THRESHOLD_CHARS);
+  return Math.min(
+    MAX_ATTEMPT_TIMEOUT_MS,
+    Math.max(DEFAULT_TIMEOUT_MS, Math.round(DEFAULT_TIMEOUT_MS + Math.max(0, safeLen - 600) * 5.5))
+  );
+}
+
+function computeTranslateTimeoutBudget(textLength) {
+  const effectiveLen = Math.min(Math.max(0, Math.trunc(Number(textLength) || 0)), MAX_TRANSLATE_TEXT_LEN);
+  const estimatedChunks = effectiveLen > CHUNK_SPLIT_THRESHOLD_CHARS
+    ? Math.ceil(effectiveLen / 3600)
+    : 1;
+  const chunkLen = estimatedChunks > 1
+    ? Math.min(CHUNK_SPLIT_THRESHOLD_CHARS, Math.ceil(effectiveLen / estimatedChunks))
+    : effectiveLen;
+  const attemptTimeoutMs = computeAttemptTimeoutForChars(chunkLen);
+  const waves = Math.ceil(estimatedChunks / CHUNK_CONCURRENCY_LIMIT);
+  const singleChunkMaxTotalMs = 55000;
+  const totalTimeoutMs = estimatedChunks > 1
+    ? Math.min(MAX_TOTAL_TIMEOUT_MS, Math.max(singleChunkMaxTotalMs, Math.round(attemptTimeoutMs * waves * 1.45)))
+    : Math.min(singleChunkMaxTotalMs, Math.max(22000, Math.round(attemptTimeoutMs * 1.8)));
+  return {
+    effectiveLen,
+    estimatedChunks,
+    isLong: effectiveLen >= LONG_THOUGHT_THRESHOLD_CHARS,
+    attemptTimeoutMs,
+    totalTimeoutMs,
+    frontendTimeoutMs: totalTimeoutMs + FRONTEND_TIMEOUT_BUFFER_MS,
+  };
+}
+
+function buildModelChain(config, scene = 'thought', textOrLength = 0) {
   const safe = sanitizeAiTranslateConfig(config, DEFAULT_AI_TRANSLATE_CONFIG);
-  if (safe.provider === OPENAI_PROVIDER) return [safe.openaiModel];
+  const route = resolveTranslationRoute(textOrLength, scene);
+  if (safe.provider === OPENAI_PROVIDER) {
+    const selected = route.isLong && safe.openaiLongTextModel ? safe.openaiLongTextModel : safe.openaiModel;
+    return [selected];
+  }
   // Strict WYSIWYG fallback chain: never silently invoke models the user did not select for this scene.
   const rawList =
-    scene === 'long'
+    route.modelScene === 'long'
       ? [safe.longTextModel, safe.fallbackModel]
       : [safe.model, safe.fallbackModel];
   const out = [];
@@ -434,12 +496,55 @@ function setCachedTranslation(cacheKey, value) {
 
 function clearTranslateCache() {
   translateCache.clear();
+  for (const entry of inFlightRequests.values()) {
+    try {
+      entry?.controller?.abort?.('cache_cleared');
+    } catch {}
+  }
   inFlightRequests.clear();
 }
 
-function fetchWithTimeout(fetchImpl, url, options, timeoutMs) {
+function createCancelledError(reason = 'cancelled') {
+  const err = new Error(reason);
+  err.code = 'CANCELLED';
+  err.reason = 'cancelled';
+  err.cancelled = true;
+  return err;
+}
+
+function isCancelledError(err, externalSignal = null) {
+  return Boolean(
+    externalSignal?.aborted ||
+      err?.cancelled === true ||
+      err?.code === 'CANCELLED' ||
+      err?.reason === 'cancelled' ||
+      err?.message === 'cancelled'
+  );
+}
+
+function createRequestSignal(timeoutMs, externalSignal = null) {
+  const safeMs = Math.max(1, Math.trunc(Number(timeoutMs) || DEFAULT_TIMEOUT_MS));
+  const timeoutSignal = AbortSignal.timeout(safeMs);
+  if (!externalSignal) return timeoutSignal;
+  if (externalSignal.aborted) return externalSignal;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([externalSignal, timeoutSignal]);
+  }
+  const ac = new AbortController();
+  const onExternal = () => ac.abort(externalSignal.reason || createCancelledError());
+  const onTimeout = () => ac.abort(timeoutSignal.reason || new DOMException('Timeout', 'TimeoutError'));
+  externalSignal.addEventListener('abort', onExternal, { once: true });
+  timeoutSignal.addEventListener('abort', onTimeout, { once: true });
+  return ac.signal;
+}
+
+function fetchWithTimeout(fetchImpl, url, options, timeoutMs, externalSignal = null) {
+  if (externalSignal?.aborted) {
+    return Promise.reject(createCancelledError());
+  }
+  const signal = createRequestSignal(timeoutMs, externalSignal);
   // Fixed Google services only; keep the deadline active until the body is consumed.
-  return fetchImpl(url, { ...options, redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(timeoutMs) });
+  return fetchImpl(url, { ...options, redirect: 'error', credentials: 'omit', signal });
 }
 
 function buildThinkingConfigForModel(modelId) {
@@ -465,11 +570,52 @@ function extractAnswerTextFromParts(parts) {
   return nonThought;
 }
 
-async function callGeminiModel({ modelId, apiKey, prompt, fetchImpl, timeoutMs }) {
+const GEMINI_400_ERROR_MAX_BYTES = 16 * 1024;
+const GEMINI_400_NON_RETRYABLE_RE =
+  /location is not supported|api[_ ]key[_ ]invalid|api key not valid|permission[_ ]denied|billing/i;
+const GEMINI_400_THINKING_RETRYABLE_RE =
+  /thinkingConfig|thinkingLevel|thinkingBudget|thinking_config|thinking_level|thinking_budget|generationConfig|generation_config|unknown name|invalid json payload|cannot find field/i;
+
+async function shouldRetryGemini400WithoutThinkingConfig(res, signal = null) {
+  if (!res || signal?.aborted) return false;
+  if (!res.body && typeof res.json !== 'function') {
+    return true;
+  }
+  let data = null;
+  try {
+    data = await readBoundedJsonResponse(res, GEMINI_400_ERROR_MAX_BYTES);
+  } catch (err) {
+    cancelResponseBody(res);
+    if (signal?.aborted) throw createCancelledError();
+    if (err?.message === 'oversize') return false;
+    return true;
+  }
+  const errObj = data && typeof data === 'object' ? data.error : null;
+  if (!errObj || typeof errObj !== 'object') {
+    return true;
+  }
+  const errStatus = typeof errObj.status === 'string' ? errObj.status : '';
+  const errMessage = typeof errObj.message === 'string' ? errObj.message : '';
+  const detailReasons = Array.isArray(errObj.details)
+    ? errObj.details.map((d) => (d && typeof d.reason === 'string' ? d.reason : '')).filter(Boolean).join(' ')
+    : '';
+  const combined = `${errStatus} ${errMessage} ${detailReasons}`.trim();
+  if (!combined) return true;
+  if (errStatus === 'FAILED_PRECONDITION' || GEMINI_400_NON_RETRYABLE_RE.test(combined)) {
+    return false;
+  }
+  return GEMINI_400_THINKING_RETRYABLE_RE.test(combined);
+}
+
+async function callGeminiModel({ modelId, apiKey, prompt, fetchImpl, timeoutMs, signal = null }) {
+  if (signal?.aborted) throw createCancelledError();
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
   const thinkingConfig = buildThinkingConfigForModel(modelId);
+  const effectiveTimeoutMs = Math.max(250, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
+  const deadline = Date.now() + effectiveTimeoutMs;
 
-  const sendOnce = async (withThinkingConfig) => {
+  const sendOnce = async (withThinkingConfig, budgetMs) => {
+    if (signal?.aborted) throw createCancelledError();
     const generationConfig = { temperature: 0.2 };
     if (withThinkingConfig && thinkingConfig) {
       generationConfig.thinkingConfig = thinkingConfig;
@@ -493,17 +639,34 @@ async function callGeminiModel({ modelId, apiKey, prompt, fetchImpl, timeoutMs }
           generationConfig,
         }),
       },
-      timeoutMs
+      budgetMs,
+      signal
     );
   };
 
-  let res = await sendOnce(true);
-  if (res && res.status === 400 && thinkingConfig) {
-    // Graceful retry without thinkingConfig if a model endpoint rejects thinkingLevel/thinkingBudget.
-    res = await sendOnce(false);
+  let res = await sendOnce(true, effectiveTimeoutMs);
+  if (res && res.status === 400 && thinkingConfig && !signal?.aborted) {
+    const shouldRetry = await shouldRetryGemini400WithoutThinkingConfig(res, signal);
+    cancelResponseBody(res);
+    if (shouldRetry && !signal?.aborted) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        const err = new Error('timeout');
+        err.reason = 'timeout';
+        throw err;
+      }
+      // Graceful retry without thinkingConfig if a model endpoint rejects thinkingLevel/thinkingBudget.
+      res = await sendOnce(false, remainingMs);
+    }
+  }
+
+  if (signal?.aborted) {
+    cancelResponseBody(res);
+    throw createCancelledError();
   }
 
   if (!res || !res.ok) {
+    cancelResponseBody(res);
     const status = res?.status || 0;
     const err = new Error(`http_${status}`);
     err.status = status;
@@ -512,6 +675,7 @@ async function callGeminiModel({ modelId, apiKey, prompt, fetchImpl, timeoutMs }
   }
 
   const data = await res.json();
+  if (signal?.aborted) throw createCancelledError();
   const parts = data?.candidates?.[0]?.content?.parts;
   const translated = extractAnswerTextFromParts(parts);
   if (!translated) {
@@ -522,35 +686,109 @@ async function callGeminiModel({ modelId, apiKey, prompt, fetchImpl, timeoutMs }
   return translated;
 }
 
-const GTX_MAX_CHUNK_CHARS = 4200;
+const GTX_MAX_CHUNK_CHARS = CHUNK_SPLIT_THRESHOLD_CHARS;
 
-function splitTextForGoogleGtx(text, maxChars = GTX_MAX_CHUNK_CHARS) {
+function truncateTextSafely(text, maxChars = MAX_TRANSLATE_TEXT_LEN) {
+  const src = String(text || '');
+  if (src.length <= maxChars) return { text: src, truncated: false };
+  let end = maxChars;
+  if (end > 0 && end < src.length) {
+    const hi = src.charCodeAt(end - 1);
+    const lo = src.charCodeAt(end);
+    if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) end -= 1;
+  }
+  return { text: src.slice(0, end), truncated: true };
+}
+
+function slicePieceSafely(piece, maxChars) {
+  const out = [];
+  let i = 0;
+  while (i < piece.length) {
+    let end = Math.min(i + maxChars, piece.length);
+    if (end < piece.length) {
+      const minCut = i + Math.floor(maxChars * 0.65);
+      let best = -1;
+      for (let j = end; j > minCut; j -= 1) {
+        const ch = piece[j - 1];
+        if (ch === '。' || ch === '！' || ch === '？' || ch === '；' || ch === '\n') {
+          best = j;
+          break;
+        }
+        if ((ch === '.' || ch === '!' || ch === '?' || ch === ';') && /\s/.test(piece[j] || '')) {
+          best = j;
+          break;
+        }
+      }
+      if (best === -1) {
+        for (let j = end; j > minCut; j -= 1) {
+          if (/\s/.test(piece[j - 1])) {
+            best = j;
+            break;
+          }
+        }
+      }
+      if (best > i) end = best;
+    }
+    if (end < piece.length && end - 1 > i) {
+      const hi = piece.charCodeAt(end - 1);
+      const lo = piece.charCodeAt(end);
+      // Never cut an astral character (UTF-16 surrogate pair) in half.
+      if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) end -= 1;
+    }
+    const seg = piece.slice(i, end).trim();
+    if (seg) out.push(seg);
+    i = end;
+    while (i < piece.length && /\s/.test(piece[i])) i += 1;
+  }
+  return out;
+}
+
+function splitTextIntoChunks(text, maxChars = CHUNK_SPLIT_THRESHOLD_CHARS) {
   const src = String(text || '').trim();
   if (!src || src.length <= maxChars) return src ? [src] : [];
   const paragraphs = src.split(/\n{2,}/);
   const chunks = [];
   let cur = '';
-  const pushPiece = (piece) => {
-    const p = String(piece || '').trim();
-    if (!p) return;
-    if (p.length > maxChars) {
-      if (cur) {
-        chunks.push(cur);
-        cur = '';
-      }
-      let i = 0;
-      while (i < p.length) {
-        let end = Math.min(i + maxChars, p.length);
-        if (end < p.length && end - 1 > i) {
-          const hi = p.charCodeAt(end - 1);
-          const lo = p.charCodeAt(end);
-          // Never cut an astral character (UTF-16 surrogate pair) in half.
-          if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) end -= 1;
+  const flushCur = () => {
+    if (cur) {
+      chunks.push(cur);
+      cur = '';
+    }
+  };
+  const pushOversizedPara = (para) => {
+    flushCur();
+    const lines = para.split('\n');
+    if (lines.length > 1) {
+      let lineBuf = '';
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.length > maxChars) {
+          if (lineBuf) {
+            chunks.push(lineBuf);
+            lineBuf = '';
+          }
+          chunks.push(...slicePieceSafely(line, maxChars));
+          continue;
         }
-        chunks.push(p.slice(i, end));
-        i = end;
+        if (lineBuf && lineBuf.length + line.length + 1 > maxChars) {
+          chunks.push(lineBuf);
+          lineBuf = line;
+        } else {
+          lineBuf = lineBuf ? `${lineBuf}\n${line}` : line;
+        }
       }
+      if (lineBuf) chunks.push(lineBuf);
       return;
+    }
+    chunks.push(...slicePieceSafely(para, maxChars));
+  };
+  for (const rawPara of paragraphs) {
+    const p = String(rawPara || '').trim();
+    if (!p) continue;
+    if (p.length > maxChars) {
+      pushOversizedPara(p);
+      continue;
     }
     if (cur && cur.length + p.length + 2 > maxChars) {
       chunks.push(cur);
@@ -558,15 +796,17 @@ function splitTextForGoogleGtx(text, maxChars = GTX_MAX_CHUNK_CHARS) {
     } else {
       cur = cur ? `${cur}\n\n${p}` : p;
     }
-  };
-  for (const para of paragraphs) {
-    pushPiece(para);
   }
-  if (cur) chunks.push(cur);
+  flushCur();
   return chunks;
 }
 
-async function callGoogleGtx({ text, targetLang, fetchImpl, timeoutMs }) {
+function splitTextForGoogleGtx(text, maxChars = GTX_MAX_CHUNK_CHARS) {
+  return splitTextIntoChunks(text, maxChars);
+}
+
+async function callGoogleGtx({ text, targetLang, fetchImpl, timeoutMs, signal = null }) {
+  if (signal?.aborted) throw createCancelledError();
   const tl = resolveGoogleGtxTargetLang(targetLang);
   const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(tl)}&dt=t`;
   const chunks = splitTextForGoogleGtx(text, GTX_MAX_CHUNK_CHARS);
@@ -575,6 +815,7 @@ async function callGoogleGtx({ text, targetLang, fetchImpl, timeoutMs }) {
   }
   const translatedChunks = [];
   for (const chunk of chunks) {
+    if (signal?.aborted) throw createCancelledError();
     const body = new URLSearchParams({ q: chunk }).toString();
     const res = await fetchWithTimeout(
       fetchImpl,
@@ -587,15 +828,23 @@ async function callGoogleGtx({ text, targetLang, fetchImpl, timeoutMs }) {
         },
         body,
       },
-      timeoutMs
+      timeoutMs,
+      signal
     );
 
+    if (signal?.aborted) {
+      cancelResponseBody(res);
+      throw createCancelledError();
+    }
+
     if (!res || !res.ok) {
+      cancelResponseBody(res);
       const status = res?.status || 0;
       throw new Error(`gtx_http_${status}`);
     }
 
     const data = await res.json();
+    if (signal?.aborted) throw createCancelledError();
     const segments = Array.isArray(data?.[0]) ? data[0] : [];
     const translated = segments
       .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
@@ -609,11 +858,45 @@ async function callGoogleGtx({ text, targetLang, fetchImpl, timeoutMs }) {
   return translatedChunks.join('\n\n');
 }
 
-function classifyErrorReason(err) {
+function classifyErrorReason(err, externalSignal = null) {
+  if (isCancelledError(err, externalSignal)) return 'cancelled';
   if (/^(?:empty_response|http_\d{1,3})$/.test(err?.reason || '')) return err.reason;
   if (err?.name === 'AbortError' || err?.name === 'TimeoutError' || /timeout/i.test(String(err?.message || ''))) return 'timeout';
   if (typeof err?.status === 'number' && err.status > 0) return `http_${err.status}`;
   return 'network_error';
+}
+
+function classifyErrorCategory(errorCode, fallbackReason = '') {
+  const code = String(errorCode || '').trim().toLowerCase();
+  const fb = String(fallbackReason || '').trim().toLowerCase();
+  if (!code) return '';
+  if (code === 'cancelled' || code === 'thought_translate_disabled') return 'cancelled';
+  if (code === 'timeout' || code === 'gtx_timeout') return 'timeout';
+  if (code === 'http_429' || code === 'gtx_http_429') return 'rate_limit';
+  if (code === 'http_401' || code === 'http_403' || code === 'gtx_http_401' || code === 'gtx_http_403') return 'auth';
+  if (/^(?:gtx_)?http_5\d\d$/.test(code)) return 'upstream_5xx';
+  if (code === 'network_error' || code === 'fetch_unavailable' || code === 'watcher_no_ack' || code === 'binding_unavailable') {
+    return 'network';
+  }
+  if (
+    code === 'invalid_provider' ||
+    code === 'invalid_openai_endpoint' ||
+    code === 'invalid_openai_model' ||
+    code === 'invalid_openai_reasoning_effort' ||
+    code === 'invalid_translate_config'
+  ) {
+    return 'config';
+  }
+  if (code === 'empty_response' || code === 'gtx_empty_response' || code === 'invalid_response') {
+    return 'empty';
+  }
+  if (fb) {
+    if (/(?:^|[:;\s])http_40[13](?:$|[:;\s])/.test(fb)) return 'auth';
+    if (/(?:^|[:;\s])http_429(?:$|[:;\s])/.test(fb)) return 'rate_limit';
+    if (/(?:^|[:;\s])timeout(?:$|[:;\s])/.test(fb)) return 'timeout';
+    if (/(?:^|[:;\s])http_5\d\d(?:$|[:;\s])/.test(fb)) return 'upstream_5xx';
+  }
+  return 'unknown';
 }
 
 function stripLeadingThinkTags(text) {
@@ -669,8 +952,10 @@ async function readBoundedJsonResponse(res, maxBytes) {
 }
 
 // Do not surface provider response bodies/errors: they can echo credentials, prompts, or URLs.
-async function requestOpenAiTranslation({ config, apiKey, prompt, fetchImpl, timeoutMs }) {
+async function requestOpenAiTranslation({ config, modelId = '', apiKey, prompt, fetchImpl, timeoutMs, signal: externalSignal = null }) {
+  if (externalSignal?.aborted) throw createCancelledError();
   const endpoint = openAiEndpoint(config.openaiBaseUrl);
+  const effectiveModel = modelId || config.openaiModel;
   const effort = config.openaiReasoningEffort || '';
   const attempts = !effort
     ? [{ effort: '', fallbackReason: '' }]
@@ -694,19 +979,22 @@ async function requestOpenAiTranslation({ config, apiKey, prompt, fetchImpl, tim
   let signal;
   let fallbackReason = '';
   for (let i = 0; i < attempts.length; i++) {
+    if (externalSignal?.aborted) {
+      throw createCancelledError();
+    }
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
       throw new Error('timeout');
     }
     const attempt = attempts[i];
     const body = {
-      model: config.openaiModel,
+      model: effectiveModel,
       messages: [{ role: 'user', content: prompt }],
     };
     if (attempt.effort) {
       body.reasoning_effort = attempt.effort;
     }
-    signal = AbortSignal.timeout(remainingMs); // includes streaming/decoding the response body
+    signal = createRequestSignal(remainingMs, externalSignal); // includes streaming/decoding the response body
     try {
       res = await fetchImpl(endpoint, {
         method: 'POST',
@@ -717,7 +1005,12 @@ async function requestOpenAiTranslation({ config, apiKey, prompt, fetchImpl, tim
         body: JSON.stringify(body),
       });
     } catch {
+      if (externalSignal?.aborted) throw createCancelledError();
       throw new Error(signal.aborted ? 'timeout' : 'network_error');
+    }
+    if (externalSignal?.aborted) {
+      cancelResponseBody(res);
+      throw createCancelledError();
     }
     if (res?.ok) {
       fallbackReason = attempt.fallbackReason;
@@ -735,8 +1028,10 @@ async function requestOpenAiTranslation({ config, apiKey, prompt, fetchImpl, tim
     // ReadableStream for a nonempty body; bodyless mocks can implement the standard json() API.
     data = await readBoundedJsonResponse(res, MAX_OPENAI_RESPONSE_BYTES);
   } catch {
+    if (externalSignal?.aborted) throw createCancelledError();
     throw new Error(signal.aborted ? 'timeout' : 'invalid_response');
   }
+  if (externalSignal?.aborted) throw createCancelledError();
   const answer = data?.choices?.[0]?.message?.content;
   if (typeof answer !== 'string') throw new Error('empty_response');
   const cleaned = stripLeadingThinkTags(answer).trim();
@@ -841,32 +1136,134 @@ async function fetchOpenAiModels({
   return { ok: true, models, truncated };
 }
 
-async function executeTranslate({ text, targetLang, scene, config, apiKey, fetchImpl, timeoutMs }) {
+async function executeSingleChunk({
+  text,
+  targetLang,
+  promptScene,
+  modelChain,
+  config,
+  apiKey,
+  fetchImpl,
+  attemptTimeoutMs,
+  totalDeadline,
+  enforceSharedDeadline,
+  signal = null,
+}) {
   const startedAt = Date.now();
-  const modelChain = buildModelChain(config, scene);
-  const prompt = buildTranslationPrompt(text, targetLang, scene, config?.customPrompt || '');
+  const prompt = buildTranslationPrompt(text, targetLang, promptScene, config?.customPrompt || '');
   const failures = [];
 
+  const getStepTimeout = () => {
+    if (!enforceSharedDeadline) return attemptTimeoutMs;
+    const remaining = totalDeadline - Date.now();
+    if (remaining <= 0) return 0;
+    return Math.min(attemptTimeoutMs, remaining);
+  };
+
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      cancelled: true,
+      translatedText: '',
+      provider: '',
+      modelUsed: '',
+      cached: false,
+      latencyMs: 0,
+      fallbackReason: '',
+      error: 'cancelled',
+      errorCategory: 'cancelled',
+    };
+  }
+
   if (config.provider === OPENAI_PROVIDER) {
-    const result = { provider: OPENAI_PROVIDER, modelUsed: config.openaiModel, cached: false, fallbackReason: '' };
+    const effectiveModel = modelChain[0] || config.openaiModel;
+    const result = { provider: OPENAI_PROVIDER, modelUsed: effectiveModel, cached: false, fallbackReason: '' };
+    const stepTimeout = getStepTimeout();
+    if (stepTimeout <= 0) {
+      return {
+        ...result,
+        ok: false,
+        translatedText: '',
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error: 'timeout',
+        errorCategory: 'timeout',
+      };
+    }
     try {
-      const { translatedText, fallbackReason } = await requestOpenAiTranslation({ config, apiKey, prompt, fetchImpl, timeoutMs });
+      const { translatedText, fallbackReason } = await requestOpenAiTranslation({
+        config,
+        modelId: effectiveModel,
+        apiKey,
+        prompt,
+        fetchImpl,
+        timeoutMs: stepTimeout,
+        signal,
+      });
       return { ...result, ok: true, translatedText, fallbackReason, latencyMs: Math.max(0, Date.now() - startedAt) };
     } catch (err) {
+      if (isCancelledError(err, signal)) {
+        return {
+          ...result,
+          ok: false,
+          cancelled: true,
+          translatedText: '',
+          latencyMs: Math.max(0, Date.now() - startedAt),
+          error: 'cancelled',
+          errorCategory: 'cancelled',
+        };
+      }
       // A local/custom provider is a privacy boundary. No Gemini or Google Translate fallback.
-      return { ...result, ok: false, translatedText: '', latencyMs: Math.max(0, Date.now() - startedAt), error: err.message };
+      const error = err?.message || 'network_error';
+      return {
+        ...result,
+        ok: false,
+        translatedText: '',
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error,
+        errorCategory: classifyErrorCategory(error),
+      };
     }
   }
 
   if (apiKey) {
     for (const modelId of modelChain) {
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          cancelled: true,
+          translatedText: '',
+          provider: '',
+          modelUsed: '',
+          cached: false,
+          latencyMs: Math.max(0, Date.now() - startedAt),
+          fallbackReason: failures.join('; '),
+          error: 'cancelled',
+          errorCategory: 'cancelled',
+        };
+      }
+      const stepTimeout = getStepTimeout();
+      if (stepTimeout <= 0) {
+        failures.push(`${modelId}:timeout`);
+        return {
+          ok: false,
+          translatedText: '',
+          provider: '',
+          modelUsed: '',
+          cached: false,
+          latencyMs: Math.max(0, Date.now() - startedAt),
+          fallbackReason: failures.join('; '),
+          error: 'timeout',
+          errorCategory: 'timeout',
+        };
+      }
       try {
         const translatedText = await callGeminiModel({
           modelId,
           apiKey,
           prompt,
           fetchImpl,
-          timeoutMs,
+          timeoutMs: stepTimeout,
+          signal,
         });
         return {
           ok: true,
@@ -878,18 +1275,61 @@ async function executeTranslate({ text, targetLang, scene, config, apiKey, fetch
           fallbackReason: failures.join('; '),
         };
       } catch (err) {
-        failures.push(`${modelId}:${classifyErrorReason(err)}`);
+        if (isCancelledError(err, signal)) {
+          return {
+            ok: false,
+            cancelled: true,
+            translatedText: '',
+            provider: '',
+            modelUsed: '',
+            cached: false,
+            latencyMs: Math.max(0, Date.now() - startedAt),
+            fallbackReason: failures.join('; '),
+            error: 'cancelled',
+            errorCategory: 'cancelled',
+          };
+        }
+        failures.push(`${modelId}:${classifyErrorReason(err, signal)}`);
       }
     }
   }
 
   const fallbackReason = apiKey ? failures.join('; ') : 'no_api_key';
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      cancelled: true,
+      translatedText: '',
+      provider: '',
+      modelUsed: '',
+      cached: false,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      fallbackReason,
+      error: 'cancelled',
+      errorCategory: 'cancelled',
+    };
+  }
+  const gtxTimeout = getStepTimeout();
+  if (gtxTimeout <= 0) {
+    return {
+      ok: false,
+      translatedText: '',
+      provider: '',
+      modelUsed: '',
+      cached: false,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      fallbackReason,
+      error: 'timeout',
+      errorCategory: 'timeout',
+    };
+  }
   try {
     const translatedText = await callGoogleGtx({
       text,
       targetLang,
       fetchImpl,
-      timeoutMs,
+      timeoutMs: gtxTimeout,
+      signal,
     });
     return {
       ok: true,
@@ -901,9 +1341,23 @@ async function executeTranslate({ text, targetLang, scene, config, apiKey, fetch
       fallbackReason,
     };
   } catch (err) {
+    if (isCancelledError(err, signal)) {
+      return {
+        ok: false,
+        cancelled: true,
+        translatedText: '',
+        provider: '',
+        modelUsed: '',
+        cached: false,
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        fallbackReason,
+        error: 'cancelled',
+        errorCategory: 'cancelled',
+      };
+    }
     // Parse errors can contain response-body excerpts. Publish only fixed failure codes.
     const errMsg = /^(?:gtx_http_\d{1,3}|gtx_empty_response)$/.test(err?.message || '')
-      ? err.message : err instanceof SyntaxError ? 'invalid_response' : classifyErrorReason(err);
+      ? err.message : err instanceof SyntaxError ? 'invalid_response' : classifyErrorReason(err, signal);
     return {
       ok: false,
       translatedText: '',
@@ -913,8 +1367,164 @@ async function executeTranslate({ text, targetLang, scene, config, apiKey, fetch
       latencyMs: Math.max(0, Date.now() - startedAt),
       fallbackReason,
       error: errMsg,
+      errorCategory: classifyErrorCategory(errMsg, fallbackReason),
     };
   }
+}
+
+async function executeTranslate({
+  text,
+  targetLang,
+  promptScene,
+  modelChain,
+  config,
+  apiKey,
+  fetchImpl,
+  attemptTimeoutMs,
+  useDynamicChunkAttemptTimeout = false,
+  totalTimeoutMs,
+  enforceSharedDeadline = true,
+  signal = null,
+}) {
+  const startedAt = Date.now();
+  const totalDeadline = startedAt + totalTimeoutMs;
+  const chunks = text.length > CHUNK_SPLIT_THRESHOLD_CHARS
+    ? splitTextIntoChunks(text, CHUNK_SPLIT_THRESHOLD_CHARS)
+    : [text];
+
+  if (chunks.length <= 1) {
+    const chunkText = chunks[0] || text;
+    const singleAttemptMs = useDynamicChunkAttemptTimeout
+      ? Math.min(totalTimeoutMs, computeAttemptTimeoutForChars(chunkText.length))
+      : attemptTimeoutMs;
+    const single = await executeSingleChunk({
+      text: chunkText,
+      targetLang,
+      promptScene,
+      modelChain,
+      config,
+      apiKey,
+      fetchImpl,
+      attemptTimeoutMs: singleAttemptMs,
+      totalDeadline,
+      enforceSharedDeadline,
+      signal,
+    });
+    return {
+      ...single,
+      chunkCount: 1,
+    };
+  }
+
+  // Concurrent bounded worker pool for > 4,200 char texts: preserves paragraph boundaries & order,
+  // enforces concurrency limit (CHUNK_CONCURRENCY_LIMIT), and aborts siblings immediately on failure/cancel.
+  const batchController = new AbortController();
+  const onParentAbort = () => batchController.abort(signal?.reason || createCancelledError());
+  if (signal) {
+    if (signal.aborted) {
+      batchController.abort(signal.reason || createCancelledError());
+    } else {
+      signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  const results = new Array(chunks.length);
+  let nextIdx = 0;
+  let firstFailure = null;
+
+  const worker = async () => {
+    while (!firstFailure && !batchController.signal.aborted) {
+      const idx = nextIdx;
+      if (idx >= chunks.length) return;
+      nextIdx += 1;
+
+      const chunkAttemptMs = useDynamicChunkAttemptTimeout
+        ? Math.min(totalTimeoutMs, computeAttemptTimeoutForChars(chunks[idx].length))
+        : attemptTimeoutMs;
+
+      const chunkRes = await executeSingleChunk({
+        text: chunks[idx],
+        targetLang,
+        promptScene,
+        modelChain,
+        config,
+        apiKey,
+        fetchImpl,
+        attemptTimeoutMs: chunkAttemptMs,
+        totalDeadline,
+        enforceSharedDeadline: true,
+        signal: batchController.signal,
+      });
+
+      if (!chunkRes.ok) {
+        if (!firstFailure) {
+          firstFailure = chunkRes;
+          batchController.abort(chunkRes.cancelled ? 'cancelled' : 'chunk_failed');
+        }
+        return;
+      }
+      results[idx] = chunkRes;
+    }
+  };
+
+  // Avoid bursting Google GTX when no API key is configured (helps prevent 429 rate limits).
+  const maxConcurrency = (config.provider !== OPENAI_PROVIDER && !apiKey) ? 1 : CHUNK_CONCURRENCY_LIMIT;
+  const workerCount = Math.min(maxConcurrency, chunks.length);
+  try {
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  } finally {
+    if (signal) {
+      try {
+        signal.removeEventListener('abort', onParentAbort);
+      } catch {}
+    }
+  }
+
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      cancelled: true,
+      translatedText: '',
+      provider: '',
+      modelUsed: '',
+      cached: false,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      fallbackReason: '',
+      error: 'cancelled',
+      errorCategory: 'cancelled',
+      chunkCount: chunks.length,
+    };
+  }
+
+  if (firstFailure) {
+    return {
+      ...firstFailure,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      chunkCount: chunks.length,
+    };
+  }
+
+  const mergedText = results.map((r) => r.translatedText).join('\n\n');
+  const fallbackReasons = [];
+  const seenFb = new Set();
+  for (const r of results) {
+    const fb = String(r?.fallbackReason || '').trim();
+    if (fb && !seenFb.has(fb)) {
+      seenFb.add(fb);
+      fallbackReasons.push(fb);
+    }
+  }
+  const primaryRes = results.find((r) => r.provider && r.provider !== 'google-gtx') || results[0];
+  return {
+    ok: true,
+    translatedText: mergedText,
+    provider: primaryRes?.provider || '',
+    modelUsed: primaryRes?.modelUsed || '',
+    cached: false,
+    latencyMs: Math.max(0, Date.now() - startedAt),
+    fallbackReason: fallbackReasons.join('; '),
+    chunkCount: chunks.length,
+  };
 }
 
 async function translateText({
@@ -925,7 +1535,10 @@ async function translateText({
   pluginDataDir,
   configOverride,
   fetchImpl = typeof fetch === 'function' ? fetch : null,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
+  timeoutMs,
+  attemptTimeoutMs,
+  originalLength,
+  signal = null,
   env = process.env,
 } = {}) {
   if (typeof text !== 'string' || !text.trim()) {
@@ -937,6 +1550,24 @@ async function translateText({
       cached: false,
       latencyMs: 0,
       fallbackReason: '',
+      truncated: false,
+      originalLength: 0,
+      translatedLength: 0,
+      chunkCount: 0,
+    };
+  }
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      cancelled: true,
+      translatedText: '',
+      provider: '',
+      modelUsed: '',
+      cached: false,
+      latencyMs: 0,
+      fallbackReason: '',
+      error: 'cancelled',
+      errorCategory: 'cancelled',
     };
   }
   if (typeof fetchImpl !== 'function') {
@@ -949,13 +1580,30 @@ async function translateText({
       latencyMs: 0,
       fallbackReason: '',
       error: 'fetch_unavailable',
+      errorCategory: 'network',
     };
   }
 
-  const normalizedText = text.length > MAX_TRANSLATE_TEXT_LEN ? text.slice(0, MAX_TRANSLATE_TEXT_LEN) : text;
+  const rawOrigLen = Number.isInteger(originalLength) && originalLength >= text.length ? originalLength : text.length;
+  const truncatedResult = truncateTextSafely(text, MAX_TRANSLATE_TEXT_LEN);
+  const normalizedText = truncatedResult.text;
+  const wasTruncated = truncatedResult.truncated || rawOrigLen > MAX_TRANSLATE_TEXT_LEN;
   const normalizedLang = String(targetLang || 'zh-CN').trim() || 'zh-CN';
-  const normalizedScene = scene === 'long' ? 'long' : 'thought';
-  const safeTimeout = Math.trunc(Math.max(500, Math.min(60000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS)));
+  const route = resolveTranslationRoute(normalizedText, scene);
+
+  const dynamicBudget = computeTranslateTimeoutBudget(normalizedText.length);
+  const hasExplicitTimeout = timeoutMs !== undefined && timeoutMs !== null && Number.isFinite(Number(timeoutMs));
+  const hasExplicitAttemptTimeout = attemptTimeoutMs !== undefined && attemptTimeoutMs !== null && Number.isFinite(Number(attemptTimeoutMs));
+  const safeTotalTimeout = hasExplicitTimeout
+    ? Math.trunc(Math.max(500, Math.min(MAX_TOTAL_TIMEOUT_MS, Number(timeoutMs))))
+    : dynamicBudget.totalTimeoutMs;
+  const safeAttemptTimeout = hasExplicitAttemptTimeout
+    ? Math.trunc(Math.max(500, Math.min(safeTotalTimeout, Number(attemptTimeoutMs))))
+    : hasExplicitTimeout
+      ? safeTotalTimeout
+      : dynamicBudget.attemptTimeoutMs;
+  const useDynamicChunkAttemptTimeout = !hasExplicitTimeout && !hasExplicitAttemptTimeout;
+  const enforceSharedDeadline = !hasExplicitTimeout || hasExplicitAttemptTimeout;
 
   let mergedConfig;
   try {
@@ -967,59 +1615,156 @@ async function translateText({
   } catch (err) {
     const error = ['invalid_provider', 'invalid_openai_endpoint', 'invalid_openai_model', 'invalid_openai_reasoning_effort'].includes(err.message)
       ? err.message : 'invalid_translate_config';
-    return { ok: false, translatedText: '', provider: '', modelUsed: '', cached: false, latencyMs: 0, fallbackReason: '', error };
+    return {
+      ok: false,
+      translatedText: '',
+      provider: '',
+      modelUsed: '',
+      cached: false,
+      latencyMs: 0,
+      fallbackReason: '',
+      error,
+      errorCategory: classifyErrorCategory(error),
+    };
   }
   const keyInfo = resolveEffectiveApiKey(mergedConfig, env);
-  const modelChain = buildModelChain(mergedConfig, normalizedScene);
+  const modelChain = buildModelChain(mergedConfig, route.modelScene, normalizedText.length);
   const cacheKey = buildCacheKey({
     provider: mergedConfig.provider,
     endpoint: mergedConfig.provider === OPENAI_PROVIDER ? openAiEndpoint(mergedConfig.openaiBaseUrl) : '',
     modelChain,
     reasoningEffort: mergedConfig.provider === OPENAI_PROVIDER ? (mergedConfig.openaiReasoningEffort || '') : '',
     targetLang: normalizedLang,
-    scene: normalizedScene,
+    scene: route.promptScene,
     customPrompt: mergedConfig.customPrompt || '',
     text: normalizedText,
     apiKey: keyInfo.apiKey,
   });
 
+  const withMeta = (res) => ({
+    ...res,
+    truncated: wasTruncated,
+    originalLength: rawOrigLen,
+    translatedLength: normalizedText.length,
+  });
+
   const cached = force ? null : getCachedTranslation(cacheKey);
   if (cached) {
-    return {
+    return withMeta({
       ...cached,
       cached: true,
       latencyMs: 0,
-    };
+    });
   }
+
+  const awaitEntryWithSignal = (entry) => {
+    const token = Symbol('waiter');
+    entry.waiters.add(token);
+    if (!signal) {
+      return entry.promise.finally(() => {
+        entry.waiters.delete(token);
+      });
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        entry.waiters.delete(token);
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {}
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (entry.controller && entry.waiters.size === 0) {
+          if (inFlightRequests.get(cacheKey) === entry) {
+            inFlightRequests.delete(cacheKey);
+          }
+          entry.controller.abort('cancelled');
+        }
+        resolve(withMeta({
+          ok: false,
+          cancelled: true,
+          translatedText: '',
+          provider: '',
+          modelUsed: '',
+          cached: false,
+          latencyMs: 0,
+          fallbackReason: '',
+          error: 'cancelled',
+          errorCategory: 'cancelled',
+        }));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      );
+    });
+  };
 
   if (!force && inFlightRequests.has(cacheKey)) {
-    return inFlightRequests.get(cacheKey);
-  }
-
-  const task = (async () => {
-    const result = await executeTranslate({
-      text: normalizedText,
-      targetLang: normalizedLang,
-      scene: normalizedScene,
-      config: mergedConfig,
-      apiKey: keyInfo.apiKey,
-      fetchImpl,
-      timeoutMs: safeTimeout,
-    });
-    if (result.ok) {
-      setCachedTranslation(cacheKey, result);
+    const existing = inFlightRequests.get(cacheKey);
+    if (existing && !existing.controller?.signal?.aborted) {
+      return awaitEntryWithSignal(existing).then(withMeta);
     }
-    return result;
-  })();
-
-  inFlightRequests.set(cacheKey, task);
-  try {
-    return await task;
-  } finally {
-    if (inFlightRequests.get(cacheKey) === task) {
+    if (existing && inFlightRequests.get(cacheKey) === existing) {
       inFlightRequests.delete(cacheKey);
     }
   }
+
+  const sharedController = signal ? new AbortController() : null;
+  const entry = {
+    controller: sharedController,
+    waiters: new Set(),
+    promise: null,
+  };
+
+  entry.promise = (async () => {
+    try {
+      const result = await executeTranslate({
+        text: normalizedText,
+        targetLang: normalizedLang,
+        promptScene: route.promptScene,
+        modelChain,
+        config: mergedConfig,
+        apiKey: keyInfo.apiKey,
+        fetchImpl,
+        attemptTimeoutMs: safeAttemptTimeout,
+        useDynamicChunkAttemptTimeout,
+        totalTimeoutMs: safeTotalTimeout,
+        enforceSharedDeadline,
+        signal: sharedController ? sharedController.signal : null,
+      });
+      if (result.ok) {
+        setCachedTranslation(cacheKey, result);
+      }
+      return result;
+    } finally {
+      if (inFlightRequests.get(cacheKey) === entry) {
+        inFlightRequests.delete(cacheKey);
+      }
+    }
+  })();
+
+  inFlightRequests.set(cacheKey, entry);
+  const result = await awaitEntryWithSignal(entry);
+  return withMeta(result);
 }
 
 module.exports = {
@@ -1027,6 +1772,10 @@ module.exports = {
   OPENAI_REASONING_EFFORTS,
   DEFAULT_AI_TRANSLATE_CONFIG,
   MAX_TRANSLATE_TEXT_LEN,
+  LONG_THOUGHT_THRESHOLD_CHARS,
+  CHUNK_SPLIT_THRESHOLD_CHARS,
+  CHUNK_CONCURRENCY_LIMIT,
+  DEFAULT_TIMEOUT_MS,
   MAX_OPENAI_MODELS_RESPONSE_BYTES,
   TRANSLATE_CACHE_MAX,
   resolveAiTranslateDataDir,
@@ -1042,10 +1791,14 @@ module.exports = {
   maskApiKey,
   resolveEffectiveApiKey,
   toPublicAiTranslateConfig,
+  resolveTranslationRoute,
+  computeTranslateTimeoutBudget,
+  classifyErrorCategory,
   buildModelChain,
   buildTranslationPrompt,
   clearTranslateCache,
   fetchOpenAiModels,
   translateText,
+  splitTextIntoChunks,
   splitTextForGoogleGtx,
 };

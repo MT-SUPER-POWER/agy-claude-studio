@@ -179,6 +179,7 @@ function getAiTranslateConfigApi({ dataDir = resolveAiTranslateDir(), env = proc
     ok: true,
     config: aiTranslateCore.toPublicAiTranslateConfig(config, env),
     models: aiTranslateCore.AI_TRANSLATE_MODELS,
+    longThoughtThresholdChars: aiTranslateCore.LONG_THOUGHT_THRESHOLD_CHARS,
   };
 }
 
@@ -197,7 +198,7 @@ function aiTranslatePatch(input, existing, { testDraft = false } = {}) {
   if (input.clearKey === true) patch[keyField] = '';
   else if (typeof input[keyField] === 'string' && input[keyField].trim()) patch[keyField] = input[keyField];
   const fields = isCustom
-    ? ['openaiBaseUrl', 'openaiModel', 'openaiReasoningEffort']
+    ? ['openaiBaseUrl', 'openaiModel', 'openaiLongTextModel', 'openaiReasoningEffort']
     : ['model', 'fallbackModel', 'longTextModel'];
   for (const field of [...fields, 'customPrompt']) {
     if (Object.hasOwn(input, field)) patch[field] = input[field];
@@ -229,6 +230,7 @@ function saveAiTranslateConfigApi(data, { dataDir = resolveAiTranslateDir(), env
       ok: true,
       config: aiTranslateCore.toPublicAiTranslateConfig(saved.config, env),
       models: aiTranslateCore.AI_TRANSLATE_MODELS,
+      longThoughtThresholdChars: aiTranslateCore.LONG_THOUGHT_THRESHOLD_CHARS,
     };
   } catch (error) {
     return aiConfigError(error);
@@ -277,6 +279,7 @@ async function testAiTranslateApi(
     sampleTranslated: res.translatedText || '',
     fallbackReason: res.fallbackReason || '',
     error: res.error || '',
+    errorCategory: res.errorCategory || '',
   };
 }
 
