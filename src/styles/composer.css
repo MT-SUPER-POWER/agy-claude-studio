@@ -1044,21 +1044,21 @@ html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer .ag-cs-con
 }
 html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer .ag-cs-compact-pill[data-ag-cs-ctx-dock="open"] {
   width: 26px;
-  padding-right: 2px;
+  padding: 0 1px 0 0;
   border-width: 1px;
   border-style: solid;
   opacity: 1;
   overflow: visible;
   pointer-events: auto;
 }
+html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer .ag-cs-compact-pill[data-ag-cs-ctx-dock="open"] .ag-cs-compact-pill-ico {
+  transform: translateX(0) scale(1);
+  opacity: 0.84;
+}
 :where(html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer) .ag-cs-compact-pill[data-ag-cs-ctx-dock="open"] {
   border-color: var(--ag-cs-border-1);
   border-left-color: color-mix(in srgb, var(--foreground) 11%, transparent);
   background: var(--ag-cs-hover-wash);
-}
-:where(html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer) .ag-cs-compact-pill[data-ag-cs-ctx-dock="open"] .ag-cs-compact-pill-ico {
-  transform: translateX(0) scale(1);
-  opacity: 0.84;
 }
 :where(html[data-ag-cs-style][data-ag-cs-composer="on"] .agy-composer-footer) .ag-cs-compact-pill[data-ag-cs-ctx-dock="open"]:hover {
   background: color-mix(in srgb, var(--ag-cs-cp-accent) 13%, var(--ag-cs-hover-wash));
