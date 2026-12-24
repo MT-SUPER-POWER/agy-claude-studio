@@ -1188,6 +1188,7 @@
           }
 
           if (key === 'compactEnhance') {
+            consumedKeys.add('compactPill');
             consumedKeys.add('compactPreset');
             const mainRow = buildStandardRow('compactEnhance', cfg, t, statsOn);
             if (cfg.compactEnhance !== false) {
@@ -1213,6 +1214,8 @@
               if (isOpen) {
                 const drawer = document.createElement('div');
                 drawer.className = 'cluster-drawer';
+                const pillRow = buildStandardRow('compactPill', cfg, t, statsOn, { attached: true, smallSwitch: true });
+                if (pillRow) drawer.appendChild(pillRow);
                 const presetRow = buildStandardRow('compactPreset', cfg, t, statsOn, { attached: true });
                 if (presetRow) drawer.appendChild(presetRow);
                 if (cfg.compactPreset === 'ai') {

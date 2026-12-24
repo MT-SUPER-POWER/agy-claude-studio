@@ -944,9 +944,11 @@ test('hudBottomBar reads passive host quota cache in context mode without auto R
     assert.match(copiedText, /会话累计/);
     assert.doesNotMatch(copiedText, /参考 API|费用/);
 
-    // 4. Scoped /compact fills activeEd ONLY and leaves otherEd untouched
-    const compactBtn = topBar.querySelector('[data-hud-compact-btn="1"]');
+    // 4. Scoped /compact pill (decoupled from hudTopBar) fills activeEd ONLY and leaves otherEd untouched
+    assert.equal(topBar.querySelector('[data-hud-compact-btn="1"]'), null);
+    const compactBtn = footer.querySelector('[data-compact-pill="1"]');
     assert.ok(compactBtn);
+    assert.equal(compactBtn.getAttribute('data-ctx-low'), 'warn');
     compactBtn.dispatch('click');
     assert.equal(activeEd.textContent, '/compact');
     assert.equal(otherEd.textContent, 'untouched other composer');

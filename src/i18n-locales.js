@@ -636,6 +636,32 @@
     for (const key in UI_TABLE) {
       out[key] = pick(lang, UI_TABLE[key]);
     }
+    out.compactPillTitle = (usedPct, level) => {
+      const pct = Number.isFinite(Number(usedPct)) ? Math.max(0, Math.min(100, Math.round(Number(usedPct)))) : null;
+      if (level === 'danger' && pct !== null) {
+        return lang === 'zh-CN'
+          ? `上下文已用 ${pct}% — 建议立即压缩（点击填入 /compact）`
+          : lang === 'zh-TW'
+          ? `上下文已用 ${pct}% — 建議立即壓縮（點擊填入 /compact）`
+          : lang === 'yue'
+          ? `上下文已用 ${pct}% — 建議即刻壓縮（撳入去填入 /compact）`
+          : lang === 'ja'
+          ? `コンテキスト使用率 ${pct}% — 早めの圧縮を推奨（クリックで /compact を入力）`
+          : `Context ${pct}% used — compact recommended now (click to fill /compact)`;
+      }
+      if (level === 'warn' && pct !== null) {
+        return lang === 'zh-CN'
+          ? `上下文已用 ${pct}% — 建议适时压缩（点击填入 /compact）`
+          : lang === 'zh-TW'
+          ? `上下文已用 ${pct}% — 建議適時壓縮（點擊填入 /compact）`
+          : lang === 'yue'
+          ? `上下文已用 ${pct}% — 建議適時壓縮（撳入去填入 /compact）`
+          : lang === 'ja'
+          ? `コンテキスト使用率 ${pct}% — 圧縮の目安（クリックで /compact を入力）`
+          : `Context ${pct}% used — good time to compact (click to fill /compact)`;
+      }
+      return out.compactBtnTitle;
+    };
     out.forkedFromTitle = (title) =>
       lang === 'zh-CN' || lang === 'zh-TW' || lang === 'yue'
         ? `分支自：${title}`

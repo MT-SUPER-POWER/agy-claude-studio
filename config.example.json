@@ -46,6 +46,7 @@
   "sidebarExtensionsSection": false,
   "placeholderStyle": "studio",
   "compactEnhance": true,
+  "compactPill": true,
   "compactPreset": "clean",
   "compactCustomText": "",
   "periodicSelector": true,

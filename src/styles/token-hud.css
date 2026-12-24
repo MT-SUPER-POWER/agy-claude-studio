@@ -853,32 +853,6 @@ html[data-ag-cs-hud-polish="on"] .ag-cs-ctx-sub-head > strong {
 .ag-cs-hud-quota-pill [data-quota-level="danger"],
 .ag-cs-hud-bottom-bar [data-quota-level="danger"],
 .ag-cs-ctx-quota-pill [data-quota-level="danger"] { color: var(--ag-cs-quota-danger); }
-.ag-cs-hud-compact-btn {
-  height: 18px;
-  padding: 0 6px;
-  border-radius: 4px;
-  border: 1px solid var(--ag-cs-border-1);
-  background: var(--ag-cs-pill-bg);
-  color: var(--secondary-foreground);
-  font-size: 10.5px;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-  cursor: pointer;
-}
-.ag-cs-hud-compact-btn[data-ctx-low="warn"] {
-  border-color: var(--ag-cs-warn-border, rgba(154, 91, 19, 0.26));
-  background: var(--ag-cs-warn-bg, rgba(154, 91, 19, 0.06));
-  color: var(--ag-cs-warn-fg, #9a5b13);
-  font-weight: 500;
-}
-.ag-cs-hud-compact-btn[data-ctx-low="danger"] {
-  border-color: rgba(220, 60, 61, 0.65);
-  background: rgba(220, 60, 61, 0.18);
-  color: #f87171;
-  font-weight: 600;
-}
 .ag-cs-hud-rim-progress {
   position: absolute;
   left: 14px;

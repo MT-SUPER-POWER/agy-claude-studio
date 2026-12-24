@@ -21,6 +21,7 @@
       'sidebarGlassOpacity',
       'effortDockPill',
       'orchestratorCompactIcon',
+      'compactPill',
       'compactPreset',
       'footerLayout',
       'cacheTtlHint',
@@ -41,7 +42,7 @@
       if (key === 'sidebarGlassOpacity') return cfg?.glassEffect === false;
       if (key === 'effortDockPill') return cfg?.effortSliderStyle === 'off' || cfg?.composerRestyle === false;
       if (key === 'orchestratorCompactIcon') return cfg?.orchestratorSwitch === false || cfg?.composerRestyle === false;
-      if (key === 'compactPreset') return cfg?.compactEnhance === false;
+      if (key === 'compactPill' || key === 'compactPreset') return cfg?.compactEnhance === false;
       if (key === 'pluginPageTranslate') return cfg?.language === 'en';
       if (key !== 'hudPolish' && HUD_CHILD_KEYS.has(key) && !isUsageStatsOn(cfg)) return true;
       if (key === 'footerLayout' || key === 'cacheTtlHint' || key === 'ringMode') return cfg?.inlineStats === false;
@@ -82,7 +83,7 @@
       if (key === 'homeRipple' && cfg?.homeLayout === 'off') return true;
       if (key === 'pluginPageTranslate' && cfg?.language === 'en') return true;
       if (key === 'effortAccent' && cfg.effortSliderStyle !== 'claude') return true;
-      if (key === 'compactPreset' && cfg.compactEnhance === false) return true;
+      if ((key === 'compactPill' || key === 'compactPreset') && cfg.compactEnhance === false) return true;
       if (HUD_CHILD_KEYS.has(key) && !isUsageStatsOn(cfg)) return true;
       if (key === 'footerLayout' && (cfg.inlineStats === false || cfg.composerRestyle === false)) return true;
       if ((key === 'cacheTtlHint' || key === 'ringMode') && cfg.inlineStats === false) return true;

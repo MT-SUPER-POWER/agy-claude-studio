@@ -1977,17 +1977,12 @@
     const row = add(bar, 'div', 'ag-cs-hud-top-row');
     const primary = add(row, 'span', 'ag-cs-hud-rem');
     const secondary = add(row, 'span'), cache = add(row, 'span'), speed = add(row, 'span');
-    const compact = add(row, 'button', 'ag-cs-hud-compact-btn');
-    compact.setAttribute('type', 'button');
-    compact.setAttribute('data-hud-compact-btn', '1');
-    compact.textContent = '/compact';
-    compact.addEventListener('click', ev => { ev.stopPropagation(); fillCompactCommand(card); });
     bar.addEventListener('click', ev => {
-      if (ev.target?.closest?.('[data-hud-quota-btn], [data-hud-compact-btn]')) return;
+      if (ev.target?.closest?.('[data-hud-quota-btn]')) return;
       ev.stopPropagation();
       openContextPopover(bar, resolveCardConvoData(card), 'breakdown');
     });
-    bar._agCsHud = { row, segments, primary, secondary, cache, speed, compact, quota: null };
+    bar._agCsHud = { row, segments, primary, secondary, cache, speed, quota: null };
     if (typeof card.insertBefore === 'function') card.insertBefore(bar, card.firstChild);
     else card.appendChild(bar);
     return bar;
@@ -2053,7 +2048,7 @@
         if (!btn.isConnected || runtime.destroyed) return;
         openContextPopover(btn, resolveCardConvoData(card), 'quotas');
       });
-      hud.row.insertBefore(btn, hud.compact);
+      hud.row.appendChild(btn);
       hud.row.setAttribute('data-hud-quota', '1');
     }
     const ringStyle = runtime.cfg?.quotaRingStyle === 'apple' ? 'apple' : 'claude';
@@ -2180,8 +2175,6 @@
         [d.sysTokens, d.toolsTokens, chatMsgs, d.toolResultsTokens, d.overheadTokens, draftEst.tokens].forEach((value, i) => {
           hud.segments[i].style.width = pctOf(value) + '%';
         });
-        if (lowCtxAttr) runtime.setAttrIfChanged(hud.compact, 'data-ctx-low', lowCtxAttr);
-        else runtime.removeAttrIfPresent(hud.compact, 'data-ctx-low');
         syncTopQuota(hud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey, freshLine);
       } else if (buckets.length > 0 && topBar._agCsHud?.quota && !isQuotaPillIntact(topBar._agCsHud.quota, buckets, quotaLabelMode)) {
         syncTopQuota(topBar._agCsHud, card, buckets, windows, ui, quotaLabelMode, lang + '|' + quotaKey, freshLine);
