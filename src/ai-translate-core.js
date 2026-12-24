@@ -369,6 +369,14 @@ function resolveTranslationRoute(text, scene = 'thought') {
   };
 }
 
+function computeAttemptTimeoutForChars(charLen) {
+  const safeLen = Math.min(Math.max(0, Math.trunc(Number(charLen) || 0)), CHUNK_SPLIT_THRESHOLD_CHARS);
+  return Math.min(
+    MAX_ATTEMPT_TIMEOUT_MS,
+    Math.max(DEFAULT_TIMEOUT_MS, Math.round(DEFAULT_TIMEOUT_MS + Math.max(0, safeLen - 600) * 5.5))
+  );
+}
+
 function computeTranslateTimeoutBudget(textLength) {
   const effectiveLen = Math.min(Math.max(0, Math.trunc(Number(textLength) || 0)), MAX_TRANSLATE_TEXT_LEN);
   const estimatedChunks = effectiveLen > CHUNK_SPLIT_THRESHOLD_CHARS
@@ -377,14 +385,12 @@ function computeTranslateTimeoutBudget(textLength) {
   const chunkLen = estimatedChunks > 1
     ? Math.min(CHUNK_SPLIT_THRESHOLD_CHARS, Math.ceil(effectiveLen / estimatedChunks))
     : effectiveLen;
-  const attemptTimeoutMs = Math.min(
-    MAX_ATTEMPT_TIMEOUT_MS,
-    Math.max(DEFAULT_TIMEOUT_MS, Math.round(DEFAULT_TIMEOUT_MS + Math.max(0, chunkLen - 600) * 5.5))
-  );
+  const attemptTimeoutMs = computeAttemptTimeoutForChars(chunkLen);
   const waves = Math.ceil(estimatedChunks / CHUNK_CONCURRENCY_LIMIT);
+  const singleChunkMaxTotalMs = 55000;
   const totalTimeoutMs = estimatedChunks > 1
-    ? Math.min(MAX_TOTAL_TIMEOUT_MS, Math.max(45000, Math.round(attemptTimeoutMs * waves * 1.45)))
-    : Math.min(55000, Math.max(22000, Math.round(attemptTimeoutMs * 1.8)));
+    ? Math.min(MAX_TOTAL_TIMEOUT_MS, Math.max(singleChunkMaxTotalMs, Math.round(attemptTimeoutMs * waves * 1.45)))
+    : Math.min(singleChunkMaxTotalMs, Math.max(22000, Math.round(attemptTimeoutMs * 1.8)));
   return {
     effectiveLen,
     estimatedChunks,
@@ -1327,6 +1333,7 @@ async function executeTranslate({
   apiKey,
   fetchImpl,
   attemptTimeoutMs,
+  useDynamicChunkAttemptTimeout = false,
   totalTimeoutMs,
   enforceSharedDeadline = true,
   signal = null,
@@ -1338,15 +1345,19 @@ async function executeTranslate({
     : [text];
 
   if (chunks.length <= 1) {
+    const chunkText = chunks[0] || text;
+    const singleAttemptMs = useDynamicChunkAttemptTimeout
+      ? Math.min(totalTimeoutMs, computeAttemptTimeoutForChars(chunkText.length))
+      : attemptTimeoutMs;
     const single = await executeSingleChunk({
-      text: chunks[0] || text,
+      text: chunkText,
       targetLang,
       promptScene,
       modelChain,
       config,
       apiKey,
       fetchImpl,
-      attemptTimeoutMs,
+      attemptTimeoutMs: singleAttemptMs,
       totalDeadline,
       enforceSharedDeadline,
       signal,
@@ -1379,6 +1390,10 @@ async function executeTranslate({
       if (idx >= chunks.length) return;
       nextIdx += 1;
 
+      const chunkAttemptMs = useDynamicChunkAttemptTimeout
+        ? Math.min(totalTimeoutMs, computeAttemptTimeoutForChars(chunks[idx].length))
+        : attemptTimeoutMs;
+
       const chunkRes = await executeSingleChunk({
         text: chunks[idx],
         targetLang,
@@ -1387,7 +1402,7 @@ async function executeTranslate({
         config,
         apiKey,
         fetchImpl,
-        attemptTimeoutMs,
+        attemptTimeoutMs: chunkAttemptMs,
         totalDeadline,
         enforceSharedDeadline: true,
         signal: batchController.signal,
@@ -1539,6 +1554,7 @@ async function translateText({
     : hasExplicitTimeout
       ? safeTotalTimeout
       : dynamicBudget.attemptTimeoutMs;
+  const useDynamicChunkAttemptTimeout = !hasExplicitTimeout && !hasExplicitAttemptTimeout;
   const enforceSharedDeadline = !hasExplicitTimeout || hasExplicitAttemptTimeout;
 
   let mergedConfig;
@@ -1614,6 +1630,9 @@ async function translateText({
         settled = true;
         cleanup();
         if (entry.controller && entry.waiters.size === 0) {
+          if (inFlightRequests.get(cacheKey) === entry) {
+            inFlightRequests.delete(cacheKey);
+          }
           entry.controller.abort('cancelled');
         }
         resolve(withMeta({
@@ -1652,7 +1671,13 @@ async function translateText({
   };
 
   if (!force && inFlightRequests.has(cacheKey)) {
-    return awaitEntryWithSignal(inFlightRequests.get(cacheKey)).then(withMeta);
+    const existing = inFlightRequests.get(cacheKey);
+    if (existing && !existing.controller?.signal?.aborted) {
+      return awaitEntryWithSignal(existing).then(withMeta);
+    }
+    if (existing && inFlightRequests.get(cacheKey) === existing) {
+      inFlightRequests.delete(cacheKey);
+    }
   }
 
   const sharedController = signal ? new AbortController() : null;
@@ -1663,34 +1688,35 @@ async function translateText({
   };
 
   entry.promise = (async () => {
-    const result = await executeTranslate({
-      text: normalizedText,
-      targetLang: normalizedLang,
-      promptScene: route.promptScene,
-      modelChain,
-      config: mergedConfig,
-      apiKey: keyInfo.apiKey,
-      fetchImpl,
-      attemptTimeoutMs: safeAttemptTimeout,
-      totalTimeoutMs: safeTotalTimeout,
-      enforceSharedDeadline,
-      signal: sharedController ? sharedController.signal : null,
-    });
-    if (result.ok) {
-      setCachedTranslation(cacheKey, result);
+    try {
+      const result = await executeTranslate({
+        text: normalizedText,
+        targetLang: normalizedLang,
+        promptScene: route.promptScene,
+        modelChain,
+        config: mergedConfig,
+        apiKey: keyInfo.apiKey,
+        fetchImpl,
+        attemptTimeoutMs: safeAttemptTimeout,
+        useDynamicChunkAttemptTimeout,
+        totalTimeoutMs: safeTotalTimeout,
+        enforceSharedDeadline,
+        signal: sharedController ? sharedController.signal : null,
+      });
+      if (result.ok) {
+        setCachedTranslation(cacheKey, result);
+      }
+      return result;
+    } finally {
+      if (inFlightRequests.get(cacheKey) === entry) {
+        inFlightRequests.delete(cacheKey);
+      }
     }
-    return result;
   })();
 
   inFlightRequests.set(cacheKey, entry);
-  try {
-    const result = await awaitEntryWithSignal(entry);
-    return withMeta(result);
-  } finally {
-    if (inFlightRequests.get(cacheKey) === entry) {
-      inFlightRequests.delete(cacheKey);
-    }
-  }
+  const result = await awaitEntryWithSignal(entry);
+  return withMeta(result);
 }
 
 module.exports = {

@@ -1056,6 +1056,13 @@ test('long thought sends scene: thought-long with extended dynamic timeout, prop
     assert.match(truncNote.textContent, /14,500/);
     assert.match(truncNote.textContent, /12,000/);
     assert.equal(mdRoot.classList.contains('ag-cs-thought-orig-hidden'), true);
+
+    // onAiTranslateResult must explicitly return false when requestId is unknown or after destroy
+    assert.equal(
+      env.sandbox.window.__agClaudeStudio.onAiTranslateResult({ requestId: 'unknown-req', ack: true }),
+      false,
+      'unknown pending requestId must return false so Node ack aborts upstream fetch'
+    );
   } finally {
     env.remove();
   }

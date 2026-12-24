@@ -253,9 +253,10 @@
       Math.max(THOUGHT_TR_BASE_TIMEOUT_MS, Math.round(THOUGHT_TR_BASE_TIMEOUT_MS + Math.max(0, chunkLen - 600) * 5.5))
     );
     const waves = Math.ceil(estimatedChunks / 2);
+    const singleChunkMaxTotalMs = 55000;
     const totalTimeoutMs = estimatedChunks > 1
-      ? Math.min(THOUGHT_TR_MAX_TOTAL_TIMEOUT_MS, Math.max(45000, Math.round(attemptTimeoutMs * waves * 1.45)))
-      : Math.min(55000, Math.max(22000, Math.round(attemptTimeoutMs * 1.8)));
+      ? Math.min(THOUGHT_TR_MAX_TOTAL_TIMEOUT_MS, Math.max(singleChunkMaxTotalMs, Math.round(attemptTimeoutMs * waves * 1.45)))
+      : Math.min(singleChunkMaxTotalMs, Math.max(22000, Math.round(attemptTimeoutMs * 1.8)));
     return totalTimeoutMs + THOUGHT_TR_FRONTEND_BUFFER_MS;
   }
 

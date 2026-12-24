@@ -917,6 +917,63 @@ test('watcher bridge propagates dynamic timeout, truncation metadata, and cancel
   assert.equal(cancelSessionThoughtTranslates(session, 'session_closed'), 1);
   await pending2;
   assert.equal(sessionAborted, true);
+
+  // 4. Cancel arriving while ack evaluation is still in flight prevents upstream fetch altogether
+  let releaseAck;
+  const ackHeld = new Promise((resolve) => { releaseAck = resolve; });
+  let ackStarted;
+  const ackStartedPromise = new Promise((resolve) => { ackStarted = resolve; });
+  let upstreamFetchCalled = 0;
+  globalThis.fetch = async () => {
+    upstreamFetchCalled += 1;
+    return answer('must-not-run');
+  };
+  const slowAckSession = {
+    send: async (_method, { expression }) => {
+      if (expression.includes('"ack":true')) {
+        ackStarted();
+        await ackHeld;
+      }
+      return { result: { value: true } };
+    },
+  };
+  const pendingDuringAck = handleThoughtTranslateBinding(
+    slowAckSession,
+    { requestId: 'req-ack-cancel', action: 'translateText', text: 'cancel during ack', targetLang: 'zh-CN', force: true },
+    check,
+    1,
+    host
+  );
+  await ackStartedPromise;
+  // Null callerToken must NOT fall back to trustedSource when rec.contextToken is present
+  const checkNullToken = async () => true;
+  checkNullToken.contextToken = () => null;
+  assert.equal(
+    await handleCancelThoughtTranslateBinding(slowAckSession, { action: 'cancelTranslateText', requestId: 'req-ack-cancel' }, checkNullToken, 1),
+    0,
+    'missing callerToken must not bypass non-empty rec.contextToken'
+  );
+  // Matching callerToken cancels while ack is in flight
+  assert.equal(
+    await handleCancelThoughtTranslateBinding(slowAckSession, { action: 'cancelTranslateText', requestId: 'req-ack-cancel' }, check, 1),
+    1
+  );
+  releaseAck();
+  await pendingDuringAck;
+  assert.equal(upstreamFetchCalled, 0, 'abort during ack must prevent starting upstream fetch');
+
+  // 5. Renderer returning false from onAiTranslateResult({ ack: true }) (e.g. request already timed out / removed) blocks upstream fetch
+  const rejectAckSession = {
+    send: async () => ({ result: { value: false } }),
+  };
+  await handleThoughtTranslateBinding(
+    rejectAckSession,
+    { requestId: 'req-ack-false', action: 'translateText', text: 'renderer dropped pending', targetLang: 'zh-CN', force: true },
+    check,
+    1,
+    host
+  );
+  assert.equal(upstreamFetchCalled, 0, 'false return from ack evaluation must abort before calling upstream fetch');
 });
 
 test('Studio OpenAI UI supports openaiLongTextModel manual input and picking from shared fetched model list', async () => {
@@ -956,6 +1013,7 @@ test('Studio OpenAI UI supports openaiLongTextModel manual input and picking fro
   const root = makeEl('div');
   root.isConnected = true;
   let modelFetchCalls = 0;
+  let nextModelsResponse = { ok: true, status: 200, json: async () => ({ ok: true, models: ['gpt-4.1-mini', 'gpt-4.1', 'qwen3:32b'], truncated: false }) };
   let savedPayload = null;
   const vmCtx = {
     currentConfig: { language: 'zh-CN' },
@@ -967,7 +1025,7 @@ test('Studio OpenAI UI supports openaiLongTextModel manual input and picking fro
       const payload = JSON.parse(options.body);
       if (url === '/api/ai-translate/models') {
         modelFetchCalls += 1;
-        return { ok: true, status: 200, json: async () => ({ ok: true, models: ['gpt-4.1-mini', 'gpt-4.1', 'qwen3:32b'], truncated: false }) };
+        return nextModelsResponse;
       }
       if (url === '/api/ai-translate/save') {
         savedPayload = payload;
@@ -992,14 +1050,27 @@ test('Studio OpenAI UI supports openaiLongTextModel manual input and picking fro
   const longFetchBtn = byId('ai-tr-fetch-long-models');
   const longListWrap = byId('ai-tr-long-model-list-wrap');
   const shortListWrap = byId('ai-tr-model-list-wrap');
-  assert.ok(longInput && longFetchBtn && longListWrap);
+  const shortModelsNote = byId('ai-tr-models-note');
+  const longModelsNote = byId('ai-tr-long-models-note');
+  assert.ok(longInput && longFetchBtn && longListWrap && shortModelsNote && longModelsNote);
   assert.equal(longInput.value, '');
   assert.equal(api.buildAiTrPayload().openaiLongTextModel, '');
 
-  // Fetching from long model button populates cache and opens long picker only
+  // Error triggered from long-model Fetch button shows note next to long-model field, not short-model field
+  nextModelsResponse = { ok: false, status: 502, json: async () => ({ ok: false, error: 'http_502', models: [] }) };
   longFetchBtn.fire('click');
   await new Promise(setImmediate);
   assert.equal(modelFetchCalls, 1);
+  assert.equal(longModelsNote.hidden, false, 'error from long Fetch must render next to long model field');
+  assert.match(longModelsNote.textContent, /502/);
+  assert.equal(shortModelsNote.hidden, true, 'short model note must remain hidden when error came from long Fetch');
+
+  // Fetching from long model button succeeds -> populates cache, clears error, opens long picker only
+  nextModelsResponse = { ok: true, status: 200, json: async () => ({ ok: true, models: ['gpt-4.1-mini', 'gpt-4.1', 'qwen3:32b'], truncated: false }) };
+  longFetchBtn.fire('click');
+  await new Promise(setImmediate);
+  assert.equal(modelFetchCalls, 2);
+  assert.equal(longModelsNote.hidden, true);
   assert.equal(longListWrap.hidden, false);
   assert.equal(shortListWrap.hidden, true);
 
@@ -1014,7 +1085,7 @@ test('Studio OpenAI UI supports openaiLongTextModel manual input and picking fro
 
   // Opening short picker reuses cached models with zero extra network call
   byId('ai-tr-fetch-models').fire('click');
-  assert.equal(modelFetchCalls, 1);
+  assert.equal(modelFetchCalls, 2);
   assert.equal(shortListWrap.hidden, false);
   assert.equal(longListWrap.hidden, true);
 

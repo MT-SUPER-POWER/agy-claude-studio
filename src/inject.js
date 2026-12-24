@@ -134,8 +134,8 @@ async function handleCancelThoughtTranslateBinding(
     : null;
   let verifiedFallback = null;
   const isAuthorizedFor = async (rec) => {
-    if (rec.contextToken && callerToken) {
-      return rec.contextToken === callerToken;
+    if (rec.contextToken) {
+      return Boolean(callerToken && rec.contextToken === callerToken);
     }
     if (verifiedFallback === null) {
       verifiedFallback = typeof trustedSource === 'function'
@@ -199,21 +199,6 @@ async function handleThoughtTranslateBinding(
     const cfg = readCfg();
     if (!host.isThoughtTranslateAllowed(cfg)) return reply({ ok: false, error: 'thought_translate_disabled', errorCategory: 'cancelled' });
     if (!isAllowed()) return;
-    if (!await reply({ ack: true })) return;
-    if (!origin.sameWorld() || !isAllowed()) return;
-    // Only accept translation input from the host. Ignore any renderer-supplied endpoint or key.
-    const aiCore = pinnedAiTranslateCore || require('./ai-translate-core.js');
-    const rawText = typeof msg.text === 'string' ? msg.text : '';
-    const maxLen = Number(aiCore.MAX_TRANSLATE_TEXT_LEN) || 12000;
-    const boundedText = rawText.length > maxLen + 1 ? rawText.slice(0, maxLen + 1) : rawText;
-    const budget = typeof aiCore.computeTranslateTimeoutBudget === 'function'
-      ? aiCore.computeTranslateTimeoutBudget(Math.min(rawText.length, maxLen))
-      : { attemptTimeoutMs: 12000, totalTimeoutMs: 22000 };
-    const normalizedScene = msg.scene === 'long'
-      ? 'long'
-      : msg.scene === 'thought-long'
-        ? 'thought-long'
-        : 'thought';
 
     if (sessionMap) {
       const prev = sessionMap.get(requestId);
@@ -224,6 +209,19 @@ async function handleThoughtTranslateBinding(
       registered = true;
     }
 
+    if (!await reply({ ack: true })) return;
+    if (controller.signal.aborted || !origin.sameWorld() || !isAllowed()) return;
+    // Only accept translation input from the host. Ignore any renderer-supplied endpoint or key.
+    const aiCore = pinnedAiTranslateCore || require('./ai-translate-core.js');
+    const rawText = typeof msg.text === 'string' ? msg.text : '';
+    const maxLen = Number(aiCore.MAX_TRANSLATE_TEXT_LEN) || 12000;
+    const boundedText = rawText.length > maxLen + 1 ? rawText.slice(0, maxLen + 1) : rawText;
+    const normalizedScene = msg.scene === 'long'
+      ? 'long'
+      : msg.scene === 'thought-long'
+        ? 'thought-long'
+        : 'thought';
+
     const result = await aiCore.translateText({
       text: boundedText,
       originalLength: rawText.length,
@@ -231,8 +229,6 @@ async function handleThoughtTranslateBinding(
         ? msg.targetLang.trim().slice(0, 32) : cfg.language || 'zh-CN',
       scene: normalizedScene,
       force: Boolean(msg.force),
-      timeoutMs: budget.totalTimeoutMs,
-      attemptTimeoutMs: budget.attemptTimeoutMs,
       signal: controller.signal,
       pluginDataDir: host.PLUGIN_DATA_DIR || host.STATE_DIR,
     });

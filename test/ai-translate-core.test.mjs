@@ -1297,6 +1297,8 @@ test('dynamic timeout budgets scale monotonically with text length and align bac
   const bShort = aiTranslateCore.computeTranslateTimeoutBudget(300);
   const bThreshold = aiTranslateCore.computeTranslateTimeoutBudget(aiTranslateCore.LONG_THOUGHT_THRESHOLD_CHARS);
   const bSample4104 = aiTranslateCore.computeTranslateTimeoutBudget(4104);
+  const bBoundary4200 = aiTranslateCore.computeTranslateTimeoutBudget(4200);
+  const bBoundary4212 = aiTranslateCore.computeTranslateTimeoutBudget(4212);
   const bChunked6500 = aiTranslateCore.computeTranslateTimeoutBudget(6500);
   const bMax12000 = aiTranslateCore.computeTranslateTimeoutBudget(12000);
   const bOverMax = aiTranslateCore.computeTranslateTimeoutBudget(18000);
@@ -1308,12 +1310,68 @@ test('dynamic timeout budgets scale monotonically with text length and align bac
   assert.ok(bThreshold.attemptTimeoutMs > bShort.attemptTimeoutMs);
   assert.ok(bSample4104.attemptTimeoutMs >= 30000, '4,104-char sample must get generous per-attempt budget (>30s)');
   assert.ok(bSample4104.totalTimeoutMs >= 50000);
+  assert.ok(
+    bBoundary4212.totalTimeoutMs >= bBoundary4200.totalTimeoutMs,
+    'crossing 4,200-char chunk threshold must keep total timeout budget monotonically non-decreasing'
+  );
   assert.equal(bChunked6500.estimatedChunks, 2);
   assert.ok(bMax12000.totalTimeoutMs > bChunked6500.totalTimeoutMs);
   assert.deepEqual(bOverMax, bMax12000, 'budgets cap at MAX_TRANSLATE_TEXT_LEN');
-  for (const b of [bShort, bThreshold, bSample4104, bChunked6500, bMax12000]) {
+  for (const b of [bShort, bThreshold, bSample4104, bBoundary4200, bBoundary4212, bChunked6500, bMax12000]) {
     assert.ok(b.totalTimeoutMs > b.attemptTimeoutMs, 'total budget must exceed single attempt');
     assert.equal(b.frontendTimeoutMs, b.totalTimeoutMs + 2500, 'frontend budget must include IPC buffer');
+  }
+});
+
+test('uneven multi-chunk split computes per-chunk attemptTimeoutMs from actual chunk length instead of shrinking', async (t) => {
+  const dir = makeTempDir();
+  try {
+    aiTranslateCore.clearTranslateCache();
+    aiTranslateCore.writeAiTranslateConfig(dir, {
+      apiKey: 'AIzaSyUnevenChunkKey1111',
+      longTextModel: 'gemini-3.5-flash-lite',
+      fallbackModel: '',
+    });
+
+    const recordedTimeouts = [];
+    const origTimeout = AbortSignal.timeout.bind(AbortSignal);
+    t.mock.method(AbortSignal, 'timeout', (ms) => {
+      recordedTimeouts.push(ms);
+      return origTimeout(ms);
+    });
+
+    // 4,190-char long paragraph + \n\n + 20-char short tail = 4,212 chars (2 uneven chunks)
+    const unevenText = `${'A'.repeat(4190)}\n\n${'B'.repeat(20)}`;
+    const chunks = aiTranslateCore.splitTextIntoChunks(unevenText);
+    assert.equal(chunks.length, 2);
+    assert.equal(chunks[0].length, 4190);
+    assert.equal(chunks[1].length, 20);
+
+    const res = await aiTranslateCore.translateText({
+      text: unevenText,
+      scene: 'thought-long',
+      pluginDataDir: dir,
+      env: {},
+      fetchImpl: async (_url, opts) => {
+        const prompt = JSON.parse(opts.body).contents[0].parts[0].text;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: prompt.includes('AAAA') ? '长段译文' : '短尾译文' }] } }],
+          }),
+        };
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.translatedText, '长段译文\n\n短尾译文');
+    assert.equal(recordedTimeouts.length, 2);
+    const maxTimeout = Math.max(...recordedTimeouts);
+    const minTimeout = Math.min(...recordedTimeouts);
+    assert.ok(maxTimeout >= 31000, `4,190-char chunk must get >= 31s attempt timeout, got ${maxTimeout}ms`);
+    assert.equal(minTimeout, aiTranslateCore.DEFAULT_TIMEOUT_MS, '20-char tail chunk uses base attempt timeout');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -1503,9 +1561,53 @@ test('AbortSignal cancellation stops in-flight fetch without fallback and isolat
     assert.equal(fetchAborted, true);
     assert.equal(fetchCount, 1, 'cancelled request must never fall back to secondary model or Google GTX');
 
-    // 2. Two deduplicated callers: caller A aborts while caller B stays alive -> upstream continues for caller B
+    // 2. Sole caller cancels synchronously -> immediate next caller must NOT reuse aborted entry
+    const acSolo = new AbortController();
+    let soloFetchCount = 0;
+    const pSolo1 = aiTranslateCore.translateText({
+      text: 'Sync cancel immediate retry test',
+      pluginDataDir: dir,
+      env: {},
+      signal: acSolo.signal,
+      fetchImpl: async (_url, { signal }) => {
+        soloFetchCount += 1;
+        if (soloFetchCount === 1) {
+          return await new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason || new Error('aborted')), { once: true });
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ candidates: [{ content: { parts: [{ text: '紧随重试成功' }] } }] }),
+        };
+      },
+    });
+    // Abort synchronously before microtask settlement, then immediately start Caller 2
+    acSolo.abort('sync_cancel');
+    const pSolo2 = aiTranslateCore.translateText({
+      text: 'Sync cancel immediate retry test',
+      pluginDataDir: dir,
+      env: {},
+      fetchImpl: async () => {
+        soloFetchCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ candidates: [{ content: { parts: [{ text: '紧随重试成功' }] } }] }),
+        };
+      },
+    });
+    const [rSolo1, rSolo2] = await Promise.all([pSolo1, pSolo2]);
+    assert.equal(rSolo1.cancelled, true);
+    assert.equal(rSolo2.ok, true, 'caller immediately after sole-caller abort must start fresh request');
+    assert.equal(rSolo2.translatedText, '紧随重试成功');
+    assert.equal(soloFetchCount, 2);
+
+    // 3. Creator A cancels while peer B stays alive -> Caller C arriving afterwards must STILL deduplicate onto active entry
     const acA = new AbortController();
     const acB = new AbortController();
+    const acC = new AbortController();
     let resolveUpstream;
     let upstreamAborted = false;
     let sharedFetches = 0;
@@ -1534,14 +1636,27 @@ test('AbortSignal cancellation stops in-flight fetch without fallback and isolat
     assert.equal(rA.ok, false);
     assert.equal(rA.cancelled, true);
     assert.equal(upstreamAborted, false, 'upstream must stay alive while peer waiter B is still active');
+
+    // Caller C arrives AFTER creator A has resolved -> must still join active inFlight entry (no 2nd fetch)
+    const pC = aiTranslateCore.translateText({
+      text: 'Shared cancel isolation test',
+      pluginDataDir: dir,
+      env: {},
+      signal: acC.signal,
+      fetchImpl: sharedFetch,
+    });
+    assert.equal(sharedFetches, 1, 'Caller C must deduplicate onto active entry after creator A cancelled');
+
     resolveUpstream({
       ok: true,
       status: 200,
       json: async () => ({ candidates: [{ content: { parts: [{ text: '共享请求完成' }] } }] }),
     });
-    const rB = await pB;
+    const [rB, rC] = await Promise.all([pB, pC]);
     assert.equal(rB.ok, true);
     assert.equal(rB.translatedText, '共享请求完成');
+    assert.equal(rC.ok, true);
+    assert.equal(rC.translatedText, '共享请求完成');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

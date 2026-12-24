@@ -1981,28 +1981,29 @@
       runtime.onUsageCacheResult?.(result);
     },
     onAiTranslateResult(res) {
-      if (runtime.destroyed) return;
+      if (runtime.destroyed) return false;
       const requestId = String(res?.requestId || '');
       const pending = pendingThoughtTranslates.get(requestId);
-      if (!pending) return;
+      if (!pending) return false;
       if (!isThoughtTranslateEnabled()) {
         if (pending.ackTimer) clearTimeout(pending.ackTimer);
         if (pending.timer) clearTimeout(pending.timer);
         pendingThoughtTranslates.delete(requestId);
         pending.reject(createThoughtCancelledError('disabled'));
-        return;
+        return false;
       }
       if (res && res.ack === true) {
         if (pending.ackTimer) {
           clearTimeout(pending.ackTimer);
           pending.ackTimer = null;
         }
-        return;
+        return true;
       }
       if (pending.ackTimer) clearTimeout(pending.ackTimer);
       if (pending.timer) clearTimeout(pending.timer);
       pendingThoughtTranslates.delete(requestId);
       pending.resolve(res);
+      return true;
     },
     getThoughtTranslateSummary() {
       return getThoughtTranslateSummary();

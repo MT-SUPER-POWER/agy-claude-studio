@@ -80,6 +80,7 @@
       openaiModelsUrl: '',
       openaiModelsOpen: false,
       openaiModelsTarget: '',
+      openaiModelsNoteTarget: 'short',
       openaiModelsFilter: '',
       fetchingModels: false,
       fetchModelsSeq: 0,
@@ -109,6 +110,7 @@
       aiTrState.openaiModelsUrl = '';
       aiTrState.openaiModelsOpen = false;
       aiTrState.openaiModelsTarget = '';
+      aiTrState.openaiModelsNoteTarget = 'short';
       aiTrState.openaiModelsFilter = '';
       aiTrState.fetchingModels = false;
       aiTrState.fetchModelsSeq += 1;
@@ -749,6 +751,7 @@
 
     async function fetchOpenaiModels(onUiSync, target = 'short') {
       const targetKey = target === 'long' ? 'long' : 'short';
+      aiTrState.openaiModelsNoteTarget = targetKey;
       const baseUrl = String(aiTrState.config.openaiBaseUrl || '').trim();
       if (!baseUrl) {
         aiTrState.openaiModelsStatus = 'error';
@@ -1318,6 +1321,11 @@
         longModelNote.className = 'ai-tr-inline-note';
         longModelNote.textContent = typeof copy.customLongModelNote === 'function' ? copy.customLongModelNote(threshold) : '';
 
+        const longModelsStatusNote = document.createElement('div');
+        longModelsStatusNote.id = 'ai-tr-long-models-note';
+        longModelsStatusNote.className = 'ai-tr-inline-note';
+        longModelsStatusNote.hidden = true;
+
         const longModelListWrap = document.createElement('div');
         longModelListWrap.id = 'ai-tr-long-model-list-wrap';
         longModelListWrap.className = 'ai-tr-model-list-wrap';
@@ -1337,7 +1345,7 @@
         longModelList.className = 'ai-tr-model-list';
         longModelList.setAttribute('role', 'listbox');
         longModelListWrap.append(longModelFilter, longModelList);
-        longModel.field.append(longModelNote, longModelListWrap);
+        longModel.field.append(longModelNote, longModelsStatusNote, longModelListWrap);
 
         let renderedModelOpts = [];
         let renderedLongModelOpts = [];
@@ -1432,14 +1440,6 @@
           });
         };
 
-        const renderModelListItems = () => {
-          if (aiTrState.openaiModelsTarget === 'long') {
-            renderModelListForTarget('long');
-          } else {
-            renderModelListForTarget('short');
-          }
-        };
-
         const syncModelPickerUi = () => {
           const hasCached = hasCachedModelsForUrl();
           const activeTarget = aiTrState.openaiModelsTarget || 'short';
@@ -1487,22 +1487,33 @@
             renderModelListForTarget('long');
           }
 
+          const noteTarget = isLongOpen
+            ? 'long'
+            : isShortOpen
+              ? 'short'
+              : (aiTrState.openaiModelsNoteTarget === 'long' ? 'long' : 'short');
+          const activeNoteEl = noteTarget === 'long' ? longModelsStatusNote : modelsNote;
+          const inactiveNoteEl = noteTarget === 'long' ? modelsNote : longModelsStatusNote;
+          inactiveNoteEl.className = 'ai-tr-inline-note';
+          inactiveNoteEl.textContent = '';
+          inactiveNoteEl.hidden = true;
+
           if (aiTrState.openaiModelsStatus === 'error') {
-            modelsNote.className = 'ai-tr-inline-note is-err';
-            modelsNote.textContent = aiTrModelsErrorText(aiTrState.openaiModelsError, copy);
-            modelsNote.hidden = false;
+            activeNoteEl.className = 'ai-tr-inline-note is-err';
+            activeNoteEl.textContent = aiTrModelsErrorText(aiTrState.openaiModelsError, copy);
+            activeNoteEl.hidden = false;
           } else if (aiTrState.openaiModelsStatus === 'empty') {
-            modelsNote.className = 'ai-tr-inline-note';
-            modelsNote.textContent = copy.modelsEmpty;
-            modelsNote.hidden = false;
+            activeNoteEl.className = 'ai-tr-inline-note';
+            activeNoteEl.textContent = copy.modelsEmpty;
+            activeNoteEl.hidden = false;
           } else if (isAnyOpen && aiTrState.openaiModelsTruncated) {
-            modelsNote.className = 'ai-tr-inline-note';
-            modelsNote.textContent = copy.modelsTruncated(aiTrState.openaiModels.length);
-            modelsNote.hidden = false;
+            activeNoteEl.className = 'ai-tr-inline-note';
+            activeNoteEl.textContent = copy.modelsTruncated(aiTrState.openaiModels.length);
+            activeNoteEl.hidden = false;
           } else {
-            modelsNote.className = 'ai-tr-inline-note';
-            modelsNote.textContent = '';
-            modelsNote.hidden = true;
+            activeNoteEl.className = 'ai-tr-inline-note';
+            activeNoteEl.textContent = '';
+            activeNoteEl.hidden = true;
           }
         };
 
