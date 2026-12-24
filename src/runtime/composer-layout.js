@@ -400,7 +400,9 @@
       removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
       return;
     }
+    const hadState = Boolean(btn.hasAttribute?.('data-ag-cs-compact-state'));
     removeAttrIfPresent(btn, 'data-ag-cs-compact-state');
+    if (hadState) void btn.offsetWidth;
     setAttrIfChanged(btn, 'data-ag-cs-compact-state', state);
     btn._agCsPulseTimer = runtime.setTimeout(() => {
       btn._agCsPulseTimer = null;

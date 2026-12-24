@@ -629,11 +629,25 @@ test('standalone /compact pill triggers real Lexical /compact + preset, shows ta
     await new Promise((r) => setTimeout(r, 340));
     assert.equal(pill.hasAttribute('data-ag-cs-compact-state'), false, 'Pulse attribute clears after animation');
 
-    // Clicking when user has an unsaved draft protects draft and triggers blocked shake
+    // Clicking when user has an unsaved draft protects draft and triggers blocked shake;
+    // rapid consecutive click flushes layout once (offsetWidth) so CSS shake animation replays.
+    let offsetWidthReads = 0;
+    Object.defineProperty(pill, 'offsetWidth', {
+      configurable: true,
+      get() {
+        offsetWidthReads += 1;
+        return 76;
+      },
+    });
     env.setUserDraft('Keep my unsaved prompt');
     pill.click();
     assert.equal(pill.getAttribute('data-ag-cs-compact-state'), 'blocked', 'Draft protection sets blocked shake state');
+    assert.equal(offsetWidthReads, 0, 'First click without prior feedback state avoids forced reflow');
     assert.equal(env.ed.textContent, 'Keep my unsaved prompt');
+    // Rapid second click within 360ms while still blocked triggers reflow to replay shake
+    pill.click();
+    assert.equal(pill.getAttribute('data-ag-cs-compact-state'), 'blocked', 'Rapid second click re-applies blocked state');
+    assert.equal(offsetWidthReads, 1, 'Rapid click while state is active reads offsetWidth once to restart CSS animation');
     await new Promise((r) => setTimeout(r, 420));
     assert.equal(pill.hasAttribute('data-ag-cs-compact-state'), false, 'Blocked attribute clears after shake');
   } finally {
@@ -688,6 +702,25 @@ test('5-locale tooltip copy, Studio UI settings, and CSS guardrails hold for sta
   const pillCss = composerCss.slice(composerCss.indexOf('.ag-cs-compact-pill {'));
   assert.doesNotMatch(pillCss, /:has\(/i, 'Standalone /compact pill CSS never uses :has()');
   assert.doesNotMatch(pillCss, /scrollbar-width/i, 'Standalone /compact pill CSS never sets scrollbar-width');
+  // P1 cascade guard: transient pulsing/blocked states must follow all [data-ctx-low] warn/danger rules
+  const lastCtxLowIdx = Math.max(
+    pillCss.lastIndexOf('[data-ctx-low="warn"]'),
+    pillCss.lastIndexOf('[data-ctx-low="danger"]')
+  );
+  const pulsingIdx = pillCss.indexOf('.ag-cs-compact-pill[data-ag-cs-compact-state="pulsing"]');
+  const blockedIdx = pillCss.indexOf('.ag-cs-compact-pill[data-ag-cs-compact-state="blocked"]');
+  assert.ok(lastCtxLowIdx > 0 && pulsingIdx > lastCtxLowIdx, 'pulsing rules must follow all [data-ctx-low] rules in cascade order');
+  assert.ok(blockedIdx > lastCtxLowIdx, 'blocked rule must follow all [data-ctx-low] rules in cascade order');
+  assert.match(
+    pillCss,
+    /\.ag-cs-compact-pill\[data-ctx-low="warn"\]:not\(\[data-ag-cs-compact-state\]\)\s*\{\s*animation:\s*ag-cs-cp-breathe-warn/,
+    'warn breathe animation yields while transient compact-state is active'
+  );
+  assert.match(
+    pillCss,
+    /\.ag-cs-compact-pill\[data-ctx-low="danger"\]:not\(\[data-ag-cs-compact-state\]\)\s*\{\s*animation:\s*ag-cs-cp-breathe-danger/,
+    'danger breathe animation yields while transient compact-state is active'
+  );
   assert.match(pillCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, 'Reduced motion disables /compact pill animations');
   assert.match(pillCss, /@container\s+input-footer\s*\(max-width:\s*400px\)/, 'Narrow footer collapses pill label gracefully');
   assert.ok(cdp.REMOVE_EXPRESSION.includes('.ag-cs-compact-pill'), 'REMOVE_EXPRESSION sweeps .ag-cs-compact-pill');
