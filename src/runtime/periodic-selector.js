@@ -1618,6 +1618,24 @@
       main.appendChild(textWrap);
       statusEl.appendChild(main);
 
+      const statusActions = createEl('div', 'ag-cs-ps-orch-status-actions');
+
+      const settingsBtn = createEl(
+        'button',
+        'ag-cs-ps-orch-settings-link',
+        ui.psOrchOpenExecutorSettings || 'Open Settings ↗'
+      );
+      settingsBtn.type = 'button';
+      settingsBtn.setAttribute('data-ps-open-setting', NATIVE_EXECUTOR_SETTING_ID);
+      settingsBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        const anchor = openPsModelBtn || openPsTrigger;
+        closePeriodicSelector();
+        openHostNativeSetting(NATIVE_EXECUTOR_SETTING_ID, NATIVE_EXECUTOR_SETTING_SCREEN, anchor);
+      });
+      statusActions.appendChild(settingsBtn);
+
       if (orchModel.isOrchestratorActive) {
         const togglePreview = periodicCore.computeOrchestratorToggleTarget(
           fiberProps?.modelOptions,
@@ -1656,40 +1674,11 @@
               openPsDrawer?._agCsRefreshContent?.();
             }
           });
-          statusEl.appendChild(exitBtn);
+          statusActions.appendChild(exitBtn);
         }
-      } else if (orchModel.canEnterOrchestrator) {
-        const enableBtn = createEl('button', 'ag-cs-ps-orch-mode-btn is-primary', ui.psOrchEnableBtn || 'Enable');
-        enableBtn.type = 'button';
-        enableBtn.setAttribute('data-ps-orch-action', 'enable');
-        enableBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          const liveFp = (openPsModelBtn ? getModelFiberProps(openPsModelBtn) : null) || fiberProps;
-          if (!liveFp) return;
-          const livePlanner =
-            typeof periodicCore.resolveOrchestratorPlanner === 'function' && Array.isArray(liveFp.orchestratorPlanners)
-              ? periodicCore.resolveOrchestratorPlanner(
-                  liveFp.orchestratorPlanners,
-                  liveFp.orchestratorPick,
-                  liveFp.orchestratorDefaultPlanner,
-                  readOrchestratorPrefHint(liveFp, null)
-                )
-              : null;
-          if (livePlanner && typeof periodicCore.findLiveSelectablePlanner === 'function' && periodicCore.findLiveSelectablePlanner(liveFp.orchestratorPlanners, livePlanner)) {
-            commitOrchestratorPlanner(liveFp, livePlanner);
-            return;
-          }
-          const liveState = periodicCore.resolveOrchestratorState(liveFp.modelOptions, liveFp.selectedModel);
-          if (liveState?.matchingOrchestratorOption) {
-            if (liveFp.selectedModel) rememberStandardModel(liveFp.selectedModel);
-            commitPeriodicModelOption(liveFp, liveState.matchingOrchestratorOption);
-          } else {
-            openPsDrawer?._agCsRefreshContent?.();
-          }
-        });
-        statusEl.appendChild(enableBtn);
       }
 
+      statusEl.appendChild(statusActions);
       panel.appendChild(statusEl);
     }
 
@@ -1857,30 +1846,12 @@
       }
       execSec.appendChild(gridEl);
 
-      const hint = createEl('div', 'ag-cs-ps-orch-settings-hint');
+      const hint = createEl(
+        'div',
+        'ag-cs-ps-orch-settings-hint',
+        ui.psOrchExecutorsSettingsHint || 'Managed as read-only by the host. Adjust in Antigravity Settings.'
+      );
       hint.setAttribute('data-ps-orch-settings-hint', '1');
-      hint.appendChild(
-        createEl(
-          'span',
-          'ag-cs-ps-orch-settings-hint-text',
-          ui.psOrchExecutorsSettingsHint || 'Managed as read-only by the host. Adjust in Antigravity Settings.'
-        )
-      );
-      const settingsBtn = createEl(
-        'button',
-        'ag-cs-ps-orch-settings-link',
-        ui.psOrchOpenExecutorSettings || 'Open Settings ↗'
-      );
-      settingsBtn.type = 'button';
-      settingsBtn.setAttribute('data-ps-open-setting', NATIVE_EXECUTOR_SETTING_ID);
-      settingsBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        ev.preventDefault();
-        const anchor = openPsModelBtn || openPsTrigger;
-        closePeriodicSelector();
-        openHostNativeSetting(NATIVE_EXECUTOR_SETTING_ID, NATIVE_EXECUTOR_SETTING_SCREEN, anchor);
-      });
-      hint.appendChild(settingsBtn);
       execSec.appendChild(hint);
 
       panel.appendChild(execSec);

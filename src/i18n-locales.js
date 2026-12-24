@@ -495,11 +495,11 @@
     psOrchExecutorsTitle: ['执行模型池', '執行模型池', '執行模型池', 'Executor pool', '実行モデルプール'],
     psOrchReadonlyBadge: ['只读', '唯讀', '唯讀', 'Read-only', '読み取り専用'],
     psOrchExecutorsSettingsHint: [
-      '执行模型池由宿主只读管理，可一键直达原生设置调整。',
-      '執行模型池由宿主唯讀管理，可一鍵直達原生設定調整。',
-      '執行模型池由宿主唯讀管理，可以一鍵直達原生設定調整。',
-      'Managed as read-only by the host. Adjust in Antigravity Settings.',
-      '実行モデルプールはホスト側で読み取り専用管理されています。設定から変更できます。',
+      '执行模型池由宿主只读管理，如需调整可点击上方前往原生设置。',
+      '執行模型池由宿主唯讀管理，如需調整可點擊上方前往原生設定。',
+      '執行模型池由宿主唯讀管理，想調整可以撳上面去原生設定。',
+      'Managed as read-only by the host. Use Open Settings above to adjust.',
+      '実行モデルプールはホスト側で読み取り専用管理されています。上の設定リンクから変更できます。',
     ],
     psOrchOpenExecutorSettings: [
       '前往原生设置 ↗',

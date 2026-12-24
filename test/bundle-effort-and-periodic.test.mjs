@@ -2286,6 +2286,9 @@ test('periodic selector Orchestrator tab switches planners via orchestratorPick,
     assert.ok(orchPanel, 'Enhanced Orchestrator panel rendered');
     const statusStrip = orchPanel.querySelector('.ag-cs-ps-orch-status');
     assert.equal(statusStrip.getAttribute('data-ps-orch-active'), '0', 'Status reflects inactive Orchestrator mode');
+    assert.equal(statusStrip.querySelector('[data-ps-orch-action="enable"]'), null, 'Redundant enable button is removed');
+    const openExecSettingBtn = statusStrip.querySelector('[data-ps-open-setting="orchestratorExecutorModel"]');
+    assert.ok(openExecSettingBtn, 'Native settings deep-link button sits in status strip');
     assert.equal(orchPanel.querySelectorAll('.ag-cs-ps-list-card.is-selected').length, 0, 'No planner card marked active while in standard mode');
 
     const plannerCards = orchPanel.querySelectorAll('[data-ps-planner-family]');
@@ -2298,15 +2301,11 @@ test('periodic selector Orchestrator tab switches planners via orchestratorPick,
     const execSec = orchPanel.querySelector('[data-ps-orch-section="executors"]');
     assert.ok(execSec, 'Executors section present');
     assert.equal(execSec.getAttribute('data-ps-readonly'), '1', 'Executors section marked read-only');
-    const execGrid = execSec.querySelector('.ag-cs-ps-orch-exec-grid');
-    assert.ok(execGrid, 'Executors grid present');
-    assert.equal(execGrid.querySelectorAll('button').length, 0, 'Executors cards must not forge clickable buttons');
+    assert.equal(execSec.querySelectorAll('button').length, 0, 'Executors section must not contain clickable buttons');
     assert.equal(execSec.querySelectorAll('[role="switch"]').length, 0, 'Executors section must not forge switches');
     assert.equal(execSec.querySelectorAll('[data-ps-exec-family]').length, 4, 'All 4 executor families rendered');
     assert.ok(execSec.textContent.includes('(15)'), 'Executor pool header shows total 15 executor variants');
     assert.ok(execSec.querySelector('[data-ps-orch-settings-hint="1"]'), 'Native settings hint rendered');
-    const openExecSettingBtn = execSec.querySelector('[data-ps-open-setting="orchestratorExecutorModel"]');
-    assert.ok(openExecSettingBtn, 'Executor pool settings deep-link button rendered');
 
     // Select Claude Opus 5.5 (High) while in standard mode -> selects planner 1402 AND switches into Orchestrator mode
     const opusHighBtn = orchPanel.querySelector('[data-ps-planner-value="1402"]');
