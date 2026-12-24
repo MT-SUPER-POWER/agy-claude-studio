@@ -708,7 +708,7 @@ test('5-locale tooltip copy, Studio UI settings, and CSS guardrails hold for sta
   assert.ok(cdp.REMOVE_EXPRESSION.includes('data-ag-cs-ctx-dock'), 'REMOVE_EXPRESSION strips data-ag-cs-ctx-dock');
 });
 
-test('compact pill docks onto native context ring, opens unified capsule on hover/high-context, and cleans up anchor attributes', async () => {
+test('compact pill docks onto Studio ring first (falling back to native ring), opens unified capsule on hover/high-context, and cleans up anchor attributes', async () => {
   const env = createCompactPillEnv({ usedTokens: 40000, maxTokens: 200000 });
   const nativeInd = env.makeEl('button', {
     attrs: { 'data-testid': 'context-usage-indicator', type: 'button', 'aria-label': 'Context 20%' },
@@ -730,31 +730,38 @@ test('compact pill docks onto native context ring, opens unified capsule on hove
     await new Promise((r) => setTimeout(r, 80));
 
     const pill = env.footer.querySelector('.ag-cs-compact-pill');
+    const studioRing = env.footer.querySelector('.ag-cs-context-ring');
     assert.ok(pill);
-    assert.equal(pill.getAttribute('data-ag-cs-compact-dock'), 'native', 'Docks onto visible native context ring');
-    assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), null, 'Resting capsule stays collapsed at normal context');
+    assert.ok(studioRing);
+    assert.equal(pill.getAttribute('data-ag-cs-compact-dock'), 'studio', 'Docks onto Studio ring on the right first');
+    assert.equal(studioRing.getAttribute('data-ag-cs-ctx-dock'), null, 'Resting capsule stays collapsed at normal context');
     assert.equal(pill.getAttribute('data-ag-cs-ctx-dock'), null);
 
-    // Hovering native context ring opens unified capsule on both elements
-    nativeInd.dispatch('pointerenter');
-    assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), 'open');
+    // Hovering Studio ring opens unified capsule on both elements
+    studioRing.dispatch('pointerenter');
+    assert.equal(studioRing.getAttribute('data-ag-cs-ctx-dock'), 'open');
     assert.equal(pill.getAttribute('data-ag-cs-ctx-dock'), 'open');
 
     // Moving cursor onto pill keeps capsule open across leave delay
-    nativeInd.dispatch('pointerleave');
+    studioRing.dispatch('pointerleave');
     pill.dispatch('pointerenter');
     await new Promise((r) => setTimeout(r, 240));
-    assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), 'open', 'Capsule stays open while hovering compact wing');
+    assert.equal(studioRing.getAttribute('data-ag-cs-ctx-dock'), 'open', 'Capsule stays open while hovering compact wing');
 
     // Leaving pill closes unified capsule after gentle 200ms debounce
     pill.dispatch('pointerleave');
     await new Promise((r) => setTimeout(r, 240));
-    assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), null);
+    assert.equal(studioRing.getAttribute('data-ag-cs-ctx-dock'), null);
     assert.equal(pill.getAttribute('data-ag-cs-ctx-dock'), null);
 
-    // Clean teardown removes dock attributes even if open
+    // Disabling Studio ring (ringMode: 'off') falls back seamlessly to native context ring
+    env.sandbox.window.__agClaudeStudio.refreshConfig({ ringMode: 'off' });
+    assert.equal(pill.getAttribute('data-ag-cs-compact-dock'), 'native', 'Falls back to native ring when Studio ring is off');
     nativeInd.dispatch('pointerenter');
     assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), 'open');
+    assert.equal(pill.getAttribute('data-ag-cs-ctx-dock'), 'open');
+
+    // Clean teardown removes dock attributes even if open
     vm.runInNewContext(cdp.REMOVE_EXPRESSION, env.sandbox);
     assert.equal(nativeInd.getAttribute('data-ag-cs-ctx-dock'), null, 'REMOVE_EXPRESSION clears anchor dock attribute');
   } finally {

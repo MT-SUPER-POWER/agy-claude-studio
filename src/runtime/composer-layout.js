@@ -473,14 +473,14 @@
     if (!footer || runtime.cfg.composerRestyle === false) {
       return { anchor: null, mode: 'standalone' };
     }
+    const studioRing = footer.querySelector?.('.ag-cs-context-ring');
+    if (studioRing && studioRing.isConnected !== false) {
+      return { anchor: studioRing, mode: 'studio' };
+    }
     const nativeHidden = document.documentElement?.getAttribute?.('data-ag-cs-native-ctx-ring') === 'hide';
     const nativeInd = !nativeHidden ? footer.querySelector?.('[data-testid="context-usage-indicator"]') : null;
     if (nativeInd && nativeInd.isConnected !== false) {
       return { anchor: nativeInd, mode: 'native' };
-    }
-    const studioRing = footer.querySelector?.('.ag-cs-context-ring');
-    if (studioRing && studioRing.isConnected !== false) {
-      return { anchor: studioRing, mode: 'studio' };
     }
     return { anchor: null, mode: 'standalone' };
   }
