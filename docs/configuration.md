@@ -94,7 +94,7 @@ Each run sends a short conversation digest and title instructions to the lightwe
 | `effortDockPill` | `boolean` | `false` | *(需开启滑块与输入框重排)* 将思考等级停靠为独立胶囊，保持原生模型名干净 / Dock reasoning effort as a separate pill |
 | `effortAccent` | `boolean` | `true` | 思考强度滑块色阶高亮 / Effort slider accent color scale |
 | `compactEnhance` | `boolean` | `true` | `/compact` 与 `/btw` 增强开关 / Enable `/compact` presets & `/btw` token swaps |
-| `compactPill` | `boolean` | `true` | *(需开启 `compactEnhance`)* 在对话输入框左下角显示独立的纯图标动效 `/compact` 按钮（与顶部上下文条解耦） / Standalone animated icon-only `/compact` button at bottom-left of composer footer (decoupled from top HUD bar) |
+| `compactPill` | `boolean` | `true` | *(需开启 `compactEnhance`)* 在对话输入框右下角显示独立的纯图标动效 `/compact` 按钮（与顶部上下文条解耦） / Standalone animated icon-only `/compact` button at bottom-right of composer footer (decoupled from top HUD bar) |
 | `compactPreset` | `'empty'` \| `'clean'` \| `'dev'` \| `'continue'` \| `'handoff'` \| `'ai'` \| `'custom'` | `'clean'` | `/compact` 默认预设指令（`'ai'` 先由当前模型生成定制方案并由确认卡片触发 `/compact`，会额外消耗一轮对话 Token；其余直接填入输入框，不自动发送） / Default `/compact` preset (`'ai'` drafts a tailored plan with the active model first, using an extra turn of tokens) |
 | `compactCustomText` | `string` | `''` | `compactPreset` 为 `'custom'` 时填入的自定义指令文本 / Custom `/compact` prompt text |
 | `fileLinkContextMenu` | `boolean` | `true` | 对话本地文件链接右键菜单（打开 / 资源管理器定位 / 复制路径） / Chat file-link right-click menu |

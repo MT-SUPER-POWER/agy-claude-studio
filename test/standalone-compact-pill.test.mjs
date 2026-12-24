@@ -678,7 +678,7 @@ test('5-locale tooltip copy, Studio UI settings, and CSS guardrails hold for sta
   assert.match(tokenHudCss, /\.ag-cs-hud-top-bar\b/, 'hudTopBar CSS preserved in token-hud.css');
   assert.doesNotMatch(tokenHudCss, /\.ag-cs-hud-compact-btn\b/, 'Decoupled .ag-cs-hud-compact-btn CSS removed from token-hud.css');
   const pillCss = composerCss.slice(composerCss.indexOf('.ag-cs-compact-pill {'));
-  assert.match(pillCss, /\.ag-cs-compact-pill\s*\{[^}]*order:\s*3;/s, 'Icon-only /compact button is positioned at bottom-left (order: 3)');
+  assert.match(pillCss, /\.ag-cs-compact-pill\s*\{[^}]*order:\s*12;/s, 'Icon-only /compact button is positioned at bottom-right (order: 12)');
   assert.doesNotMatch(pillCss, /:has\(/i, 'Standalone /compact pill CSS never uses :has()');
   assert.doesNotMatch(pillCss, /scrollbar-width/i, 'Standalone /compact pill CSS never sets scrollbar-width');
   // P1 cascade guard: transient pulsing/blocked states must follow all [data-ctx-low] warn/danger rules
