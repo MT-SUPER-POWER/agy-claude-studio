@@ -27,6 +27,8 @@ const {
   isDriftAllowedReadOnlyAction,
   isEntryActiveForBinding,
   handleThoughtTranslateBinding,
+  handleCancelThoughtTranslateBinding,
+  cancelSessionThoughtTranslates,
 } = require('./inject');
 let pinnedPeriodicSync = null;
 try {
@@ -200,6 +202,7 @@ async function startWatchController(options = {}) {
   function clearAttachedSessions() {
     for (const entry of attached.values()) {
       if (entry && entry.session) {
+        cancelSessionThoughtTranslates(entry.session, 'watcher_shutdown');
         entry.session.onClose = null;
         entry.session.close();
       }
@@ -243,6 +246,7 @@ async function startWatchController(options = {}) {
       attached.set(page.id, entry);
 
       session.onClose = () => {
+        cancelSessionThoughtTranslates(session, 'session_closed');
         attached.delete(page.id);
         if (!stopped) {
           logger.log(`[-] 窗口已关闭: ${shortTitle(page)}`);
@@ -265,6 +269,10 @@ async function startWatchController(options = {}) {
             await handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId, cdpMod, {
               canContinue: () => entryActive() && !checkGenerationDrift() && enabled(),
             });
+            return;
+          }
+          if (msg?.action === 'cancelTranslateText') {
+            await handleCancelThoughtTranslateBinding(session, msg, trustedSource, executionContextId);
             return;
           }
           if (action === 'fileLinkAction') {

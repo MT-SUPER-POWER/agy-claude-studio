@@ -314,8 +314,9 @@
       margin-top: -3px;
       padding: 0 1px;
       font-size: 11px;
-      line-height: 1.48;
+      line-height: 1.5;
       color: var(--muted-fg);
+      white-space: pre-line;
       word-break: break-word;
     }
     .ai-tr-prompt-input {

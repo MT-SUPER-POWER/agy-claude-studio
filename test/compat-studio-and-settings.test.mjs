@@ -1197,7 +1197,7 @@ test('Studio custom provider: edit locally, test the current draft, save and exp
   assert.equal(outbound.length, 0);
 
   await click('Test');
-  const keylessPayload = { provider: 'openai-compatible', customPrompt: '', openaiBaseUrl: 'http://127.0.0.1:8000/v1/', openaiModel: 'example/index:local', openaiReasoningEffort: '' };
+  const keylessPayload = { provider: 'openai-compatible', customPrompt: '', openaiBaseUrl: 'http://127.0.0.1:8000/v1/', openaiModel: 'example/index:local', openaiLongTextModel: '', openaiReasoningEffort: '' };
   assert.deepEqual(calls.at(-1), { name: 'test', payload: keylessPayload });
   assert.equal(outbound.length, 1);
   assert.equal(outbound[0].url, 'http://127.0.0.1:8000/v1/chat/completions');
