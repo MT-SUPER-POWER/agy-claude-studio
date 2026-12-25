@@ -80,6 +80,59 @@
   cursor: grabbing;
 }
 
+/* Seasonal pixel-art Santa hat worn by both Clawd & Gemini Pixel Cat (Dec 2026 - Jan 1, 2027) */
+.ag-cs-crab-hat {
+  position: absolute;
+  left: 46px;
+  top: 22px;
+  width: 38px;
+  height: 20px;
+  z-index: 2;
+  pointer-events: auto;
+  cursor: pointer;
+  transform-origin: 65% 88%;
+  will-change: transform;
+  filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.22));
+}
+.ag-cs-crab[data-mascot="gemini"] .ag-cs-crab-hat {
+  left: 42px;
+  top: 22px;
+}
+.ag-cs-crab-hat-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  transform-origin: 65% 88%;
+  pointer-events: none;
+}
+[data-testid="agent-input-box"][data-ag-cs-crab-tucked="1"] .ag-cs-crab-hat {
+  pointer-events: none !important;
+}
+.ag-cs-crab-hat-burst {
+  position: absolute;
+  left: 68px;
+  top: 24px;
+  width: 0;
+  height: 0;
+  z-index: 4;
+  overflow: visible;
+  pointer-events: none;
+  user-select: none;
+}
+.ag-cs-crab[data-mascot="gemini"] .ag-cs-crab-hat-burst {
+  left: 64px;
+}
+.ag-cs-crab-hat-particle {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  line-height: 1;
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* Prevent Queued-Message ("排队中的消息 / 待发消息"), Q&A / Permission Takeover Card,
    Side-Question Panel, and active Running-Tasks Panel from overlapping Clawd mascot.
    Tagged in JS by syncCrabClearance() to avoid document-wide sibling :has() selectors. */

@@ -404,6 +404,14 @@
         setCrabClearanceAttr(ch, 'data-ag-cs-queued', false);
         continue;
       }
+      const isHolidayHatSlot = Boolean(
+        ch.querySelector?.('[data-testid="holiday-hat-button"], [data-testid="holiday-hat-card-wrapper"]')
+      );
+      if (isHolidayHatSlot) {
+        // Antigravity's native holiday hat & drawer sit flush on the composer top edge; never push them up by 46px.
+        setCrabClearanceAttr(ch, 'data-ag-cs-queued', false);
+        continue;
+      }
       const hasQueued = ch.childElementCount > 0 || (ch.textContent || '').trim().length > 0;
       const shouldClear = crabVisible && hasQueued && !hasLowerClearance;
       setCrabClearanceAttr(ch, 'data-ag-cs-queued', shouldClear);
@@ -441,12 +449,14 @@
       }
     }
 
-    // 0d. Tuck crab when slash-command / mention listbox popup opens inside agent-input-box
+    // 0d. Tuck crab when slash-command / mention listbox popup or native holiday-reset drawer opens inside agent-input-box
     const shouldTuck =
       Boolean(crabVisible) &&
       Boolean(
         typeof inputBox.querySelector === 'function' &&
-          inputBox.querySelector('[role="listbox"], [role="option"], [data-testid="slash-command-menu"]')
+          inputBox.querySelector(
+            '[role="listbox"], [role="option"], [data-testid="slash-command-menu"], [data-testid="holiday-hat-card-wrapper"][data-open="true"]'
+          )
       );
     if (shouldTuck) {
       if (inputBox.getAttribute?.('data-ag-cs-crab-tucked') !== '1') {
