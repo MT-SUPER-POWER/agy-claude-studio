@@ -692,7 +692,7 @@ test('html attributes clear cleanly when composerRestyle, inlineStats, usageStat
 
 test('Studio offers Clawd, Gemini and Off in every locale and counts either mascot once', () => {
   for (const language of cdp.CONFIG_VALIDATORS.language) {
-    const cfg = { ...cdp.DEFAULT_CONFIG, language, smoothCaret: false, homeRipple: false, geminiLoader: false };
+    const cfg = { ...cdp.DEFAULT_CONFIG, language, workingDots: false, smoothCaret: false, homeRipple: false, geminiLoader: false };
     const { api, sectionsEl, apiCalls } = createMinimalSidecarDom(cfg);
     api.renderForm(cfg, { force: true });
     const skins = () => sectionsEl.querySelectorAll('button[data-seg-key="mascot"]');
@@ -705,7 +705,7 @@ test('Studio offers Clawd, Gemini and Off in every locale and counts either masc
       assert.equal(apiCalls.at(-1).key, 'mascot');
       assert.equal(apiCalls.at(-1).value, value);
       assert.equal(skins()[i].getAttribute('aria-pressed'), 'true');
-      assert.equal(badge(), api.TEXTS[language].activeRatioBadge(value === 'off' ? 0 : 1, 4));
+      assert.equal(badge(), api.TEXTS[language].activeRatioBadge(value === 'off' ? 0 : 1, 5));
     }
   }
 });

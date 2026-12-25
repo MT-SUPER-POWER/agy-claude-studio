@@ -196,7 +196,8 @@
         key === 'glassEffect' || key === 'orchestratorSwitch' || key === 'pluginPageTranslate' ||
         key === 'thoughtTranslate' || key === 'toolbarPluginPin' || key === 'workedForSummary' ||
         key === 'conversationFork' || key === 'quotaAutoRetry' || key === 'compactEnhance' ||
-        key === 'geminiLoader' || key === 'workingDots' || key === 'turnBadges' || key === 'hudTopBarQuota' || key === 'smartRenameMenu'
+        key === 'geminiLoader' || key === 'workingDots' || key === 'turnBadges' || key === 'hudTopBarQuota' ||
+        key === 'smartRenameMenu' || key === 'hudPolish' || key === 'sidebarPolish' || key === 'windowUnreadBadge'
       ) return cfg[key] !== false;
       if (key === 'pinRightPane') return getEffectivePinRightPane(cfg) === 'studio';
       if (key === 'nativeContextRing') return cfg[key] !== 'hide' && cfg[key] !== false;
@@ -230,8 +231,12 @@
       if (!itemDef) return null;
       const [labelText, rawDescText, options] = itemDef;
       const crossDepHint =
-        (key === 'footerLayout' || key === 'ringOrder' || key === 'orchestratorCompactIcon') && cfg?.composerRestyle === false
+        (key === 'footerLayout' || key === 'ringOrder' || key === 'placeholderStyle') && cfg?.composerRestyle === false
           ? t.subCluster?.requiresComposerRestyle || ''
+          : key === 'effortAccent' && cfg?.effortSliderStyle !== 'claude'
+          ? t.subCluster?.requiresClaudeEffort || ''
+          : key === 'hudPolish' && !isUsageStatsOn(cfg)
+          ? t.subCluster?.requiresUsageStats || ''
           : '';
       const descText = crossDepHint || rawDescText;
       const dimmed = isRowDimmed(key, cfg);
@@ -724,7 +729,9 @@
         const segKey = activeEl.getAttribute?.('data-seg-key');
         const segVal = activeEl.getAttribute?.('data-seg-val');
         const clusterParent = activeEl.closest?.('[data-cluster-parent]')?.getAttribute?.('data-cluster-parent') || '';
-        if (ctxKey) {
+        if (activeEl.id === 'btn-fine-tune-back') {
+          focusTarget = { kind: 'fine-tune-back' };
+        } else if (ctxKey) {
           focusTarget = { kind: 'ctx-pill', key: ctxKey };
         } else if (clusterKey) {
           focusTarget = { kind: 'cluster-toggle', key: clusterKey };
@@ -757,15 +764,36 @@
       }
       container.innerHTML = '';
       for (const group of GROUP_DEFS) {
-        const isCollapsed = collapsedGroups.has(group.id);
+        const isFineTuneGroup = group.id === FINE_TUNE_GROUP_ID;
+        const isCollapsed = typeof isSettingsGroupCollapsed === 'function'
+          ? isSettingsGroupCollapsed(group.id)
+          : (isFineTuneGroup ? !fineTuneOpen : (fineTuneOpen || collapsedGroups.has(group.id)));
         const sec = document.createElement('div');
         sec.className = isCollapsed ? 'section is-collapsed' : 'section';
         sec.setAttribute('data-group-id', group.id);
 
-        const head = document.createElement('button');
-        head.type = 'button';
+        if (isFineTuneGroup) {
+          const ftBar = document.createElement('div');
+          ftBar.className = 'fine-tune-bar';
+          const backBtn = document.createElement('button');
+          backBtn.type = 'button';
+          backBtn.className = 'fine-tune-back-btn';
+          backBtn.id = 'btn-fine-tune-back';
+          backBtn.textContent = t.fineTuneBack || '← 返回';
+          backBtn.addEventListener('click', () => {
+            if (typeof closeFineTuneView === 'function') closeFineTuneView({ focusTrigger: true });
+          });
+          const cntSpan = document.createElement('span');
+          cntSpan.className = 'fine-tune-count';
+          cntSpan.textContent = typeof t.countBadge === 'function' ? t.countBadge(group.keys.length) : String(group.keys.length);
+          ftBar.append(backBtn, cntSpan);
+          sec.appendChild(ftBar);
+        }
+
+        const head = document.createElement(isFineTuneGroup ? 'div' : 'button');
+        if (!isFineTuneGroup) head.type = 'button';
         head.className = 'section-head';
-        head.setAttribute('aria-expanded', String(!isCollapsed));
+        if (!isFineTuneGroup) head.setAttribute('aria-expanded', String(!isCollapsed));
         const h = document.createElement('span');
         h.className = 'section-title';
         setSectionTitle(h, group.iconKey, t[group.titleKey]);
@@ -786,11 +814,20 @@
         headRight.appendChild(chevron);
         head.appendChild(h);
         head.appendChild(headRight);
-        head.addEventListener('click', () => toggleGroupCollapse(group.id, sec, head));
+        if (!isFineTuneGroup) {
+          head.addEventListener('click', () => toggleGroupCollapse(group.id, sec, head));
+        }
         sec.appendChild(head);
 
         const body = document.createElement('div');
         body.className = 'section-body';
+
+        if (isFineTuneGroup && t.fineTuneIntro) {
+          const intro = document.createElement('div');
+          intro.className = 'fine-tune-intro';
+          intro.textContent = t.fineTuneIntro;
+          body.appendChild(intro);
+        }
 
         let renderKeys = group.keys;
         if (group.id === 'labs') {
@@ -862,6 +899,28 @@
             ? group.subgroups.map((s) => [s.beforeKey, s.titleKey])
             : []
         );
+        if (group.id === 'translation' && t.officialI18nNote) {
+          const banner = document.createElement('div');
+          banner.className = 'i18n-sunset-banner';
+          banner.setAttribute('data-role', 'official-i18n-note');
+          banner.setAttribute('role', 'note');
+          const headRow = document.createElement('div');
+          headRow.className = 'i18n-sunset-banner-head';
+          const icon = document.createElement('span');
+          icon.className = 'i18n-sunset-banner-icon';
+          icon.setAttribute('aria-hidden', 'true');
+          icon.innerHTML =
+            '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v5"/><path d="M12 16h.01"/></svg>';
+          const titleEl = document.createElement('span');
+          titleEl.className = 'i18n-sunset-banner-title';
+          titleEl.textContent = t.officialI18nBannerTitle || '';
+          headRow.append(icon, titleEl);
+          const descEl = document.createElement('div');
+          descEl.className = 'i18n-sunset-banner-desc';
+          descEl.textContent = t.officialI18nNote;
+          banner.append(headRow, descEl);
+          body.appendChild(banner);
+        }
         const consumedKeys = new Set();
         const subT = t.subCluster || {};
 
@@ -1113,38 +1172,21 @@
             continue;
           }
 
-          if (key === 'composerRestyle') {
-            consumedKeys.add('placeholderStyle');
-            const mainRow = buildStandardRow('composerRestyle', cfg, t, statsOn);
-            if (Boolean(cfg.composerRestyle)) {
-              const cluster = createClusterWrapper('composerRestyle');
-              if (mainRow) cluster.appendChild(mainRow);
-              const subRow = buildStandardRow('placeholderStyle', cfg, t, statsOn, { attached: true, segmented: true });
-              if (subRow) cluster.appendChild(subRow);
-              body.appendChild(cluster);
-            } else if (mainRow) {
-              body.appendChild(mainRow);
-            }
+          if (key === 'placeholderStyle') {
+            const segRow = buildStandardRow('placeholderStyle', cfg, t, statsOn, { segmented: true });
+            if (segRow) body.appendChild(segRow);
             continue;
           }
 
           if (key === 'effortSliderStyle') {
             consumedKeys.add('effortDockPill');
-            consumedKeys.add('effortAccent');
             const mainRow = buildStandardRow('effortSliderStyle', cfg, t, statsOn);
             const showDockPill = !isRowCollapsedByParent('effortDockPill', cfg);
-            const showAccent = !isRowCollapsedByParent('effortAccent', cfg);
-            if (showDockPill || showAccent) {
+            if (showDockPill) {
               const cluster = createClusterWrapper('effortSliderStyle');
               if (mainRow) cluster.appendChild(mainRow);
-              if (showDockPill) {
-                const dockRow = buildStandardRow('effortDockPill', cfg, t, statsOn, { attached: true, smallSwitch: true });
-                if (dockRow) cluster.appendChild(dockRow);
-              }
-              if (showAccent) {
-                const accentRow = buildStandardRow('effortAccent', cfg, t, statsOn, { attached: true, smallSwitch: true });
-                if (accentRow) cluster.appendChild(accentRow);
-              }
+              const dockRow = buildStandardRow('effortDockPill', cfg, t, statsOn, { attached: true, smallSwitch: true });
+              if (dockRow) cluster.appendChild(dockRow);
               body.appendChild(cluster);
             } else if (mainRow) {
               body.appendChild(mainRow);
@@ -1168,6 +1210,7 @@
           }
 
           if (key === 'compactEnhance') {
+            consumedKeys.add('compactPill');
             consumedKeys.add('compactPreset');
             const mainRow = buildStandardRow('compactEnhance', cfg, t, statsOn);
             if (cfg.compactEnhance !== false) {
@@ -1193,6 +1236,8 @@
               if (isOpen) {
                 const drawer = document.createElement('div');
                 drawer.className = 'cluster-drawer';
+                const pillRow = buildStandardRow('compactPill', cfg, t, statsOn, { attached: true, smallSwitch: true });
+                if (pillRow) drawer.appendChild(pillRow);
                 const presetRow = buildStandardRow('compactPreset', cfg, t, statsOn, { attached: true });
                 if (presetRow) drawer.appendChild(presetRow);
                 if (cfg.compactPreset === 'ai') {
@@ -1625,20 +1670,6 @@
             body.appendChild(box);
           }
         }
-        if (group.id === 'translation' && t.officialI18nNote) {
-          const note = document.createElement('div');
-          note.className = 'i18n-official-note';
-          note.setAttribute('data-role', 'official-i18n-note');
-          const icon = document.createElement('span');
-          icon.className = 'i18n-official-note-icon';
-          icon.setAttribute('aria-hidden', 'true');
-          icon.innerHTML =
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>';
-          const txt = document.createElement('span');
-          txt.textContent = t.officialI18nNote;
-          note.append(icon, txt);
-          body.appendChild(note);
-        }
         if (group.id === 'thought') {
           if (cfg.thoughtTranslate !== false) {
             body.appendChild(buildAiTranslateCard());
@@ -1651,7 +1682,9 @@
       }
       if (focusTarget) {
         let restoreEl = null;
-        if (focusTarget.kind === 'ctx-pill') {
+        if (focusTarget.kind === 'fine-tune-back') {
+          restoreEl = fineTuneOpen ? container.querySelector?.('#btn-fine-tune-back') : null;
+        } else if (focusTarget.kind === 'ctx-pill') {
           restoreEl = container.querySelector?.(`button.ctx-menu-pill[data-ctx-key="${focusTarget.key}"]`)
             || container.querySelector?.('[data-row-key="contextMenus"] input[type="checkbox"]')
             || container.querySelector?.('[data-row-key="contextMenus"] input');

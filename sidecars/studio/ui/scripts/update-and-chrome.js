@@ -617,7 +617,9 @@
       const sec = document.getElementById('update-section');
       const head = document.getElementById('update-section-head');
       if (sec && head) {
-        const isCollapsed = collapsedGroups.has('updates');
+        const isCollapsed = typeof isSettingsGroupCollapsed === 'function'
+          ? isSettingsGroupCollapsed('updates')
+          : (Boolean(typeof fineTuneOpen !== 'undefined' && fineTuneOpen) || collapsedGroups.has('updates'));
         sec.classList.toggle('is-collapsed', isCollapsed);
         head.setAttribute('aria-expanded', String(!isCollapsed));
       }
@@ -808,6 +810,13 @@
       document.getElementById('btn-reinject').textContent = t.btnReinject;
       document.getElementById('btn-remove').textContent = t.btnRemove;
       document.getElementById('btn-reset').textContent = t.btnReset;
+      const ftBtnLbl = document.getElementById('btn-fine-tune-lbl');
+      if (ftBtnLbl && t.fineTuneBtn) ftBtnLbl.textContent = t.fineTuneBtn;
+      const ftBtnCount = document.getElementById('btn-fine-tune-count');
+      if (ftBtnCount && typeof GROUP_DEFS !== 'undefined') {
+        const ftDef = GROUP_DEFS.find((g) => g.id === FINE_TUNE_GROUP_ID);
+        ftBtnCount.textContent = String(ftDef?.keys?.length || 0);
+      }
       document.getElementById('reset-description').textContent = t.resetDescription;
       document.getElementById('btn-reset-cancel').textContent = t.resetCancel;
       document.getElementById('btn-reset-confirm').textContent = t.resetConfirm;

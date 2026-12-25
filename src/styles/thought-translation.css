@@ -230,3 +230,13 @@
   background: color-mix(in srgb, var(--foreground, currentColor) 6%, transparent);
   color: var(--code-foreground, inherit);
 }
+
+.ag-cs-thought-tr-trunc-note {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--border, currentColor) 38%, transparent);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted-foreground, #7a7770);
+  opacity: 0.86;
+}

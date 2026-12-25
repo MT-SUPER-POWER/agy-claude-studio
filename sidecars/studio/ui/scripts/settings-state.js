@@ -125,13 +125,13 @@
         id: 'basics',
         iconKey: 'basics',
         titleKey: 'grpBasics',
-        keys: ['pinRightPane', 'palette', 'homeLayout', 'sidebarCompact', 'workingDots'],
+        keys: ['pinRightPane', 'palette', 'homeLayout'],
       },
       {
         id: 'appearance',
         iconKey: 'appearance',
         titleKey: 'grpAppearance',
-        keys: ['glassEffect', 'sidebarGlassOpacity', 'composerRestyle', 'placeholderStyle', 'sidebarRestyle', 'sidebarPolish', 'sidebarEmptyCollapse', 'logoInk', 'periodicSelector', 'effortSliderStyle', 'effortDockPill', 'effortAccent'],
+        keys: ['glassEffect', 'sidebarGlassOpacity', 'composerRestyle', 'sidebarRestyle', 'periodicSelector', 'effortSliderStyle', 'effortDockPill', 'orchestratorSwitch', 'orchestratorCompactIcon'],
         subgroups: [
           { beforeKey: 'glassEffect', titleKey: 'subSurfaceSkin' },
           { beforeKey: 'periodicSelector', titleKey: 'subModelWidgets' },
@@ -141,16 +141,16 @@
         id: 'motion',
         iconKey: 'motion',
         titleKey: 'grpMotion',
-        keys: ['mascot', 'smoothCaret', 'homeRipple', 'geminiLoader'],
+        keys: ['workingDots', 'mascot', 'geminiLoader', 'smoothCaret', 'homeRipple'],
       },
       {
         id: 'efficiency',
         iconKey: 'efficiency',
         titleKey: 'grpEfficiency',
-        keys: ['compactChatLayout', 'stepTimelineStyle', 'workedForSummary', 'orchestratorSwitch', 'orchestratorCompactIcon', 'toolbarPluginPin', 'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu', 'windowUnreadBadge', 'conversationFork', 'quotaAutoRetry', 'compactEnhance', 'compactPreset', 'smartRenameMenu'],
+        keys: ['compactChatLayout', 'stepTimelineStyle', 'fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu', 'compactEnhance', 'compactPill', 'compactPreset', 'smartRenameMenu'],
         subgroups: [
           { beforeKey: 'compactChatLayout', titleKey: 'subReadingClarity' },
-          { beforeKey: 'orchestratorSwitch', titleKey: 'subWorkflowTools' },
+          { beforeKey: 'fileLinkContextMenu', titleKey: 'subWorkflowTools' },
         ],
       },
       {
@@ -163,7 +163,7 @@
         id: 'telemetry',
         iconKey: 'telemetry',
         titleKey: 'grpTelemetry',
-        keys: ['usageStatsEnabled', 'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'turnBadgeHeatBar', 'turnBadgeHeatMode', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish'],
+        keys: ['usageStatsEnabled', 'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'turnBadgeHeatBar', 'turnBadgeHeatMode', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress'],
       },
       {
         id: 'thought',
@@ -176,6 +176,32 @@
         iconKey: 'labs',
         titleKey: 'grpLabs',
         keys: ['sidebarExtensionsSection'],
+      },
+      {
+        id: 'fineTune',
+        iconKey: 'basics',
+        titleKey: 'grpFineTune',
+        unlisted: true,
+        keys: [
+          'sidebarCompact',
+          'sidebarPolish',
+          'sidebarEmptyCollapse',
+          'logoInk',
+          'placeholderStyle',
+          'effortAccent',
+          'workedForSummary',
+          'toolbarPluginPin',
+          'conversationFork',
+          'quotaAutoRetry',
+          'windowUnreadBadge',
+          'hudPolish',
+        ],
+        subgroups: [
+          { beforeKey: 'sidebarCompact', titleKey: 'subFineTuneSurface' },
+          { beforeKey: 'placeholderStyle', titleKey: 'subFineTuneComposer' },
+          { beforeKey: 'workedForSummary', titleKey: 'subFineTuneWorkflow' },
+          { beforeKey: 'hudPolish', titleKey: 'subFineTuneTelemetry' },
+        ],
       },
     ];
 
@@ -228,11 +254,14 @@
     }
 
     const ALL_SETTINGS_GROUP_IDS = ['basics', 'appearance', 'motion', 'efficiency', 'translation', 'telemetry', 'thought', 'notify', 'updates', 'labs'];
+    const FINE_TUNE_GROUP_ID = 'fineTune';
     const SETTINGS_RAIL_DIVIDER_BEFORE = new Set(['telemetry']);
     const LEGACY_SETTINGS_GROUP_IDS = ['basics', 'translation', 'layout', 'advanced', 'telemetry', 'notify', 'updates'];
     const LEGACY_GROUP_MAP = { layout: 'appearance', advanced: 'efficiency' };
     const SETTINGS_GROUP_SET = new Set(ALL_SETTINGS_GROUP_IDS);
     const DEFAULT_OPEN_SETTINGS_GROUP = 'updates';
+    let fineTuneOpen = false;
+    let fineTuneReturnGroupId = '';
 
     const apiFetch = async (url, { body = '{}' } = {}) => {
       if (typeof window.sidecar?.fetch !== 'function') {
@@ -247,6 +276,7 @@
     const COLLAPSE_V2_MIGRATION_KEY = 'agCsStudioCollapseDefaultV2';
     const COLLAPSE_V3_ACCORDION_MIGRATION_KEY = 'agCsStudioCollapseAccordionV3';
     const ACTIVE_TAB_STORAGE_KEY = 'agCsStudioActiveTab';
+    const I18N_SUNSET_SEEN_STORAGE_KEY = 'agCsStudioI18nSunsetNoticeSeenV1';
 
     let currentConfig = { language: 'zh-CN' };
     let lastStatus = null;

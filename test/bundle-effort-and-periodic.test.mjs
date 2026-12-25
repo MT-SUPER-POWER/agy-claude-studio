@@ -2000,3 +2000,774 @@ test('effort hot-switch to off cancels pending rAF and leaves zero fake text/ARI
     for (const id of timers) clearTimeout(id);
   }
 });
+
+test('periodic selector Orchestrator tab switches planners via orchestratorPick, enters Orchestrator mode consistently, renders read-only executors, and falls back on legacy hosts', () => {
+  const timers = new Set();
+  function makeEl(tag, opts = {}) {
+    const attrs = new Map(Object.entries(opts.attrs || {}));
+    const listeners = new Map();
+    const children = [];
+    const classes = new Set((opts.className || '').split(/\s+/).filter(Boolean));
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: opts.id || '',
+      value: '',
+      style: {
+        _props: {},
+        setProperty(k, v) { this._props[k] = String(v); },
+        getPropertyValue(k) { return this._props[k] || ''; },
+        removeProperty(k) { delete this._props[k]; },
+      },
+      classList: {
+        contains: (c) => classes.has(c),
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, f) => {
+          const on = f === undefined ? !classes.has(c) : Boolean(f);
+          if (on) classes.add(c);
+          else classes.delete(c);
+          return on;
+        },
+      },
+      get className() { return Array.from(classes).join(' '); },
+      set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      children,
+      parentElement: null,
+      parentNode: null,
+      isConnected: true,
+      _text: opts.text || '',
+      get textContent() { return children.length ? children.map((c) => c.textContent).join('') : this._text; },
+      set textContent(v) { children.length = 0; this._text = String(v); },
+      set innerHTML(html) { children.length = 0; this._html = html; },
+      get innerHTML() { return this._html || ''; },
+      get childElementCount() { return children.length; },
+      get nextSibling() {
+        if (!this.parentElement) return null;
+        const idx = this.parentElement.children.indexOf(this);
+        return idx >= 0 ? this.parentElement.children[idx + 1] || null : null;
+      },
+      get lastElementChild() { return children[children.length - 1] || null; },
+      clientWidth: 900,
+      clientHeight: 700,
+      appendChild(ch) {
+        ch.parentElement = this;
+        ch.parentNode = this;
+        children.push(ch);
+        return ch;
+      },
+      insertBefore(ch, ref) {
+        ch.parentElement = this;
+        ch.parentNode = this;
+        const idx = ref ? children.indexOf(ref) : -1;
+        if (idx >= 0) children.splice(idx, 0, ch);
+        else children.push(ch);
+        return ch;
+      },
+      removeChild(ch) {
+        const idx = children.indexOf(ch);
+        if (idx >= 0) children.splice(idx, 1);
+        ch.parentElement = null;
+        ch.parentNode = null;
+        return ch;
+      },
+      remove() {
+        if (this.parentElement) this.parentElement.removeChild(this);
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'id') this.id = String(v); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(ev, cb) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(cb);
+      },
+      removeEventListener() {},
+      dispatch(ev, payload = {}) {
+        for (const fn of [...(listeners.get(ev) || [])]) fn({ type: ev, stopPropagation() {}, preventDefault() {}, ...payload });
+      },
+      getContext() { return null; },
+      getBoundingClientRect() { return { left: 0, top: 0, right: 480, bottom: 300, width: 480, height: 300 }; },
+      animate() { return { cancel() {}, finished: Promise.resolve() }; },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (matches(cur, sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (matches(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  }
+  function matchesSimple(node, simple) {
+    let rest = simple.trim();
+    if (!rest) return false;
+    const tagMatch = /^[a-zA-Z0-9_-]+/.exec(rest);
+    if (tagMatch) {
+      if (node.tagName !== tagMatch[0].toUpperCase()) return false;
+      rest = rest.slice(tagMatch[0].length);
+    }
+    while (rest.length > 0) {
+      if (rest[0] === '#') {
+        const m = /^#([a-zA-Z0-9_-]+)/.exec(rest);
+        if (!m || node.id !== m[1]) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '.') {
+        const m = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
+        if (!m || !node.classList.contains(m[1])) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '[') {
+        const m = /^\[([^\]=]+)(?:="([^"]*)")?\]/.exec(rest);
+        if (!m) return false;
+        const ok = m[2] === undefined ? node.hasAttribute(m[1]) : node.getAttribute(m[1]) === m[2];
+        if (!ok) return false;
+        rest = rest.slice(m[0].length);
+      } else return false;
+    }
+    return true;
+  }
+  function matches(node, selector) {
+    return selector.split(',').some((part) => {
+      const tokens = part.trim().split(/\s+/).filter(Boolean);
+      if (tokens.length === 0 || !matchesSimple(node, tokens[tokens.length - 1])) return false;
+      let cur = node.parentElement;
+      let idx = tokens.length - 2;
+      while (cur && idx >= 0) {
+        if (matchesSimple(cur, tokens[idx])) idx--;
+        cur = cur.parentElement;
+      }
+      return idx < 0;
+    });
+  }
+
+  const html = makeEl('html');
+  const head = makeEl('head');
+  const body = makeEl('body', { className: 'theme-dark' });
+  html.appendChild(head);
+  html.appendChild(body);
+
+  const inputBox = makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+  const card = makeEl('div', { className: 'surface-composer-card' });
+  const editor = makeEl('div', { attrs: { contenteditable: 'true' } });
+  const footer = makeEl('div', { className: 'agy-composer-footer' });
+  const modelBtn = makeEl('button', { attrs: { 'data-testid': 'model-selector-trigger' } });
+  const modelText = makeEl('span', { text: 'Gemini Helium (High)' });
+  modelBtn.appendChild(modelText);
+
+  const heliumHigh = { label: 'Gemini Helium (High)', value: 1701, disabled: false, modelId: 'gemini-helium-high' };
+  const neonHigh = { label: 'Gemini Neon (High)', value: 1532, disabled: false, modelId: 'gemini-4-neon-high' };
+  const opusHigh = { label: 'Claude Opus 5.5 (High)', value: 1402, disabled: false, modelId: 'claude-opus-5-5-high' };
+  const unifiedOrch = { label: 'Orchestrator', value: 1537, disabled: false, modelId: 'gemini-pro-orchestrator-neon' };
+
+  const planners = [
+    { label: 'Gemini Neon (Low)', value: 1534, disabled: false, modelId: 'gemini-4-neon-low' },
+    { label: 'Gemini Neon (Medium)', value: 1533, disabled: false, modelId: 'gemini-4-neon-medium' },
+    { label: 'Gemini Neon (High)', value: 1532, disabled: false, modelId: 'gemini-4-neon-high' },
+    { label: 'Gemini Neon (XHigh)', value: 1535, disabled: false, modelId: 'gemini-4-neon-xhigh' },
+    { label: 'Gemini Carbon (High)', value: 1427, disabled: false, modelId: 'gemini-4-carbon-high' },
+    { label: 'Gemini Carbon (XHigh)', value: 1430, disabled: false, modelId: 'gemini-4-carbon-xhigh' },
+    { label: 'Claude Opus 5.5 (Low)', value: 1400, disabled: false, modelId: 'claude-opus-5-5-low' },
+    { label: 'Claude Opus 5.5 (Medium)', value: 1401, disabled: false, modelId: 'claude-opus-5-5-medium' },
+    { label: 'Claude Opus 5.5 (High)', value: 1402, disabled: false, modelId: 'claude-opus-5-5-high' },
+    { label: 'Claude Opus 5.5 (XHigh)', value: 1403, disabled: false, modelId: 'claude-opus-5-5-xhigh' },
+  ];
+  const executors = [
+    { label: 'Gemini Neon (Low)', value: 1534, disabled: false, modelId: 'gemini-4-neon-low' },
+    { label: 'Gemini Neon (Medium)', value: 1533, disabled: false, modelId: 'gemini-4-neon-medium' },
+    { label: 'Gemini Neon (High)', value: 1532, disabled: false, modelId: 'gemini-4-neon-high' },
+    { label: 'Gemini Neon (XHigh)', value: 1535, disabled: false, modelId: 'gemini-4-neon-xhigh' },
+    { label: 'Gemini Helium (Low)', value: 1700, disabled: false, modelId: 'gemini-helium-low' },
+    { label: 'Gemini Helium (Medium)', value: 1703, disabled: false, modelId: 'gemini-helium-medium' },
+    { label: 'Gemini Helium (High)', value: 1701, disabled: false, modelId: 'gemini-helium-high' },
+    { label: 'Gemini Helium (XHigh)', value: 1702, disabled: false, modelId: 'gemini-helium-xhigh' },
+    { label: 'Gemini Hydrogen (Low)', value: 1527, disabled: false, modelId: 'gemini-4-hydrogen-low' },
+    { label: 'Gemini Hydrogen (Medium)', value: 1526, disabled: false, modelId: 'gemini-4-hydrogen-medium' },
+    { label: 'Gemini Hydrogen (High)', value: 1525, disabled: false, modelId: 'gemini-4-hydrogen-high' },
+    { label: 'Gemini Hydrogen (XHigh)', value: 1528, disabled: false, modelId: 'gemini-4-hydrogen-xhigh' },
+    { label: 'Claude Sonnet 5.5 (Low)', value: 1405, disabled: false, modelId: 'claude-sonnet-5-5-low' },
+    { label: 'Claude Sonnet 5.5 (Medium)', value: 1404, disabled: false, modelId: 'claude-sonnet-5-5-medium' },
+    { label: 'Claude Sonnet 5.5 (High)', value: 1406, disabled: false, modelId: 'claude-sonnet-5-5-high' },
+  ];
+  const plannerIndex = new Map([
+    ['claude-opus-5-5', {}],
+    ['gemini-4-carbon', {}],
+    ['gemini-4-neon', {}],
+  ]);
+
+  const callLog = [];
+  const fiberProps = {
+    selectedModel: heliumHigh,
+    modelOptions: [heliumHigh, neonHigh, opusHigh, unifiedOrch],
+    orchestratorPlanners: planners,
+    orchestratorExecutors: executors,
+    orchestratorPlannerIndex: plannerIndex,
+    orchestratorDefaultPlanner: planners[3], // Gemini Neon (XHigh)
+    orchestratorPick: {
+      model: 0,
+      select(modelValue) {
+        callLog.push({ type: 'pick', value: modelValue });
+        fiberProps.orchestratorPick.model = modelValue;
+      },
+    },
+    setSelectedModel(opt) {
+      callLog.push({ type: 'model', opt });
+      fiberProps.selectedModel = opt;
+      modelText.textContent = opt.label;
+    },
+  };
+  modelBtn.__reactFiber$test = { memoizedProps: fiberProps, return: null };
+
+  footer.appendChild(modelBtn);
+  card.appendChild(editor);
+  card.appendChild(footer);
+  inputBox.appendChild(card);
+  body.appendChild(inputBox);
+
+  const doc = {
+    documentElement: html,
+    head,
+    body,
+    createElement: (tag) => makeEl(tag),
+    getElementById: (id) => html.querySelector(`#${id}`),
+    querySelector: (sel) => html.querySelector(sel),
+    querySelectorAll: (sel) => html.querySelectorAll(sel),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const sandbox = {
+    window: null,
+    globalThis: null,
+    document: doc,
+    navigator: { language: 'zh-CN' },
+    location: { pathname: '/' },
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: (fn) => setTimeout(() => fn(Date.now()), 5),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timers.add(id); return id; },
+    clearTimeout: (id) => { timers.delete(id); clearTimeout(id); },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    performance: { now: () => Date.now() },
+    Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  try {
+    const res = vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), sandbox);
+    assert.equal(res.status, 'ok');
+
+    // 1. Standard mode -> open Orchestrator tab -> inspect inactive status, ordered planners, read-only executors
+    sandbox.window.__agClaudeStudio.openPeriodicSelector(null, modelBtn);
+    const drawer = body.querySelector('.ag-cs-ps-drawer');
+    assert.ok(drawer, 'Periodic drawer opened');
+    const orchTab = drawer.querySelector('[data-ps-tab="orchestrator"]');
+    assert.ok(orchTab, 'Orchestrator tab present');
+    orchTab.dispatch('click');
+
+    const orchPanel = drawer.querySelector('[data-ps-orch-enhanced="1"]');
+    assert.ok(orchPanel, 'Enhanced Orchestrator panel rendered');
+    const statusStrip = orchPanel.querySelector('.ag-cs-ps-orch-status');
+    assert.equal(statusStrip.getAttribute('data-ps-orch-active'), '0', 'Status reflects inactive Orchestrator mode');
+    assert.equal(statusStrip.querySelector('[data-ps-orch-action="enable"]'), null, 'Redundant enable button is removed');
+    const openExecSettingBtn = statusStrip.querySelector('[data-ps-open-setting="orchestratorExecutorModel"]');
+    assert.ok(openExecSettingBtn, 'Native settings deep-link button sits in status strip');
+    assert.equal(orchPanel.querySelectorAll('.ag-cs-ps-list-card.is-selected').length, 0, 'No planner card marked active while in standard mode');
+
+    const plannerCards = orchPanel.querySelectorAll('[data-ps-planner-family]');
+    assert.deepEqual(
+      plannerCards.map((c) => c.getAttribute('data-ps-planner-family')),
+      ['claude-opus-5-5', 'gemini-carbon', 'gemini-neon'],
+      'Planner families follow orchestratorPlannerIndex order'
+    );
+
+    const execSec = orchPanel.querySelector('[data-ps-orch-section="executors"]');
+    assert.ok(execSec, 'Executors section present');
+    assert.equal(execSec.getAttribute('data-ps-readonly'), '1', 'Executors section marked read-only');
+    assert.equal(execSec.querySelectorAll('button').length, 0, 'Executors section must not contain clickable buttons');
+    assert.equal(execSec.querySelectorAll('[role="switch"]').length, 0, 'Executors section must not forge switches');
+    assert.equal(execSec.querySelectorAll('[data-ps-exec-family]').length, 4, 'All 4 executor families rendered');
+    assert.ok(execSec.textContent.includes('(15)'), 'Executor pool header shows total 15 executor variants');
+    assert.ok(execSec.querySelector('[data-ps-orch-settings-hint="1"]'), 'Native settings hint rendered');
+
+    // Select Claude Opus 5.5 (High) while in standard mode -> selects planner 1402 AND switches into Orchestrator mode
+    const opusHighBtn = orchPanel.querySelector('[data-ps-planner-value="1402"]');
+    assert.ok(opusHighBtn, 'Claude Opus 5.5 High effort button present');
+    opusHighBtn.dispatch('click');
+    assert.deepEqual(
+      callLog.map((c) => (c.type === 'pick' ? `pick:${c.value}` : `model:${c.opt.value}`)),
+      ['pick:1402', 'model:1537'],
+      'Selecting planner from standard mode calls orchestratorPick.select(1402) then enters Orchestrator mode via setSelectedModel'
+    );
+    assert.equal(sandbox.window.__agClaudeStudio.getState().hasPeriodicSelector, false, 'Drawer closes after selecting planner');
+
+    // 2. Already in Orchestrator mode -> re-open Orchestrator tab -> active state reflects Claude Opus 5.5 (High)
+    callLog.length = 0;
+    sandbox.window.__agClaudeStudio.openPeriodicSelector(null, modelBtn);
+    const drawer2 = body.querySelector('.ag-cs-ps-drawer');
+    drawer2.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    const orchPanel2 = drawer2.querySelector('[data-ps-orch-enhanced="1"]');
+    assert.equal(
+      orchPanel2.querySelector('.ag-cs-ps-orch-status').getAttribute('data-ps-orch-active'),
+      '1',
+      'Status reflects active Orchestrator mode'
+    );
+    const opusCard2 = orchPanel2.querySelector('[data-ps-planner-family="claude-opus-5-5"]');
+    assert.equal(opusCard2.classList.contains('is-selected'), true, 'Active planner family highlighted');
+    assert.equal(
+      orchPanel2.querySelector('[data-ps-planner-value="1402"]').classList.contains('is-active'),
+      true,
+      'Active planner effort tier highlighted'
+    );
+
+    // Search inside Orchestrator tab filters executors & planners cleanly
+    const searchInput2 = drawer2.querySelector('.ag-cs-ps-search');
+    searchInput2.value = 'sonnet';
+    searchInput2.dispatch('input');
+    assert.equal(drawer2.querySelector('[data-ps-orch-section="planners"]'), null, 'Search "sonnet" hides non-matching planners');
+    assert.equal(drawer2.querySelectorAll('[data-ps-exec-family]').length, 1, 'Search "sonnet" keeps Claude Sonnet 5.5 executor');
+    searchInput2.value = '';
+    searchInput2.dispatch('input');
+
+    // Click Gemini Neon card while already in Orchestrator mode -> picks Neon High (1532) without redundant setSelectedModel
+    const neonCard2 = drawer2.querySelector('[data-ps-planner-family="gemini-neon"]');
+    neonCard2.dispatch('click');
+    assert.deepEqual(
+      callLog.map((c) => (c.type === 'pick' ? `pick:${c.value}` : `model:${c.opt.value}`)),
+      ['pick:1532'],
+      'Switching planner while already in Orchestrator mode calls orchestratorPick.select(1532) directly'
+    );
+
+    // 3. Exit Orchestrator via status strip button returns to matching standard model
+    callLog.length = 0;
+    sandbox.window.__agClaudeStudio.openPeriodicSelector(null, modelBtn);
+    const drawer3 = body.querySelector('.ag-cs-ps-drawer');
+    drawer3.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    const exitBtn = drawer3.querySelector('[data-ps-orch-action="exit"]');
+    assert.ok(exitBtn, 'Exit Orchestrator button rendered when active');
+    exitBtn.dispatch('click');
+    assert.equal(callLog.length, 1);
+    assert.equal(callLog[0].type, 'model');
+    assert.equal(callLog[0].opt.value, 1532, 'Exiting Orchestrator returns to matching Gemini Neon (High)');
+
+    // 4. Mid-session guards: disabled planner & removed Orchestrator mode refuse split-brain picks
+    callLog.length = 0;
+    sandbox.window.__agClaudeStudio.openPeriodicSelector(null, modelBtn);
+    const drawer4 = body.querySelector('.ag-cs-ps-drawer');
+    drawer4.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    const staleCarbonBtn = drawer4.querySelector('[data-ps-planner-value="1427"]');
+    const savedPlanners = fiberProps.orchestratorPlanners;
+    fiberProps.orchestratorPlanners = savedPlanners.map((p) =>
+      p.value === 1427 ? { ...p, disabled: true, tagTitle: 'AI Ultra' } : p
+    );
+    staleCarbonBtn.dispatch('click');
+    assert.equal(callLog.length, 0, 'Refuses to call orchestratorPick.select for a planner disabled mid-session');
+    assert.equal(sandbox.window.__agClaudeStudio.getState().hasPeriodicSelector, true, 'Drawer stays open on disabled planner');
+    fiberProps.orchestratorPlanners = savedPlanners;
+
+    const staleOpusBtn = drawer4.querySelector('[data-ps-planner-value="1402"]');
+    fiberProps.modelOptions = [heliumHigh, neonHigh, opusHigh];
+    staleOpusBtn.dispatch('click');
+    assert.equal(callLog.length, 0, 'Refuses to mutate orchestratorPick when Orchestrator mode cannot be entered');
+    assert.equal(sandbox.window.__agClaudeStudio.getState().hasPeriodicSelector, true, 'Drawer stays open on rejected stale pick');
+    drawer4.querySelector('.ag-cs-ps-close').dispatch('click');
+    assert.equal(sandbox.window.__agClaudeStudio.getState().hasPeriodicSelector, false, 'Close button closes periodic drawer');
+
+    // 5. Legacy host fallback (no orchestratorPlanners / orchestratorPick) renders original Orchestrator (Neon)/(Carbon) list
+    const legacyOrchNeon = { label: 'Orchestrator (Neon)', value: 1537, disabled: false, modelId: 'gemini-pro-orchestrator-neon' };
+    const legacyOrchCarbon = { label: 'Orchestrator (Carbon)', value: 1667, disabled: false, modelId: 'gemini-pro-orchestrator' };
+    fiberProps.modelOptions = [heliumHigh, neonHigh, legacyOrchNeon, legacyOrchCarbon];
+    fiberProps.selectedModel = neonHigh;
+    delete fiberProps.orchestratorPlanners;
+    delete fiberProps.orchestratorExecutors;
+    delete fiberProps.orchestratorPlannerIndex;
+    delete fiberProps.orchestratorDefaultPlanner;
+    delete fiberProps.orchestratorPick;
+
+    callLog.length = 0;
+    sandbox.window.__agClaudeStudio.openPeriodicSelector(null, modelBtn);
+    const drawer5 = body.querySelector('.ag-cs-ps-drawer');
+    drawer5.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    assert.equal(drawer5.querySelector('[data-ps-orch-enhanced="1"]'), null, 'Legacy host does not render enhanced Orchestrator panel');
+    const legacyCarbonCard = drawer5.querySelector('[data-ps-family="orchestrator-carbon"]');
+    assert.ok(legacyCarbonCard, 'Legacy Orchestrator (Carbon) card rendered');
+    legacyCarbonCard.dispatch('click');
+    assert.equal(callLog.length, 1);
+    assert.equal(callLog[0].type, 'model');
+    assert.equal(callLog[0].opt, legacyOrchCarbon, 'Legacy click commits Orchestrator (Carbon) via setSelectedModel');
+
+    // 6. Clean teardown via REMOVE_EXPRESSION
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, sandbox);
+    assert.equal(body.querySelector('.ag-cs-ps-drawer'), null);
+    assert.equal(body.querySelector('.ag-cs-ps-backdrop'), null);
+  } finally {
+    for (const id of timers) clearTimeout(id);
+  }
+});
+
+test('unified Orchestrator preserves Carbon planner when pick.model lags at 0, restores Carbon across restart, and guards locked trigger on exit/enable', () => {
+  const timers = new Set();
+  function makeEl(tag, opts = {}) {
+    const attrs = new Map(Object.entries(opts.attrs || {}));
+    const listeners = new Map();
+    const children = [];
+    const classes = new Set((opts.className || '').split(/\s+/).filter(Boolean));
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: opts.id || '',
+      value: '',
+      disabled: false,
+      style: {
+        _props: {},
+        setProperty(k, v) { this._props[k] = String(v); },
+        getPropertyValue(k) { return this._props[k] || ''; },
+        removeProperty(k) { delete this._props[k]; },
+      },
+      classList: {
+        contains: (c) => classes.has(c),
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, f) => {
+          const on = f === undefined ? !classes.has(c) : Boolean(f);
+          if (on) classes.add(c);
+          else classes.delete(c);
+          return on;
+        },
+      },
+      get className() { return Array.from(classes).join(' '); },
+      set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      children,
+      parentElement: null,
+      parentNode: null,
+      isConnected: true,
+      _text: opts.text || '',
+      get textContent() { return children.length ? children.map((c) => c.textContent).join('') : this._text; },
+      set textContent(v) { children.length = 0; this._text = String(v); },
+      set innerHTML(html) { children.length = 0; this._html = html; },
+      get innerHTML() { return this._html || ''; },
+      get childElementCount() { return children.length; },
+      get nextSibling() {
+        if (!this.parentElement) return null;
+        const idx = this.parentElement.children.indexOf(this);
+        return idx >= 0 ? this.parentElement.children[idx + 1] || null : null;
+      },
+      get lastElementChild() { return children[children.length - 1] || null; },
+      clientWidth: 900,
+      clientHeight: 700,
+      appendChild(ch) {
+        ch.parentElement = this;
+        ch.parentNode = this;
+        children.push(ch);
+        return ch;
+      },
+      insertBefore(ch, ref) {
+        ch.parentElement = this;
+        ch.parentNode = this;
+        const idx = ref ? children.indexOf(ref) : -1;
+        if (idx >= 0) children.splice(idx, 0, ch);
+        else children.push(ch);
+        return ch;
+      },
+      removeChild(ch) {
+        const idx = children.indexOf(ch);
+        if (idx >= 0) children.splice(idx, 1);
+        ch.parentElement = null;
+        ch.parentNode = null;
+        return ch;
+      },
+      remove() {
+        if (this.parentElement) this.parentElement.removeChild(this);
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'id') this.id = String(v); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(ev, cb) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(cb);
+      },
+      removeEventListener() {},
+      dispatch(ev, payload = {}) {
+        for (const fn of [...(listeners.get(ev) || [])]) fn({ type: ev, stopPropagation() {}, preventDefault() {}, ...payload });
+      },
+      getContext() { return null; },
+      getBoundingClientRect() { return { left: 0, top: 0, right: 480, bottom: 300, width: 480, height: 300 }; },
+      animate() { return { cancel() {}, finished: Promise.resolve() }; },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (matches(cur, sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (matches(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  }
+  function matchesSimple(node, simple) {
+    let rest = simple.trim();
+    if (!rest) return false;
+    const tagMatch = /^[a-zA-Z0-9_-]+/.exec(rest);
+    if (tagMatch) {
+      if (node.tagName !== tagMatch[0].toUpperCase()) return false;
+      rest = rest.slice(tagMatch[0].length);
+    }
+    while (rest.length > 0) {
+      if (rest[0] === '#') {
+        const m = /^#([a-zA-Z0-9_-]+)/.exec(rest);
+        if (!m || node.id !== m[1]) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '.') {
+        const m = /^\.([a-zA-Z0-9_-]+)/.exec(rest);
+        if (!m || !node.classList.contains(m[1])) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '[') {
+        const m = /^\[([^\]=]+)(?:="([^"]*)")?\]/.exec(rest);
+        if (!m) return false;
+        const ok = m[2] === undefined ? node.hasAttribute(m[1]) : node.getAttribute(m[1]) === m[2];
+        if (!ok) return false;
+        rest = rest.slice(m[0].length);
+      } else return false;
+    }
+    return true;
+  }
+  function matches(node, selector) {
+    return selector.split(',').some((part) => {
+      const tokens = part.trim().split(/\s+/).filter(Boolean);
+      if (tokens.length === 0 || !matchesSimple(node, tokens[tokens.length - 1])) return false;
+      let cur = node.parentElement;
+      let idx = tokens.length - 2;
+      while (cur && idx >= 0) {
+        if (matchesSimple(cur, tokens[idx])) idx--;
+        cur = cur.parentElement;
+      }
+      return idx < 0;
+    });
+  }
+
+  const sharedStorage = {};
+  const neonHigh = { label: 'Gemini Neon (High)', value: 1532, disabled: false, modelId: 'gemini-4-neon-high' };
+  const carbonHigh = { label: 'Gemini Carbon (High)', value: 1427, disabled: false, modelId: 'gemini-4-carbon-high' };
+  // Real v2.43.0 unified Orchestrator entry still carries modelId 'gemini-pro-orchestrator-neon'
+  const unifiedOrch = { label: 'Orchestrator', value: 1537, disabled: false, modelId: 'gemini-pro-orchestrator-neon' };
+  const planners = [
+    { label: 'Gemini Neon (High)', value: 1532, disabled: false, modelId: 'gemini-4-neon-high' },
+    { label: 'Gemini Neon (XHigh)', value: 1535, disabled: false, modelId: 'gemini-4-neon-xhigh' },
+    { label: 'Gemini Carbon (High)', value: 1427, disabled: false, modelId: 'gemini-4-carbon-high' },
+  ];
+
+  function createSession(initialSelectedModel, lagPickModelAtZero) {
+    const html = makeEl('html');
+    const head = makeEl('head');
+    const body = makeEl('body', { className: 'theme-dark' });
+    html.appendChild(head);
+    html.appendChild(body);
+
+    const inputBox = makeEl('div', { attrs: { 'data-testid': 'agent-input-box' } });
+    const card = makeEl('div', { className: 'surface-composer-card' });
+    const editor = makeEl('div', { attrs: { contenteditable: 'true' } });
+    const footer = makeEl('div', { className: 'agy-composer-footer' });
+    const modelBtn = makeEl('button', { attrs: { 'data-testid': 'model-selector-trigger' } });
+    const modelText = makeEl('span', { text: initialSelectedModel.label });
+    modelBtn.appendChild(modelText);
+
+    const callLog = [];
+    const rafQueue = [];
+    const fiberProps = {
+      selectedModel: initialSelectedModel,
+      modelOptions: [neonHigh, carbonHigh, unifiedOrch],
+      orchestratorPlanners: planners,
+      orchestratorExecutors: [],
+      orchestratorDefaultPlanner: planners[1], // Neon XHigh
+      orchestratorPick: {
+        model: 0,
+        select(modelValue) {
+          callLog.push({ type: 'pick', value: modelValue });
+          if (!lagPickModelAtZero) fiberProps.orchestratorPick.model = modelValue;
+        },
+      },
+      setSelectedModel(opt) {
+        callLog.push({ type: 'model', opt });
+        fiberProps.selectedModel = opt;
+        modelText.textContent = opt.label;
+      },
+    };
+    modelBtn.__reactFiber$test = { memoizedProps: fiberProps, return: null };
+
+    footer.appendChild(modelBtn);
+    card.appendChild(editor);
+    card.appendChild(footer);
+    inputBox.appendChild(card);
+    body.appendChild(inputBox);
+
+    const doc = {
+      documentElement: html,
+      head,
+      body,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => html.querySelector(`#${id}`),
+      querySelector: (sel) => html.querySelector(sel),
+      querySelectorAll: (sel) => html.querySelectorAll(sel),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const sandbox = {
+      window: null,
+      globalThis: null,
+      document: doc,
+      navigator: { language: 'zh-CN' },
+      location: { pathname: '/' },
+      localStorage: {
+        getItem(k) { return Object.prototype.hasOwnProperty.call(sharedStorage, k) ? sharedStorage[k] : null; },
+        setItem(k, v) { sharedStorage[k] = String(v); },
+        removeItem(k) { delete sharedStorage[k]; },
+      },
+      getComputedStyle: () => ({ getPropertyValue: () => '' }),
+      matchMedia: () => ({ matches: false }),
+      MutationObserver: class { observe() {} disconnect() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      requestAnimationFrame: (fn) => {
+        rafQueue.push(fn);
+        return rafQueue.length;
+      },
+      cancelAnimationFrame() {},
+      setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timers.add(id); return id; },
+      clearTimeout: (id) => { timers.delete(id); clearTimeout(id); },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      performance: { now: () => Date.now() },
+      Math, Date, JSON, Map, Set, Array, Object, String, Number, Boolean, Promise, Uint8Array, Float32Array, Intl,
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    const res = vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), sandbox);
+    assert.equal(res.status, 'ok');
+    return { sandbox, body, modelBtn, fiberProps, callLog, rafQueue };
+  }
+
+  try {
+    // 1. Standard Gemini Neon -> open Orchestrator tab -> click Gemini Carbon (High) while pick.model stays 0 (async host lag)
+    const s1 = createSession(neonHigh, true);
+    s1.sandbox.window.__agClaudeStudio.openPeriodicSelector(null, s1.modelBtn);
+    const drawer1 = s1.body.querySelector('.ag-cs-ps-drawer');
+    drawer1.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    drawer1.querySelector('[data-ps-planner-value="1427"]').dispatch('click');
+
+    // Flush queued rAF syncs while orchestratorPick.model is still 0
+    while (s1.rafQueue.length) {
+      const fn = s1.rafQueue.shift();
+      fn(Date.now());
+    }
+    assert.deepEqual(
+      s1.callLog.map((c) => (c.type === 'pick' ? `pick:${c.value}` : `model:${c.opt.value}`)),
+      ['pick:1427', 'model:1537'],
+      'syncOrRestoreOrchestratorPlanner must NOT overwrite newly selected Carbon (1427) back to Neon when pick.model lags at 0'
+    );
+
+    // Locked trigger guard on exitBtn (and commitPeriodicModelOption): when agent is running, clicking exit closes drawer without mutating host
+    s1.sandbox.window.__agClaudeStudio.openPeriodicSelector(null, s1.modelBtn);
+    const drawerLocked = s1.body.querySelector('.ag-cs-ps-drawer');
+    drawerLocked.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    const exitBtn = drawerLocked.querySelector('[data-ps-orch-action="exit"]');
+    assert.ok(exitBtn, 'Exit button present while Orchestrator is active');
+    s1.modelBtn.setAttribute('aria-disabled', 'true');
+    s1.callLog.length = 0;
+    exitBtn.dispatch('click');
+    assert.equal(s1.callLog.length, 0, 'Locked model trigger must block exitBtn from calling setSelectedModel');
+    assert.equal(s1.sandbox.window.__agClaudeStudio.getState().hasPeriodicSelector, false, 'Drawer closes on locked trigger');
+
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, s1.sandbox);
+
+    // 2. Restart session directly in unified Orchestrator mode with pick.model === 0 -> restores Carbon (1427) from localStorage
+    const s2 = createSession(unifiedOrch, false);
+    assert.deepEqual(
+      s2.callLog.map((c) => (c.type === 'pick' ? `pick:${c.value}` : `model:${c.opt.value}`)),
+      ['pick:1427'],
+      'Restart in unified Orchestrator restores saved Carbon (1427) planner despite unified option modelId containing neon'
+    );
+    assert.equal(s2.fiberProps.orchestratorPick.model, 1427);
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, s2.sandbox);
+
+    // 3. Clicking executor settings button invokes host stepHandler.openSetting({ settingId: 'orchestratorExecutorModel' })
+    const s3 = createSession(neonHigh, false);
+    s3.fiberProps.orchestratorExecutors = [
+      { label: 'Gemini Helium (High)', value: 1521, disabled: false, modelId: 'gemini-4-helium-high' },
+    ];
+    const openedSettings = [];
+    s3.modelBtn.__reactFiber$test.return = {
+      memoizedProps: {
+        stepHandler: {
+          openSetting(arg) {
+            openedSettings.push(arg);
+          },
+        },
+      },
+      return: null,
+    };
+    s3.sandbox.window.__agClaudeStudio.openPeriodicSelector(null, s3.modelBtn);
+    const drawer3 = s3.body.querySelector('.ag-cs-ps-drawer');
+    drawer3.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    const settingBtn3 = drawer3.querySelector('[data-ps-open-setting="orchestratorExecutorModel"]');
+    assert.ok(settingBtn3, 'Executor native settings button rendered');
+    settingBtn3.dispatch('click');
+    assert.equal(openedSettings.length, 1, 'Calls host stepHandler.openSetting once');
+    assert.equal(openedSettings[0]?.settingId, 'orchestratorExecutorModel', 'Calls host stepHandler.openSetting with orchestratorExecutorModel');
+    assert.equal(s3.sandbox.window.__agClaudeStudio.getState().hasPeriodicSelector, false, 'Closes periodic drawer on settings jump');
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, s3.sandbox);
+
+    // 4. Without stepHandler.openSetting, falls back safely to URL query navigation
+    const s4 = createSession(neonHigh, false);
+    s4.fiberProps.orchestratorExecutors = [
+      { label: 'Gemini Helium (High)', value: 1521, disabled: false, modelId: 'gemini-4-helium-high' },
+    ];
+    const pushedUrls = [];
+    s4.sandbox.location = { href: 'http://127.0.0.1:2654/c/test-convo', pathname: '/c/test-convo' };
+    s4.sandbox.history = {
+      pushState(_state, _title, url) {
+        pushedUrls.push(String(url));
+      },
+    };
+    s4.sandbox.URL = URL;
+    s4.sandbox.window.__agClaudeStudio.openPeriodicSelector(null, s4.modelBtn);
+    const drawer4 = s4.body.querySelector('.ag-cs-ps-drawer');
+    drawer4.querySelector('[data-ps-tab="orchestrator"]').dispatch('click');
+    drawer4.querySelector('[data-ps-open-setting="orchestratorExecutorModel"]').dispatch('click');
+    assert.equal(pushedUrls.length, 1, 'Falls back to URL query navigation');
+    const fallbackUrl = new URL(pushedUrls[0]);
+    assert.equal(fallbackUrl.searchParams.get('settingsOpen'), 'true');
+    assert.equal(fallbackUrl.searchParams.get('settingsScreen'), 'Models');
+    assert.equal(fallbackUrl.searchParams.get('settingsSection'), 'orchestratorExecutorModel');
+    vm.runInNewContext(cdp.REMOVE_EXPRESSION, s4.sandbox);
+  } finally {
+    for (const id of timers) clearTimeout(id);
+  }
+});

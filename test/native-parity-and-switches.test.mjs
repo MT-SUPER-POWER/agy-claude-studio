@@ -511,6 +511,15 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     assert.ok(Object.values(api.TEXTS[lang].subCluster.smartRename).every(Boolean));
     assert.ok(items?.workedForSummary?.[0] && items?.workedForSummary?.[1], `${lang} must define workedForSummary`);
     assert.ok(items?.conversationFork?.[0] && items?.conversationFork?.[1], `${lang} must define conversationFork`);
+    assert.ok(
+      /Windows/i.test(items?.windowUnreadBadge?.[1] || ''),
+      `${lang} windowUnreadBadge description must include Windows taskbar caveat`,
+    );
+    assert.ok(api.TEXTS[lang]?.grpFineTune && api.TEXTS[lang]?.fineTuneBtn && api.TEXTS[lang]?.fineTuneBack && api.TEXTS[lang]?.fineTuneIntro, `${lang} must define fineTune copy`);
+    for (const subKey of ['subFineTuneSurface', 'subFineTuneComposer', 'subFineTuneWorkflow', 'subFineTuneTelemetry']) {
+      assert.ok(api.TEXTS[lang]?.[subKey], `${lang} must define ${subKey}`);
+    }
+    assert.ok(api.TEXTS[lang]?.subCluster?.requiresClaudeEffort && api.TEXTS[lang]?.subCluster?.requiresUsageStats, `${lang} must define fineTune cross-page dependency hints`);
     assert.ok(items?.contextMenus?.[0] && items?.contextMenus?.[1], `${lang} must define contextMenus`);
     for (const ctxKey of ['fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu']) {
       assert.ok(items?.[ctxKey]?.[0] && items?.[ctxKey]?.[1], `${lang} must keep ${ctxKey} item metadata for toast labels`);
@@ -547,40 +556,50 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     'pinRightPane',
     'palette',
     'homeLayout',
-    'sidebarCompact',
-    'workingDots',
   ]);
   assert.deepEqual(byId.appearance, [
     'glassEffect',
     'sidebarGlassOpacity',
     'composerRestyle',
-    'placeholderStyle',
     'sidebarRestyle',
-    'sidebarPolish',
-    'sidebarEmptyCollapse',
-    'logoInk',
     'periodicSelector',
     'effortSliderStyle',
     'effortDockPill',
-    'effortAccent',
+    'orchestratorSwitch',
+    'orchestratorCompactIcon',
+  ]);
+  assert.deepEqual(byId.motion, [
+    'workingDots',
+    'mascot',
+    'geminiLoader',
+    'smoothCaret',
+    'homeRipple',
   ]);
   assert.deepEqual(byId.efficiency, [
     'compactChatLayout',
     'stepTimelineStyle',
-    'workedForSummary',
-    'orchestratorSwitch',
-    'orchestratorCompactIcon',
-    'toolbarPluginPin',
     'fileLinkContextMenu',
     'imageContextMenu',
     'pluginCardContextMenu',
     'fileTreeContextMenu',
-    'windowUnreadBadge',
-    'conversationFork',
-    'quotaAutoRetry',
     'compactEnhance',
+    'compactPill',
     'compactPreset',
     'smartRenameMenu',
+  ]);
+  assert.deepEqual(byId.fineTune, [
+    'sidebarCompact',
+    'sidebarPolish',
+    'sidebarEmptyCollapse',
+    'logoInk',
+    'placeholderStyle',
+    'effortAccent',
+    'workedForSummary',
+    'toolbarPluginPin',
+    'conversationFork',
+    'quotaAutoRetry',
+    'windowUnreadBadge',
+    'hudPolish',
   ]);
   assert.deepEqual(byId.thought, [
     'thoughtTranslate',
@@ -606,33 +625,37 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
     assert.equal(api.isRowDimmed(key, { [parent]: on }), false);
   }
   for (const subKey of [
-    'sidebarGlassOpacity', 'placeholderStyle', 'effortDockPill', 'effortAccent', 'orchestratorCompactIcon', 'compactPreset',
+    'sidebarGlassOpacity', 'effortDockPill', 'orchestratorCompactIcon', 'compactPreset',
     'ringMode', 'nativeContextRing', 'hudTopBarMode', 'hudTopBarQuota', 'thoughtAutoExpand',
   ]) {
     assert.equal(api.ATTACHED_SUB_KEYS.has(subKey), true, `${subKey} must be styled as attached sub-item`);
   }
-  assert.equal(api.isRowCollapsedByParent('placeholderStyle', { composerRestyle: false }), true);
-  assert.equal(api.isRowCollapsedByParent('placeholderStyle', { composerRestyle: true }), false);
+  assert.equal(api.ATTACHED_SUB_KEYS.has('placeholderStyle'), false, 'fineTune placeholderStyle renders as standalone row');
+  assert.equal(api.ATTACHED_SUB_KEYS.has('effortAccent'), false, 'fineTune effortAccent renders as standalone row');
+  assert.equal(api.isRowCollapsedByParent('placeholderStyle', { composerRestyle: false }), false, 'cross-tab placeholderStyle stays visible and dimmed in fineTune');
+  assert.equal(api.isRowDimmed('placeholderStyle', { composerRestyle: false }), true);
   assert.equal(api.isRowCollapsedByParent('effortDockPill', { composerRestyle: true, effortSliderStyle: 'off' }), true);
   assert.equal(api.isRowCollapsedByParent('effortDockPill', { composerRestyle: false, effortSliderStyle: 'chatgpt' }), true);
   assert.equal(api.isRowCollapsedByParent('effortDockPill', { composerRestyle: true, effortSliderStyle: 'chatgpt' }), false);
-  assert.equal(api.isRowCollapsedByParent('effortAccent', { effortSliderStyle: 'codex' }), true);
-  assert.equal(api.isRowCollapsedByParent('effortAccent', { effortSliderStyle: 'claude' }), false);
+  assert.equal(api.isRowCollapsedByParent('effortAccent', { effortSliderStyle: 'chatgpt' }), false, 'cross-tab effortAccent stays visible and dimmed in fineTune');
+  assert.equal(api.isRowDimmed('effortAccent', { effortSliderStyle: 'chatgpt' }), true);
+  assert.equal(api.isRowDimmed('effortAccent', { effortSliderStyle: 'claude' }), false);
   assert.equal(api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: false }), true);
   assert.equal(
     api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: false, orchestratorSwitch: true }),
-    false,
-    'cross-tab orchestratorCompactIcon stays visible when only composerRestyle is off'
+    true,
+    'same-tab orchestratorCompactIcon collapses when composerRestyle is off'
   );
   assert.equal(
     api.isRowDimmed('orchestratorCompactIcon', { composerRestyle: false, orchestratorSwitch: true }),
     true,
-    'cross-tab orchestratorCompactIcon is dimmed when composerRestyle is off'
+    'orchestratorCompactIcon is dimmed when composerRestyle is off'
   );
   assert.equal(api.isRowCollapsedByParent('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: true }), false);
   assert.equal(api.isRowDimmed('orchestratorCompactIcon', { composerRestyle: true, orchestratorSwitch: true }), false);
-  assert.equal(api.isRowCollapsedByParent('hudPolish', { usageStatsEnabled: false }), true);
-  assert.equal(api.isRowCollapsedByParent('hudPolish', { usageStatsEnabled: true }), false);
+  assert.equal(api.isRowCollapsedByParent('hudPolish', { usageStatsEnabled: false }), false, 'cross-tab hudPolish stays visible and dimmed in fineTune');
+  assert.equal(api.isRowDimmed('hudPolish', { usageStatsEnabled: false }), true);
+  assert.equal(api.isRowDimmed('hudPolish', { usageStatsEnabled: true }), false);
   assert.equal(api.isRowCollapsedByParent('compactPreset', { compactEnhance: false }), true);
   assert.equal(api.isRowCollapsedByParent('compactPreset', { compactEnhance: true }), false);
   assert.equal(api.isRowCollapsedByParent('hudTopBarMode', { usageStatsEnabled: true, hudTopBar: false }), true);
@@ -647,43 +670,44 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
   const thoughtCfg = { thoughtTranslate: true, thoughtAutoTranslate: true, thoughtAutoExpand: true };
   assert.equal(api.getGroupBadgeInfo('thought', thoughtCfg, t, false).text, '2/2 on');
   assert.equal(api.getGroupBadgeInfo('thought', { ...thoughtCfg, receivePrerelease: false }, t, false).text, '2/2 on');
-  assert.equal(api.getGroupBadgeInfo('appearance', ALL_OFF_CONFIG, t, false).text, '0/9 on');
-  assert.equal(
-    api.getGroupBadgeInfo('appearance', { ...ALL_OFF_CONFIG, composerRestyle: false, placeholderStyle: 'studio' }, t, false).text,
-    '0/9 on',
-    'hidden placeholderStyle must not count when composerRestyle is off',
-  );
+  assert.equal(api.getGroupBadgeInfo('appearance', ALL_OFF_CONFIG, t, false).text, '0/6 on');
   assert.equal(
     api.getGroupBadgeInfo('appearance', { ...ALL_OFF_CONFIG, effortSliderStyle: 'claude', effortAccent: false }, t, false).text,
-    '1/9 on',
+    '1/6 on',
     'Claude effort slider counts as active even when effortAccent is off',
   );
-  assert.equal(api.getGroupBadgeInfo('motion', ALL_OFF_CONFIG, t, false).text, '0/4 on');
+  assert.equal(api.getGroupBadgeInfo('motion', ALL_OFF_CONFIG, t, false).text, '0/5 on');
   assert.equal(
     api.getGroupBadgeInfo('motion', { ...ALL_OFF_CONFIG, homeLayout: 'off', homeRipple: true }, t, false).text,
-    '0/4 on',
+    '0/5 on',
     'homeRipple must not count when homeLayout is off',
   );
-  assert.equal(api.getGroupBadgeInfo('efficiency', ALL_OFF_CONFIG, t, false).text, '0/11 on');
+  assert.equal(api.getGroupBadgeInfo('efficiency', ALL_OFF_CONFIG, t, false).text, '0/5 on');
   const noRenamePreference = { ...ALL_OFF_CONFIG };
   delete noRenamePreference.smartRenameMenu;
-  assert.equal(api.getGroupBadgeInfo('efficiency', noRenamePreference, t, false).text, '1/11 on');
-  assert.equal(api.getGroupBadgeInfo('efficiency', { ...ALL_OFF_CONFIG, smartRenameMenu: true }, t, false).text, '1/11 on');
+  assert.equal(api.getGroupBadgeInfo('efficiency', noRenamePreference, t, false).text, '1/5 on');
+  assert.equal(api.getGroupBadgeInfo('fineTune', ALL_OFF_CONFIG, t, false).text, '0/12 on');
+  assert.equal(
+    api.getGroupBadgeInfo('fineTune', { ...ALL_OFF_CONFIG, composerRestyle: false, placeholderStyle: 'studio', usageStatsEnabled: false, hudPolish: true }, t, false).text,
+    '0/12 on',
+    'dimmed cross-tab items in fineTune do not count when their parent is off',
+  );
+  assert.equal(api.getGroupBadgeInfo('efficiency', { ...ALL_OFF_CONFIG, smartRenameMenu: true }, t, false).text, '1/5 on');
   api.smartRenameState.autoMode = 'turn1';
-  assert.equal(api.getGroupBadgeInfo('efficiency', ALL_OFF_CONFIG, t, false).text, '1/11 on');
-  assert.equal(api.getGroupBadgeInfo('efficiency', noRenamePreference, t, false).text, '1/11 on');
+  assert.equal(api.getGroupBadgeInfo('efficiency', ALL_OFF_CONFIG, t, false).text, '1/5 on');
+  assert.equal(api.getGroupBadgeInfo('efficiency', noRenamePreference, t, false).text, '1/5 on');
   api.smartRenameState.autoMode = 'off';
   for (const ctxKey of ['fileLinkContextMenu', 'imageContextMenu', 'pluginCardContextMenu', 'fileTreeContextMenu']) {
     assert.equal(
       api.getGroupBadgeInfo('efficiency', { ...ALL_OFF_CONFIG, [ctxKey]: true }, t, false).text,
-      '1/11 on',
+      '1/5 on',
       `single enabled ${ctxKey} counts as 1 composite context menu item`,
     );
     const omitted = { ...ALL_OFF_CONFIG };
     delete omitted[ctxKey];
     assert.equal(
       api.getGroupBadgeInfo('efficiency', omitted, t, false).text,
-      '1/11 on',
+      '1/5 on',
       `omitted ${ctxKey} defaults ON and counts as 1 composite item`,
     );
   }
@@ -695,7 +719,7 @@ test('Sidecar settings UI has 5-locale entries, updated groups, flat sub-rows, a
       pluginCardContextMenu: true,
       fileTreeContextMenu: true,
     }, t, false).text,
-    '1/11 on',
+    '1/5 on',
     'all 4 enabled context menus count as 1 composite item',
   );
   assert.equal(api.getGroupBadgeInfo('thought', ALL_OFF_CONFIG, t, false).text, '0/2 on');
@@ -847,7 +871,7 @@ test('style.css has zero unguarded host visual rules active when all switches ar
     if (/\[data-ag-cs-(?:tree-row="1"|project-active="1"|empty-placeholder="hidden")\]/.test(sel)) return true;
     // Only the open conversation menu can be marked while AI Rename has focus.
     if (/\[role="menu"\]\[data-ag-cs-smart-rename-current\]/.test(sel)) return true;
-    if (/data-ag-cs-(dock-open|dock-solo|dock-inset|dock-dragging|dock-hidden|docked-slot|dock-aux-max|periodic-open|glass-search|caret-host|caret-typing|caret-visible|convo-crab|crab-anchor|crab-tucked|crab-lifted|home-crab-tips|home-sheet|in-home|inline-model-wrap|has-effort|has-hud-widgets|has-periodic|has-pin|has-glyph|takeover|thought-scroll|queued|quota-retry|quota-banner|quota-slot|quota-slim-active|quota-head|quota-head-has-close|quota-unwrap|quota-title|quota-no-icon|quota-body|quota-summary|quota-actions|quota-plans-hidden|quota-close|quota-trim-turn|quota-typea-hidden|gemini-loader-host|working-dots-host|hud-compact|cjk|placeholder|rim|smooth-caret)/.test(sel)) return true;
+    if (/data-ag-cs-(dock-open|dock-solo|dock-inset|dock-dragging|dock-hidden|docked-slot|dock-aux-max|periodic-open|glass-search|caret-host|caret-typing|caret-visible|convo-crab|crab-anchor|crab-tucked|crab-lifted|home-crab-tips|home-sheet|in-home|inline-model-wrap|has-compact-pill|compact-dock|ctx-dock|has-effort|has-hud-widgets|has-periodic|has-pin|has-glyph|takeover|thought-scroll|queued|quota-retry|quota-banner|quota-slot|quota-slim-active|quota-head|quota-head-has-close|quota-unwrap|quota-title|quota-no-icon|quota-body|quota-summary|quota-actions|quota-plans-hidden|quota-close|quota-trim-turn|quota-typea-hidden|gemini-loader-host|working-dots-host|hud-compact|cjk|placeholder|rim|smooth-caret)/.test(sel)) return true;
     if (/\.ag-cs-|#ag-cs-/.test(sel)) return true;
     // Pure variable definitions on html[data-ag-cs-style] / palette="host" (no visual property mutations on host elements)
     if (/^html\[data-ag-cs-style\](?:\[data-ag-cs-palette="host"\])?(?:\[data-ag-cs-host-theme="(?:light|dark)"\])?(?:\[data-ag-cs-quota-ring-style="(?:claude|apple)"\])?(?:\s*>\s*body\.(?:theme-light|light-theme|light))?$/.test(sel)) return true;
@@ -967,18 +991,95 @@ test('all-off owns no resources; the same controller can wake and sleep repeated
 });
 
 test('an upgraded renderer with a dormant local profile stays asleep until explicitly enabled', () => {
-  const dom = createDomSandbox();
-  const { smartRenameMenu, ...legacy } = ALL_OFF_CONFIG;
-  const { smartRenameMenu: defaultMenu, ...base } = cdp.DEFAULT_CONFIG;
-  dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(legacy));
-  dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(base));
-  try {
-    vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
-    assert.equal(dom.observerConstructions(), 0);
-    dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: false });
-    dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: true });
-    assert.ok(dom.observerConstructions() > 0);
-  } finally { dom.window.__agClaudeStudio?.destroy(); }
+  // 1. Omitted newly default-on keys (smartRenameMenu, workingDots, sidebarPolish, windowUnreadBadge)
+  {
+    const dom = createDomSandbox();
+    const { smartRenameMenu, sidebarPolish, windowUnreadBadge, ...legacy } = ALL_OFF_CONFIG;
+    const { smartRenameMenu: _m, sidebarPolish: _s, windowUnreadBadge: _u, ...base } = cdp.DEFAULT_CONFIG;
+    dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(legacy));
+    dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(base));
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
+      assert.equal(dom.observerConstructions(), 0);
+      dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: false });
+      dom.window.__agClaudeStudio.refreshConfig({ smartRenameMenu: true });
+      assert.ok(dom.observerConstructions() > 0);
+    } finally { dom.window.__agClaudeStudio?.destroy(); }
+  }
+
+  // 2. Existing keys whose defaults flipped false -> true (sidebarPolish, windowUnreadBadge, hudPolish)
+  {
+    const dom = createDomSandbox();
+    const legacyBase = {
+      ...cdp.DEFAULT_CONFIG,
+      sidebarPolish: false,
+      windowUnreadBadge: false,
+      hudPolish: false,
+    };
+    dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(ALL_OFF_CONFIG));
+    dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(legacyBase));
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
+      assert.equal(dom.observerConstructions(), 0, 'false -> true default flip must not wake dormant local profile');
+      const savedAfter = JSON.parse(dom.window.localStorage.getItem('agClaudeStyle.settings.v1') || '{}');
+      assert.equal(savedAfter.sidebarPolish, false);
+      assert.equal(savedAfter.windowUnreadBadge, false);
+
+      // Re-injecting the same new defaults keeps the profile dormant
+      dom.window.__agClaudeStudio.destroy();
+      vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
+      assert.equal(dom.observerConstructions(), 0, 're-injection after default-flip migration stays dormant');
+
+      // Enabling hudPolish alone while usageStatsEnabled is false stays dormant
+      dom.window.__agClaudeStudio.refreshConfig({ hudPolish: true });
+      assert.equal(dom.observerConstructions(), 0, 'hudPolish alone with usageStatsEnabled=false stays dormant');
+
+      // Explicitly toggling sidebarPolish off -> on after migration wakes the runtime
+      dom.window.__agClaudeStudio.refreshConfig({ sidebarPolish: false });
+      dom.window.__agClaudeStudio.refreshConfig({ sidebarPolish: true });
+      assert.ok(dom.observerConstructions() > 0, 'explicit sidebarPolish=true after migration wakes runtime');
+    } finally { dom.window.__agClaudeStudio?.destroy(); }
+  }
+
+  // 3. Explicit windowUnreadBadge=true after default-flip migration also wakes the runtime
+  {
+    const dom = createDomSandbox();
+    const legacyBase = {
+      ...cdp.DEFAULT_CONFIG,
+      sidebarPolish: false,
+      windowUnreadBadge: false,
+      hudPolish: false,
+    };
+    dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(ALL_OFF_CONFIG));
+    dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(legacyBase));
+    try {
+      vm.runInNewContext(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), dom.sandbox);
+      assert.equal(dom.observerConstructions(), 0);
+      dom.window.__agClaudeStudio.refreshConfig({ windowUnreadBadge: false });
+      dom.window.__agClaudeStudio.refreshConfig({ windowUnreadBadge: true });
+      assert.ok(dom.observerConstructions() > 0, 'explicit windowUnreadBadge=true after migration wakes runtime');
+    } finally { dom.window.__agClaudeStudio?.destroy(); }
+  }
+
+  // 4. Explicit single-key edit BEFORE migration still wakes the runtime instead of being swallowed
+  for (const key of ['sidebarPolish', 'windowUnreadBadge']) {
+    const dom = createDomSandbox();
+    const legacyBase = {
+      ...cdp.DEFAULT_CONFIG,
+      sidebarPolish: false,
+      windowUnreadBadge: false,
+      hudPolish: false,
+    };
+    dom.window.localStorage.setItem('agClaudeStyle.settings.v1', JSON.stringify(ALL_OFF_CONFIG));
+    dom.window.localStorage.setItem('agClaudeStyle.lastFileConfig.v1', JSON.stringify(legacyBase));
+    try {
+      const explicitSingleEdit = { ...legacyBase, [key]: true };
+      vm.runInNewContext(cdp.buildInjectExpression(explicitSingleEdit), dom.sandbox);
+      assert.ok(dom.observerConstructions() > 0, `explicit pre-migration ${key}=true must wake runtime`);
+      const savedAfter = JSON.parse(dom.window.localStorage.getItem('agClaudeStyle.settings.v1') || '{}');
+      assert.equal(savedAfter[key], true, `explicit pre-migration ${key}=true persists in local settings`);
+    } finally { dom.window.__agClaudeStudio?.destroy(); }
+  }
 });
 
 test('dormancy classification accounts for every default and config validator', () => {
@@ -988,7 +1089,7 @@ test('dormancy classification accounts for every default and config validator', 
   const passive = ['configSchemaVersion', 'pollIntervalMs', 'autoRelaunchWithCdp', 'exitOnHostClose',
     'paletteFollowSystem', 'sidebarGlassOpacity', 'homeRipple', 'placeholderStyle', 'effortDockPill', 'effortAccent',
     'inlineStats', 'footerLayout', 'cacheTtlHint', 'ringMode', 'quotaCycleMode', 'quotaRingStyle', 'nativeContextRing', 'ringOrder', 'turnBadges', 'turnBadgeHeatBar', 'turnBadgeHeatMode', 'hudTopBar', 'hudTopBarMode', 'hudTopBarQuota', 'hudTopBarQuotaLabel', 'hudBottomBar', 'hudRimProgress', 'hudPolish',
-    'orchestratorCompactIcon', 'compactPreset', 'compactCustomText',
+    'orchestratorCompactIcon', 'compactPill', 'compactPreset', 'compactCustomText',
     'pluginPageTranslate', 'translationDepth', 'i18nIgnoreSelectors', 'pinnedToolbarPlugins', 'receivePrerelease',
     'thoughtAutoTranslate', 'thoughtAutoExpand'];
   assert.equal(cdp.sanitizeConfig({ sidebarExtensionsSection: true }).sidebarExtensionsSection, true, 'unlocked Labs Chat toggle preserves true');
@@ -997,15 +1098,20 @@ test('dormancy classification accounts for every default and config validator', 
     assert.equal(disabled({ ...ALL_OFF_CONFIG, [key]: val }), passive.includes(key), key);
   }
   assert.equal(disabled({ ...ALL_OFF_CONFIG, translationDepth: 'keep-terms' }), true, 'term overlay has no independent lifecycle');
-  const { sidebarPolish, sidebarEmptyCollapse, sidebarExtensionsSection, ...previousConfig } = ALL_OFF_CONFIG;
+  const { sidebarPolish, sidebarEmptyCollapse, sidebarExtensionsSection, windowUnreadBadge, ...previousConfig } = ALL_OFF_CONFIG;
   delete previousConfig.smartRenameMenu;
   const upgrade = cdp.upgradePersistedConfig(previousConfig);
   assert.equal(upgrade.migrated, true);
   assert.equal(upgrade.config.smartRenameMenu, false);
+  assert.equal(upgrade.config.sidebarPolish, false);
+  assert.equal(upgrade.config.windowUnreadBadge, false);
+  assert.equal(disabled(upgrade.config), true, 'dormant profile omitting both newly default-on keys stays dormant after upgrade');
   assert.equal(cdp.upgradePersistedConfig(upgrade.config).migrated, false);
   assert.equal(cdp.sanitizeConfig({ ...previousConfig, glassEffect: true }).smartRenameMenu, true);
+  assert.equal(cdp.sanitizeConfig({ ...previousConfig, glassEffect: true }).sidebarPolish, true);
+  assert.equal(cdp.sanitizeConfig({ ...previousConfig, glassEffect: true }).windowUnreadBadge, true);
   assert.equal(cdp.sanitizeConfig({ ...previousConfig, smartRenameMenu: true }).smartRenameMenu, true);
-  assert.equal(disabled(previousConfig), true, 'previous configs lacking the opt-in sidebar keys stay dormant');
+  assert.equal(disabled(previousConfig), true, 'previous configs lacking the opt-in sidebar and unread keys stay dormant');
   assert.equal(disabled({ ...ALL_OFF_CONFIG, receivePrerelease: false, thoughtTranslate: true }), false, 'thoughtTranslate wakes runtime without receivePrerelease');
   assert.equal(disabled({ ...ALL_OFF_CONFIG, conversationFork: false, glassEffect: false, sidebarGlassOpacity: 40 }), true, 'non-default sidebarGlassOpacity stays dormant when glassEffect is off');
   assert.equal(cdp.DEFAULT_CONFIG.fileLinkContextMenu, true);

@@ -83,6 +83,15 @@ function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellMo
         }
         return n;
       },
+      removeChild(n) {
+        const idx = this.children.indexOf(n);
+        if (idx >= 0) this.children.splice(idx, 1);
+        if (n && n.parentElement === this) n.parentElement = null;
+        return n;
+      },
+      remove() {
+        this.parentElement?.removeChild?.(this);
+      },
       addEventListener(type, fn) {
         const list = listeners.get(type) || [];
         list.push(fn);
@@ -169,6 +178,7 @@ function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellMo
     },
     getElementById: (id) => {
       if (missingIdSet.has(id)) return null;
+      if (id === 'panel-settings') return panelSettingsEl;
       if (id === 'sections') return sectionsEl;
       if (id === 'toast') return toastEl;
       if (!dummyIds.has(id)) {
@@ -296,12 +306,23 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
 
   // Appearance clusters when active
   assert.ok(q('[data-cluster-parent="glassEffect"] [data-row-key="sidebarGlassOpacity"]'));
-  assert.ok(q('[data-cluster-parent="composerRestyle"] [data-row-key="placeholderStyle"] .sub-seg-control'));
+  assert.ok(q('[data-group-id="appearance"] [data-row-key="composerRestyle"]'));
   assert.ok(q('[data-cluster-parent="effortSliderStyle"] [data-row-key="effortDockPill"] .switch.is-sub-sm'));
-  assert.ok(q('[data-cluster-parent="effortSliderStyle"] [data-row-key="effortAccent"] .switch.is-sub-sm'));
+  assert.ok(q('[data-group-id="appearance"] [data-cluster-parent="orchestratorSwitch"] [data-row-key="orchestratorCompactIcon"] .switch.is-sub-sm'));
+
+  // Fine-Tuning unlisted checklist holds tucked polish items & segmented placeholderStyle
+  assert.ok(q('[data-group-id="fineTune"] [data-row-key="placeholderStyle"] .sub-seg-control'));
+  assert.ok(q('[data-group-id="fineTune"] [data-row-key="effortAccent"] .switch'));
+  assert.ok(q('[data-group-id="fineTune"] [data-row-key="hudPolish"] .switch'));
+  assert.ok(q('[data-group-id="fineTune"] [data-row-key="sidebarPolish"] .switch'));
+  assert.ok(q('[data-group-id="fineTune"] [data-row-key="windowUnreadBadge"] .switch'));
+  assert.ok(q('[data-group-id="fineTune"] [data-row-key="conversationFork"] .switch'));
+  assert.ok(q('[data-group-id="fineTune"] [data-row-key="toolbarPluginPin"] .switch'));
+
+  // Motion includes workingDots
+  assert.ok(q('[data-group-id="motion"] [data-row-key="workingDots"] .switch'));
 
   // Efficiency clusters
-  assert.ok(q('[data-cluster-parent="orchestratorSwitch"] [data-row-key="orchestratorCompactIcon"] .switch.is-sub-sm'));
   assert.ok(q('[data-cluster-parent="contextMenus"] [data-row-key="contextMenuTypes"]'));
   assert.ok(q('[data-cluster-parent="compactEnhance"] button.cluster-summary-btn[data-cluster-key="compactEnhance"]'));
 
@@ -309,17 +330,19 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
   assert.ok(q('[data-cluster-parent="inlineStats"] button.cluster-summary-btn[data-cluster-key="inlineStats"]'));
   assert.ok(q('[data-cluster-parent="turnBadges"] button.cluster-summary-btn[data-cluster-key="turnBadges"]'));
   assert.ok(q('[data-cluster-parent="hudTopBar"] [data-row-key="hudTopBarControls"] .sub-chip-row'));
-  assert.ok(q('[data-group-id="telemetry"] [data-row-key="hudPolish"] .switch'));
+  assert.equal(q('[data-group-id="telemetry"] [data-row-key="hudPolish"]'), null, 'hudPolish moved to fineTune');
 
   // Thought auto mode cluster
   assert.ok(q('[data-cluster-parent="thoughtTranslate"] .ai-tr-warn-banner'));
   assert.ok(q('[data-cluster-parent="thoughtTranslate"] [data-row-key="thoughtAutoExpand"] .switch.is-sub-sm'));
 
-  // Turning parents OFF unwraps clusters cleanly back to flat rows
+  // Turning parents OFF unwraps same-page clusters cleanly back to flat rows,
+  // while cross-page dependents in fineTune stay visible & dimmed with helpful hints
   await ctx.saveMany({
     glassEffect: false,
     composerRestyle: false,
     effortSliderStyle: 'chatgpt',
+    usageStatsEnabled: false,
     hudTopBar: false,
     thoughtAutoTranslate: false,
   }, 'glassEffect');
@@ -327,30 +350,100 @@ test('Studio settings hierarchy wraps parent-child clusters cleanly across Appea
 
   assert.equal(q('[data-cluster-parent="glassEffect"]'), null);
   assert.equal(q('[data-row-key="sidebarGlassOpacity"]'), null);
-  assert.equal(q('[data-cluster-parent="composerRestyle"]'), null);
-  assert.equal(q('[data-row-key="placeholderStyle"]'), null);
   assert.equal(q('[data-cluster-parent="effortSliderStyle"]'), null);
   assert.equal(q('[data-row-key="effortDockPill"]'), null);
-  assert.equal(q('[data-row-key="effortAccent"]'), null);
-  // Cross-page dependency: orchestratorCompactIcon lives in Efficiency and depends on composerRestyle in Appearance,
-  // so turning composerRestyle off keeps it visible and dimmed with a cross-page hint instead of hiding it.
-  const orchCompactRow = q('[data-cluster-parent="orchestratorSwitch"] [data-row-key="orchestratorCompactIcon"]');
-  assert.ok(orchCompactRow, 'cross-page orchestratorCompactIcon stays visible when composerRestyle is off');
-  assert.equal(orchCompactRow.classList.contains('is-dimmed'), true);
-  assert.ok(orchCompactRow.querySelector('.row-desc')?.textContent, 'cross-page dependency hint is rendered');
+  // orchestratorCompactIcon is now same-page with composerRestyle in Appearance, so it collapses cleanly
+  assert.equal(q('[data-cluster-parent="orchestratorSwitch"]'), null);
+  assert.equal(q('[data-row-key="orchestratorCompactIcon"]'), null);
+
+  // Cross-page dependents in fineTune remain visible, dimmed, and explain which parent setting is required
+  for (const ftKey of ['placeholderStyle', 'effortAccent', 'hudPolish']) {
+    const ftRow = q(`[data-group-id="fineTune"] [data-row-key="${ftKey}"]`);
+    assert.ok(ftRow, `cross-page fineTune item ${ftKey} stays visible when parent is off`);
+    assert.equal(ftRow.classList.contains('is-dimmed'), true, `${ftKey} is dimmed when parent is off`);
+    assert.ok(ftRow.querySelector('.row-desc')?.textContent, `${ftKey} renders cross-page dependency hint`);
+  }
   assert.equal(q('[data-cluster-parent="hudTopBar"]'), null);
   assert.equal(q('[data-row-key="hudTopBarControls"]'), null);
   assert.equal(q('[data-cluster-parent="thoughtTranslate"]'), null);
   assert.ok(q('[data-row-key="glassEffect"]'));
   assert.ok(q('[data-row-key="composerRestyle"]'));
-  assert.ok(q('[data-row-key="hudTopBar"]'));
-  assert.ok(q('[data-row-key="thoughtTranslate"]'));
+  assert.ok(q('[data-row-key="orchestratorSwitch"]'));
 
-  // Turning same-page parent orchestratorSwitch OFF collapses orchestratorCompactIcon cleanly
+  // Turning composerRestyle ON restores same-page orchestratorCompactIcon, then turning orchestratorSwitch OFF collapses it
+  await ctx.saveMany({ composerRestyle: true }, 'composerRestyle');
+  await flush();
+  assert.ok(q('[data-cluster-parent="orchestratorSwitch"] [data-row-key="orchestratorCompactIcon"]'));
   await ctx.saveMany({ orchestratorSwitch: false }, 'orchestratorSwitch');
   await flush();
   assert.equal(q('[data-cluster-parent="orchestratorSwitch"]'), null);
   assert.equal(q('[data-row-key="orchestratorCompactIcon"]'), null);
+
+  // Fine-Tuning unlisted navigation: open -> keeps fineTune open across saves -> back returns to prior group -> rail/reset exit cleanly
+  ctx.setSettingsAccordionOpen('appearance');
+  assert.equal(q('[data-group-id="appearance"]').classList.contains('is-collapsed'), false);
+  assert.equal(q('[data-group-id="fineTune"]').classList.contains('is-collapsed'), true);
+  // Fine-Tuning heading is non-interactive so keyboard activation cannot collapse or persist fineTune
+  const fineTuneHead = q('[data-group-id="fineTune"] .section-head');
+  assert.equal(fineTuneHead.tagName, 'DIV');
+
+  ctx.openFineTuneView();
+  assert.equal(q('[data-group-id="fineTune"]').classList.contains('is-collapsed'), false);
+  assert.equal(q('[data-group-id="appearance"]').classList.contains('is-collapsed'), true);
+  assert.equal(ctx.document.getElementById('btn-fine-tune').hidden, true);
+  assert.equal(ctx.document.getElementById('footer-actions-sep').hidden, true);
+  const backBtnOnOpen = q('[data-group-id="fineTune"] #btn-fine-tune-back');
+  assert.equal(ctx.document.activeElement, backBtnOnOpen, 'opening fineTune moves focus to back button');
+
+  // Force re-rendering the form while back button is focused preserves focus on the rebuilt back button
+  ctx.renderForm(ctx.getEffectiveConfig(), { force: true });
+  const rebuiltBackBtn = q('[data-group-id="fineTune"] #btn-fine-tune-back');
+  assert.notEqual(rebuiltBackBtn, backBtnOnOpen, 'force render replaces back button node');
+  assert.equal(ctx.document.activeElement, rebuiltBackBtn, 'force render restores focus to rebuilt back button');
+
+  // toggleGroupCollapse('fineTune') is a no-op and never persists 'fineTune' into localStorage
+  ctx.toggleGroupCollapse('fineTune', q('[data-group-id="fineTune"]'), fineTuneHead);
+  assert.equal(q('[data-group-id="fineTune"]').classList.contains('is-collapsed'), false);
+  const storedGroups = JSON.parse(ctx.window.localStorage.getItem('agCsStudioCollapsedGroups') || '[]');
+  assert.equal(storedGroups.includes('fineTune'), false, 'fineTune must never be persisted in collapsedGroups');
+
+  // Static Updates & Notifications stay hidden while fineTune is open even if re-rendered
+  ctx.setSettingsAccordionOpen('updates');
+  ctx.openFineTuneView();
+  assert.equal(ctx.isSettingsGroupCollapsed('updates'), true);
+  assert.equal(ctx.isSettingsGroupCollapsed('notify'), true);
+  assert.equal(ctx.isSettingsGroupCollapsed('fineTune'), false);
+  ctx.setSettingsAccordionOpen('notify');
+  ctx.openFineTuneView();
+  assert.equal(ctx.isSettingsGroupCollapsed('notify'), true);
+  assert.equal(ctx.isSettingsGroupCollapsed('updates'), true);
+  ctx.setSettingsAccordionOpen('appearance');
+  ctx.openFineTuneView();
+
+  // Saving an item inside fineTune preserves the fineTune sub-view
+  await ctx.saveOne('sidebarPolish', false);
+  await flush();
+  assert.equal(q('[data-group-id="fineTune"]').classList.contains('is-collapsed'), false);
+
+  // Back button restores the previous rail group ('appearance') and restores focus to trigger
+  const backBtn = q('[data-group-id="fineTune"] #btn-fine-tune-back');
+  assert.ok(backBtn);
+  backBtn.fire('click');
+  assert.equal(q('[data-group-id="fineTune"]').classList.contains('is-collapsed'), true);
+  assert.equal(q('[data-group-id="appearance"]').classList.contains('is-collapsed'), false);
+  assert.equal(ctx.document.getElementById('btn-fine-tune').hidden, false);
+  assert.equal(ctx.document.getElementById('footer-actions-sep').hidden, false);
+  assert.equal(ctx.document.activeElement, ctx.document.getElementById('btn-fine-tune'), 'back button restores focus to trigger');
+
+  // Re-opening fineTune then resetting UI preferences exits fineTune and restores footer trigger + separator
+  ctx.openFineTuneView();
+  assert.equal(q('[data-group-id="fineTune"]').classList.contains('is-collapsed'), false);
+  assert.equal(ctx.document.getElementById('btn-fine-tune').hidden, true);
+  ctx.resetStudioUiPreferences();
+  ctx.renderForm(ctx.getEffectiveConfig(), { force: true });
+  assert.equal(q('[data-group-id="fineTune"]').classList.contains('is-collapsed'), true);
+  assert.equal(ctx.document.getElementById('btn-fine-tune').hidden, false, 'reset restores fine-tune footer button');
+  assert.equal(ctx.document.getElementById('footer-actions-sep').hidden, false, 'reset restores footer separator');
 });
 
 test('inlineStats & compactEnhance collapsible summaries stay collapsed by default, preserve expansion across child saves, and reset on parent OFF', async () => {
@@ -1284,4 +1377,86 @@ test('turnBadges collapsible summary drawer toggles turnBadgeHeatBar, switches t
   await flush();
   assert.equal(summaryBtn().getAttribute('aria-expanded'), 'false');
   assert.equal(drawer(), null);
+});
+
+test('full Studio bundle keeps Updates & Notifications collapsed during Fine-Tuning re-renders and restores footer on reset', async () => {
+  const { ctx, docRef } = createStudioSettingsHarness({}, { bundle: STUDIO_SCRIPT_PARTS });
+  const panelSettings = docRef.getElementById('panel-settings');
+  const updateSec = docRef.getElementById('update-section');
+  updateSec.classList.add('section');
+  updateSec.setAttribute('data-group-id', 'updates');
+  const notifySec = docRef.getElementById('notify-section');
+  notifySec.classList.add('section');
+  notifySec.setAttribute('data-group-id', 'notify');
+  panelSettings.append(notifySec, updateSec);
+
+  ctx.renderStaticChrome();
+  ctx.renderForm(cdp.DEFAULT_CONFIG, { force: true });
+
+  // 1. Open Fine-Tuning from Updates, then re-render static chrome + update card
+  ctx.setSettingsAccordionOpen('updates');
+  assert.equal(updateSec.classList.contains('is-collapsed'), false);
+  ctx.openFineTuneView();
+  ctx.renderStaticChrome();
+  ctx.renderUpdateCard();
+  assert.equal(updateSec.classList.contains('is-collapsed'), true, 'Updates must stay collapsed while Fine-Tuning is open');
+  assert.equal(notifySec.classList.contains('is-collapsed'), true, 'Notifications must stay collapsed while Fine-Tuning is open');
+
+  // 2. Open Fine-Tuning from Notifications, then re-render notify section
+  ctx.setSettingsAccordionOpen('notify');
+  assert.equal(notifySec.classList.contains('is-collapsed'), false);
+  ctx.openFineTuneView();
+  ctx.renderNotifySection({ rebuildCreds: false });
+  ctx.renderStaticChrome();
+  assert.equal(notifySec.classList.contains('is-collapsed'), true, 'Notifications must stay collapsed after renderNotifySection while Fine-Tuning is open');
+  assert.equal(updateSec.classList.contains('is-collapsed'), true);
+  assert.equal(docRef.getElementById('btn-fine-tune').hidden, true);
+
+  // 3. Reset preferences restores both footer trigger and separator
+  ctx.resetStudioUiPreferences();
+  ctx.renderStaticChrome();
+  ctx.renderForm(cdp.DEFAULT_CONFIG, { force: true });
+  ctx.syncSettingsAccordionDom();
+  assert.equal(docRef.getElementById('btn-fine-tune').hidden, false);
+  assert.equal(docRef.getElementById('footer-actions-sep').hidden, false);
+});
+
+test('Language & Translation renders top sunset banner and shows unseen red exclamation badge until actually viewed', () => {
+  const { ctx, sectionsEl, docRef } = createStudioSettingsHarness({}, { bundle: STUDIO_SCRIPT_PARTS });
+  const rail = docRef.getElementById('settings-rail');
+
+  // Initial state: active tab is 'chat' (not viewing Settings -> Language)
+  ctx.renderStaticChrome();
+  ctx.renderForm(cdp.DEFAULT_CONFIG, { force: true });
+  ctx.renderSettingsRail();
+
+  // Sunset banner is placed at the very top of Language & Translation body
+  const transBody = sectionsEl.querySelector('[data-group-id="translation"] .section-body');
+  assert.ok(transBody, 'translation section body should render');
+  const firstChild = transBody.children[0];
+  assert.ok(firstChild?.classList?.contains('i18n-sunset-banner'), 'sunset banner must be first child of translation body');
+  assert.equal(firstChild.getAttribute('data-role'), 'official-i18n-note');
+  assert.ok(firstChild.querySelector('.i18n-sunset-banner-title')?.textContent?.includes('退役'));
+
+  // While on Chat tab, even if accordion happens to point to translation, badge stays unseen
+  const getBadge = () => rail.querySelector('button.settings-rail-btn[data-group-id="translation"] .settings-rail-alert');
+  assert.ok(getBadge(), 'unseen red ! badge must appear on Language rail button initially');
+  assert.equal(getBadge().textContent, '!');
+  ctx.setSettingsAccordionOpen('translation');
+  ctx.renderSettingsRail();
+  assert.ok(getBadge(), 'badge must stay unseen until Settings tab is actually active');
+
+  // Switching to Settings tab while Language is open marks it seen and removes the badge immediately
+  ctx.setActiveTab('settings');
+  assert.equal(getBadge(), null, 'badge disappears once user views Language & Translation');
+  assert.equal(ctx.window.localStorage.getItem('agCsStudioI18nSunsetNoticeSeenV1'), '1');
+
+  // Re-rendering the rail keeps badge permanently hidden
+  ctx.renderSettingsRail();
+  assert.equal(getBadge(), null, 'badge stays hidden across re-renders after seen');
+
+  // Resetting UI preferences clears seen state so badge can show again
+  ctx.resetStudioUiPreferences();
+  ctx.renderSettingsRail();
+  assert.ok(getBadge(), 'resetStudioUiPreferences clears seen marker');
 });

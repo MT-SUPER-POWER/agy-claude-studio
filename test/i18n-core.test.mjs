@@ -2030,20 +2030,30 @@ test('detectOfficialHostLocale and createDomTranslator yield automatically when 
   }
 });
 
-test('Sidecar Settings Language & Translation renders 5-locale official i18n note with full parity', () => {
+test('Sidecar Settings Language & Translation renders 5-locale official i18n sunset banner with unseen red badge lifecycle', () => {
   const locPath = path.resolve(import.meta.dirname, '..', 'sidecars', 'studio', 'ui', 'scripts', 'localization.js');
   const formPath = path.resolve(import.meta.dirname, '..', 'sidecars', 'studio', 'ui', 'scripts', 'settings-form.js');
+  const tabsPath = path.resolve(import.meta.dirname, '..', 'sidecars', 'studio', 'ui', 'scripts', 'tabs.js');
   const cssPath = path.resolve(import.meta.dirname, '..', 'sidecars', 'studio', 'ui', 'styles', 'translation.css');
+  const layoutCssPath = path.resolve(import.meta.dirname, '..', 'sidecars', 'studio', 'ui', 'styles', 'settings-layout.css');
   const locSrc = fs.readFileSync(locPath, 'utf8');
   const formSrc = fs.readFileSync(formPath, 'utf8');
+  const tabsSrc = fs.readFileSync(tabsPath, 'utf8');
   const cssSrc = fs.readFileSync(cssPath, 'utf8');
+  const layoutCssSrc = fs.readFileSync(layoutCssPath, 'utf8');
+  const titleLines = locSrc.match(/officialI18nBannerTitle:\s*'[^']+'/g) || [];
   const noteLines = locSrc.match(/officialI18nNote:\s*'[^']+'/g) || [];
+  assert.equal(titleLines.length, 5, 'officialI18nBannerTitle must be localized in all 5 languages');
   assert.equal(noteLines.length, 5, 'officialI18nNote must be localized in all 5 languages');
   for (const line of noteLines) {
     assert.match(line, /(?:自身面板|on-demand translation|オンデマンド翻訳)/, `missing panel/on-demand note in ${line}`);
   }
   assert.match(formSrc, /data-role.*official-i18n-note/);
+  assert.match(formSrc, /i18n-sunset-banner/);
+  assert.match(tabsSrc, /I18N_SUNSET_SEEN_STORAGE_KEY/);
+  assert.match(tabsSrc, /settings-rail-alert/);
   assert.match(cssSrc, /overflow-wrap:\s*anywhere/);
+  assert.match(layoutCssSrc, /\.settings-rail-alert\b/);
 });
 
 test('P1-1 & P2-1: official yield preserves identical host-mutated text/attrs, reverts untouched stale nodes, and re-baselines origHtmlLang', () => {

@@ -5,6 +5,7 @@
   const HEADER = 'button[data-testid="project-header"]';
   const ROW = '[data-testid="conversation-row-sidebar"]';
   const SECTION = '[data-testid="section-header"]';
+  const CONV_LIST = '[data-testid="conversation-list-sidebar"]';
   const NAV = '[data-testid="new-conversation-button"], [data-testid="automations-button"], [data-testid="plugins-button"]';
   const EMPTY = /^(?:No conversations yet|还没有对话|尚無對話|仲未有對話|会話はまだありません)$/i;
   const PROJECTS = /^(?:Projects|项目|專案|プロジェクト)$/i;
@@ -302,20 +303,26 @@
     return /\bh-px\b/.test(String(el.className || ''));
   }
 
-  function sectionSlot(left) {
-    if (!left) return null;
-    const headings = Array.from(left.querySelectorAll(SECTION)).filter(el =>
-      PROJECTS.test(String(el.querySelector('h2')?.textContent || '').trim()));
-    if (headings.length !== 1) return null;
-    const projects = headings[0], nav = Array.from(left.querySelectorAll(NAV));
-    for (let before = projects; before !== left; before = before.parentElement) {
-      const parent = before?.parentElement;
+  function findSlotBefore(anchor, left, nav, { requireFirstSection = null, forbidPriorSections = false } = {}) {
+    if (!anchor || !nav.length) return null;
+    for (let before = anchor; before && before !== left; before = before.parentElement) {
+      const parent = before.parentElement;
       if (!parent) break;
       // Inserting before a larger wrapper is only safe if Projects is its first section.
-      if (before !== projects && before.querySelector(SECTION + ', ' + HEADER) !== projects) break;
-      const kids = Array.from(parent.children), index = kids.indexOf(before);
-      if (nav.length && nav.every(n => kids.slice(0, index).some(k => k === n || k.contains(n)))) {
-        const prev = index > 0 ? kids[index - 1] : null;
+      if (requireFirstSection && before !== requireFirstSection &&
+          before.querySelector(SECTION + ', ' + HEADER) !== requireFirstSection) {
+        break;
+      }
+      if (nav.some(n => before === n || before.contains(n))) break;
+      const kids = Array.from(parent.children);
+      const index = kids.indexOf(before);
+      if (index > 0 && nav.every(n => kids.slice(0, index).some(k => k === n || k.contains(n)))) {
+        if (forbidPriorSections && kids.slice(0, index).some(k =>
+          k.matches?.(SECTION + ', ' + HEADER) || k.querySelector?.(SECTION + ', ' + HEADER)
+        )) {
+          return null;
+        }
+        const prev = kids[index - 1];
         if (isHairlineDivider(prev)) {
           return { parent, before: prev };
         }
@@ -323,6 +330,21 @@
       }
     }
     return null;
+  }
+
+  function sectionSlot(left) {
+    if (!left) return null;
+    const nav = Array.from(left.querySelectorAll(NAV));
+    if (!nav.length) return null;
+    const convLists = Array.from(left.querySelectorAll(CONV_LIST));
+    if (convLists.length === 1) {
+      const slot = findSlotBefore(convLists[0], left, nav, { forbidPriorSections: true });
+      if (slot) return slot;
+    }
+    const headings = Array.from(left.querySelectorAll(SECTION)).filter(el =>
+      PROJECTS.test(String(el.querySelector('h2')?.textContent || '').trim()));
+    if (headings.length !== 1) return null;
+    return findSlotBefore(headings[0], left, nav, { requireFirstSection: headings[0] });
   }
 
   function clearMaximizeRetry() {

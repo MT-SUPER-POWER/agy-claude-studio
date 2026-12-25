@@ -669,7 +669,7 @@
         } catch {}
       }
       if (!tabId) continue;
-      if (tabId === spec.tabId || sidecarId === spec.sidecarId) continue;
+      if (tabId === spec.tabId || tabId.startsWith(`sidecar__${spec.sidecarId}__`) || sidecarId === spec.sidecarId) continue;
       const label = (btn.textContent || '').trim();
       if (!btn.getAttribute('aria-label') && spec.labelRe.test(label)) continue;
       if (preferredTabId && tabId === preferredTabId) return btn;
@@ -809,6 +809,7 @@
   }
 
   function detachDockSplitListeners() {
+    clearDockedHiddenAuxTabs();
     if (pinnedDock.resizeObserver) {
       try {
         pinnedDock.resizeObserver.disconnect();
@@ -917,6 +918,7 @@
     );
     stopDockDrag();
     stopDockTracking();
+    clearDockedHiddenAuxTabs();
     releaseDockedStudioSlot();
     detachDockSplitListeners();
     detachDockToggleListeners();
@@ -2888,6 +2890,139 @@
     }
   }
 
+  const DOCK_HIDDEN_TAB_ATTR = 'data-ag-cs-dock-hidden-tab';
+  const dockHiddenAuxNodes = new Set();
+
+  function clearDockedHiddenAuxTabs() {
+    for (const node of dockHiddenAuxNodes) {
+      try {
+        node.removeAttribute?.(DOCK_HIDDEN_TAB_ATTR);
+      } catch {}
+    }
+    dockHiddenAuxNodes.clear();
+    try {
+      document.querySelectorAll?.(`[${DOCK_HIDDEN_TAB_ATTR}]`).forEach((el) => {
+        try {
+          el.removeAttribute?.(DOCK_HIDDEN_TAB_ATTR);
+        } catch {}
+      });
+    } catch {}
+  }
+
+  function isStudioAuxTabElement(el, spec = RIGHT_PANE_TARGETS.studio) {
+    if (!el || !spec) return false;
+    if (el.getAttribute?.('data-testid') === 'side-panel-new-tab-button') return false;
+    if (typeof el.closest === 'function' && el.closest('.agy-hover-actions')) return false;
+    const tabId = String(el.getAttribute?.('data-tab-id') || '');
+    const prefix = `sidecar__${spec.sidecarId}__`;
+    if (tabId) {
+      return tabId === spec.tabId || tabId.startsWith(prefix);
+    }
+    const aria = el.getAttribute?.('aria-label') || '';
+    if (aria) return false;
+    try {
+      const fk = Object.keys(el).find((k) => k.startsWith('__reactFiber'));
+      let f = fk ? el[fk] : null;
+      for (let i = 0; i < 6 && f; i += 1, f = f.return) {
+        const tab = f?.memoizedProps?.tab;
+        if (tab) {
+          return (
+            tab.id === spec.tabId ||
+            (typeof tab.id === 'string' && tab.id.startsWith(prefix)) ||
+            tab.content?.sidecarView?.sidecarId === spec.sidecarId
+          );
+        }
+      }
+    } catch {}
+    const label = (el.textContent || '').trim();
+    return Boolean(label && spec.labelRe.test(label));
+  }
+
+  function resolveAuxTabContainer(el, strip) {
+    if (!el || !strip) return el || null;
+    if (typeof el.closest === 'function') {
+      const wrap = el.closest('.agy-aux-tab');
+      if (wrap && wrap !== strip && (typeof strip.contains !== 'function' || strip.contains(wrap))) {
+        return wrap;
+      }
+    }
+    return el;
+  }
+
+  function syncDockedStudioAuxTabs(split) {
+    const nextHidden = new Set();
+    if (split && split.getAttribute?.('data-ag-cs-dock-open') === '1') {
+      const strips = typeof split.querySelectorAll === 'function'
+        ? Array.from(split.querySelectorAll('[data-side-panel-strip]'))
+        : [];
+      const spec = RIGHT_PANE_TARGETS.studio;
+      const prefix = `sidecar__${spec.sidecarId}__`;
+      for (const strip of strips) {
+        const studioTabNodes = new Set();
+        const candidates = typeof strip.querySelectorAll === 'function'
+          ? Array.from(strip.querySelectorAll('button, [data-tab-id]'))
+          : [];
+        for (const el of candidates) {
+          if (!isStudioAuxTabElement(el, spec)) continue;
+          const container = resolveAuxTabContainer(el, strip);
+          if (container) {
+            studioTabNodes.add(container);
+            nextHidden.add(container);
+          }
+        }
+        if (studioTabNodes.size === 0) continue;
+
+        const activeTabId = String(strip.getAttribute?.('data-active-tab-id') || '');
+        const isStudioActive = activeTabId === spec.tabId || activeTabId.startsWith(prefix);
+        const isEmptyNewTabState = !activeTabId || activeTabId === 'newTab__empty' || isStudioActive;
+        if (!isEmptyNewTabState) continue;
+
+        let hasOtherVisibleTab = Boolean(
+          strip.querySelector?.('[data-testid="side-panel-pending-terminal-tab"]') ||
+          strip.querySelector?.('[data-testid="side-panel-custom-extra-header"]')
+        );
+        if (!hasOtherVisibleTab && typeof strip.querySelectorAll === 'function') {
+          const auxTabs = Array.from(strip.querySelectorAll('.agy-aux-tab'));
+          if (auxTabs.some((t) => !studioTabNodes.has(t))) {
+            hasOtherVisibleTab = true;
+          }
+        }
+        if (!hasOtherVisibleTab && typeof strip.querySelectorAll === 'function') {
+          const trailingBtns = Array.from(strip.querySelectorAll('[data-testid="side-panel-custom-trailing-tabs"] button'));
+          if (trailingBtns.some((b) => !studioTabNodes.has(resolveAuxTabContainer(b, strip)))) {
+            hasOtherVisibleTab = true;
+          }
+        }
+        if (!hasOtherVisibleTab) {
+          hasOtherVisibleTab = Boolean(findNonStudioTabButton(strip));
+        }
+        if (!hasOtherVisibleTab) {
+          const newTabBtn = strip.querySelector?.('[data-testid="side-panel-new-tab-button"]');
+          if (newTabBtn && !newTabBtn.getAttribute?.('aria-haspopup')) {
+            nextHidden.add(newTabBtn);
+          }
+        }
+      }
+    }
+
+    for (const prev of Array.from(dockHiddenAuxNodes)) {
+      if (!nextHidden.has(prev)) {
+        try {
+          prev.removeAttribute?.(DOCK_HIDDEN_TAB_ATTR);
+        } catch {}
+        dockHiddenAuxNodes.delete(prev);
+      }
+    }
+    for (const node of nextHidden) {
+      try {
+        if (node.getAttribute?.(DOCK_HIDDEN_TAB_ATTR) !== '1') {
+          node.setAttribute?.(DOCK_HIDDEN_TAB_ATTR, '1');
+        }
+        dockHiddenAuxNodes.add(node);
+      } catch {}
+    }
+  }
+
   function applyPinnedDockStateToDom(opts = {}) {
     if (!pinnedDock.el || !pinnedDock.splitEl) return;
     const { splitW, insetChanged } = syncDockSplitMetrics(pinnedDock.splitEl);
@@ -2946,6 +3081,7 @@
     } else if (wasSolo) {
       pinnedDock.splitEl.removeAttribute('data-ag-cs-dock-solo');
     }
+    syncDockedStudioAuxTabs(pinnedDock.splitEl);
     const widthChanged = setStylePropIfChanged(pinnedDock.splitEl.style, '--ag-cs-dock-w', nextDockW) || prevDockW !== nextDockW;
     const stateChanged =
       Boolean(opts.forceTrack) ||

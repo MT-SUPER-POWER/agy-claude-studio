@@ -10,6 +10,7 @@
   const RENDERER_DEFAULTS = /*__AG_CS_RENDERER_DEFAULTS__*/ null;
   const STORAGE_SETTINGS_KEY = 'agClaudeStyle.settings.v1';
   const STORAGE_FILE_CFG_KEY = 'agClaudeStyle.lastFileConfig.v1';
+  const STORAGE_DEFAULT_FLIP_KEY = 'agClaudeStyle.defaultFlipDormantV1';
   const TOOLBAR_PLUGIN_ICONS_KEY = 'agCsToolbarPluginIconsV1';
   const TOOLBAR_SIDECAR_ID_RE = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/;
   const NON_LOCAL_SETTINGS = new Set([
@@ -154,6 +155,7 @@
           saved = filterLocalSettings(rawSaved);
         }
       } catch {}
+      const defaultFlipMigrated = localStorage.getItem(STORAGE_DEFAULT_FLIP_KEY) === '1';
       if (prevBaseJson && prevBaseJson !== baseJson) {
         // 3-way diff merge: only keys modified externally in config.json override saved UI state.
         let prevBase = {};
@@ -173,16 +175,25 @@
           return false;
         };
         const merged = { ...saved };
-        // An added default must not wake a previously dormant renderer-local profile.
-        const added = ['smartRenameMenu', 'workingDots'].filter(
-          key => prevBase[key] === undefined && saved[key] === undefined
+        // Added defaults or the one-shot 3-key false -> true default-flip bundle must not wake a dormant local profile,
+        // while an explicit single-key edit before migration still wakes the runtime via normal 3-way merge.
+        const added = ['smartRenameMenu', 'workingDots', 'sidebarPolish', 'windowUnreadBadge'].filter(
+          key => prevBase[key] === undefined && saved[key] !== true && cleanBase[key] === true
         );
-        if (added.length) {
+        const isDefaultFlipBundle = !defaultFlipMigrated
+          && ['sidebarPolish', 'windowUnreadBadge', 'hudPolish'].every(
+            key => prevBase[key] === false && cleanBase[key] === true
+          );
+        const flipped = isDefaultFlipBundle
+          ? ['sidebarPolish', 'windowUnreadBadge'].filter(key => saved[key] !== true)
+          : [];
+        const suppressed = [...new Set([...added, ...flipped])];
+        if (suppressed.length) {
           const legacyBase = { ...prevBase };
-          for (const key of added) legacyBase[key] = false;
+          for (const key of suppressed) legacyBase[key] = false;
           if (!isAllFeaturesDisabled(legacyBase) && isAllFeaturesDisabled({ ...legacyBase, ...saved })) {
-            for (const key of added) {
-              prevBase[key] = true; // A newly introduced default is not an off -> on edit.
+            for (const key of suppressed) {
+              prevBase[key] = true; // A newly introduced or flipped default is not an explicit off -> on edit.
               merged[key] = false;
             }
           }
@@ -197,12 +208,18 @@
           // never leaves lastFileConfig ahead of stale settings on the next identical refresh.
           localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(merged));
           localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
+          if (!defaultFlipMigrated) localStorage.setItem(STORAGE_DEFAULT_FLIP_KEY, '1');
         } catch {}
         return finalize({ ...base, ...merged });
       }
       if (!prevBaseJson) {
         try {
           localStorage.setItem(STORAGE_FILE_CFG_KEY, baseJson);
+        } catch {}
+      }
+      if (!defaultFlipMigrated) {
+        try {
+          localStorage.setItem(STORAGE_DEFAULT_FLIP_KEY, '1');
         } catch {}
       }
       return finalize({ ...base, ...saved });
@@ -239,15 +256,16 @@
       data-ag-cs-bot-key data-ag-cs-cache-key data-ag-cs-caret-host data-ag-cs-caret-typing
       data-ag-cs-caret-visible data-ag-cs-cjk data-ag-cs-composer data-ag-cs-convo-crab data-ag-cs-crab-anchor
       data-ag-cs-crab-lifted data-ag-cs-crab-tucked data-ag-cs-chat-mode data-ag-cs-dock-aux-max data-ag-cs-dock-chat-mode data-ag-cs-dock-dragging
-      data-ag-cs-dock-hidden data-ag-cs-dock-inset data-ag-cs-dock-open data-ag-cs-dock-solo
+      data-ag-cs-dock-hidden data-ag-cs-dock-hidden-tab data-ag-cs-dock-inset data-ag-cs-dock-open data-ag-cs-dock-solo
       data-ag-cs-cache-ttl data-ag-cs-footer-layout data-ag-cs-ring-order
       data-ag-cs-docked-slot data-ag-cs-effort data-ag-cs-effort-accent data-ag-cs-effort-slider
       data-ag-cs-fork data-ag-cs-fork-tip-owned data-ag-cs-forked data-ag-cs-forked-title
       data-ag-cs-fx-glass data-ag-cs-fx-glow data-ag-cs-fx-media data-ag-cs-fx-scrollbar data-ag-cs-fx-terminal
       data-ag-cs-fx-voice data-ag-cs-gemini-loader data-ag-cs-gemini-loader-host data-ag-cs-glass
-      data-ag-cs-glass-search data-ag-cs-has-effort data-ag-cs-has-glyph data-ag-cs-has-hud-widgets
+      data-ag-cs-glass-search data-ag-cs-has-compact-pill data-ag-cs-has-effort data-ag-cs-has-glyph data-ag-cs-has-hud-widgets
       data-ag-cs-has-periodic data-ag-cs-has-pin data-ag-cs-orch-compact data-ag-cs-orch-trigger-icon data-ag-cs-orch-menu-icon data-ag-cs-orch-menu-item data-ag-cs-orch-icon data-ag-cs-effort-docked data-ag-cs-effort-dock-hidden data-ag-cs-effort-tier data-ag-cs-hint-kind data-ag-cs-home data-ag-cs-home-crab-tips
       data-ag-cs-home-ripple data-ag-cs-home-sheet data-ag-cs-host-theme data-ag-cs-hud-compact data-ag-cs-hud-polish data-ag-cs-turn-heat
+      data-ag-cs-compact-key data-ag-cs-compact-state data-ag-cs-compact-dock data-ag-cs-ctx-dock
       data-ag-cs-i18n-ignore data-ag-cs-i18n-yield data-ag-cs-in-home data-ag-cs-inline-model-wrap data-ag-cs-lang
       data-ag-cs-logo-ink data-ag-cs-native-quiet data-ag-cs-native-ctx-pct data-ag-cs-native-ctx-level data-ag-cs-native-ctx-ring data-ag-cs-quota-ring-style data-ag-cs-palette data-ag-cs-periodic
       data-ag-cs-periodic-open data-ag-cs-pin-sidecar data-ag-cs-placeholder data-ag-cs-pt-key
@@ -311,9 +329,9 @@
     const nodes = document.querySelectorAll(`
       style#ag-cs-aurora-theme-css, style#ag-token-hud-style, .ag-cs-pinned-dock, .ag-cs-dock-toolbar-btn,
       .ag-cs-sidebar-extensions, .ag-cs-toolbar-pin-group, .ag-cs-toolbar-pin-btn, .ag-cs-menu-pin-btn, .ag-cs-home-panel-seat,
-      .ag-cs-ripple-host, .ag-cs-ripple-canvas, .ag-cs-crab, .ag-cs-working-dots, .ag-cs-inline-stats, .ag-cs-periodic-trigger,
+      .ag-cs-ripple-host, .ag-cs-ripple-canvas, .ag-cs-crab, .ag-cs-crab-hat, .ag-cs-crab-hat-burst, .ag-cs-working-dots, .ag-cs-inline-stats, .ag-cs-periodic-trigger,
       .ag-cs-orch-switch, .ag-cs-effort-switch, .ag-cs-ps-backdrop, .ag-cs-ps-drawer, .ag-cs-context-ring, .ag-cs-um-ctx-proxy,
-      .ag-cs-native-compact, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-smooth-caret, .ag-cs-compact-hint, .ag-cs-compact-plan-card, .ag-cs-turn-bar,
+      .ag-cs-native-compact, .ag-cs-compact-pill, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-smooth-caret, .ag-cs-compact-hint, .ag-cs-compact-plan-card, .ag-cs-turn-bar,
       .ag-cs-hud-top-bar, .ag-cs-quota-floating-tip, .ag-cs-hud-bottom-bar, .ag-cs-hud-rim-progress, .ag-cs-hud-footer-chip,
       .ag-cs-thought-tr-bar, .ag-cs-thought-tr-btn, .ag-cs-thought-tr-box, .ag-cs-quota-retry-wrap,
       .ag-cs-quota-chat-card, #ag-cs-settings-sec, #ag-cs-theme-selector, #ag-cs-theme-dropdown,
@@ -1485,6 +1503,8 @@
           targetEl?.getAttribute?.('data-testid') === 'model-selector-trigger') return false;
       if (m.attributeName === 'aria-expanded' && cfg.stepTimelineStyle !== 'off' &&
           targetEl?.getAttribute?.('data-testid') === 'worked-for-collapsible') return false;
+      if (m.attributeName === 'data-open' &&
+          targetEl?.getAttribute?.('data-testid') === 'holiday-hat-card-wrapper') return false;
       if (isViewVisibilityMutation(m) || isDockStateAttrMutation(m)) return false;
       if (cfg.sidebarEmptyCollapse && ['aria-expanded', 'aria-disabled', 'disabled'].includes(m.attributeName) &&
           targetEl?.matches?.('button[data-testid="project-header"]')) return false;
@@ -1925,7 +1945,7 @@
       characterData: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['class', 'disabled', 'aria-expanded', 'aria-disabled', 'data-selected', 'aria-current', 'aria-selected', 'data-aux-pane-open', 'data-active-tab-id', 'data-cascade-id', 'data-visible', 'data-split-overlaid', 'data-split-transition', 'data-sidecar-id', 'data-sidecar-url', 'src', 'hidden', 'aria-hidden'],
+      attributeFilter: ['class', 'disabled', 'aria-expanded', 'aria-disabled', 'data-open', 'data-selected', 'aria-current', 'aria-selected', 'data-aux-pane-open', 'data-active-tab-id', 'data-cascade-id', 'data-visible', 'data-split-overlaid', 'data-split-transition', 'data-sidecar-id', 'data-sidecar-url', 'src', 'hidden', 'aria-hidden'],
     });
     for (const [evName, handler] of DOC_LISTENERS) {
       document.addEventListener(evName, handler, true);
@@ -1968,28 +1988,29 @@
       runtime.onUsageCacheResult?.(result);
     },
     onAiTranslateResult(res) {
-      if (runtime.destroyed) return;
+      if (runtime.destroyed) return false;
       const requestId = String(res?.requestId || '');
       const pending = pendingThoughtTranslates.get(requestId);
-      if (!pending) return;
+      if (!pending) return false;
       if (!isThoughtTranslateEnabled()) {
         if (pending.ackTimer) clearTimeout(pending.ackTimer);
         if (pending.timer) clearTimeout(pending.timer);
         pendingThoughtTranslates.delete(requestId);
         pending.reject(createThoughtCancelledError('disabled'));
-        return;
+        return false;
       }
       if (res && res.ack === true) {
         if (pending.ackTimer) {
           clearTimeout(pending.ackTimer);
           pending.ackTimer = null;
         }
-        return;
+        return true;
       }
       if (pending.ackTimer) clearTimeout(pending.ackTimer);
       if (pending.timer) clearTimeout(pending.timer);
       pendingThoughtTranslates.delete(requestId);
       pending.resolve(res);
+      return true;
     },
     getThoughtTranslateSummary() {
       return getThoughtTranslateSummary();

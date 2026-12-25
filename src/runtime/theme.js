@@ -152,6 +152,7 @@
     if (!opt || !periodicCore) return;
     const label = String(opt.label || opt.modelId || '').trim();
     if (!label && (opt.value === undefined || opt.value === null || opt.value === 0)) return;
+    restoredOrchPlannerOnce = true;
     const parsed = periodicCore.parseOptionEffort(label);
     const el =
       typeof periodicCore.matchGemini4Element === 'function'
@@ -226,7 +227,8 @@
     if (restoredOrchPlannerOnce || typeof pick.select !== 'function') return;
     restoredOrchPlannerOnce = true;
 
-    const activeSym = String(state.activeSymbol || '');
+    const enforceSymbolMatch = Array.isArray(state.all) && state.all.length > 1;
+    const activeSym = enforceSymbolMatch ? String(state.activeSymbol || '') : '';
     const getPlannerSym = (p) => {
       if (!p || typeof periodicCore?.matchGemini4Element !== 'function') return '';
       const parsed = periodicCore.parseOptionEffort(p.label || p.modelId || '');
@@ -243,7 +245,7 @@
             (lastOrchPlannerMeta.modelId && p.modelId === lastOrchPlannerMeta.modelId) ||
             (lastOrchPlannerMeta.label && p.label === lastOrchPlannerMeta.label)
         ) || null;
-      if (candidate && (!activeSym || !getPlannerSym(candidate) || getPlannerSym(candidate) === activeSym)) {
+      if (candidate && (!enforceSymbolMatch || !activeSym || !getPlannerSym(candidate) || getPlannerSym(candidate) === activeSym)) {
         target = candidate;
       }
     }
@@ -253,7 +255,7 @@
         lastStandardModelMeta,
         lastStandardModelMeta.effortId
       );
-      if (candidate && (!activeSym || !getPlannerSym(candidate) || getPlannerSym(candidate) === activeSym)) {
+      if (candidate && (!enforceSymbolMatch || !activeSym || !getPlannerSym(candidate) || getPlannerSym(candidate) === activeSym)) {
         target = candidate;
       }
     }

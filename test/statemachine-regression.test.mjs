@@ -970,7 +970,7 @@ test('failed, missing or timed-out thought bridge never discloses thought text t
     if (mode === 'error') env.reply(0, { ok: false, error: 'backend_failed' });
     if (mode === 'invalid') env.reply(0, { ok: true, translatedText: '' });
     if (mode === 'no-ack') env.advanceMs(1250);
-    if (mode === 'timeout') env.advanceMs(16100);
+    if (mode === 'timeout') env.advanceMs(24600);
     await flushMicrotasks(12);
     assert.equal(fetchCalls, 0, mode);
     assert.equal(btn.disabled, false, mode);
@@ -978,6 +978,100 @@ test('failed, missing or timed-out thought bridge never discloses thought text t
     assert.equal(env.doc.querySelector('.ag-cs-thought-tr-box'), null, mode);
     assert.equal(mdRoot.classList.contains('ag-cs-thought-orig-hidden'), false, mode);
     assert.equal(env.sessionSetCalls.length, 0, mode);
+    env.remove();
+  }
+});
+
+test('long thought sends scene: thought-long with extended dynamic timeout, propagates cancel on timeout/teardown, attributes errors, and renders truncation notice', async () => {
+  const sentActions = [];
+  const env = createSimulatedRuntimeEnv({
+    language: 'zh-CN',
+    extraConfig: { thoughtTranslate: true, thoughtAutoTranslate: false },
+    bindingImpl(raw) {
+      const msg = JSON.parse(raw);
+      sentActions.push(msg);
+      if (msg.action === 'translateText') {
+        env.sandbox.window.__agClaudeStudio.onAiTranslateResult({ requestId: msg.requestId, ack: true });
+      }
+    },
+  });
+  const longText = 'Reasoning step '.repeat(140); // > 2000 chars
+  const { mdRoot } = buildThoughtBlock(env, { thoughtText: longText });
+  try {
+    env.inject();
+    const btn = env.doc.querySelector('.ag-cs-thought-tr-btn');
+    btn.click();
+    await flushMicrotasks(6);
+    const req1 = sentActions.find((m) => m.action === 'translateText');
+    assert.ok(req1);
+    assert.equal(req1.scene, 'thought-long', 'long thought >= 1500 chars must send scene: thought-long');
+
+    // Must NOT time out at 25s (short timeout) — dynamic budget for >2000 chars exceeds 33s
+    env.advanceMs(25000);
+    await flushMicrotasks(6);
+    assert.equal(btn.classList.contains('is-loading'), true);
+    assert.equal(sentActions.some((m) => m.action === 'cancelTranslateText'), false);
+
+    // Advance past dynamic budget -> times out, displays attributed tip, and sends cancelTranslateText
+    env.advanceMs(25000);
+    await flushMicrotasks(8);
+    assert.equal(btn.classList.contains('is-tip'), true);
+    assert.equal(btn.textContent, '翻译超时');
+    const cancelMsg = sentActions.find((m) => m.action === 'cancelTranslateText' && m.requestId === req1.requestId);
+    assert.ok(cancelMsg, 'frontend timeout must dispatch cancelTranslateText to abort Node request');
+
+    // Clear tip timer and verify rate_limit error attribution
+    env.advanceMs(3000);
+    btn.click();
+    await flushMicrotasks(6);
+    const req2 = sentActions.filter((m) => m.action === 'translateText').at(-1);
+    env.sandbox.window.__agClaudeStudio.onAiTranslateResult({
+      requestId: req2.requestId,
+      ok: false,
+      error: 'http_429',
+      errorCategory: 'rate_limit',
+    });
+    await flushMicrotasks(8);
+    assert.equal(btn.textContent, '请求限流');
+    assert.match(btn.title, /429/);
+
+    // Clear tip timer and verify retry during the 2.8s error tip window clears _agCsTipTimer cleanly
+    // First click immediately while still in the error tip window (after 500ms < 2800ms)
+    env.advanceMs(500);
+    btn.click();
+    await flushMicrotasks(6);
+    assert.equal(btn.classList.contains('is-loading'), true, 'immediate retry during tip window must enter loading');
+    assert.equal(btn.disabled, true);
+    // Advance past the original 2800ms tip timer expiry — loading state must NOT be overwritten back to idle
+    env.advanceMs(2500);
+    assert.equal(btn.classList.contains('is-loading'), true, 'stale tip timer must not overwrite active loading state');
+    assert.equal(btn.disabled, true);
+    const req3 = sentActions.filter((m) => m.action === 'translateText').at(-1);
+    env.sandbox.window.__agClaudeStudio.onAiTranslateResult({
+      requestId: req3.requestId,
+      ok: true,
+      translatedText: '这是前 12,000 字的译文内容。',
+      provider: 'ai-studio',
+      modelUsed: 'gemini-3.5-flash-lite',
+      truncated: true,
+      originalLength: 14500,
+      translatedLength: 12000,
+    });
+    await flushMicrotasks(8);
+    assert.equal(btn.classList.contains('is-active'), true, 'completed retry must remain in active state');
+    const truncNote = env.doc.querySelector('.ag-cs-thought-tr-trunc-note');
+    assert.ok(truncNote, 'truncated translation must mount explicit truncation notice');
+    assert.match(truncNote.textContent, /14,500/);
+    assert.match(truncNote.textContent, /12,000/);
+    assert.equal(mdRoot.classList.contains('ag-cs-thought-orig-hidden'), true);
+
+    // onAiTranslateResult must explicitly return false when requestId is unknown or after destroy
+    assert.equal(
+      env.sandbox.window.__agClaudeStudio.onAiTranslateResult({ requestId: 'unknown-req', ack: true }),
+      false,
+      'unknown pending requestId must return false so Node ack aborts upstream fetch'
+    );
+  } finally {
     env.remove();
   }
 });

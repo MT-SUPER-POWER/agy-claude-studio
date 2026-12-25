@@ -928,25 +928,39 @@ test('Studio Settings groups and single-open accordion keep exactly one section 
   assert.deepEqual(Array.from(byId.translation), ['language', 'translationDepth', 'pluginPageTranslate']);
   assert.deepEqual(Array.from(byId.thought), ['thoughtTranslate', 'thoughtAutoTranslate', 'thoughtAutoExpand']);
   assert.deepEqual(Array.from(byId.labs), ['sidebarExtensionsSection']);
-  assert.deepEqual(Array.from(byId.basics), ['pinRightPane', 'palette', 'homeLayout', 'sidebarCompact', 'workingDots']);
+  assert.deepEqual(Array.from(byId.basics), ['pinRightPane', 'palette', 'homeLayout']);
   assert.equal(byId.basics[0], 'pinRightPane', 'pinRightPane must be the first item in basics');
   assert.ok(!byId.telemetry.includes('pinRightPane'), 'pinRightPane must no longer be in telemetry');
   assert.ok(byId.appearance.includes('composerRestyle'), 'composerRestyle must be in appearance');
   assert.ok(!byId.appearance.includes('stepTimelineStyle'), 'stepTimelineStyle must be in efficiency reading clarity');
-  assert.ok(!byId.appearance.includes('sidebarCompact'), 'sidebarCompact must be in basics');
+  assert.ok(!byId.appearance.includes('sidebarCompact'), 'sidebarCompact must be in fineTune');
   assert.ok(!byId.efficiency.includes('composerRestyle'), 'composerRestyle must no longer be in efficiency');
-  for (const k of ['mascot', 'smoothCaret', 'homeRipple', 'geminiLoader']) {
+  for (const k of ['workingDots', 'mascot', 'geminiLoader', 'smoothCaret', 'homeRipple']) {
     assert.ok(byId.motion.includes(k), `${k} must be in motion`);
     assert.ok(!byId.appearance.includes(k), `${k} must no longer be in appearance`);
     assert.ok(!byId.efficiency.includes(k), `${k} must no longer be in efficiency`);
   }
-  for (const k of ['periodicSelector', 'effortSliderStyle', 'effortAccent']) {
+  for (const k of ['periodicSelector', 'effortSliderStyle', 'effortDockPill', 'orchestratorSwitch', 'orchestratorCompactIcon']) {
     assert.ok(byId.appearance.includes(k), `${k} must be in appearance`);
     assert.ok(!byId.efficiency.includes(k), `${k} must no longer be in efficiency`);
   }
-  for (const k of ['stepTimelineStyle', 'workedForSummary', 'orchestratorSwitch', 'toolbarPluginPin', 'fileLinkContextMenu', 'quotaAutoRetry', 'compactEnhance', 'compactPreset']) {
+  for (const k of ['compactChatLayout', 'stepTimelineStyle', 'fileLinkContextMenu', 'compactEnhance', 'compactPreset', 'smartRenameMenu']) {
     assert.ok(byId.efficiency.includes(k), `${k} must be in efficiency`);
   }
+  assert.deepEqual(Array.from(byId.fineTune), [
+    'sidebarCompact',
+    'sidebarPolish',
+    'sidebarEmptyCollapse',
+    'logoInk',
+    'placeholderStyle',
+    'effortAccent',
+    'workedForSummary',
+    'toolbarPluginPin',
+    'conversationFork',
+    'quotaAutoRetry',
+    'windowUnreadBadge',
+    'hudPolish',
+  ]);
   assert.deepEqual(
     Array.from(subById.appearance).map((s) => ({ beforeKey: s.beforeKey, titleKey: s.titleKey })),
     [
@@ -958,7 +972,7 @@ test('Studio Settings groups and single-open accordion keep exactly one section 
     Array.from(subById.efficiency).map((s) => ({ beforeKey: s.beforeKey, titleKey: s.titleKey })),
     [
       { beforeKey: 'compactChatLayout', titleKey: 'subReadingClarity' },
-      { beforeKey: 'orchestratorSwitch', titleKey: 'subWorkflowTools' },
+      { beforeKey: 'fileLinkContextMenu', titleKey: 'subWorkflowTools' },
     ]
   );
 
@@ -1183,7 +1197,7 @@ test('Studio custom provider: edit locally, test the current draft, save and exp
   assert.equal(outbound.length, 0);
 
   await click('Test');
-  const keylessPayload = { provider: 'openai-compatible', customPrompt: '', openaiBaseUrl: 'http://127.0.0.1:8000/v1/', openaiModel: 'example/index:local', openaiReasoningEffort: '' };
+  const keylessPayload = { provider: 'openai-compatible', customPrompt: '', openaiBaseUrl: 'http://127.0.0.1:8000/v1/', openaiModel: 'example/index:local', openaiLongTextModel: '', openaiReasoningEffort: '' };
   assert.deepEqual(calls.at(-1), { name: 'test', payload: keylessPayload });
   assert.equal(outbound.length, 1);
   assert.equal(outbound[0].url, 'http://127.0.0.1:8000/v1/chat/completions');

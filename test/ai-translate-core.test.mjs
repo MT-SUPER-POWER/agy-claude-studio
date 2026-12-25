@@ -88,16 +88,14 @@ test('translateText handles empty text, 12000-char truncation, x-goog-api-key he
 
     aiTranslateCore.writeAiTranslateConfig(dir, { apiKey: 'AIzaSyHeaderTestKey0001' });
 
-    let capturedUrl = '';
-    let capturedOpts = null;
+    const capturedRequests = [];
     const captureFetch = async (url, opts) => {
-      capturedUrl = url;
-      capturedOpts = opts;
+      capturedRequests.push({ url, opts, body: JSON.parse(opts.body) });
       return {
         ok: true,
         status: 200,
         json: async () => ({
-          candidates: [{ content: { parts: [{ text: '已截断并翻译' }] } }],
+          candidates: [{ content: { parts: [{ text: `已截断并翻译-${capturedRequests.length}` }] } }],
         }),
       };
     };
@@ -115,20 +113,29 @@ test('translateText handles empty text, 12000-char truncation, x-goog-api-key he
     assert.equal(res.ok, true);
     assert.equal(res.provider, 'ai-studio');
     assert.equal(res.modelUsed, 'gemini-3.5-flash-lite');
-    assert.equal(res.translatedText, '已截断并翻译');
-    assert.equal(capturedUrl.includes('AIzaSyHeaderTestKey0001'), false);
-    assert.equal(
-      capturedUrl,
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'
-    );
-    assert.equal(capturedOpts.headers['x-goog-api-key'], 'AIzaSyHeaderTestKey0001');
+    assert.equal(res.truncated, true);
+    assert.equal(res.originalLength, 13500);
+    assert.equal(res.translatedLength, 12000);
+    assert.equal(res.chunkCount, 3);
+    assert.equal(capturedRequests.length, 3);
+    assert.equal(res.translatedText.split('\n\n').length, 3);
 
-    const body = JSON.parse(capturedOpts.body);
-    assert.equal('systemInstruction' in body, false);
-    assert.equal(body.generationConfig.temperature, 0.2);
-    const promptText = body.contents[0].parts[0].text;
-    assert.equal(promptText.includes('A'.repeat(12000)), true);
-    assert.equal(promptText.includes('A'.repeat(12001)), false);
+    let totalSourceChars = 0;
+    for (const req of capturedRequests) {
+      assert.equal(req.url.includes('AIzaSyHeaderTestKey0001'), false);
+      assert.equal(
+        req.url,
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'
+      );
+      assert.equal(req.opts.headers['x-goog-api-key'], 'AIzaSyHeaderTestKey0001');
+      assert.equal('systemInstruction' in req.body, false);
+      assert.equal(req.body.generationConfig.temperature, 0.2);
+      const promptText = req.body.contents[0].parts[0].text;
+      const aMatch = promptText.match(/A+/);
+      assert.ok(aMatch && aMatch[0].length <= aiTranslateCore.CHUNK_SPLIT_THRESHOLD_CHARS);
+      totalSourceChars += aMatch[0].length;
+    }
+    assert.equal(totalSourceChars, 12000, 'truncated chunks must sum to exactly 12,000 chars');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -828,7 +835,7 @@ test('thoughtTranslate runtime and watcher bridge enforce thoughtTranslate switc
   const watcherSrc = fs.readFileSync(new URL('../src/watcher-core.js', import.meta.url), 'utf8');
   const cliSrc = fs.readFileSync(new URL('../src/inject.js', import.meta.url), 'utf8');
   for (const source of [watcherSrc, cliSrc]) {
-    assert.match(source, /msg\?\.action === 'translateText'\)\s*\{\s*await handleThoughtTranslateBinding\(session, msg, trustedSource, executionContextId\)/);
+    assert.match(source, /msg\?\.action === 'translateText'\)\s*\{\s*await handleThoughtTranslateBinding\(session, msg, trustedSource, executionContextId[,)]/);
   }
   assert.equal(cdp.isThoughtTranslateAllowed({ receivePrerelease: false, thoughtTranslate: true }), true);
   assert.equal(cdp.isThoughtTranslateAllowed({ receivePrerelease: true, thoughtTranslate: false }), false);
@@ -1284,4 +1291,541 @@ test('Studio OpenAI UI supports fetching/filtering/picking models, keyboard focu
   await new Promise(setImmediate);
   assert.deepEqual(Array.from(api.state.openaiModels), []);
   assert.equal(api.state.openaiModelsOpen, false);
+});
+
+test('dynamic timeout budgets scale monotonically with text length and align backend/frontend budgets', () => {
+  const bShort = aiTranslateCore.computeTranslateTimeoutBudget(300);
+  const bThreshold = aiTranslateCore.computeTranslateTimeoutBudget(aiTranslateCore.LONG_THOUGHT_THRESHOLD_CHARS);
+  const bSample4104 = aiTranslateCore.computeTranslateTimeoutBudget(4104);
+  const bBoundary4200 = aiTranslateCore.computeTranslateTimeoutBudget(4200);
+  const bBoundary4212 = aiTranslateCore.computeTranslateTimeoutBudget(4212);
+  const bChunked6500 = aiTranslateCore.computeTranslateTimeoutBudget(6500);
+  const bMax12000 = aiTranslateCore.computeTranslateTimeoutBudget(12000);
+  const bOverMax = aiTranslateCore.computeTranslateTimeoutBudget(18000);
+
+  assert.equal(aiTranslateCore.LONG_THOUGHT_THRESHOLD_CHARS, 1500);
+  assert.equal(bShort.isLong, false);
+  assert.equal(bThreshold.isLong, true);
+  assert.ok(bShort.attemptTimeoutMs >= 12000);
+  assert.ok(bThreshold.attemptTimeoutMs > bShort.attemptTimeoutMs);
+  assert.ok(bSample4104.attemptTimeoutMs >= 30000, '4,104-char sample must get generous per-attempt budget (>30s)');
+  assert.ok(bSample4104.totalTimeoutMs >= 50000);
+  assert.ok(
+    bBoundary4212.totalTimeoutMs >= bBoundary4200.totalTimeoutMs,
+    'crossing 4,200-char chunk threshold must keep total timeout budget monotonically non-decreasing'
+  );
+  assert.equal(bChunked6500.estimatedChunks, 2);
+  assert.ok(bMax12000.totalTimeoutMs > bChunked6500.totalTimeoutMs);
+  assert.deepEqual(bOverMax, bMax12000, 'budgets cap at MAX_TRANSLATE_TEXT_LEN');
+  for (const b of [bShort, bThreshold, bSample4104, bBoundary4200, bBoundary4212, bChunked6500, bMax12000]) {
+    assert.ok(b.totalTimeoutMs > b.attemptTimeoutMs, 'total budget must exceed single attempt');
+    assert.equal(b.frontendTimeoutMs, b.totalTimeoutMs + 2500, 'frontend budget must include IPC buffer');
+  }
+});
+
+test('uneven multi-chunk split computes per-chunk attemptTimeoutMs from actual chunk length instead of shrinking', async (t) => {
+  const dir = makeTempDir();
+  try {
+    aiTranslateCore.clearTranslateCache();
+    aiTranslateCore.writeAiTranslateConfig(dir, {
+      apiKey: 'AIzaSyUnevenChunkKey1111',
+      longTextModel: 'gemini-3.5-flash-lite',
+      fallbackModel: '',
+    });
+
+    const recordedTimeouts = [];
+    const origTimeout = AbortSignal.timeout.bind(AbortSignal);
+    t.mock.method(AbortSignal, 'timeout', (ms) => {
+      recordedTimeouts.push(ms);
+      return origTimeout(ms);
+    });
+
+    // 4,190-char long paragraph + \n\n + 20-char short tail = 4,212 chars (2 uneven chunks)
+    const unevenText = `${'A'.repeat(4190)}\n\n${'B'.repeat(20)}`;
+    const chunks = aiTranslateCore.splitTextIntoChunks(unevenText);
+    assert.equal(chunks.length, 2);
+    assert.equal(chunks[0].length, 4190);
+    assert.equal(chunks[1].length, 20);
+
+    const res = await aiTranslateCore.translateText({
+      text: unevenText,
+      scene: 'thought-long',
+      pluginDataDir: dir,
+      env: {},
+      fetchImpl: async (_url, opts) => {
+        const prompt = JSON.parse(opts.body).contents[0].parts[0].text;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: prompt.includes('AAAA') ? '长段译文' : '短尾译文' }] } }],
+          }),
+        };
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.translatedText, '长段译文\n\n短尾译文');
+    assert.equal(recordedTimeouts.length, 2);
+    const maxTimeout = Math.max(...recordedTimeouts);
+    const minTimeout = Math.min(...recordedTimeouts);
+    assert.ok(maxTimeout >= 31000, `4,190-char chunk must get >= 31s attempt timeout, got ${maxTimeout}ms`);
+    assert.equal(minTimeout, aiTranslateCore.DEFAULT_TIMEOUT_MS, '20-char tail chunk uses base attempt timeout');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('long thought threshold (>= 1500 chars) routes AI Studio to longTextModel while keeping reasoning-summary prompt', async () => {
+  const dir = makeTempDir();
+  try {
+    aiTranslateCore.clearTranslateCache();
+    aiTranslateCore.writeAiTranslateConfig(dir, {
+      apiKey: 'AIzaSyRouteKey5555',
+      model: 'gemma-4-26b-a4b-it',
+      fallbackModel: '',
+      longTextModel: 'gemini-3.5-flash-lite',
+    });
+
+    const calls = [];
+    const fetchImpl = async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      calls.push({ url, prompt: body.contents[0].parts[0].text });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: `译文-${calls.length}` }] } }],
+        }),
+      };
+    };
+
+    // Short thought (< 1500) -> primary model
+    const shortRes = await aiTranslateCore.translateText({
+      text: 'x'.repeat(1499),
+      scene: 'thought',
+      pluginDataDir: dir,
+      fetchImpl,
+      env: {},
+    });
+    assert.equal(shortRes.ok, true);
+    assert.equal(shortRes.modelUsed, 'gemma-4-26b-a4b-it');
+    assert.match(calls[0].url, /gemma-4-26b-a4b-it:generateContent/);
+    assert.match(calls[0].prompt, /Reasoning summary of an AI assistant/);
+
+    // Long thought (>= 1500) with scene: 'thought' -> routes to longTextModel, keeps reasoning-summary prompt
+    const longRes = await aiTranslateCore.translateText({
+      text: 'y'.repeat(1500),
+      scene: 'thought',
+      pluginDataDir: dir,
+      fetchImpl,
+      env: {},
+    });
+    assert.equal(longRes.ok, true);
+    assert.equal(longRes.modelUsed, 'gemini-3.5-flash-lite');
+    assert.match(calls[1].url, /gemini-3\.5-flash-lite:generateContent/);
+    assert.match(calls[1].prompt, /Reasoning summary of an AI assistant/);
+    assert.equal(calls[1].prompt.includes('Software release notes'), false);
+
+    // Explicit scene: 'long' -> routes to longTextModel AND uses release-notes prompt
+    const changelogRes = await aiTranslateCore.translateText({
+      text: 'Short release note item.',
+      scene: 'long',
+      pluginDataDir: dir,
+      fetchImpl,
+      env: {},
+    });
+    assert.equal(changelogRes.ok, true);
+    assert.equal(changelogRes.modelUsed, 'gemini-3.5-flash-lite');
+    assert.match(calls[2].prompt, /Software release notes/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('chunked concurrent translation (>4200 chars) preserves paragraph order, caps concurrency at 2, and aborts siblings on failure', async () => {
+  const dir = makeTempDir();
+  try {
+    aiTranslateCore.clearTranslateCache();
+    aiTranslateCore.writeAiTranslateConfig(dir, {
+      apiKey: 'AIzaSyChunkKey6666',
+      longTextModel: 'gemini-3.5-flash-lite',
+      fallbackModel: '',
+    });
+
+    const p1 = 'PARA_ONE ' + 'alpha '.repeat(450);   // ~2709 chars
+    const p2 = 'PARA_TWO ' + 'beta '.repeat(450);    // ~2259 chars
+    const p3 = 'PARA_THREE ' + 'gamma '.repeat(450); // ~2711 chars
+    const longText = `${p1}\n\n${p2}\n\n${p3}`;
+    const chunks = aiTranslateCore.splitTextIntoChunks(longText);
+    assert.equal(chunks.length, 3);
+    assert.ok(chunks[0].startsWith('PARA_ONE') && !chunks[0].includes('PARA_TWO'));
+    assert.ok(chunks[1].startsWith('PARA_TWO') && !chunks[1].includes('PARA_THREE'));
+    assert.ok(chunks[2].startsWith('PARA_THREE'));
+
+    let active = 0;
+    let maxActive = 0;
+    const res = await aiTranslateCore.translateText({
+      text: longText,
+      scene: 'thought-long',
+      pluginDataDir: dir,
+      env: {},
+      fetchImpl: async (_url, opts) => {
+        active += 1;
+        if (active > maxActive) maxActive = active;
+        const prompt = JSON.parse(opts.body).contents[0].parts[0].text;
+        const tag = prompt.includes('PARA_ONE') ? '段1' : prompt.includes('PARA_TWO') ? '段2' : '段3';
+        // Make chunk 0 slower than chunk 1 to verify out-of-order completion still merges in order
+        await new Promise((r) => setTimeout(r, tag === '段1' ? 35 : 8));
+        active -= 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ candidates: [{ content: { parts: [{ text: tag }] } }] }),
+        };
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.chunkCount, 3);
+    assert.equal(res.truncated, false);
+    assert.equal(maxActive, 2, 'concurrent chunks must be bounded to CHUNK_CONCURRENCY_LIMIT (2)');
+    assert.equal(res.translatedText, '段1\n\n段2\n\n段3');
+
+    // Sibling abort when one chunk fails with 429 (OpenAI-compatible has no fallback)
+    let siblingAborted = false;
+    const failRes = await aiTranslateCore.translateText({
+      text: longText,
+      scene: 'thought-long',
+      force: true,
+      pluginDataDir: dir,
+      env: {},
+      configOverride: {
+        provider: 'openai-compatible',
+        openaiBaseUrl: 'http://127.0.0.1:8000/v1',
+        openaiModel: 'short-m',
+        openaiLongTextModel: 'long-m',
+      },
+      fetchImpl: async (_url, { body, signal }) => {
+        const msg = JSON.parse(body).messages[0].content;
+        if (msg.includes('PARA_TWO')) {
+          return new Response(null, { status: 429 });
+        }
+        return await new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            siblingAborted = true;
+            reject(signal.reason || new Error('aborted'));
+          }, { once: true });
+        });
+      },
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.error, 'http_429');
+    assert.equal(failRes.errorCategory, 'rate_limit');
+    assert.equal(siblingAborted, true, 'sibling in-flight chunk must abort when another chunk fails');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AbortSignal cancellation stops in-flight fetch without fallback and isolates deduplicated peer waiters', async () => {
+  const dir = makeTempDir();
+  try {
+    aiTranslateCore.clearTranslateCache();
+    aiTranslateCore.writeAiTranslateConfig(dir, { apiKey: 'AIzaSyCancelKey7777' });
+
+    // 1. Sole caller cancels -> fetch signal aborts immediately, zero fallback calls
+    const ac1 = new AbortController();
+    let fetchCount = 0;
+    let fetchAborted = false;
+    const p1 = aiTranslateCore.translateText({
+      text: 'Cancel solo request test',
+      pluginDataDir: dir,
+      env: {},
+      signal: ac1.signal,
+      fetchImpl: async (_url, { signal }) => {
+        fetchCount += 1;
+        return await new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            fetchAborted = true;
+            reject(signal.reason || new Error('aborted'));
+          }, { once: true });
+        });
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    ac1.abort('user_cancelled');
+    const r1 = await p1;
+    assert.equal(r1.ok, false);
+    assert.equal(r1.cancelled, true);
+    assert.equal(r1.error, 'cancelled');
+    assert.equal(r1.errorCategory, 'cancelled');
+    assert.equal(fetchAborted, true);
+    assert.equal(fetchCount, 1, 'cancelled request must never fall back to secondary model or Google GTX');
+
+    // 2. Sole caller cancels synchronously -> immediate next caller must NOT reuse aborted entry
+    const acSolo = new AbortController();
+    let soloFetchCount = 0;
+    const pSolo1 = aiTranslateCore.translateText({
+      text: 'Sync cancel immediate retry test',
+      pluginDataDir: dir,
+      env: {},
+      signal: acSolo.signal,
+      fetchImpl: async (_url, { signal }) => {
+        soloFetchCount += 1;
+        if (soloFetchCount === 1) {
+          return await new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason || new Error('aborted')), { once: true });
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ candidates: [{ content: { parts: [{ text: '紧随重试成功' }] } }] }),
+        };
+      },
+    });
+    // Abort synchronously before microtask settlement, then immediately start Caller 2
+    acSolo.abort('sync_cancel');
+    const pSolo2 = aiTranslateCore.translateText({
+      text: 'Sync cancel immediate retry test',
+      pluginDataDir: dir,
+      env: {},
+      fetchImpl: async () => {
+        soloFetchCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ candidates: [{ content: { parts: [{ text: '紧随重试成功' }] } }] }),
+        };
+      },
+    });
+    const [rSolo1, rSolo2] = await Promise.all([pSolo1, pSolo2]);
+    assert.equal(rSolo1.cancelled, true);
+    assert.equal(rSolo2.ok, true, 'caller immediately after sole-caller abort must start fresh request');
+    assert.equal(rSolo2.translatedText, '紧随重试成功');
+    assert.equal(soloFetchCount, 2);
+
+    // 3. Creator A cancels while peer B stays alive -> Caller C arriving afterwards must STILL deduplicate onto active entry
+    const acA = new AbortController();
+    const acB = new AbortController();
+    const acC = new AbortController();
+    let resolveUpstream;
+    let upstreamAborted = false;
+    let sharedFetches = 0;
+    const sharedFetch = async (_url, { signal }) => {
+      sharedFetches += 1;
+      signal.addEventListener('abort', () => { upstreamAborted = true; }, { once: true });
+      return await new Promise((resolve) => { resolveUpstream = resolve; });
+    };
+    const pA = aiTranslateCore.translateText({
+      text: 'Shared cancel isolation test',
+      pluginDataDir: dir,
+      env: {},
+      signal: acA.signal,
+      fetchImpl: sharedFetch,
+    });
+    const pB = aiTranslateCore.translateText({
+      text: 'Shared cancel isolation test',
+      pluginDataDir: dir,
+      env: {},
+      signal: acB.signal,
+      fetchImpl: sharedFetch,
+    });
+    assert.equal(sharedFetches, 1);
+    acA.abort('caller_a_cancelled');
+    const rA = await pA;
+    assert.equal(rA.ok, false);
+    assert.equal(rA.cancelled, true);
+    assert.equal(upstreamAborted, false, 'upstream must stay alive while peer waiter B is still active');
+
+    // Caller C arrives AFTER creator A has resolved -> must still join active inFlight entry (no 2nd fetch)
+    const pC = aiTranslateCore.translateText({
+      text: 'Shared cancel isolation test',
+      pluginDataDir: dir,
+      env: {},
+      signal: acC.signal,
+      fetchImpl: sharedFetch,
+    });
+    assert.equal(sharedFetches, 1, 'Caller C must deduplicate onto active entry after creator A cancelled');
+
+    resolveUpstream({
+      ok: true,
+      status: 200,
+      json: async () => ({ candidates: [{ content: { parts: [{ text: '共享请求完成' }] } }] }),
+    });
+    const [rB, rC] = await Promise.all([pB, pC]);
+    assert.equal(rB.ok, true);
+    assert.equal(rB.translatedText, '共享请求完成');
+    assert.equal(rC.ok, true);
+    assert.equal(rC.translatedText, '共享请求完成');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('error attribution classifies timeout, 429, auth, 5xx, network, config, empty and Studio UI exposes longTextModel in 5 locales', () => {
+  assert.equal(aiTranslateCore.classifyErrorCategory('timeout'), 'timeout');
+  assert.equal(aiTranslateCore.classifyErrorCategory('http_429'), 'rate_limit');
+  assert.equal(aiTranslateCore.classifyErrorCategory('gtx_http_429'), 'rate_limit');
+  assert.equal(aiTranslateCore.classifyErrorCategory('http_401'), 'auth');
+  assert.equal(aiTranslateCore.classifyErrorCategory('http_403'), 'auth');
+  assert.equal(aiTranslateCore.classifyErrorCategory('http_503'), 'upstream_5xx');
+  assert.equal(aiTranslateCore.classifyErrorCategory('gtx_http_502'), 'upstream_5xx');
+  assert.equal(aiTranslateCore.classifyErrorCategory('network_error'), 'network');
+  assert.equal(aiTranslateCore.classifyErrorCategory('invalid_openai_endpoint'), 'config');
+  assert.equal(aiTranslateCore.classifyErrorCategory('empty_response'), 'empty');
+  assert.equal(aiTranslateCore.classifyErrorCategory('cancelled'), 'cancelled');
+
+  const html = readStudioHtml();
+  assert.equal(html.includes('ai-tr-model-long'), true, 'AI Studio longTextModel picker must be in Studio UI');
+  assert.equal(html.includes('ai-tr-custom-long-model'), true, 'OpenAI-compatible longTextModel field must be in Studio UI');
+  assert.equal(html.includes('openaiLongTextModel'), true);
+
+  const scriptSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, '..', 'sidecars', 'studio', 'ui', 'scripts', 'translation.js'),
+    'utf8'
+  );
+  const api = vm.runInNewContext(
+    scriptSrc + '\n({ getAiTrCopy, aiTrErrorText })',
+    { currentConfig: { language: 'zh-CN' }, AI_TR_DEFAULT_MODELS: ['gemma-4-26b-a4b-it'] }
+  );
+  for (const lang of ['zh-CN', 'zh-TW', 'yue', 'en', 'ja']) {
+    const copy = api.getAiTrCopy(lang);
+    assert.ok(typeof copy.longTextHint === 'function' && copy.longTextHint(1500).includes('1,500'), `${lang} longTextHint must show threshold`);
+    assert.ok(typeof copy.customLongModelNote === 'function' && copy.customLongModelNote(1500).includes('1,500'), `${lang} customLongModelNote must show threshold`);
+    assert.ok(typeof copy.chainLongLabel === 'function' && copy.chainLongLabel(1500).includes('1,500'), `${lang} chainLongLabel must show threshold`);
+    for (const code of ['http_401', 'http_403', 'http_429', 'gtx_http_429', 'http_503', 'cancelled']) {
+      const msg = api.aiTrErrorText(code, copy);
+      assert.ok(msg && msg !== code, `${lang} must localize ${code}`);
+    }
+  }
+  assert.notEqual(
+    api.getAiTrCopy('zh-TW').customLongModelNote(1500),
+    api.getAiTrCopy('yue').customLongModelNote(1500),
+    'zh-TW and yue long model notes should be distinct'
+  );
+});
+
+test('callGeminiModel skips redundant 400 retry on region/auth errors and enforces remaining deadline budget on thinkingConfig retry', async () => {
+  const dir = makeTempDir();
+  try {
+    aiTranslateCore.clearTranslateCache();
+    aiTranslateCore.writeAiTranslateConfig(dir, {
+      apiKey: 'AIzaSyRegion400Test1234',
+      model: 'gemma-4-26b-a4b-it',
+      fallbackModel: 'gemma-4-31b-it',
+      longTextModel: 'gemini-3.5-flash-lite',
+    });
+
+    // 1. FAILED_PRECONDITION / location unsupported 400 must call each Gemini model strictly once (no blind retry)
+    const geminiCalls = [];
+    const mockFetchRegion = async (url) => {
+      const u = String(url);
+      if (u.includes('generativelanguage.googleapis.com')) {
+        geminiCalls.push(u);
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({
+            error: {
+              code: 400,
+              message: 'User location is not supported for the API use.',
+              status: 'FAILED_PRECONDITION',
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => [[['回退译文', 'src']]] };
+    };
+
+    const resRegion = await aiTranslateCore.translateText({
+      text: 'Checking Gemini 400 non-retryable location error handling.',
+      targetLang: 'zh-CN',
+      scene: 'thought',
+      pluginDataDir: dir,
+      fetchImpl: mockFetchRegion,
+      force: true,
+    });
+    assert.equal(resRegion.ok, true);
+    assert.equal(resRegion.provider, 'google-gtx');
+    assert.equal(
+      geminiCalls.length,
+      2,
+      `each model in 2-model chain must be called once on FAILED_PRECONDITION 400, got ${geminiCalls.length}`
+    );
+
+    // 2. API_KEY_INVALID 400 must also skip redundant thinkingConfig retry
+    geminiCalls.length = 0;
+    const mockFetchInvalidKey = async (url) => {
+      const u = String(url);
+      if (u.includes('generativelanguage.googleapis.com')) {
+        geminiCalls.push(u);
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({
+            error: {
+              code: 400,
+              message: 'API key not valid. Please pass a valid API key.',
+              status: 'INVALID_ARGUMENT',
+              details: [{ reason: 'API_KEY_INVALID' }],
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => [[['回退译文2', 'src']]] };
+    };
+
+    const resKey = await aiTranslateCore.translateText({
+      text: 'Checking Gemini 400 API_KEY_INVALID non-retryable handling.',
+      targetLang: 'zh-CN',
+      scene: 'thought',
+      pluginDataDir: dir,
+      fetchImpl: mockFetchInvalidKey,
+      force: true,
+    });
+    assert.equal(resKey.ok, true);
+    assert.equal(geminiCalls.length, 2, 'API_KEY_INVALID 400 must not double-request each model');
+
+    // 3. Slow thinkingConfig 400 that exhausts attempt timeout must NOT start an over-budget second request
+    geminiCalls.length = 0;
+    const mockFetchExhausted = async (url) => {
+      const u = String(url);
+      if (u.includes('generativelanguage.googleapis.com')) {
+        geminiCalls.push(u);
+        await new Promise((r) => setTimeout(r, 560));
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({
+            error: {
+              code: 400,
+              message: 'Unknown name "thinkingLevel" at generationConfig.thinkingConfig',
+              status: 'INVALID_ARGUMENT',
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => [[['预算超时后回退', 'src']]] };
+    };
+
+    const resExhausted = await aiTranslateCore.translateText({
+      text: 'Checking remaining deadline budget on slow thinkingConfig 400.',
+      targetLang: 'zh-CN',
+      scene: 'thought',
+      pluginDataDir: dir,
+      fetchImpl: mockFetchExhausted,
+      timeoutMs: 2500,
+      attemptTimeoutMs: 500,
+      force: true,
+    });
+    assert.equal(resExhausted.ok, true);
+    assert.equal(resExhausted.provider, 'google-gtx');
+    assert.equal(
+      geminiCalls.length,
+      2,
+      `slow thinkingConfig 400 exceeding attempt budget must not launch extra retries, got ${geminiCalls.length}`
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

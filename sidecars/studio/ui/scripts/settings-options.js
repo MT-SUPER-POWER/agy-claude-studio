@@ -19,10 +19,9 @@
 
     const ATTACHED_SUB_KEYS = new Set([
       'sidebarGlassOpacity',
-      'placeholderStyle',
       'effortDockPill',
-      'effortAccent',
       'orchestratorCompactIcon',
+      'compactPill',
       'compactPreset',
       'footerLayout',
       'cacheTtlHint',
@@ -41,13 +40,11 @@
 
     function isRowCollapsedByParent(key, cfg) {
       if (key === 'sidebarGlassOpacity') return cfg?.glassEffect === false;
-      if (key === 'placeholderStyle') return cfg?.composerRestyle === false;
       if (key === 'effortDockPill') return cfg?.effortSliderStyle === 'off' || cfg?.composerRestyle === false;
-      if (key === 'effortAccent') return cfg?.effortSliderStyle !== 'claude';
-      if (key === 'orchestratorCompactIcon') return cfg?.orchestratorSwitch === false;
-      if (key === 'compactPreset') return cfg?.compactEnhance === false;
+      if (key === 'orchestratorCompactIcon') return cfg?.orchestratorSwitch === false || cfg?.composerRestyle === false;
+      if (key === 'compactPill' || key === 'compactPreset') return cfg?.compactEnhance === false;
       if (key === 'pluginPageTranslate') return cfg?.language === 'en';
-      if (HUD_CHILD_KEYS.has(key) && !isUsageStatsOn(cfg)) return true;
+      if (key !== 'hudPolish' && HUD_CHILD_KEYS.has(key) && !isUsageStatsOn(cfg)) return true;
       if (key === 'footerLayout' || key === 'cacheTtlHint' || key === 'ringMode') return cfg?.inlineStats === false;
       if (key === 'quotaCycleMode') {
         const effRing = cfg?.ringMode || 'quota';
@@ -86,7 +83,7 @@
       if (key === 'homeRipple' && cfg?.homeLayout === 'off') return true;
       if (key === 'pluginPageTranslate' && cfg?.language === 'en') return true;
       if (key === 'effortAccent' && cfg.effortSliderStyle !== 'claude') return true;
-      if (key === 'compactPreset' && cfg.compactEnhance === false) return true;
+      if ((key === 'compactPill' || key === 'compactPreset') && cfg.compactEnhance === false) return true;
       if (HUD_CHILD_KEYS.has(key) && !isUsageStatsOn(cfg)) return true;
       if (key === 'footerLayout' && (cfg.inlineStats === false || cfg.composerRestyle === false)) return true;
       if ((key === 'cacheTtlHint' || key === 'ringMode') && cfg.inlineStats === false) return true;
@@ -163,39 +160,49 @@
           cfg.glassEffect !== false,
           Boolean(cfg.composerRestyle),
           Boolean(cfg.sidebarRestyle),
-          cfg.sidebarPolish === true,
-          cfg.sidebarEmptyCollapse === true,
-          Boolean(cfg.composerRestyle) && cfg.placeholderStyle !== 'host',
-          cfg.logoInk !== 'host',
           Boolean(cfg.periodicSelector),
           cfg.effortSliderStyle !== 'off',
+          cfg.orchestratorSwitch !== false,
         ];
         const on = flags.filter(Boolean).length;
         return { text: t.activeRatioBadge(on, flags.length), cls: '' };
       }
       if (groupId === 'motion') {
         const flags = [
+          cfg.workingDots !== false,
           cfg.mascot === 'crab' || cfg.mascot === 'gemini',
+          cfg.geminiLoader !== false,
           Boolean(cfg.smoothCaret),
           cfg.homeLayout !== 'off' && Boolean(cfg.homeRipple),
-          cfg.geminiLoader !== false,
         ];
         const on = flags.filter(Boolean).length;
         return { text: t.activeRatioBadge(on, flags.length), cls: '' };
       }
       if (groupId === 'efficiency') {
         const flags = [
-          cfg.stepTimelineStyle !== 'off',
-          cfg.workedForSummary !== false,
-          cfg.orchestratorSwitch !== false,
-          cfg.toolbarPluginPin !== false,
-          isAnyContextMenuOn(cfg),
           cfg.compactChatLayout === true,
-          cfg.windowUnreadBadge === true,
-          cfg.conversationFork !== false,
-          cfg.quotaAutoRetry !== false,
+          cfg.stepTimelineStyle !== 'off',
+          isAnyContextMenuOn(cfg),
           cfg.compactEnhance !== false,
           ...(hasSmartRenameControls() ? [cfg.smartRenameMenu !== false || smartRenameState.autoMode !== 'off'] : []),
+        ];
+        const on = flags.filter(Boolean).length;
+        return { text: t.activeRatioBadge(on, flags.length), cls: '' };
+      }
+      if (groupId === 'fineTune') {
+        const flags = [
+          Boolean(cfg.sidebarCompact),
+          cfg.sidebarPolish !== false,
+          cfg.sidebarEmptyCollapse === true,
+          cfg.logoInk !== 'host',
+          Boolean(cfg.composerRestyle) && cfg.placeholderStyle !== 'host',
+          cfg.effortSliderStyle === 'claude' && cfg.effortAccent !== false,
+          cfg.workedForSummary !== false,
+          cfg.toolbarPluginPin !== false,
+          cfg.conversationFork !== false,
+          cfg.quotaAutoRetry !== false,
+          cfg.windowUnreadBadge !== false,
+          statsOn && cfg.hudPolish !== false,
         ];
         const on = flags.filter(Boolean).length;
         return { text: t.activeRatioBadge(on, flags.length), cls: '' };

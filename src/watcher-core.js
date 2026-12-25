@@ -18,7 +18,16 @@ const {
   REMOVE_EXPRESSION,
   createBackendGenerationGuard,
 } = cdpMod;
-const { applyPageScripts, retirePageScripts, unregisterPageScripts, handleThoughtTranslateBinding } = require('./inject');
+const {
+  applyPageScripts,
+  retirePageScripts,
+  unregisterPageScripts,
+  isDriftAllowedReadOnlyAction,
+  isEntryActiveForBinding,
+  handleThoughtTranslateBinding,
+  handleCancelThoughtTranslateBinding,
+  cancelSessionThoughtTranslates,
+} = require('./inject');
 let pinnedPeriodicSync = null;
 try {
   pinnedPeriodicSync = require('./periodic-sync.js');
@@ -184,6 +193,9 @@ async function startWatchController(options = {}) {
     driftUnregisterStarted = true;
     const activeEntries = Array.from(attached.values()).filter((e) => e && e.session && !e.session.closed);
     if (activeEntries.length) {
+      for (const e of activeEntries) {
+        cancelSessionThoughtTranslates(e.session, 'generation_drift');
+      }
       void Promise.allSettled(activeEntries.map((e) => unregisterPageScripts(e)));
     }
   }
@@ -218,6 +230,7 @@ async function startWatchController(options = {}) {
   function clearAttachedSessions() {
     for (const entry of attached.values()) {
       if (entry && entry.session) {
+        cancelSessionThoughtTranslates(entry.session, 'watcher_shutdown');
         entry.session.onClose = null;
         entry.session.close();
       }
@@ -262,6 +275,7 @@ async function startWatchController(options = {}) {
       attached.set(key, entry);
 
       session.onClose = () => {
+        cancelSessionThoughtTranslates(session, 'session_closed');
         attached.delete(key);
         if (!stopped) {
           logger.log(`[-] 窗口已关闭: ${shortTitle(page)}`);
@@ -272,26 +286,36 @@ async function startWatchController(options = {}) {
       const trustedSource = cdpMod.trackBindingSource(session, page);
       await session.send('Page.enable');
       session.on('Runtime.bindingCalled', async ({ name, payload, executionContextId }) => {
-        if (name !== SETTING_BINDING || entry.retired) return;
+        if (name !== SETTING_BINDING) return;
         try {
           const msg = JSON.parse(payload);
-          if (msg?.action !== 'fileLinkAction' && checkGenerationDrift()) return;
+          const action = msg?.action;
+          const allowDriftReadOnly = isDriftAllowedReadOnlyAction(action);
+          const entryActive = () => isEntryActiveForBinding(entry, { allowDriftReadOnly, stopped });
+          if (!entryActive()) return;
+          if (!allowDriftReadOnly && checkGenerationDrift()) return;
           if (msg?.action === 'translateText') {
-            await handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId);
-            return;
-          }
-          const fileAction = msg?.action === 'fileLinkAction';
-          if (fileAction) {
-            await cdpMod.handleFileMenuBinding({
-              msg, session, executionContextId, trustedSource, enabled: () => !entry.retired && enabled(),
+            await handleThoughtTranslateBinding(session, msg, trustedSource, executionContextId, cdpMod, {
+              canContinue: () => entryActive() && !checkGenerationDrift() && enabled(),
             });
             return;
           }
-          if (msg?.action === 'usageCacheLoad' || msg?.action === 'usageCacheSave' || msg?.action === 'listLocalConversations') {
+          if (msg?.action === 'cancelTranslateText') {
+            await handleCancelThoughtTranslateBinding(session, msg, trustedSource, executionContextId);
+            return;
+          }
+          if (action === 'fileLinkAction') {
+            await cdpMod.handleFileMenuBinding({
+              msg, session, executionContextId, trustedSource, enabled: () => entryActive() && enabled(),
+            });
+            return;
+          }
+          if (action === 'usageCacheLoad' || action === 'usageCacheSave' || action === 'listLocalConversations') {
+            const isReadOnlyUsage = action === 'usageCacheLoad' || action === 'listLocalConversations';
             await cdpMod.handleUsageCacheBinding({
               msg, session, executionContextId, trustedSource,
-              enabled: () => !entry.retired && enabled(),
-              config: () => cdpMod.readConfig(),
+              enabled: () => entryActive() && (isReadOnlyUsage || !checkGenerationDrift()) && enabled(),
+              config: () => (isReadOnlyUsage ? cdpMod.readConfigReadOnly() : cdpMod.readConfig()),
             });
             return;
           }

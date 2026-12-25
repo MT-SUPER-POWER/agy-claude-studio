@@ -29,6 +29,29 @@
       }
     }
 
+    function isI18nSunsetNoticeSeen() {
+      try {
+        return window.localStorage?.getItem(I18N_SUNSET_SEEN_STORAGE_KEY) === '1';
+      } catch {
+        return false;
+      }
+    }
+
+    function markI18nSunsetNoticeSeenIfViewing() {
+      if (activeTab !== 'settings' || fineTuneOpen || collapsedGroups.has('translation')) return false;
+      if (isI18nSunsetNoticeSeen()) return false;
+      try {
+        window.localStorage?.setItem(I18N_SUNSET_SEEN_STORAGE_KEY, '1');
+      } catch {}
+      const rail = typeof document.getElementById === 'function' ? document.getElementById('settings-rail') : null;
+      const badge = rail?.querySelector?.('button.settings-rail-btn[data-group-id="translation"] .settings-rail-alert');
+      if (badge) {
+        if (typeof badge.remove === 'function') badge.remove();
+        else badge.parentElement?.removeChild?.(badge);
+      }
+      return true;
+    }
+
     function renderTabState() {
       const tabs = [
         ['chat', 'tab-btn-chat', 'panel-chat'],
@@ -45,6 +68,7 @@
         }
         if (panel) panel.hidden = !isOn;
       }
+      markI18nSunsetNoticeSeenIfViewing();
     }
 
     function defaultCollapsedSettingsIds() {
@@ -92,7 +116,7 @@
         }
         if (!raw) return new Set(defaultCollapsedSettingsIds());
         const arr = JSON.parse(raw);
-        const set = new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : defaultCollapsedSettingsIds());
+        const set = new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x !== FINE_TUNE_GROUP_ID) : defaultCollapsedSettingsIds());
         const hasLegacy = set.has('layout')
           || set.has('advanced')
           || (LEGACY_SETTINGS_GROUP_IDS.some((id) => set.has(id)) && !set.has('appearance') && !set.has('motion') && !set.has('efficiency'));
@@ -126,24 +150,78 @@
       // The origin can be shared. Remove only keys that this UI writes.
       let cleared = true;
       try {
-        for (const key of [ACTIVE_TAB_STORAGE_KEY, COLLAPSED_STORAGE_KEY, COLLAPSE_V2_MIGRATION_KEY, COLLAPSE_V3_ACCORDION_MIGRATION_KEY]) {
+        for (const key of [ACTIVE_TAB_STORAGE_KEY, COLLAPSED_STORAGE_KEY, COLLAPSE_V2_MIGRATION_KEY, COLLAPSE_V3_ACCORDION_MIGRATION_KEY, I18N_SUNSET_SEEN_STORAGE_KEY]) {
           window.localStorage.removeItem(key);
         }
       } catch { cleared = false; }
       collapsedGroups.clear();
       for (const id of defaultCollapsedSettingsIds()) collapsedGroups.add(id);
+      if (typeof fineTuneOpen !== 'undefined') fineTuneOpen = false;
+      if (typeof fineTuneReturnGroupId !== 'undefined') fineTuneReturnGroupId = '';
       if (typeof expandedClusters !== 'undefined') expandedClusters.clear();
       if (typeof compactDraftDirty !== 'undefined') compactDraftDirty = false;
       if (typeof compactDraftValue !== 'undefined') compactDraftValue = null;
       if (typeof smartRenameState !== 'undefined' && typeof clearSmartRenameDraft === 'function') clearSmartRenameDraft();
       setActiveTab('chat', { persist: false });
+      syncSettingsAccordionDom();
       return cleared;
     }
 
     function saveCollapsedGroups() {
       try {
-        window.localStorage?.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(Array.from(collapsedGroups)));
+        const persisted = Array.from(collapsedGroups).filter((id) => id !== FINE_TUNE_GROUP_ID);
+        window.localStorage?.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(persisted));
       } catch {}
+    }
+
+    function isSettingsGroupCollapsed(groupId) {
+      if (groupId === FINE_TUNE_GROUP_ID) return !fineTuneOpen;
+      if (SETTINGS_GROUP_SET.has(groupId)) return Boolean(fineTuneOpen) || collapsedGroups.has(groupId);
+      return collapsedGroups.has(groupId);
+    }
+
+    function getActiveSettingsRailGroupId() {
+      for (const id of ALL_SETTINGS_GROUP_IDS) {
+        if (!collapsedGroups.has(id)) return id;
+      }
+      return DEFAULT_OPEN_SETTINGS_GROUP;
+    }
+
+    function openFineTuneView() {
+      if (!fineTuneOpen) {
+        fineTuneReturnGroupId = getActiveSettingsRailGroupId();
+      }
+      fineTuneOpen = true;
+      if (typeof setResetPrompt === 'function') setResetPrompt(false, false);
+      syncSettingsAccordionDom();
+      const panel = typeof document.getElementById === 'function' ? document.getElementById('panel-settings') : null;
+      const resolvedBackBtn =
+        panel?.querySelector?.('#btn-fine-tune-back') ||
+        (typeof document.getElementById === 'function' ? document.getElementById('btn-fine-tune-back') : null);
+      if (resolvedBackBtn && typeof resolvedBackBtn.focus === 'function') {
+        try { resolvedBackBtn.focus({ preventScroll: true }); } catch {
+          try { resolvedBackBtn.focus(); } catch {}
+        }
+      }
+      try {
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      } catch {
+        try { window.scrollTo(0, 0); } catch {}
+      }
+    }
+
+    function closeFineTuneView({ focusTrigger = false } = {}) {
+      fineTuneOpen = false;
+      const target = SETTINGS_GROUP_SET.has(fineTuneReturnGroupId)
+        ? fineTuneReturnGroupId
+        : getActiveSettingsRailGroupId();
+      setSettingsAccordionOpen(target);
+      if (focusTrigger) {
+        const btn = typeof document.getElementById === 'function' ? document.getElementById('btn-fine-tune') : null;
+        if (btn && typeof btn.focus === 'function') {
+          try { btn.focus(); } catch {}
+        }
+      }
     }
 
     function syncSettingsAccordionDom() {
@@ -152,25 +230,36 @@
       const sections = panel.querySelectorAll('.section[data-group-id]');
       for (const el of sections) {
         const gid = el.getAttribute('data-group-id');
-        if (!gid || !SETTINGS_GROUP_SET.has(gid)) continue;
-        const isCollapsed = collapsedGroups.has(gid);
+        if (!gid || (gid !== FINE_TUNE_GROUP_ID && !SETTINGS_GROUP_SET.has(gid))) continue;
+        const isCollapsed = isSettingsGroupCollapsed(gid);
         el.classList.toggle('is-collapsed', isCollapsed);
         const headEl = el.querySelector('.section-head');
-        if (headEl) headEl.setAttribute('aria-expanded', String(!isCollapsed));
+        if (headEl && headEl.tagName === 'BUTTON') {
+          headEl.setAttribute('aria-expanded', String(!isCollapsed));
+        }
       }
       const rail = typeof document.getElementById === 'function' ? document.getElementById('settings-rail') : null;
       if (rail && typeof rail.querySelectorAll === 'function') {
         const railBtns = rail.querySelectorAll('button.settings-rail-btn[data-group-id]');
         for (const btn of railBtns) {
           const gid = btn.getAttribute('data-group-id');
-          const isOpen = Boolean(gid && !collapsedGroups.has(gid));
+          const isOpen = !fineTuneOpen && Boolean(gid && !collapsedGroups.has(gid));
           btn.classList.toggle('is-active', isOpen);
           btn.setAttribute('aria-selected', String(isOpen));
         }
       }
+      const ftBtn = typeof document.getElementById === 'function' ? document.getElementById('btn-fine-tune') : null;
+      const ftSep = typeof document.getElementById === 'function' ? document.getElementById('footer-actions-sep') : null;
+      if (ftBtn) {
+        ftBtn.hidden = Boolean(fineTuneOpen);
+        ftBtn.setAttribute('aria-expanded', String(Boolean(fineTuneOpen)));
+      }
+      if (ftSep) ftSep.hidden = Boolean(fineTuneOpen);
+      markI18nSunsetNoticeSeenIfViewing();
     }
 
     function setSettingsAccordionOpen(groupId) {
+      fineTuneOpen = false;
       const targetId = SETTINGS_GROUP_SET.has(groupId) ? groupId : DEFAULT_OPEN_SETTINGS_GROUP;
       for (const id of ALL_SETTINGS_GROUP_IDS) {
         if (id === targetId) collapsedGroups.delete(id);
@@ -181,6 +270,7 @@
     }
 
     function toggleGroupCollapse(groupId, sec, head) {
+      if (groupId === FINE_TUNE_GROUP_ID) return;
       if (SETTINGS_GROUP_SET.has(groupId)) {
         const isCurrentlyCollapsed = collapsedGroups.has(groupId);
         if (isCurrentlyCollapsed) {
@@ -317,7 +407,7 @@
           sep.setAttribute('aria-hidden', 'true');
           rail.appendChild(sep);
         }
-        const isOpen = !collapsedGroups.has(gid);
+        const isOpen = !fineTuneOpen && !collapsedGroups.has(gid);
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'settings-rail-btn' + (isOpen ? ' is-active' : '');
@@ -337,7 +427,14 @@
 
         btn.append(ico, lbl);
 
-        if (gid === 'notify' && notifyConfig?.enabled) {
+        if (gid === 'translation' && !isI18nSunsetNoticeSeen()) {
+          const alertBadge = document.createElement('span');
+          alertBadge.className = 'settings-rail-alert';
+          alertBadge.setAttribute('data-role', 'i18n-sunset-badge');
+          alertBadge.setAttribute('aria-hidden', 'true');
+          alertBadge.textContent = '!';
+          btn.appendChild(alertBadge);
+        } else if (gid === 'notify' && notifyConfig?.enabled) {
           const dot = document.createElement('span');
           dot.className = 'settings-rail-dot';
           dot.setAttribute('aria-hidden', 'true');

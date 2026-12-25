@@ -307,6 +307,7 @@ test('remote (cloud) conversation populates Token HUD, top bar, turn badges, and
         ringMode: 'quota',
         hudTopBar: true,
         hudBottomBar: true,
+        hudPolish: false,
         turnBadges: true,
       }),
       sandbox
@@ -646,7 +647,7 @@ test('fallback to createAgentStateProviderForConvo when getCascadeTrajectory thr
   sandbox.globalThis = sandbox;
 
   try {
-    const res = vm.runInNewContext(cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, ringMode: 'context' }), sandbox);
+    const res = vm.runInNewContext(cdp.buildInjectExpression({ ...cdp.DEFAULT_CONFIG, usageStatsEnabled: true, ringMode: 'context', hudPolish: false }), sandbox);
     assert.equal(res.status, 'ok');
     await new Promise((r) => setTimeout(r, 120));
 
@@ -943,9 +944,11 @@ test('hudBottomBar reads passive host quota cache in context mode without auto R
     assert.match(copiedText, /会话累计/);
     assert.doesNotMatch(copiedText, /参考 API|费用/);
 
-    // 4. Scoped /compact fills activeEd ONLY and leaves otherEd untouched
-    const compactBtn = topBar.querySelector('[data-hud-compact-btn="1"]');
+    // 4. Scoped /compact pill (decoupled from hudTopBar) fills activeEd ONLY and leaves otherEd untouched
+    assert.equal(topBar.querySelector('[data-hud-compact-btn="1"]'), null);
+    const compactBtn = footer.querySelector('[data-compact-pill="1"]');
     assert.ok(compactBtn);
+    assert.equal(compactBtn.getAttribute('data-ctx-low'), 'warn');
     compactBtn.dispatch('click');
     assert.equal(activeEd.textContent, '/compact');
     assert.equal(otherEd.textContent, 'untouched other composer');
@@ -3769,4 +3772,306 @@ test('Astra P2-04: lagging fork parent with matching current homeVersion enters 
   await runtime.refreshUsageRollup(true);
   await runtime.refreshUsageRollup(true);
   assert.equal(fetchCounts.get(parentId), 1, 'Bounded retry guard stops endless re-fetches when parent remains lagging at same version/deficit');
+});
+
+test('ensurePersistentUsageCacheLoaded mirrors disk-hydrated records to localStorage without write-back and survives hot-reinject', async () => {
+  const histLocalId = '11111111-1111-4111-8111-111111111111';
+  const histCloudId = '22222222-2222-4222-8222-222222222222';
+  const freshLocalId = '33333333-3333-4333-8333-333333333333';
+  const dayA = { '2026-12-06': { calls: 4, input: 400, output: 100, cacheRead: 0, cacheWrite: 0, total: 500, hours: Array(24).fill(0), models: {} } };
+  const dayB = { '2026-12-07': { calls: 9, input: 900, output: 200, cacheRead: 0, cacheWrite: 0, total: 1100, hours: Array(24).fill(0), models: {} } };
+
+  const diskRecords = {
+    [histLocalId]: { cascadeId: histLocalId, stepCount: 10, summaryStepCount: 10, lastModifiedSec: 1796550000, subagent: false, calls: 4, days: dayA },
+    [histCloudId]: { cascadeId: histCloudId, stepCount: 20, summaryStepCount: 20, lastModifiedSec: 1796560000, subagent: false, cloud: true, calls: 9, days: dayB },
+  };
+
+  // 1. Fresh port (empty localStorage) -> disk hydration mirrors to localStorage with ZERO usageCacheSave calls
+  const storageMap = new Map();
+  let setItemCount = 0;
+  const storage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { setItemCount += 1; storageMap.set(k, String(v)); },
+    removeItem: (k) => storageMap.delete(k),
+  };
+  const saveCalls = [];
+  let rt1 = null;
+  const h1 = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    storage,
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsMirrorTest1' },
+    win: {
+      __agCsMirrorTest1: (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.action === 'usageCacheLoad') {
+          queueMicrotask(() => rt1?.onUsageCacheResult({ requestId: msg.requestId, action: 'load', ok: true, records: diskRecords, tombstones: {} }));
+        } else if (msg.action === 'usageCacheSave') {
+          saveCalls.push(msg);
+          queueMicrotask(() => rt1?.onUsageCacheResult({ requestId: msg.requestId, action: 'save', ok: true, count: 2 }));
+        }
+      },
+    },
+  });
+  rt1 = h1.runtime;
+
+  assert.equal(await h1.runtime.ensurePersistentUsageCacheLoaded(), true);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(saveCalls.length, 0, 'disk hydration mirror must never trigger usageCacheSave write-back');
+  assert.equal(setItemCount, 1, 'disk hydration writes localStorage once');
+  const mirrored = JSON.parse(storageMap.get('agClaudeStyle.trajRollup.v1') || '{}');
+  assert.equal(mirrored[histLocalId]?.calls, 4);
+  assert.equal(mirrored[histCloudId]?.calls, 9);
+  assert.equal(mirrored[histCloudId]?.cloud, true);
+
+  // 2. Simulate hot-reinject (new runtime, cleared memory) while bridge is frozen/unreachable -> recovers full history from localStorage
+  const h2 = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    storage,
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsMirrorTest2' },
+    win: {
+      __agCsMirrorTest2: () => { /* intentionally unresponsive bridge */ },
+    },
+  });
+  assert.equal(h2.runtime.usageRecords.size, 2, 'hot-reinjected runtime recovers full disk-mirrored history from localStorage');
+  assert.equal(h2.runtime.usageRecords.get(histLocalId)?.calls, 4);
+  assert.equal(h2.runtime.usageRecords.get(histCloudId)?.calls, 9);
+
+  // 3. Fresher localStorage record is never downgraded by older disk record; identical cache triggers zero setItem writes
+  storageMap.set('agClaudeStyle.trajRollup.v1', JSON.stringify({
+    [freshLocalId]: { cascadeId: freshLocalId, stepCount: 30, summaryStepCount: 30, lastModifiedSec: 1796600900, subagent: false, calls: 15, days: dayB },
+    [histLocalId]: { cascadeId: histLocalId, stepCount: 4, summaryStepCount: 4, lastModifiedSec: 1796540000, subagent: false, calls: 1, days: dayA },
+  }));
+  const olderDisk = {
+    [freshLocalId]: { cascadeId: freshLocalId, stepCount: 10, summaryStepCount: 10, lastModifiedSec: 1796600100, subagent: false, calls: 3, days: dayA },
+    [histLocalId]: diskRecords[histLocalId],
+  };
+  let rt3 = null;
+  const saveCalls3 = [];
+  const h3 = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    storage,
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsMirrorTest3' },
+    win: {
+      __agCsMirrorTest3: (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.action === 'usageCacheLoad') {
+          queueMicrotask(() => rt3?.onUsageCacheResult({ requestId: msg.requestId, action: 'load', ok: true, records: olderDisk, tombstones: {} }));
+        } else if (msg.action === 'usageCacheSave') {
+          saveCalls3.push(msg);
+        }
+      },
+    },
+  });
+  rt3 = h3.runtime;
+  assert.equal(await h3.runtime.ensurePersistentUsageCacheLoaded(), true);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(saveCalls3.length, 0);
+  const afterMerge = JSON.parse(storageMap.get('agClaudeStyle.trajRollup.v1') || '{}');
+  assert.equal(afterMerge[freshLocalId]?.calls, 15, 'fresher localStorage record must not be downgraded by older disk record');
+  assert.equal(afterMerge[histLocalId]?.calls, 4, 'older localStorage record is upgraded by fresher disk record');
+
+  // 4. QuotaExceededError on localStorage.setItem degrades silently without breaking hydration
+  let rt4 = null;
+  const quotaStorage = {
+    getItem: () => null,
+    setItem: () => { throw new Error('QuotaExceededError'); },
+    removeItem: () => {},
+  };
+  const h4 = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    storage: quotaStorage,
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsMirrorTest4' },
+    win: {
+      __agCsMirrorTest4: (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.action === 'usageCacheLoad') {
+          queueMicrotask(() => rt4?.onUsageCacheResult({ requestId: msg.requestId, action: 'load', ok: true, records: diskRecords, tombstones: {} }));
+        }
+      },
+    },
+  });
+  rt4 = h4.runtime;
+  assert.equal(await h4.runtime.ensurePersistentUsageCacheLoaded(), true);
+  assert.equal(h4.runtime.usageRecords.size, 2, 'in-memory hydration still succeeds when localStorage.setItem throws');
+
+  // 5. Empty disk or already up-to-date localStorage performs zero unnecessary setItem writes
+  let unchangedWrites = 0;
+  const prePopulated = JSON.stringify(diskRecords);
+  const unchangedStorage = {
+    getItem: () => prePopulated,
+    setItem: () => { unchangedWrites += 1; },
+    removeItem: () => {},
+  };
+  let rt5 = null;
+  const h5 = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    storage: unchangedStorage,
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsMirrorTest5' },
+    win: {
+      __agCsMirrorTest5: (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.action === 'usageCacheLoad') {
+          queueMicrotask(() => rt5?.onUsageCacheResult({ requestId: msg.requestId, action: 'load', ok: true, records: diskRecords, tombstones: {} }));
+        }
+      },
+    },
+  });
+  rt5 = h5.runtime;
+  assert.equal(await h5.runtime.ensurePersistentUsageCacheLoaded(), true);
+  assert.equal(unchangedWrites, 0, 'identical disk records must not cause redundant localStorage.setItem calls');
+
+  // 6. Disabling Home mid-flight suppresses localStorage mirroring
+  let midFlightWrites = 0;
+  let releaseLoad = null;
+  let rt6 = null;
+  const h6 = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    storage: {
+      getItem: () => null,
+      setItem: () => { midFlightWrites += 1; },
+      removeItem: () => {},
+    },
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsMirrorTest6' },
+    win: {
+      __agCsMirrorTest6: (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.action === 'usageCacheLoad') {
+          releaseLoad = () => rt6?.onUsageCacheResult({ requestId: msg.requestId, action: 'load', ok: true, records: diskRecords, tombstones: {} });
+        }
+      },
+    },
+  });
+  rt6 = h6.runtime;
+  const loadPending = h6.runtime.ensurePersistentUsageCacheLoaded();
+  h6.runtime.cfg.homeLayout = 'off';
+  releaseLoad();
+  assert.equal(await loadPending, false);
+  assert.equal(midFlightWrites, 0, 'disabling Home mid-flight must not write localStorage');
+
+  // 7. Astra P2-01..P2-04: cleared localStorage repair, cloud identity preservation, in-flight tombstone eviction,
+  //    fresher localStorage sync-back to memory, and single setItem when usageCacheDirty is also true
+  const repairId = '44444444-4444-4444-8444-444444444444';
+  const cloudRaceId = '55555555-5555-4555-8555-555555555555';
+  const tombRaceId = '66666666-6666-4666-8666-666666666666';
+  const fresherLsId = '77777777-7777-4777-8777-777777777777';
+  const dirtyCloudId = '88888888-8888-4888-8888-888888888888';
+  const s7Map = new Map();
+  let s7Writes = 0;
+  s7Map.set('agClaudeStyle.trajRollup.v1', JSON.stringify({
+    [repairId]: { cascadeId: repairId, stepCount: 5, summaryStepCount: 5, lastModifiedSec: 1796550020, subagent: false, calls: 4, days: dayA },
+  }));
+  let release7 = null;
+  let rt7 = null;
+  const h7 = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    storage: {
+      getItem: (k) => (s7Map.has(k) ? s7Map.get(k) : null),
+      setItem: (k, v) => { s7Writes += 1; s7Map.set(k, String(v)); },
+      removeItem: (k) => s7Map.delete(k),
+    },
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsMirrorTest7' },
+    win: {
+      __agCsMirrorTest7: (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.action === 'usageCacheLoad') {
+          release7 = () => rt7?.onUsageCacheResult({
+            requestId: msg.requestId,
+            action: 'load',
+            ok: true,
+            records: {
+              [repairId]: { cascadeId: repairId, stepCount: 5, summaryStepCount: 5, lastModifiedSec: 1796550020, subagent: false, calls: 4, days: dayA },
+              [cloudRaceId]: { cascadeId: cloudRaceId, stepCount: 12, summaryStepCount: 12, lastModifiedSec: 1796550030, subagent: false, calls: 6, days: dayB },
+              [fresherLsId]: { cascadeId: fresherLsId, stepCount: 4, summaryStepCount: 4, lastModifiedSec: 1796550020, subagent: false, calls: 2, days: dayA },
+              [dirtyCloudId]: { cascadeId: dirtyCloudId, stepCount: 8, summaryStepCount: 8, lastModifiedSec: 1796550025, subagent: false, cloud: true, deleted: true, calls: 3, days: dayA },
+            },
+            tombstones: { [tombRaceId]: 1796550030 },
+          });
+        } else if (msg.action === 'usageCacheSave') {
+          queueMicrotask(() => rt7?.onUsageCacheResult({ requestId: msg.requestId, action: 'save', ok: true, count: 4 }));
+        }
+      },
+    },
+  });
+  rt7 = h7.runtime;
+  const p7 = h7.runtime.ensurePersistentUsageCacheLoaded();
+  // While load is in flight: localStorage loses repairId, gains cloudRaceId(cloud:true, old), stale tombRaceId, and fresher fresherLsId
+  s7Map.set('agClaudeStyle.trajRollup.v1', JSON.stringify({
+    [cloudRaceId]: { cascadeId: cloudRaceId, stepCount: 6, summaryStepCount: 6, lastModifiedSec: 1796550020, subagent: false, cloud: true, calls: 3, days: dayA },
+    [tombRaceId]: { cascadeId: tombRaceId, stepCount: 2, summaryStepCount: 2, lastModifiedSec: 1796550020, subagent: false, calls: 1, days: dayA },
+    [fresherLsId]: { cascadeId: fresherLsId, stepCount: 20, summaryStepCount: 20, lastModifiedSec: 1796550040, subagent: false, calls: 9, days: dayB },
+  }));
+  release7();
+  assert.equal(await p7, true);
+  assert.equal(s7Writes, 1, 'combined mirror + dirty cloud repair must serialize localStorage only once');
+  const parsed7 = JSON.parse(s7Map.get('agClaudeStyle.trajRollup.v1') || '{}');
+  assert.equal(parsed7[repairId]?.calls, 4, 'P2-01: missing localStorage record is repaired even when memory already matched disk');
+  assert.equal(parsed7[cloudRaceId]?.calls, 6, 'P2-02: fresher disk record updates localStorage');
+  assert.equal(parsed7[cloudRaceId]?.cloud, true, 'P2-02: cloud identity from in-flight localStorage is preserved in localStorage');
+  assert.equal(h7.runtime.usageRecords.get(cloudRaceId)?.cloud, true, 'P2-02: cloud identity is also preserved in memory');
+  assert.equal(Object.hasOwn(parsed7, tombRaceId), false, 'P2-03: stale in-flight localStorage record is evicted by disk tombstone');
+  assert.equal(h7.runtime.usageRecords.has(tombRaceId), false, 'P2-06: combined save must not re-import tombstoned records into memory');
+  assert.equal(parsed7[fresherLsId]?.calls, 9, 'P2-04: fresher localStorage record is preserved');
+  assert.equal(h7.runtime.usageRecords.get(fresherLsId)?.calls, 9, 'P2-04: fresher localStorage record is synced back to memory');
+
+  // 8. P2-06 real-world path: initial memory & localStorage hold tombstoned local record + stale deleted cloud record;
+  //    disk returns clean cloud record + tombstone -> combined save evicts tombstoned record from BOTH localStorage and memory
+  const preTombId = '99999999-9999-4999-8999-999999999999';
+  const localDeletedCloudId = 'aaaaaaaa-1111-4222-8333-444444444444';
+  const s8Map = new Map();
+  let s8Writes = 0;
+  s8Map.set('agClaudeStyle.trajRollup.v1', JSON.stringify({
+    [preTombId]: { cascadeId: preTombId, stepCount: 3, summaryStepCount: 3, lastModifiedSec: 1796550010, subagent: false, calls: 2, days: dayA },
+    [localDeletedCloudId]: { cascadeId: localDeletedCloudId, stepCount: 8, summaryStepCount: 8, lastModifiedSec: 1796550020, subagent: false, cloud: true, deleted: true, calls: 3, days: dayA },
+  }));
+  let rt8 = null;
+  const h8 = rendererHarness({
+    svc: { async getCascadeTrajectory() { return null; } },
+    summaries: {},
+    storage: {
+      getItem: (k) => (s8Map.has(k) ? s8Map.get(k) : null),
+      setItem: (k, v) => { s8Writes += 1; s8Map.set(k, String(v)); },
+      removeItem: (k) => s8Map.delete(k),
+    },
+    usage: usageCore,
+    cfg: { homeLayout: 'studio', binding: '__agCsMirrorTest8' },
+    win: {
+      __agCsMirrorTest8: (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.action === 'usageCacheLoad') {
+          queueMicrotask(() => rt8?.onUsageCacheResult({
+            requestId: msg.requestId,
+            action: 'load',
+            ok: true,
+            records: {
+              [localDeletedCloudId]: { cascadeId: localDeletedCloudId, stepCount: 8, summaryStepCount: 8, lastModifiedSec: 1796550020, subagent: false, cloud: true, calls: 3, days: dayA },
+            },
+            tombstones: { [preTombId]: 1796550050 },
+          }));
+        } else if (msg.action === 'usageCacheSave') {
+          queueMicrotask(() => rt8?.onUsageCacheResult({ requestId: msg.requestId, action: 'save', ok: true, count: 1 }));
+        }
+      },
+    },
+  });
+  rt8 = h8.runtime;
+  assert.equal(h8.runtime.usageRecords.has(preTombId), true);
+  assert.equal(await h8.runtime.ensurePersistentUsageCacheLoaded(), true);
+  assert.equal(s8Writes, 1);
+  const parsed8 = JSON.parse(s8Map.get('agClaudeStyle.trajRollup.v1') || '{}');
+  assert.equal(Object.hasOwn(parsed8, preTombId), false, 'P2-06: tombstoned record removed from localStorage');
+  assert.equal(h8.runtime.usageRecords.has(preTombId), false, 'P2-06: tombstoned record stays evicted from memory after combined save');
 });

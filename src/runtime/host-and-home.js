@@ -69,8 +69,8 @@
 
   function teardownWindowUnreadBadge() {
     if (!unread) return;
-    window.removeEventListener('focus', clearUnreadPrefix);
-    document.removeEventListener('visibilitychange', onUnreadVisibility);
+    window?.removeEventListener?.('focus', clearUnreadPrefix);
+    document?.removeEventListener?.('visibilitychange', onUnreadVisibility);
     clearUnreadPrefix();
     unread = null;
     if (globalThis[unreadCleanupKey] === teardownWindowUnreadBadge) delete globalThis[unreadCleanupKey];
@@ -193,8 +193,8 @@
     globalThis[unreadCleanupKey]?.();
     unread = { count: 0 };
     globalThis[unreadCleanupKey] = teardownWindowUnreadBadge;
-    window.addEventListener('focus', clearUnreadPrefix);
-    document.addEventListener('visibilitychange', onUnreadVisibility);
+    window?.addEventListener?.('focus', clearUnreadPrefix);
+    document?.addEventListener?.('visibilitychange', onUnreadVisibility);
     observeUnreadSummaries();
   }
 
@@ -1166,6 +1166,106 @@
     return compareUsageFreshness(incoming, existing) > 0;
   }
 
+  function isTombstoneEvictable(id, rec, tombMod) {
+    if (!rec || !(tombMod > 0)) return false;
+    if (dirtyUsageIds.has(id) || persistUpsert.has(id)) return false;
+    if (isCloudUsage(id, rec)) return false;
+    return Number(rec.lastModifiedSec || 0) <= tombMod;
+  }
+
+  function applyHydrationMirrorToStorageObject(parsed, { mirrorIds, tombstoneIds, tombstones } = {}) {
+    let lsChanged = false;
+    let memUpdated = false;
+    if (mirrorIds) {
+      for (const id of mirrorIds) {
+        if (removedUsageIds.has(id) || persistRemoved.has(id)) continue;
+        const rec = usageRecords.get(id);
+        if (!rec || !rec.days) continue;
+        const lsExisting = Object.hasOwn(parsed, id) ? parsed[id] : null;
+        const lsIsCloud = Boolean(lsExisting && isCloudUsage(id, lsExisting));
+        const recIsCloud = isCloudUsage(id, rec);
+        const combinedCloud = lsIsCloud || recIsCloud;
+        if (!lsExisting || !lsExisting.days) {
+          parsed[id] = rec;
+          lsChanged = true;
+        } else if (isDiskUsageRecordBetter(lsExisting, rec)) {
+          let nextRec = rec;
+          if (combinedCloud && (!rec.cloud || rec.deleted || (typeof rec.homeVersion === 'string' && rec.homeVersion.endsWith('|false')))) {
+            nextRec = { ...rec };
+            enforceCloudRecordInvariant(id, nextRec, true);
+            if (!dirtyUsageIds.has(id) && !persistUpsert.has(id)) {
+              usageRecords.set(id, nextRec);
+              memUpdated = true;
+            }
+          }
+          parsed[id] = nextRec;
+          lsChanged = true;
+        } else if (isDiskUsageRecordBetter(rec, lsExisting)) {
+          let nextLs = lsExisting;
+          if (combinedCloud) {
+            const copy = { ...lsExisting };
+            if (enforceCloudRecordInvariant(id, copy, true)) {
+              nextLs = copy;
+              parsed[id] = nextLs;
+              lsChanged = true;
+            }
+          }
+          if (!dirtyUsageIds.has(id) && !persistUpsert.has(id)) {
+            usageRecords.set(id, nextLs);
+            memUpdated = true;
+          }
+        } else if (combinedCloud) {
+          const nextLs = { ...lsExisting };
+          if (enforceCloudRecordInvariant(id, nextLs, true)) {
+            parsed[id] = nextLs;
+            lsChanged = true;
+          }
+          if (lsIsCloud && !recIsCloud && !dirtyUsageIds.has(id) && !persistUpsert.has(id)) {
+            const nextMem = { ...rec };
+            if (enforceCloudRecordInvariant(id, nextMem, true)) {
+              usageRecords.set(id, nextMem);
+              memUpdated = true;
+            }
+          }
+        }
+      }
+    }
+    if (tombstoneIds && tombstones) {
+      for (const id of tombstoneIds) {
+        if (!Object.hasOwn(parsed, id)) continue;
+        const lsRec = parsed[id];
+        const tombMod = Number(tombstones[id] || 0);
+        if (isTombstoneEvictable(id, lsRec, tombMod)) {
+          delete parsed[id];
+          lsChanged = true;
+        }
+      }
+    }
+    return { lsChanged, memUpdated };
+  }
+
+  function mirrorUsageHydrationToLocalStorage(hydrationMirror) {
+    if (!isStudioHomeEnabled() || !hydrationMirror) return false;
+    const { mirrorIds, tombstoneIds } = hydrationMirror;
+    if ((!mirrorIds || mirrorIds.size === 0) && (!tombstoneIds || tombstoneIds.size === 0)) return false;
+    try {
+      if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function' || typeof localStorage.setItem !== 'function') return false;
+      let parsed = {};
+      try {
+        const raw = JSON.parse(localStorage.getItem(STORAGE_USAGE_CACHE_KEY) || '{}');
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) parsed = raw;
+      } catch {}
+      const { lsChanged, memUpdated } = applyHydrationMirrorToStorageObject(parsed, hydrationMirror);
+      if (lsChanged) {
+        localStorage.setItem(STORAGE_USAGE_CACHE_KEY, JSON.stringify(parsed));
+      }
+      return memUpdated;
+    } catch {
+      // QuotaExceededError or restricted storage: degrade silently without affecting memory/disk cache.
+      return false;
+    }
+  }
+
   function ensurePersistentUsageCacheLoaded() {
     if (!isStudioHomeEnabled()) return Promise.resolve(false);
     loadUsageCache();
@@ -1182,8 +1282,10 @@
       if (!isStudioHomeEnabled() || !res?.ok || !res.records || typeof res.records !== 'object') return false;
       persistentCacheLoaded = true;
       let imported = false;
+      const mirrorIds = new Set();
       for (const [id, rec] of Object.entries(res.records)) {
         if (!rec || !rec.days || removedUsageIds.has(id) || persistRemoved.has(id)) continue;
+        mirrorIds.add(id);
         const diskIsCloud = isCloudUsage(id, rec);
         const diskHadDeleted = Boolean(diskIsCloud && rec.deleted);
         let diskRec = rec;
@@ -1232,43 +1334,27 @@
           usageCacheDirty = true;
         }
       }
-      const tombstoneEvictedIds = new Set();
+      const tombstoneIds = new Set();
       if (res.tombstones && typeof res.tombstones === 'object' && !Array.isArray(res.tombstones)) {
         for (const [id, rawTombMod] of Object.entries(res.tombstones)) {
           if (Object.hasOwn(res.records, id)) continue;
           if (dirtyUsageIds.has(id) || persistUpsert.has(id)) continue;
-          const existing = usageRecords.get(id);
-          if (!existing || isCloudUsage(id, existing)) continue;
           const tombMod = Number(rawTombMod || 0);
           if (!(tombMod > 0)) continue;
-          if (Number(existing.lastModifiedSec || 0) <= tombMod) {
+          tombstoneIds.add(id);
+          const existing = usageRecords.get(id);
+          if (isTombstoneEvictable(id, existing, tombMod)) {
             usageRecords.delete(id);
             deletedFlagMutations.delete(id);
             unsplitForkRetries.delete(id);
             laggingParentRetries.delete(id);
-            tombstoneEvictedIds.add(id);
             imported = true;
           }
         }
       }
-      if (tombstoneEvictedIds.size > 0) {
-        try {
-          const parsed = JSON.parse(localStorage.getItem(STORAGE_USAGE_CACHE_KEY) || '{}');
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            let lsChanged = false;
-            for (const id of tombstoneEvictedIds) {
-              if (!Object.hasOwn(parsed, id)) continue;
-              const lsRec = parsed[id];
-              const tombMod = Number(res.tombstones[id] || 0);
-              if (!isCloudUsage(id, lsRec) && Number(lsRec?.lastModifiedSec || 0) <= tombMod) {
-                delete parsed[id];
-                lsChanged = true;
-              }
-            }
-            if (lsChanged) localStorage.setItem(STORAGE_USAGE_CACHE_KEY, JSON.stringify(parsed));
-          }
-        } catch {}
-      }
+      const hydrationMirror = (mirrorIds.size > 0 || tombstoneIds.size > 0)
+        ? { mirrorIds, tombstoneIds, tombstones: res.tombstones }
+        : null;
       // Migrate legacy localStorage records ONLY when plugin_data/usage-cache.json is empty
       // so stale localStorage entries never resurrect records already pruned on disk.
       if (Object.keys(res.records).length === 0) {
@@ -1278,14 +1364,21 @@
           }
         }
       }
+      // Mirror disk-hydrated records and tombstone evictions into localStorage without staging
+      // dirtyUsageIds/persistUpsert. When usageCacheDirty is also true, fold into saveUsageCache()
+      // so localStorage is parsed and serialized only once.
+      if (isStudioHomeEnabled() && usageCacheDirty) {
+        saveUsageCache(hydrationMirror);
+      } else if (hydrationMirror) {
+        if (mirrorUsageHydrationToLocalStorage(hydrationMirror)) imported = true;
+      }
       if (imported) {
         if (usageRecords.size > 0) usageHasData = true;
         usageRevision++;
         if (isStudioHomeEnabled() && wasHero) renderHomePanel();
       }
-      if (isStudioHomeEnabled()) {
-        if (usageCacheDirty) saveUsageCache();
-        else if (hasPendingPersistDelta() && !persistRetryTimer) void flushPersistentUsageCache();
+      if (isStudioHomeEnabled() && !usageCacheDirty && hasPendingPersistDelta() && !persistRetryTimer) {
+        void flushPersistentUsageCache();
       }
       return true;
     }).catch(() => false).finally(() => {
@@ -1386,9 +1479,10 @@
     } catch {}
   }
 
-  function saveUsageCache() {
+  function saveUsageCache(hydrationMirror = null) {
     if (!isStudioHomeEnabled()) return;
     if (!usageCacheDirty) {
+      if (hydrationMirror) mirrorUsageHydrationToLocalStorage(hydrationMirror);
       if (hasPendingPersistDelta() && !persistSaveInFlight) void flushPersistentUsageCache();
       return;
     }
@@ -1429,11 +1523,19 @@
           const obsMod = Number(rmMeta?.lastModifiedSec || 0);
           if (!isCloudUsage(id, rec) && diskMod <= obsMod && (rec.deleted === true || Number(rec.calls || 0) === 0)) continue;
         }
+        if (hydrationMirror?.tombstoneIds?.has(id) &&
+            isTombstoneEvictable(id, rec, Number(hydrationMirror.tombstones?.[id] || 0))) {
+          continue;
+        }
         merged[id] = rec;
         if (!usageRecords.has(id) && rec.days) {
           usageRecords.set(id, rec);
           importedFromDisk = true;
         }
+      }
+      if (hydrationMirror) {
+        const { memUpdated } = applyHydrationMirrorToStorageObject(merged, hydrationMirror);
+        if (memUpdated) importedFromDisk = true;
       }
       for (const [id, mutation] of deletedFlagMutations.entries()) {
         if (removedUsageIds.has(id) || dirtyUsageIds.has(id)) continue;
