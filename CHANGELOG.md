@@ -2,6 +2,34 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.8.0-beta.1] - 2026-12-25
+
+> [中文](#v280-beta1-更新亮点) · [English](#whats-new-in-v280-beta1)
+
+### v2.8.0-beta.1 更新亮点
+
+- **同步上游 `v2.8.0` 基线**。在保留本地 macOS 原生安装包（`.dmg`）、Homebrew 双轨分流、多宿主 CDP 端口隔离与后台防抢焦点修复等定制能力的同时，对齐上游 `v2.8.0` 全部更新。
+- **节日限时像素圣诞帽与像素伙伴更新**。Clawd 与 Gemini 像素猫在节日窗口内支持逐帧跟随的像素圣诞帽彩蛋，点击可触发互动动效与粒子。
+- **周期表编排与独立 `/compact` 胶囊**。周期表「编排」页签新增规划模型与思考强度直选及原生模型设置跳转入口；`/compact` 快捷按钮解耦为停靠在上下文圆环旁的独立动效胶囊。
+- **设置层级收拢与官方多语言退役预告**。整合控制室设置层级与底部「细节微调清单」子视图，默认开启 HUD 精简视觉、侧边栏树导引与后台完成数提示并保留全关休眠保护；在「语言与翻译」顶部新增官方多语言支持与宿主界面汉化退役预告横幅。
+- **翻译、侧栏与用量缓存稳定性修复**。同步长思考摘要翻译的动态超时、分片并发、长文本模型路由与取消机制，常驻三栏 Dock 下隐藏重复原生 `Claude Studio` 辅助标签页，修复置顶分组或滚动时侧边栏 `Chat` 入口消失，并在跨代升级冻结态下放行只读用量历史与会话列表读取。
+- **仓库卫生清理**。移除未使用的空 `pnpm-lock.yaml`，确保根目录卫生门禁与 CI 全绿通过。
+
+---
+
+### What's New in v2.8.0-beta.1
+
+- **Sync upstream `v2.8.0` baseline.** Integrates the full upstream `v2.8.0` release while preserving fork customizations including the native macOS `.dmg` installer, Homebrew dual-channel automation, multi-host CDP port isolation, and background focus-stealing guards.
+- **Seasonal pixel Santa hat and companion updates.** Adds a frame-locked pixel Santa hat easter egg for both Clawd and Gemini during the holiday window with click reactions and particles.
+- **Periodic Table Orchestrator controls and standalone `/compact` capsule.** Adds direct planner model and thinking effort selection plus a native Models settings link in the Orchestrator tab, and decouples `/compact` into a ring-docked animated icon capsule.
+- **Settings consolidation and official i18n retirement notice.** Streamlines the Studio settings hierarchy with a bottom Fine-Tuning checklist, enables HUD visual polish, sidebar tree guides, and background unread badge by default with full dormancy protection, and adds the official localization retirement notice banner under Language & Translation.
+- **Translation, Dock, sidebar, and usage cache fixes.** Brings length-scaled timeouts, chunked concurrency, long-text model routing, and cancellation for thought summary translation, hides the redundant native `Claude Studio` aux tab while the Dock is pinned, fixes missing sidebar `Chat` entry under pinned groups or scrolling, and permits read-only usage/conversation-list reads during cross-generation upgrade freezes.
+- **Repository hygiene cleanup.** Removes the unused empty `pnpm-lock.yaml` to satisfy root-directory hygiene checks and keep CI green.
+
+[完整变更 / Full changelog](https://github.com/MT-SUPER-POWER/agy-claude-studio/compare/v2.7.1-beta.0...v2.8.0-beta.1)
+
+---
+
 ## [v2.8.0 (Upstream)] - 2026-12-25
 
 > [中文](#v280-更新亮点) · [English](#whats-new-in-v280)
