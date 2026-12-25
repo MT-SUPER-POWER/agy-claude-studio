@@ -2,6 +2,70 @@
 
 All notable changes to **Claude Studio (`agy-claude-studio`)** and its upstream base **AGY Claude Style (`0DNANCY/agy-claude-style`)** are documented in this file.
 
+## [v2.8.0] - 2026-12-25
+
+> [中文](#v280-更新亮点) · [English](#whats-new-in-v280)
+
+### v2.8.0 更新亮点
+
+`v2.8.0` 带来全新的像素伙伴与交互打磨：新增可选像素挂件 **Gemini 像素猫**（[#58](https://github.com/eosglyph/agy-claude-studio/pull/58)）与跨年限时像素圣诞帽彩蛋；周期表「编排」页签新增规划模型与思考强度直选；将 `/compact` 快捷按钮解耦为停靠在上下文圆环旁的独立动效胶囊；重构控制室设置层级并收拢 12 项低频微调进「细节微调清单」；同步修复长思考摘要翻译超时、Antigravity `v2.42+` 插件侧栏打开兜底（[#59](https://github.com/eosglyph/agy-claude-studio/pull/59)）、智能自动重命名队列可靠性（[#54](https://github.com/eosglyph/agy-claude-studio/pull/54)）、常驻侧栏重复标签页及侧栏置顶分组下 Chat 入口消失等问题。
+
+#### 新功能
+
+- **新增可选像素挂件「Gemini 像素猫」（[#58](https://github.com/eosglyph/agy-claude-studio/pull/58)）**：在「设置 → 趣味动效 → 像素挂件」提供 **Clawd / Gemini / 关闭** 三选一分段切换，附带完整待机、思考、打字与跳跃像素动画（默认仍为 Clawd，感谢 [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) 贡献 [#58](https://github.com/eosglyph/agy-claude-studio/pull/58)）。
+- **节日限时彩蛋：像素圣诞帽**：在官方同一节日窗口（2026 年 12 月至 2027 年 1 月 1 日）内，Clawd 与 Gemini 像素猫均会戴上原创像素风圣诞帽并随跳跃、打字、睡觉等动作逐帧跟随，点击帽子可触发趣味跳动与节日粒子且不会消失。
+- **周期表「编排」页签增强**：在元素周期表编排视图中可直接切换规划模型与思考强度，只读展示执行模型池，并集成「前往原生设置 ↗」直达 Antigravity 模型配置页。
+- **独立 `/compact` 动效胶囊**：将一键压缩入口从顶部统计条解耦为停靠在上下文圆环旁的一体化图标胶囊，支持低上下文呼吸提醒、压缩动效与草稿保护抖动，并可在设置中独立开关。
+- **控制室设置层级精简与「细节微调清单」**：将 5 项视觉动效统一归位至「趣味动效」，把 12 项低频细调收拢进底部独立的「细节微调清单」子视图；默认开启 HUD 精简视觉、侧边栏项目树导引与后台完成数提示，并完整保留全关休眠保护。
+
+#### 优化与调整
+
+- **官方多语言支持与界面汉化退役预告**：在控制室「语言与翻译」顶部新增退役预告横幅（未读时在「语言」导航角标以红色 `!` 提醒，查看后自动消隐），说明 Antigravity 现已支持官方多语言界面，后续版本将逐步退役宿主界面汉化与词库，仅保留插件自身面板与插件市场按需翻译。
+- **元素周期表 Carbon / Neon 简介与模型匹配对齐（[#53](https://github.com/eosglyph/agy-claude-studio/issues/53)）**：同步 Google AI Studio 最新模型介绍文案，补齐模型 ID 精准匹配，授权账号启用 Titanium 时可自动点亮卡片。
+
+#### 问题修复
+
+- **修复长思考摘要翻译超时与中断问题并支持长文本模型路由**：新增 AI Studio / OpenAI 长文本模型显式配置（≥ 1500 字自动切换）、按正文长度自适应的动态超时预算、超 4200 字双并发段落保序分片、超长截断提示、切页/关闭时主动取消在途请求及细粒度错误归因。
+- **修复常驻三栏 Dock 生效时中间栏重复显示 `Claude Studio` 原生标签页**：常驻侧栏激活期间自动隐藏中间辅助栏中不可点击的重复 `Claude Studio` 标签与空白新标签页下的孤立 `+` 按钮，在关闭常驻、窄窗降级或卸载插件时完整还原。
+- **修复侧边栏存在「已置顶」区块或滚动时 `Chat` 入口消失**：优化左侧栏导航插槽定位逻辑，不再依赖 `Projects` 标题可见性，确保有置顶会话或列表滚动时仍稳定展示。
+- **修复 Antigravity `v2.42+` 插件侧栏打开兼容性（[#59](https://github.com/eosglyph/agy-claude-studio/pull/59)）**：适配新版宿主侧栏路由兜底机制，加固会话过渡期与不可启动插件的安全拦截，确保常驻侧栏与顶栏钉选插件稳定打开（感谢 [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) 贡献 [#59](https://github.com/eosglyph/agy-claude-studio/pull/59)）。
+- **修复智能自动重命名在无宿主凭据场景下丢单问题（[#54](https://github.com/eosglyph/agy-claude-studio/pull/54)）**：新增 5 分钟本地待处理队列与多窗口跨宿主安全重试机制，统一采用中性「轻量模型」文案提示，避免 Hook 触发时因环境未就绪漏掉自动命名（感谢 [@Purfeather](https://github.com/Purfeather) 贡献 [#54](https://github.com/Purfeather)）。
+- **修复升级或热注入未重启前首页用量回退为残缺缓存**：在跨代冻结态下安全放行只读的历史用量与会话列表读取（继续阻断一切写盘操作），并在磁盘回填后同步刷新当前窗口本地镜像。
+- **修复宿主原生圣诞帽容器被误抬高**：排除 Antigravity 原生节日帽容器免受待发送队列留白影响，并在官方节日抽屉展开时自动暂避像素挂件。
+
+---
+
+### What's New in v2.8.0
+
+`v2.8.0` brings new companion polish and workflow controls: an optional **Gemini Pixel Cat** mascot ([#58](https://github.com/eosglyph/agy-claude-studio/pull/58)) with a seasonal pixel Santa hat easter egg, an upgraded Periodic Table **Orchestrator** planner picker, a ring-docked icon-only `/compact` capsule decoupled from the top bar, and a streamlined Settings hierarchy with a bottom **Fine-Tuning** checklist—alongside fixes for long thought translation timeouts, Antigravity `v2.42+` sidecar panel routing ([#59](https://github.com/eosglyph/agy-claude-studio/pull/59)), Smart Auto-Rename offline queuing ([#54](https://github.com/eosglyph/agy-claude-studio/pull/54)), duplicate Dock aux tabs, and pinned-sidebar Chat navigation.
+
+#### New Features
+
+- **Optional Gemini Pixel Cat Companion ([#58](https://github.com/eosglyph/agy-claude-studio/pull/58))**: Adds a 3-way **Clawd / Gemini / Off** selector under **Settings → Motion & Flair** with full idle, thinking, typing, and jumping animations while keeping Clawd as the default (thanks to [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) in [#58](https://github.com/eosglyph/agy-claude-studio/pull/58)).
+- **Seasonal Pixel Santa Hat Easter Egg**: Throughout the official holiday window (Dec 2026 – Jan 1, 2027), both Clawd and Gemini wear an original pixel Santa hat that tracks jumps, typing, and sleeping frame-by-frame, reacts to clicks with a wiggle and festive particles, and never dismisses.
+- **Periodic Table Orchestrator Planner Controls**: Switch the Orchestrator planner model and thinking effort directly inside the Periodic Table, inspect the executor pool, and jump straight to Antigravity's native Models settings via a 1-click link.
+- **Standalone Ring-Docked `/compact` Capsule**: Decouples one-click `/compact` from the top bar into an animated icon capsule docked beside the context ring, complete with low-context breathing cues, draft-protection shake, and its own toggle.
+- **Streamlined Settings Hierarchy & Fine-Tuning Checklist**: Consolidates 5 visual-feedback toggles under **Motion & Flair**, tucks 12 granular tweaks into a dedicated bottom **Fine-Tuning** subview, enables HUD visual polish, sidebar tree guides, and background unread badge by default, and preserves dormancy protection.
+
+#### Improvements
+
+- **Official i18n Retirement Notice**: Adds a top notice banner in **Settings → Language & Translation** (with a one-time unseen red `!` badge on the Language rail icon) explaining that Antigravity now supports native localization and host UI translation/packs are planned for gradual retirement while keeping Studio's own panels and on-demand marketplace translation.
+- **Periodic Table Copy & Model Matching Alignment ([#53](https://github.com/eosglyph/agy-claude-studio/issues/53))**: Aligns built-in Carbon and Neon descriptions with the latest Google AI Studio model docs, completes model ID matching, and activates Titanium for authorized accounts.
+
+#### Bug Fixes
+
+- **Fix Long Thought Summary Translation Timeouts & Add Long-Text Model Routing**: Adds explicit long-text model configuration for AI Studio and OpenAI (auto-routed at ≥ 1,500 chars), length-scaled timeouts, ordered 2-way concurrent chunking above 4,200 chars, truncation notes, in-flight cancellation, and clearer error attribution.
+- **Hide Redundant Native `Claude Studio` Aux Tab While Dock Is Pinned**: Automatically hides the unclickable duplicate `Claude Studio` aux tab (and lone `+` button on blank new-tab views) while the 3-column Studio Dock is active, restoring them cleanly on disable, narrow fallback, or uninstall.
+- **Fix Missing Sidebar `Chat` Entry With Pinned Conversations or Scrolling**: Anchors the left-sidebar navigation slot to the conversation list container instead of relying on the scrolled `Projects` heading.
+- **Fix Antigravity `v2.42+` Sidecar Panel Fallback Opening ([#59](https://github.com/eosglyph/agy-claude-studio/pull/59))**: Adds fallback panel routing for newer Antigravity hosts with stricter transition-state and plugin-visibility guards so Studio and pinned toolbar plugins open reliably (thanks to [@MT-SUPER-POWER](https://github.com/MT-SUPER-POWER) in [#59](https://github.com/eosglyph/agy-claude-studio/pull/59)).
+- **Fix Smart Auto-Rename Reliability Without Host Credentials ([#54](https://github.com/eosglyph/agy-claude-studio/pull/54))**: Queues eligible rename stops locally for up to 5 minutes with multi-host retry hardening and neutral lightweight-model copy so background completions are not dropped when credentials are unavailable (thanks to [@Purfeather](https://github.com/Purfeather) in [#54](https://github.com/Purfeather)).
+- **Fix Home Usage Cache Falling Back to Partial Records Before Restart**: Safely allows read-only usage and conversation list reads during cross-generation upgrade freezes (while keeping disk writes blocked) and mirrors hydrated disk history into local window storage.
+- **Fix Host Holiday Hat Clearance**: Prevents queued-message spacing from lifting Antigravity's native holiday hat container and tucks the mascot cleanly while the native holiday drawer is open.
+
+**Full Changelog**: https://github.com/eosglyph/agy-claude-studio/compare/v2.7.1...v2.8.0
+
+---
+
 ## [v2.7.1] - 2026-12-19
 
 > [中文](#v271-更新亮点) · [English](#whats-new-in-v271)
