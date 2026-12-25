@@ -83,6 +83,15 @@ function createStudioSettingsHarness(initialCfg = {}, { missingIds = [], shellMo
         }
         return n;
       },
+      removeChild(n) {
+        const idx = this.children.indexOf(n);
+        if (idx >= 0) this.children.splice(idx, 1);
+        if (n && n.parentElement === this) n.parentElement = null;
+        return n;
+      },
+      remove() {
+        this.parentElement?.removeChild?.(this);
+      },
       addEventListener(type, fn) {
         const list = listeners.get(type) || [];
         list.push(fn);
@@ -1410,4 +1419,44 @@ test('full Studio bundle keeps Updates & Notifications collapsed during Fine-Tun
   ctx.syncSettingsAccordionDom();
   assert.equal(docRef.getElementById('btn-fine-tune').hidden, false);
   assert.equal(docRef.getElementById('footer-actions-sep').hidden, false);
+});
+
+test('Language & Translation renders top sunset banner and shows unseen red exclamation badge until actually viewed', () => {
+  const { ctx, sectionsEl, docRef } = createStudioSettingsHarness({}, { bundle: STUDIO_SCRIPT_PARTS });
+  const rail = docRef.getElementById('settings-rail');
+
+  // Initial state: active tab is 'chat' (not viewing Settings -> Language)
+  ctx.renderStaticChrome();
+  ctx.renderForm(cdp.DEFAULT_CONFIG, { force: true });
+  ctx.renderSettingsRail();
+
+  // Sunset banner is placed at the very top of Language & Translation body
+  const transBody = sectionsEl.querySelector('[data-group-id="translation"] .section-body');
+  assert.ok(transBody, 'translation section body should render');
+  const firstChild = transBody.children[0];
+  assert.ok(firstChild?.classList?.contains('i18n-sunset-banner'), 'sunset banner must be first child of translation body');
+  assert.equal(firstChild.getAttribute('data-role'), 'official-i18n-note');
+  assert.ok(firstChild.querySelector('.i18n-sunset-banner-title')?.textContent?.includes('退役'));
+
+  // While on Chat tab, even if accordion happens to point to translation, badge stays unseen
+  const getBadge = () => rail.querySelector('button.settings-rail-btn[data-group-id="translation"] .settings-rail-alert');
+  assert.ok(getBadge(), 'unseen red ! badge must appear on Language rail button initially');
+  assert.equal(getBadge().textContent, '!');
+  ctx.setSettingsAccordionOpen('translation');
+  ctx.renderSettingsRail();
+  assert.ok(getBadge(), 'badge must stay unseen until Settings tab is actually active');
+
+  // Switching to Settings tab while Language is open marks it seen and removes the badge immediately
+  ctx.setActiveTab('settings');
+  assert.equal(getBadge(), null, 'badge disappears once user views Language & Translation');
+  assert.equal(ctx.window.localStorage.getItem('agCsStudioI18nSunsetNoticeSeenV1'), '1');
+
+  // Re-rendering the rail keeps badge permanently hidden
+  ctx.renderSettingsRail();
+  assert.equal(getBadge(), null, 'badge stays hidden across re-renders after seen');
+
+  // Resetting UI preferences clears seen state so badge can show again
+  ctx.resetStudioUiPreferences();
+  ctx.renderSettingsRail();
+  assert.ok(getBadge(), 'resetStudioUiPreferences clears seen marker');
 });

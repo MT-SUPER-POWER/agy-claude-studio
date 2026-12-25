@@ -1941,7 +1941,7 @@
       characterData: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['class', 'disabled', 'aria-expanded', 'aria-disabled', 'data-selected', 'aria-current', 'aria-selected', 'data-aux-pane-open', 'data-active-tab-id', 'data-cascade-id', 'data-visible', 'data-split-overlaid', 'data-split-transition', 'data-sidecar-id', 'data-sidecar-url', 'src', 'hidden', 'aria-hidden'],
+      attributeFilter: ['class', 'disabled', 'aria-expanded', 'aria-disabled', 'data-open', 'data-selected', 'aria-current', 'aria-selected', 'data-aux-pane-open', 'data-active-tab-id', 'data-cascade-id', 'data-visible', 'data-split-overlaid', 'data-split-transition', 'data-sidecar-id', 'data-sidecar-url', 'src', 'hidden', 'aria-hidden'],
     });
     for (const [evName, handler] of DOC_LISTENERS) {
       document.addEventListener(evName, handler, true);

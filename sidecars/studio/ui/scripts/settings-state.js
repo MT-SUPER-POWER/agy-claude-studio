@@ -276,6 +276,7 @@
     const COLLAPSE_V2_MIGRATION_KEY = 'agCsStudioCollapseDefaultV2';
     const COLLAPSE_V3_ACCORDION_MIGRATION_KEY = 'agCsStudioCollapseAccordionV3';
     const ACTIVE_TAB_STORAGE_KEY = 'agCsStudioActiveTab';
+    const I18N_SUNSET_SEEN_STORAGE_KEY = 'agCsStudioI18nSunsetNoticeSeenV1';
 
     let currentConfig = { language: 'zh-CN' };
     let lastStatus = null;

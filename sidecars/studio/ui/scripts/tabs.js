@@ -29,6 +29,29 @@
       }
     }
 
+    function isI18nSunsetNoticeSeen() {
+      try {
+        return window.localStorage?.getItem(I18N_SUNSET_SEEN_STORAGE_KEY) === '1';
+      } catch {
+        return false;
+      }
+    }
+
+    function markI18nSunsetNoticeSeenIfViewing() {
+      if (activeTab !== 'settings' || fineTuneOpen || collapsedGroups.has('translation')) return false;
+      if (isI18nSunsetNoticeSeen()) return false;
+      try {
+        window.localStorage?.setItem(I18N_SUNSET_SEEN_STORAGE_KEY, '1');
+      } catch {}
+      const rail = typeof document.getElementById === 'function' ? document.getElementById('settings-rail') : null;
+      const badge = rail?.querySelector?.('button.settings-rail-btn[data-group-id="translation"] .settings-rail-alert');
+      if (badge) {
+        if (typeof badge.remove === 'function') badge.remove();
+        else badge.parentElement?.removeChild?.(badge);
+      }
+      return true;
+    }
+
     function renderTabState() {
       const tabs = [
         ['chat', 'tab-btn-chat', 'panel-chat'],
@@ -45,6 +68,7 @@
         }
         if (panel) panel.hidden = !isOn;
       }
+      markI18nSunsetNoticeSeenIfViewing();
     }
 
     function defaultCollapsedSettingsIds() {
@@ -126,7 +150,7 @@
       // The origin can be shared. Remove only keys that this UI writes.
       let cleared = true;
       try {
-        for (const key of [ACTIVE_TAB_STORAGE_KEY, COLLAPSED_STORAGE_KEY, COLLAPSE_V2_MIGRATION_KEY, COLLAPSE_V3_ACCORDION_MIGRATION_KEY]) {
+        for (const key of [ACTIVE_TAB_STORAGE_KEY, COLLAPSED_STORAGE_KEY, COLLAPSE_V2_MIGRATION_KEY, COLLAPSE_V3_ACCORDION_MIGRATION_KEY, I18N_SUNSET_SEEN_STORAGE_KEY]) {
           window.localStorage.removeItem(key);
         }
       } catch { cleared = false; }
@@ -231,6 +255,7 @@
         ftBtn.setAttribute('aria-expanded', String(Boolean(fineTuneOpen)));
       }
       if (ftSep) ftSep.hidden = Boolean(fineTuneOpen);
+      markI18nSunsetNoticeSeenIfViewing();
     }
 
     function setSettingsAccordionOpen(groupId) {
@@ -402,7 +427,14 @@
 
         btn.append(ico, lbl);
 
-        if (gid === 'notify' && notifyConfig?.enabled) {
+        if (gid === 'translation' && !isI18nSunsetNoticeSeen()) {
+          const alertBadge = document.createElement('span');
+          alertBadge.className = 'settings-rail-alert';
+          alertBadge.setAttribute('data-role', 'i18n-sunset-badge');
+          alertBadge.setAttribute('aria-hidden', 'true');
+          alertBadge.textContent = '!';
+          btn.appendChild(alertBadge);
+        } else if (gid === 'notify' && notifyConfig?.enabled) {
           const dot = document.createElement('span');
           dot.className = 'settings-rail-dot';
           dot.setAttribute('aria-hidden', 'true');

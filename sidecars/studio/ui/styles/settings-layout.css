@@ -108,6 +108,25 @@
     .settings-rail-dot.is-accent {
       background: var(--brand-accent);
     }
+    .settings-rail-alert {
+      position: absolute;
+      top: 1px;
+      right: 1px;
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: var(--err, #dc2626);
+      color: #ffffff;
+      font-size: 8px;
+      font-weight: 700;
+      line-height: 11px;
+      text-align: center;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 0 0 1.5px var(--bg);
+      pointer-events: none;
+    }
     .settings-stage {
       flex: 1 1 auto;
       min-width: 0;

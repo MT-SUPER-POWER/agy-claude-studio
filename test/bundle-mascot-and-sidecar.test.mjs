@@ -1318,13 +1318,18 @@ test('holiday pixel Santa hat follows official window, mounts on Clawd & Gemini 
     removeEventListener() {},
   };
 
+  const observers = [];
   const sandbox = {
     document: doc,
     location: { href: 'http://127.0.0.1:2234/c/holiday-test-1', protocol: 'http:', hostname: '127.0.0.1', pathname: '/c/holiday-test-1' },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     getComputedStyle: () => ({ getPropertyValue: () => '', display: 'block' }),
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; this.opts = null; observers.push(this); }
+      observe(_target, opts) { this.opts = opts; }
+      disconnect() {}
+    },
     ResizeObserver: class { observe() {} disconnect() {} },
     requestAnimationFrame: (fn) => setTimeout(() => fn(fakeNow), 5),
     cancelAnimationFrame: (id) => clearTimeout(id),
@@ -1371,13 +1376,20 @@ test('holiday pixel Santa hat follows official window, mounts on Clawd & Gemini 
     assert.equal(crab.querySelector('.ag-cs-crab-hat'), hat, 'Clawd also wears the Santa hat');
     assert.equal(hat.lastAnim.effect.keyframes[3].transform, 'translate(0px, -10px) rotate(-6deg)', 'Clawd happy jump peak tracks -10px');
 
-    // Opening Antigravity's native holiday drawer tucks mascot cleanly so close button is never covered
+    // Opening Antigravity's native holiday drawer via data-open mutation triggers MutationObserver directly (no manual refresh)
+    const mainObserver = observers.find((o) => Array.isArray(o.opts?.attributeFilter) && o.opts.attributeFilter.includes('aria-expanded'));
+    assert.ok(mainObserver, 'Main MutationObserver should be registered');
+    assert.ok(mainObserver.opts.attributeFilter.includes('data-open'), 'Main MutationObserver attributeFilter must include data-open');
+    fakeNow += 500;
     hostHatCardWrap.setAttribute('data-open', 'true');
-    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, mascot: 'gemini' });
-    assert.equal(inputBox.getAttribute('data-ag-cs-crab-tucked'), '1', 'Mascot tucks away while native holiday card is open');
+    mainObserver.cb([{ type: 'attributes', attributeName: 'data-open', target: hostHatCardWrap }]);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(inputBox.getAttribute('data-ag-cs-crab-tucked'), '1', 'Mascot tucks away via observer when native holiday card opens');
+    fakeNow += 500;
     hostHatCardWrap.setAttribute('data-open', 'false');
-    sandbox.window.__agClaudeStudio.refreshConfig({ ...cdp.DEFAULT_CONFIG, mascot: 'gemini' });
-    assert.equal(inputBox.hasAttribute('data-ag-cs-crab-tucked'), false, 'Mascot reappears when native holiday card closes');
+    mainObserver.cb([{ type: 'attributes', attributeName: 'data-open', target: hostHatCardWrap }]);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(inputBox.hasAttribute('data-ag-cs-crab-tucked'), false, 'Mascot reappears via observer when native holiday card closes');
 
     // Even if native host hat is completely removed (after user clicks Got it), mascot hat stays on
     hostHatHost.remove();
