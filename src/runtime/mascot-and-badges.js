@@ -19,6 +19,25 @@
   const ICON_BOT_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-bot')}><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>`;
   const ICON_CACHE_SVG = `<svg ${TB_ICON_ATTRS.replace('%CLS%', 'is-cache')}><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>`;
 
+  // Original MIT pixel-art Santa hat (19x10 logical grid, rendered 2x at 38x20 to match Clawd & Gemini Pixel Cat)
+  const HOLIDAY_HAT_SVG =
+    '<svg class="ag-cs-crab-hat-svg" viewBox="0 0 19 10" width="38" height="20" shape-rendering="crispEdges" aria-hidden="true">' +
+    '<path fill="#dc2626" d="M7 0h6v1h-6zM5 1h2v1h-2zM9 1h6v1h-6zM4 2h3v1h-3zM8 2h8v1h-8zM3 3h2v1h-2zM6 3h10v1h-10zM2 4h2v1h-2zM7 4h9v1h-9zM7 5h9v1h-9zM8 6h8v1h-8z"/>' +
+    '<path fill="#f87171" d="M7 1h2v1h-2zM7 2h1v1h-1z"/>' +
+    '<path fill="#991b1b" d="M5 3h1v1h-1zM16 3h1v1h-1zM4 4h1v1h-1zM16 4h1v1h-1zM16 5h2v1h-2zM7 6h1v1h-1zM16 6h2v1h-2z"/>' +
+    '<path fill="#fffcf5" d="M1 6h2v1h-2zM0 7h2v1h-2zM6 7h13v1h-13zM6 8h13v1h-13zM7 9h11v1h-11z"/>' +
+    '<path fill="#d6cec2" d="M1 5h2v1h-2zM0 6h1v1h-1zM3 6h1v1h-1zM2 7h2v1h-2zM1 8h2v1h-2zM6 9h1v1h-1zM18 9h1v1h-1z"/>' +
+    '</svg>';
+
+  const HOLIDAY_HAT_BURST_ITEMS = [
+    { emoji: '\u{1F381}', dx: -26, dy: -36, rot: -16, size: 13, delay: 0, dur: 760 },
+    { emoji: '\u{1F384}', dx: 24, dy: -34, rot: 14, size: 13, delay: 25, dur: 780 },
+    { emoji: '\u2744\uFE0F', dx: -12, dy: -46, rot: -20, size: 11, delay: 40, dur: 820 },
+    { emoji: '\u2728', dx: 12, dy: -44, rot: 18, size: 11, delay: 15, dur: 700 },
+    { emoji: '\u{1F389}', dx: 0, dy: -50, rot: -8, size: 12, delay: 30, dur: 760 },
+    { emoji: '\u2728', dx: -32, dy: -22, rot: -12, size: 10, delay: 50, dur: 660 },
+  ];
+
   // ── Pixel mascot player ───────────────────────────────────────────────
   function isMascotEnabled() {
     return runtime.cfg.mascot === 'crab' || runtime.cfg.mascot === 'gemini';
@@ -28,11 +47,248 @@
     root: null,
     sprite: null,
     strip: null,
+    hatEl: null,
+    hatSvgEl: null,
+    hatAnim: null,
+    hatFrameAnim: null,
+    hatBurstEl: null,
+    hatBurstAnims: [],
+    hatBurstTimer: null,
     stage: mascotCore.freshStage(Date.now()),
     wasRunning: false,
     cascadeId: '',
     anchor: null,
   };
+
+  function clearMascotHatEffects() {
+    if (crabState.hatAnim) {
+      try { crabState.hatAnim.cancel(); } catch {}
+      crabState.hatAnim = null;
+    }
+    if (crabState.hatFrameAnim) {
+      try { crabState.hatFrameAnim.cancel(); } catch {}
+      crabState.hatFrameAnim = null;
+    }
+    if (crabState.hatBurstTimer) {
+      clearTimeout(crabState.hatBurstTimer);
+      crabState.hatBurstTimer = null;
+    }
+    if (crabState.hatBurstAnims.length) {
+      for (const a of crabState.hatBurstAnims) {
+        try { a.cancel(); } catch {}
+      }
+      crabState.hatBurstAnims = [];
+    }
+    if (crabState.hatBurstEl) {
+      try { crabState.hatBurstEl.remove(); } catch {}
+      crabState.hatBurstEl = null;
+    }
+  }
+
+  function animateMascotHat(hop) {
+    const svg = crabState.hatSvgEl;
+    if (!svg || motionReduced() || typeof svg.animate !== 'function') return;
+    if (crabState.hatAnim) {
+      try { crabState.hatAnim.cancel(); } catch {}
+      crabState.hatAnim = null;
+    }
+    const frames = hop
+      ? [
+          { transform: 'rotate(0deg) scale(1)', offset: 0 },
+          { transform: 'rotate(-12deg) scale(1.06, 0.94)', offset: 0.22 },
+          { transform: 'rotate(10deg) scale(0.97, 1.04)', offset: 0.52 },
+          { transform: 'rotate(-6deg) scale(1.03, 0.97)', offset: 0.78 },
+          { transform: 'rotate(0deg) scale(1)', offset: 1 },
+        ]
+      : [
+          { transform: 'rotate(0deg)', offset: 0 },
+          { transform: 'rotate(-10deg)', offset: 0.3 },
+          { transform: 'rotate(7deg)', offset: 0.65 },
+          { transform: 'rotate(0deg)', offset: 1 },
+        ];
+    const anim = svg.animate(frames, { duration: hop ? 500 : 420, easing: 'ease-in-out' });
+    crabState.hatAnim = anim;
+    const clear = () => { if (crabState.hatAnim === anim) crabState.hatAnim = null; };
+    anim.onfinish = clear;
+    anim.oncancel = clear;
+  }
+
+  function spawnMascotHatBurst() {
+    if (!crabState.root || motionReduced()) return;
+    if (crabState.hatBurstTimer) {
+      clearTimeout(crabState.hatBurstTimer);
+      crabState.hatBurstTimer = null;
+    }
+    for (const a of crabState.hatBurstAnims) {
+      try { a.cancel(); } catch {}
+    }
+    crabState.hatBurstAnims = [];
+    if (crabState.hatBurstEl) {
+      try { crabState.hatBurstEl.remove(); } catch {}
+      crabState.hatBurstEl = null;
+    }
+    const wrap = document.createElement('span');
+    wrap.className = 'ag-cs-crab-hat-burst';
+    wrap.setAttribute('aria-hidden', 'true');
+    wrap.setAttribute('data-ag-no-i18n', '');
+    const anims = [];
+    let maxEnd = 0;
+    for (const item of HOLIDAY_HAT_BURST_ITEMS) {
+      const p = document.createElement('span');
+      p.className = 'ag-cs-crab-hat-particle';
+      p.textContent = item.emoji;
+      p.style.fontSize = `${item.size}px`;
+      wrap.appendChild(p);
+      if (typeof p.animate === 'function') {
+        const anim = p.animate(
+          [
+            { transform: 'translate(-50%, -50%) scale(0.3) rotate(0deg)', opacity: 0, offset: 0 },
+            { transform: `translate(calc(-50% + ${Math.round(item.dx * 0.65)}px), calc(-50% + ${Math.round(item.dy * 0.72)}px)) scale(1.08) rotate(${Math.round(item.rot * 0.6)}deg)`, opacity: 1, offset: 0.28 },
+            { transform: `translate(calc(-50% + ${item.dx}px), calc(-50% + ${item.dy}px)) scale(1) rotate(${item.rot}deg)`, opacity: 0.95, offset: 0.65 },
+            { transform: `translate(calc(-50% + ${Math.round(item.dx * 1.12)}px), calc(-50% + ${Math.round(item.dy * 1.1)}px)) scale(0.82) rotate(${Math.round(item.rot * 1.2)}deg)`, opacity: 0, offset: 1 },
+          ],
+          { duration: item.dur, delay: item.delay, easing: 'cubic-bezier(0.16, 1, 0.3, 1)', fill: 'both' }
+        );
+        anims.push(anim);
+      }
+      if (item.delay + item.dur > maxEnd) maxEnd = item.delay + item.dur;
+    }
+    crabState.root.appendChild(wrap);
+    crabState.hatBurstEl = wrap;
+    crabState.hatBurstAnims = anims;
+    crabState.hatBurstTimer = setTimeout(() => {
+      crabState.hatBurstTimer = null;
+      crabState.hatBurstAnims = [];
+      if (crabState.hatBurstEl === wrap) {
+        try { wrap.remove(); } catch {}
+        crabState.hatBurstEl = null;
+      }
+    }, Math.max(200, maxEnd + 60));
+  }
+
+  function buildMascotHolidayHat() {
+    const hat = document.createElement('span');
+    hat.className = 'ag-cs-crab-hat';
+    hat.setAttribute('data-testid', 'ag-cs-mascot-holiday-hat');
+    hat.setAttribute('data-ag-no-i18n', '');
+    hat.innerHTML = HOLIDAY_HAT_SVG;
+    const svg = hat.firstElementChild;
+    hat.addEventListener('pointerenter', () => {
+      animateMascotHat(false);
+    });
+    hat.addEventListener('pointerdown', (ev) => {
+      ev.stopPropagation();
+    });
+    hat.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const now = Date.now();
+      crabState.stage.quietSince = now;
+      crabState.stage.asleep = false;
+      mascotCore.takeMoment(crabState.stage, 'attention', now);
+      stepCrab();
+      animateMascotHat(true);
+      spawnMascotHatBurst();
+    });
+    return { hat, svg };
+  }
+
+  function syncMascotHatAnimation(sheet, changingSkin) {
+    const hat = crabState.hatEl;
+    const { stage } = crabState;
+    if (!hat || !stage.current || !sheet) return;
+    const { key, mode } = stage.current;
+    const skin = runtime.cfg.mascot;
+    const frameTransform = typeof mascotCore.hatFrameTransform === 'function'
+      ? (f) => mascotCore.hatFrameTransform(skin, key, f)
+      : () => 'translate(0px, 0px) rotate(0deg)';
+    const still = typeof hat.animate !== 'function' || (motionReduced() && !stage.reaction);
+    const effect = crabState.hatFrameAnim?.effect;
+    if (crabState.hatFrameAnim && (still || !changingSkin || !effect?.setKeyframes || !effect.updateTiming)) {
+      try { crabState.hatFrameAnim.cancel(); } catch {}
+      crabState.hatFrameAnim = null;
+    }
+    if (still) {
+      hat.style.transform = frameTransform(sheet.still);
+      return;
+    }
+    hat.style.transform = '';
+    const keyframes = [];
+    const duration = sheet.frames * crabAssets.CRAB_FRAME_MS;
+    for (let f = 0; f < sheet.frames; f++) {
+      keyframes.push({
+        offset: f / sheet.frames,
+        transform: frameTransform(f),
+        easing: 'steps(1)',
+      });
+    }
+    keyframes.push({
+      offset: 1,
+      transform: frameTransform(mode === 'loop' ? 0 : sheet.frames - 1),
+    });
+    if (crabState.hatFrameAnim) {
+      effect.setKeyframes(keyframes);
+      effect.updateTiming({ duration });
+      if (stage.animation && stage.animation.startTime != null && crabState.hatFrameAnim.startTime !== stage.animation.startTime) {
+        try { crabState.hatFrameAnim.startTime = stage.animation.startTime; } catch {}
+      }
+      return;
+    }
+    const hatAnim = hat.animate(keyframes, {
+      duration,
+      iterations: mode === 'loop' ? Infinity : 1,
+      fill: 'forwards',
+    });
+    if (stage.animation) {
+      try {
+        if (stage.animation.startTime != null) hatAnim.startTime = stage.animation.startTime;
+        else if (typeof stage.animation.currentTime === 'number' && Number.isFinite(stage.animation.currentTime)) {
+          hatAnim.currentTime = stage.animation.currentTime;
+        }
+      } catch {}
+    }
+    if (document.hidden && mode === 'loop' && typeof hatAnim.pause === 'function') {
+      try { hatAnim.pause(); } catch {}
+    }
+    crabState.hatFrameAnim = hatAnim;
+  }
+
+  function syncMascotHolidayHat() {
+    if (!crabState.root) return;
+    const active = Boolean(
+      typeof mascotCore.isHolidayHatSeason === 'function' && mascotCore.isHolidayHatSeason(new Date())
+    );
+    if (!active) {
+      clearMascotHatEffects();
+      if (crabState.hatEl) {
+        try { crabState.hatEl.remove(); } catch {}
+        crabState.hatEl = null;
+        crabState.hatSvgEl = null;
+      }
+      if (crabState.root.hasAttribute('data-holiday-hat')) {
+        crabState.root.removeAttribute('data-holiday-hat');
+      }
+      return;
+    }
+    let mountedFresh = false;
+    if (!crabState.hatEl) {
+      const built = buildMascotHolidayHat();
+      crabState.hatEl = built.hat;
+      crabState.hatSvgEl = built.svg;
+      mountedFresh = true;
+    }
+    if (crabState.hatEl.parentElement !== crabState.root) {
+      crabState.root.appendChild(crabState.hatEl);
+      mountedFresh = true;
+    }
+    if (crabState.root.getAttribute('data-holiday-hat') !== '1') {
+      crabState.root.setAttribute('data-holiday-hat', '1');
+    }
+    if (mountedFresh && crabState.stage.current) {
+      const base = crabAssets.CRAB_SHEETS[crabState.stage.current.key];
+      if (base) syncMascotHatAnimation(base, false);
+    }
+  }
 
   function playCrabAnimation(sheet, changingSkin) {
     const { stage, strip } = crabState;
@@ -45,6 +301,7 @@
     }
     if (still) {
       strip.style.transform = mascotCore.frameOffset(sheet, sheet.still, crabAssets.CRAB_GUTTER);
+      syncMascotHatAnimation(sheet, changingSkin);
       return;
     }
     strip.style.transform = '';
@@ -65,6 +322,7 @@
       // Resize the grid in place without losing the playhead or the finish listener.
       effect.setKeyframes(keyframes);
       effect.updateTiming({ duration });
+      syncMascotHatAnimation(sheet, changingSkin);
       return;
     }
     const anim = strip.animate(keyframes, {
@@ -78,6 +336,7 @@
       } catch {}
     }
     crabState.stage.animation = anim;
+    syncMascotHatAnimation(sheet, changingSkin);
     if (mode === 'once') {
       anim.finished.then(
         () => {
@@ -278,12 +537,15 @@
 
   function syncCrabVisibility() {
     const anim = crabState.stage?.animation;
+    const hatAnim = crabState.hatFrameAnim;
     try {
       if (document.hidden) {
         clearCrabPress();
         if (anim && anim.playState === 'running' && typeof anim.pause === 'function') anim.pause();
+        if (hatAnim && hatAnim.playState === 'running' && typeof hatAnim.pause === 'function') hatAnim.pause();
       } else {
         if (anim && anim.playState === 'paused' && typeof anim.play === 'function') anim.play();
+        if (hatAnim && hatAnim.playState === 'paused' && typeof hatAnim.play === 'function') hatAnim.play();
         if (!runtime.destroyed) scheduleSync();
       }
     } catch {}
@@ -293,6 +555,10 @@
     const stage = crabState.stage;
     if (stage.timer) clearTimeout(stage.timer);
     if (stage.animation) stage.animation.cancel();
+    if (crabState.hatFrameAnim) {
+      try { crabState.hatFrameAnim.cancel(); } catch {}
+      crabState.hatFrameAnim = null;
+    }
     if (stage.press) {
       try { crabState.root?.querySelector('.ag-cs-crab-hit')?.releasePointerCapture?.(stage.press.id); } catch {}
     }
@@ -301,6 +567,7 @@
   }
 
   function unmountCrab() {
+    clearMascotHatEffects();
     resetCrabStage();
     if (crabState.root && crabState.root.parentElement) crabState.root.parentElement.removeChild(crabState.root);
     if (crabState.anchor) {
@@ -312,6 +579,8 @@
     crabState.root = null;
     crabState.sprite = null;
     crabState.strip = null;
+    crabState.hatEl = null;
+    crabState.hatSvgEl = null;
     crabState.anchor = null;
     crabState.cascadeId = '';
   }
@@ -362,6 +631,7 @@
       crabState.anchor = activeCard;
       needsStep = true;
     }
+    syncMascotHolidayHat();
     const now = Date.now();
     const domRunning =
       !activeInfo?.hasError && !activeInfo?.isRunning && !activeInfo?.isThinking && hasComposerRunControl(activeCard);

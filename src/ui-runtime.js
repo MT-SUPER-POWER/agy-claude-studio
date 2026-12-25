@@ -328,7 +328,7 @@
     const nodes = document.querySelectorAll(`
       style#ag-cs-aurora-theme-css, style#ag-token-hud-style, .ag-cs-pinned-dock, .ag-cs-dock-toolbar-btn,
       .ag-cs-sidebar-extensions, .ag-cs-toolbar-pin-group, .ag-cs-toolbar-pin-btn, .ag-cs-menu-pin-btn, .ag-cs-home-panel-seat,
-      .ag-cs-ripple-host, .ag-cs-ripple-canvas, .ag-cs-crab, .ag-cs-working-dots, .ag-cs-inline-stats, .ag-cs-periodic-trigger,
+      .ag-cs-ripple-host, .ag-cs-ripple-canvas, .ag-cs-crab, .ag-cs-crab-hat, .ag-cs-crab-hat-burst, .ag-cs-working-dots, .ag-cs-inline-stats, .ag-cs-periodic-trigger,
       .ag-cs-orch-switch, .ag-cs-effort-switch, .ag-cs-ps-backdrop, .ag-cs-ps-drawer, .ag-cs-context-ring, .ag-cs-um-ctx-proxy,
       .ag-cs-native-compact, .ag-cs-compact-pill, .ag-cs-ctx-popover, .ag-cs-effort-popover, .ag-cs-smooth-caret, .ag-cs-compact-hint, .ag-cs-compact-plan-card, .ag-cs-turn-bar,
       .ag-cs-hud-top-bar, .ag-cs-quota-floating-tip, .ag-cs-hud-bottom-bar, .ag-cs-hud-rim-progress, .ag-cs-hud-footer-chip,
@@ -1502,6 +1502,8 @@
           targetEl?.getAttribute?.('data-testid') === 'model-selector-trigger') return false;
       if (m.attributeName === 'aria-expanded' && cfg.stepTimelineStyle !== 'off' &&
           targetEl?.getAttribute?.('data-testid') === 'worked-for-collapsible') return false;
+      if (m.attributeName === 'data-open' &&
+          targetEl?.getAttribute?.('data-testid') === 'holiday-hat-card-wrapper') return false;
       if (isViewVisibilityMutation(m) || isDockStateAttrMutation(m)) return false;
       if (cfg.sidebarEmptyCollapse && ['aria-expanded', 'aria-disabled', 'disabled'].includes(m.attributeName) &&
           targetEl?.matches?.('button[data-testid="project-header"]')) return false;
