@@ -899,6 +899,28 @@
             ? group.subgroups.map((s) => [s.beforeKey, s.titleKey])
             : []
         );
+        if (group.id === 'translation' && t.officialI18nNote) {
+          const banner = document.createElement('div');
+          banner.className = 'i18n-sunset-banner';
+          banner.setAttribute('data-role', 'official-i18n-note');
+          banner.setAttribute('role', 'note');
+          const headRow = document.createElement('div');
+          headRow.className = 'i18n-sunset-banner-head';
+          const icon = document.createElement('span');
+          icon.className = 'i18n-sunset-banner-icon';
+          icon.setAttribute('aria-hidden', 'true');
+          icon.innerHTML =
+            '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v5"/><path d="M12 16h.01"/></svg>';
+          const titleEl = document.createElement('span');
+          titleEl.className = 'i18n-sunset-banner-title';
+          titleEl.textContent = t.officialI18nBannerTitle || '';
+          headRow.append(icon, titleEl);
+          const descEl = document.createElement('div');
+          descEl.className = 'i18n-sunset-banner-desc';
+          descEl.textContent = t.officialI18nNote;
+          banner.append(headRow, descEl);
+          body.appendChild(banner);
+        }
         const consumedKeys = new Set();
         const subT = t.subCluster || {};
 
@@ -1647,20 +1669,6 @@
             box.appendChild(listEl);
             body.appendChild(box);
           }
-        }
-        if (group.id === 'translation' && t.officialI18nNote) {
-          const note = document.createElement('div');
-          note.className = 'i18n-official-note';
-          note.setAttribute('data-role', 'official-i18n-note');
-          const icon = document.createElement('span');
-          icon.className = 'i18n-official-note-icon';
-          icon.setAttribute('aria-hidden', 'true');
-          icon.innerHTML =
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>';
-          const txt = document.createElement('span');
-          txt.textContent = t.officialI18nNote;
-          note.append(icon, txt);
-          body.appendChild(note);
         }
         if (group.id === 'thought') {
           if (cfg.thoughtTranslate !== false) {
